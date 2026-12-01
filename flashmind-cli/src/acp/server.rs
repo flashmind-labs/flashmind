@@ -1216,6 +1216,9 @@ impl Session {
             }
         }
         .await;
+        // A turn that fails mid-batch still shows the tool output it held.
+        let released = output.release();
+        let result = result.and_then(|reason| released.map(|()| reason));
         run.finish(conversation);
         drop(turn);
         if let Some(cwd) = agent.working_dir() {
@@ -1459,7 +1462,10 @@ impl TurnUpdates<'_> {
     }
 
     fn publish(&mut self, event: &AgentEvent) -> Result<(), Error> {
-        self.tasks.drain(self.cx, self.id)?;
+        while let Some(job) = self.tasks.try_next() {
+            self.release()?;
+            self.tasks.publish(self.cx, self.id, job)?;
+        }
         track_foreground(self.foreground, event);
         for update in self.updates.updates(event) {
             if let Some(update) = self.held.hold(update) {

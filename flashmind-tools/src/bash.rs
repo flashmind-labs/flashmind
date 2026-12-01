@@ -260,11 +260,19 @@ async fn capture_output<R: AsyncRead + Unpin>(
     handler: Option<&OutputHandler>,
 ) -> io::Result<String> {
     let mut capture = Capture::default();
+    // Read past the cut by the longest secret so one that starts before the
+    // cut is still whole when it is redacted.
+    let read_limit = MAX_LINE_BYTES + secrets.iter().map(String::len).max().unwrap_or(0);
     if let Some(pipe) = pipe {
         let mut reader = BufReader::new(pipe);
         let mut bytes = Vec::new();
-        while let Some(line) = next_line(&mut reader, &mut bytes).await? {
-            let visible = crate::utils::strip_ansi(&redact_secrets(&line, secrets));
+        while let Some((line, cut)) = next_line(&mut reader, &mut bytes, read_limit).await? {
+            let mut line = redact_secrets(&line, secrets);
+            if cut || line.len() > MAX_LINE_BYTES {
+                line.truncate(line.floor_char_boundary(MAX_LINE_BYTES));
+                line.push_str(" [line cut]");
+            }
+            let visible = crate::utils::strip_ansi(&line);
             let retain = handler.is_none_or(|handler| handler(&visible));
             if !retain {
                 capture = Capture::default();
@@ -290,12 +298,14 @@ const CAPTURE_BYTES: usize = 48 * 1024;
 const CAPTURE_LINES: usize = 2_000;
 
 /// Reads the next line of `reader` without its line ending, keeping at
-/// most [`MAX_LINE_BYTES`] of it, so output without newlines cannot grow
-/// without end. Invalid UTF-8 is replaced. None at the end of the output.
+/// most `limit` bytes of it, so output without newlines cannot grow without
+/// end. Invalid UTF-8 is replaced. Gives the line and whether it was cut;
+/// none at the end of the output.
 async fn next_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     bytes: &mut Vec<u8>,
-) -> io::Result<Option<String>> {
+    limit: usize,
+) -> io::Result<Option<(String, bool)>> {
     bytes.clear();
     let mut cut = false;
     let mut read = false;
@@ -307,7 +317,7 @@ async fn next_line<R: AsyncBufReadExt + Unpin>(
         read = true;
         let newline = available.iter().position(|&byte| byte == b'\n');
         let chunk = &available[..newline.unwrap_or(available.len())];
-        let room = MAX_LINE_BYTES.saturating_sub(bytes.len());
+        let room = limit.saturating_sub(bytes.len());
         bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
         cut |= chunk.len() > room;
         let used = newline.map_or(available.len(), |index| index + 1);
@@ -322,11 +332,7 @@ async fn next_line<R: AsyncBufReadExt + Unpin>(
     if bytes.last() == Some(&b'\r') {
         bytes.pop();
     }
-    let mut line = String::from_utf8_lossy(bytes).into_owned();
-    if cut {
-        line.push_str(" [line cut]");
-    }
-    Ok(Some(line))
+    Ok(Some((String::from_utf8_lossy(bytes).into_owned(), cut)))
 }
 
 /// The output of one stream a command keeps for its result: its start and
@@ -1033,6 +1039,40 @@ mod tests {
         ] {
             assert_eq!(split_trailing_limit(command), None, "{command}");
         }
+    }
+
+    #[tokio::test]
+    async fn cut_lines_still_redact_a_secret_across_the_cut() {
+        let dir = tempdir().unwrap();
+        let tool = BashTool {
+            protected: Arc::new(ProtectedPaths::new(dir.path())),
+            secrets: vec!["supersecretapikey123".to_string()],
+            forbidden_cmds: Vec::new(),
+            allowlist: None,
+        };
+        let command = format!(
+            "printf '%{}s%s\\n' '' supersecretapikey123",
+            MAX_LINE_BYTES - 4
+        );
+        let result = crate::tests::execute_tool(&tool, "test-id", json!({ "command": command }))
+            .await
+            .unwrap();
+        let output = result.output();
+        assert!(!output.contains("supe"), "{}", &output[output.len() - 40..]);
+        assert!(output.trim_end().ends_with(" [line cut]"));
+    }
+
+    #[tokio::test]
+    async fn a_line_of_invalid_bytes_does_not_push_out_the_output() {
+        let command = "echo first; head -c 20000 /dev/zero | tr '\\0' '\\377'; echo; echo last";
+        let result =
+            crate::tests::execute_tool(&make_tool(), "test-id", json!({ "command": command }))
+                .await
+                .unwrap();
+        let output = result.output();
+        assert!(output.contains("first\n"), "{output}");
+        assert!(output.trim_end().ends_with("last"), "{output}");
+        assert!(!output.contains("omitted"));
     }
 
     #[tokio::test]

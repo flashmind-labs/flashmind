@@ -190,16 +190,11 @@ impl Tasks {
         }
     }
 
-    /// Sends every event already queued.
-    pub(super) fn drain(
-        &mut self,
-        cx: &ConnectionTo<Client>,
-        session: &SessionId,
-    ) -> Result<(), Error> {
-        while let Some(event) = self.events.as_mut().and_then(|e| e.try_recv().ok()) {
-            self.publish(cx, session, event)?;
-        }
-        Ok(())
+    /// The next job event already queued, if any.
+    pub(super) fn try_next(&mut self) -> Option<JobEvent> {
+        self.events
+            .as_mut()
+            .and_then(|events| events.try_recv().ok())
     }
 
     /// Reports one job event to the client.
