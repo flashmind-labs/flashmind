@@ -1,5 +1,6 @@
 //! Agent handles, retained transcripts, and status tracking.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -53,7 +54,9 @@ pub enum SubagentEvent {
 
 pub(crate) struct SessionState {
     pub events: Vec<SubagentEvent>,
-    pub pending: usize,
+    pub queue: VecDeque<ConversationEntry>,
+    pub active: bool,
+    pub closed: bool,
     pub cancel: CancellationToken,
     pub model: Model,
     pub pending_model: Option<Model>,
@@ -65,7 +68,8 @@ pub struct AgentHandle {
     pub name: Option<String>,
     pub persona: Option<String>,
     pub task: String,
-    pub(crate) sender: UnboundedSender<ConversationEntry>,
+    pub(crate) wake: Arc<Notify>,
+    pub(crate) event_sender: Option<UnboundedSender<AgentEvent>>,
     pub(crate) state: Arc<Mutex<SessionState>>,
     pub(crate) status: Arc<Mutex<AgentStatus>>,
     pub(crate) changed: Arc<Notify>,
@@ -108,7 +112,7 @@ impl AgentHandle {
                 state.model.provider
             );
         }
-        if self.sender.is_closed() {
+        if state.closed {
             anyhow::bail!("agent conversation is closed");
         }
         state.pending_model = Some(model);
@@ -142,20 +146,50 @@ impl AgentHandle {
     }
 
     pub(crate) fn send(&self, entry: ConversationEntry) -> anyhow::Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.sender
-            .send(entry)
-            .map_err(|_| anyhow::anyhow!("agent conversation is closed"))?;
-        state.pending += 1;
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = AgentStatus::Running { turn: 0 };
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                anyhow::bail!("agent conversation is closed");
+            }
+            state.queue.push_back(entry);
+            if !state.active {
+                *self.status.lock().unwrap_or_else(|e| e.into_inner()) =
+                    AgentStatus::Running { turn: 0 };
+            }
+        }
+        self.wake.notify_one();
         Ok(())
     }
 
-    /// Cancel the current response. The conversation remains available.
+    /// Cancel the current response and drop any queued follow-ups. The conversation remains available.
     pub fn cancel(&self) {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.pending > 0 {
-            state.cancel.cancel();
+        let cancelled_queued = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let had_queued = !state.queue.is_empty();
+            state.queue.clear();
+            if state.active {
+                state.cancel.cancel();
+                None
+            } else if had_queued {
+                state
+                    .events
+                    .push(SubagentEvent::Agent(AgentEvent::Cancelled));
+                *self.status.lock().unwrap_or_else(|e| e.into_inner()) = AgentStatus::Cancelled;
+                Some(state.model.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(model) = cancelled_queued {
+            if let Some(sender) = &self.event_sender {
+                let _ = sender.send(AgentEvent::SpawnedEvent {
+                    id: self.id.to_string(),
+                    task: self.task.clone(),
+                    model: Some(model),
+                    event: Box::new(AgentEvent::Cancelled),
+                });
+            }
+            self.changed.notify_waiters();
         }
     }
 
@@ -172,6 +206,13 @@ impl AgentHandle {
                 AgentStatus::Cancelled => anyhow::bail!("agent cancelled"),
             }
         }
+    }
+}
+
+impl Drop for AgentHandle {
+    fn drop(&mut self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.wake.notify_one();
     }
 }
 

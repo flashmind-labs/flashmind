@@ -1,5 +1,6 @@
 //! Spawning, retained conversations, and control of child agents.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use futures_util::{FutureExt, StreamExt};
@@ -132,10 +133,12 @@ impl AgentManager {
         conversation.set_system(&system);
 
         let id = Uuid::new_v4();
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let wake = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new(SessionState {
             events: Vec::new(),
-            pending: 0,
+            queue: VecDeque::new(),
+            active: false,
+            closed: false,
             cancel: CancellationToken::new(),
             model: agent.llm().model.clone(),
             pending_model: None,
@@ -147,7 +150,8 @@ impl AgentManager {
             name: builder.name,
             persona: builder.persona,
             task: builder.task,
-            sender,
+            wake: wake.clone(),
+            event_sender: self.event_sender.clone(),
             state: state.clone(),
             status: status.clone(),
             changed: changed.clone(),
@@ -173,6 +177,7 @@ impl AgentManager {
             handles.push(handle.clone());
         }
 
+        let state_on_panic = state.clone();
         let ctx = SpawnContext {
             id,
             task: handle.task.clone(),
@@ -180,19 +185,26 @@ impl AgentManager {
             agent,
             conversation,
             max_iterations: builder.max_iterations,
+            wake,
             state,
             status: status.clone(),
             changed: changed.clone(),
         };
         tokio::spawn(async move {
-            if std::panic::AssertUnwindSafe(run_agent(ctx, receiver))
+            if std::panic::AssertUnwindSafe(run_agent(ctx))
                 .catch_unwind()
                 .await
                 .is_err()
             {
-                *status.lock().unwrap_or_else(|e| e.into_inner()) = AgentStatus::Failed {
-                    error: "agent task panicked".into(),
-                };
+                {
+                    let mut state = state_on_panic.lock().unwrap_or_else(|e| e.into_inner());
+                    state.active = false;
+                    state.closed = true;
+                    state.queue.clear();
+                    *status.lock().unwrap_or_else(|e| e.into_inner()) = AgentStatus::Failed {
+                        error: "agent task panicked".into(),
+                    };
+                }
                 changed.notify_waiters();
             }
         });
@@ -311,31 +323,43 @@ struct SpawnContext {
     agent: Agent,
     conversation: Conversation,
     max_iterations: Option<usize>,
+    wake: Arc<Notify>,
     state: Arc<Mutex<SessionState>>,
     status: Arc<Mutex<AgentStatus>>,
     changed: Arc<Notify>,
 }
 
-async fn run_agent(
-    mut ctx: SpawnContext,
-    mut messages: mpsc::UnboundedReceiver<ConversationEntry>,
-) {
-    while let Some(entry) = messages.recv().await {
+async fn next_message(ctx: &SpawnContext) -> Option<(ConversationEntry, CancellationToken)> {
+    loop {
+        let notified = ctx.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.queue.pop_front() {
+                state.active = true;
+                return Some((entry, state.cancel.clone()));
+            }
+            if state.closed {
+                return None;
+            }
+        }
+        notified.await;
+    }
+}
+
+async fn run_agent(mut ctx: SpawnContext) {
+    while let Some((entry, cancel)) = next_message(&ctx).await {
         ctx.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .events
             .push(SubagentEvent::User(entry.clone()));
         ctx.conversation.add(entry);
-        let cancel = ctx
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel
-            .clone();
         let mut outcome = AgentStatus::Completed {
             result: String::new(),
         };
+        let mut saw_cancelled = false;
         let mut turn_count = 0;
         {
             let stream = ctx.agent.start_with_model_changes(
@@ -368,7 +392,10 @@ async fn run_agent(
                             error: error.clone(),
                         }
                     }
-                    AgentEvent::Cancelled => outcome = AgentStatus::Cancelled,
+                    AgentEvent::Cancelled => {
+                        saw_cancelled = true;
+                        outcome = AgentStatus::Cancelled;
+                    }
                     _ => {}
                 }
                 ctx.state
@@ -392,18 +419,39 @@ async fn run_agent(
                 }
             }
         }
-        {
+        let emit_cancelled = {
             let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.pending -= 1;
-            if cancel.is_cancelled() {
+            state.active = false;
+            let emit = if cancel.is_cancelled() {
                 outcome = AgentStatus::Cancelled;
-            }
+                if !saw_cancelled {
+                    state
+                        .events
+                        .push(SubagentEvent::Agent(AgentEvent::Cancelled));
+                    Some(state.model.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             state.cancel = CancellationToken::new();
-            *ctx.status.lock().unwrap_or_else(|e| e.into_inner()) = if state.pending == 0 {
+            *ctx.status.lock().unwrap_or_else(|e| e.into_inner()) = if state.queue.is_empty() {
                 outcome
             } else {
                 AgentStatus::Running { turn: 0 }
             };
+            emit
+        };
+        if let Some(model) = emit_cancelled
+            && let Some(sender) = &ctx.event_sender
+        {
+            let _ = sender.send(AgentEvent::SpawnedEvent {
+                id: ctx.id.to_string(),
+                task: ctx.task.clone(),
+                model: Some(model),
+                event: Box::new(AgentEvent::Cancelled),
+            });
         }
         ctx.changed.notify_waiters();
     }
@@ -895,5 +943,106 @@ mod tests {
         assert_eq!(manager.resolve("worker").await.unwrap(), second);
         assert_eq!(manager.conversations().len(), 2);
         assert_eq!(manager.wait(second).await.unwrap(), "Reply: Second.");
+    }
+
+    #[tokio::test]
+    async fn terminate_drops_queued_follow_ups_and_stays_cancelled() {
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let provider = Arc::new(RecordingProvider {
+            gate: Some(Arc::new(Notify::new())),
+            ..Default::default()
+        });
+        let manager = AgentManager::new(1, 1).with_event_sender(tx);
+        let id = manager
+            .spawn(SpawnBuilder::new("First.", provider.clone()).name("worker"))
+            .await
+            .unwrap();
+        // Wait until the first request is in flight before queueing follow-ups and terminating.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while provider.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        manager
+            .follow_up(id, ConversationEntry::user("Queued one."))
+            .unwrap();
+        manager
+            .follow_up(id, ConversationEntry::user("Queued two."))
+            .unwrap();
+
+        manager.terminate(id).await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), manager.wait(id))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(matches!(
+            manager.status(id).await.unwrap(),
+            AgentStatus::Cancelled
+        ));
+        assert_eq!(manager.active_count().await, 0);
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+
+        let mut saw_cancelled = false;
+        while let Ok(AgentEvent::SpawnedEvent { event, .. }) = events.try_recv() {
+            assert!(!matches!(*event, AgentEvent::Done(_)));
+            if matches!(*event, AgentEvent::Cancelled) {
+                saw_cancelled = true;
+            }
+        }
+        assert!(saw_cancelled);
+
+        // A follow-up sent after terminate can still reopen the retained conversation.
+        manager
+            .follow_up(id, ConversationEntry::user("After cancel."))
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), manager.wait(id))
+                .await
+                .unwrap()
+                .unwrap(),
+            "Reply: After cancel."
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancel_all_drops_queued_follow_ups() {
+        let provider = Arc::new(RecordingProvider {
+            gate: Some(Arc::new(Notify::new())),
+            ..Default::default()
+        });
+        let manager = AgentManager::new(1, 1);
+        let id = manager
+            .spawn(SpawnBuilder::new("First.", provider.clone()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while provider.requests.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        manager
+            .follow_up(id, ConversationEntry::user("Queued."))
+            .unwrap();
+        manager.cancel_all().await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), manager.wait(id))
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(matches!(
+            manager.status(id).await.unwrap(),
+            AgentStatus::Cancelled
+        ));
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
     }
 }
