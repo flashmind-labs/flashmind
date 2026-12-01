@@ -54,6 +54,8 @@ pub mod mistral;
 pub mod ollama;
 pub mod openai;
 pub mod openai_compat;
+#[cfg(feature = "openai-realtime")]
+pub mod openai_realtime;
 pub mod openrouter;
 pub mod oss_capabilities;
 pub mod request_builder;
@@ -61,6 +63,8 @@ pub mod responses;
 pub mod sse;
 pub mod three_d;
 pub(crate) mod video_progress;
+#[cfg(feature = "openai-realtime")]
+pub mod voice;
 pub mod wire_types;
 
 use std::collections::HashMap;
