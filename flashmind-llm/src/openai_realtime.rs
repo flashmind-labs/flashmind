@@ -132,7 +132,8 @@ fn openai_session_update(config: &VoiceSessionConfig) -> Value {
 #[derive(Debug, Default)]
 struct OpenAiState {
     /// Item that carried the current response's audio, the target of a truncate.
-    /// Cleared when the response ends.
+    /// Kept after `response.done` (audio plays slower than it arrives), cleared
+    /// when the next response starts or a truncate is sent.
     last_audio_item: Option<String>,
 }
 
@@ -224,10 +225,11 @@ fn parse_openai_event(json: &str, state: &mut OpenAiState) -> Vec<VoiceEvent> {
                 arguments,
             }]
         }
-        "response.done" => {
+        "response.created" => {
             state.last_audio_item = None;
-            vec![VoiceEvent::TurnDone]
+            Vec::new()
         }
+        "response.done" => vec![VoiceEvent::TurnDone],
         _ => Vec::new(),
     }
 }
@@ -589,20 +591,36 @@ mod tests {
         assert_eq!(messages[1]["audio_end_ms"], 700);
     }
 
+    fn audio_delta(item: &str) -> Value {
+        json!({
+            "type": "response.output_audio.delta",
+            "item_id": item,
+            "delta": STANDARD.encode([0u8, 0]),
+        })
+    }
+
     #[test]
-    fn interrupt_after_finished_response_does_not_truncate() {
+    fn interrupt_after_response_done_still_truncates_that_item() {
         let mut state = OpenAiState::default();
-        parse(
-            json!({
-                "type": "response.output_audio.delta",
-                "item_id": "item_1",
-                "delta": STANDARD.encode([0u8, 0]),
-            }),
-            &mut state,
-        );
+        parse(audio_delta("item_1"), &mut state);
         parse(json!({"type": "response.done"}), &mut state);
 
-        let messages = command_message(VoiceCommand::Interrupted { played_ms: 5 }, &mut state);
+        let messages = command_message(VoiceCommand::Interrupted { played_ms: 500 }, &mut state);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["type"], "response.cancel");
+        assert_eq!(messages[1]["type"], "conversation.item.truncate");
+        assert_eq!(messages[1]["item_id"], "item_1");
+        assert_eq!(messages[1]["audio_end_ms"], 500);
+    }
+
+    #[test]
+    fn interrupt_after_a_new_response_starts_does_not_truncate_the_old_item() {
+        let mut state = OpenAiState::default();
+        parse(audio_delta("item_1"), &mut state);
+        parse(json!({"type": "response.done"}), &mut state);
+        parse(json!({"type": "response.created"}), &mut state);
+
+        let messages = command_message(VoiceCommand::Interrupted { played_ms: 500 }, &mut state);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["type"], "response.cancel");
     }

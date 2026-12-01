@@ -139,8 +139,8 @@ impl VoiceSink {
 
     /// Report a barge-in with the milliseconds of agent audio actually played.
     ///
-    /// `played_ms` is the playback position within the current response's
-    /// audio. After a response has finished, only the cancel is sent.
+    /// Call only while this response's audio is still playing; `played_ms` is
+    /// the position within it.
     ///
     /// Providers that track the playback position use it to drop unheard audio
     /// from the conversation. It is a no-op where the server handles this.
