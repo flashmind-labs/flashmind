@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.21 - 2026-12-01
+
+### Changed
+
+- LLM summary compaction records a checkpoint in the session history instead of
+  dropping earlier turns, so `flsh acp` (`session/load`), `/export`, and
+  transcript readers keep the full conversation across compactions.
+
+### Fixed
+
+- Cancelling a subagent drops queued follow-up messages so terminated subagents
+  do not restart on pending messages.
+- Collapsed tool output stays visible in the terminal transcript.
+
 ## 0.3.20 - 2026-11-24
 
 ### Added
