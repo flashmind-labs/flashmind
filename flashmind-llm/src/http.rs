@@ -38,7 +38,8 @@ fn tls_config() -> rustls::ClientConfig {
     feature = "mistral-realtime",
     feature = "elevenlabs-realtime",
     feature = "openai-realtime",
-    feature = "gemini-live"
+    feature = "gemini-live",
+    feature = "elevenlabs-agents"
 ))]
 pub(crate) fn websocket_tls_config() -> Arc<rustls::ClientConfig> {
     install_crypto_provider();

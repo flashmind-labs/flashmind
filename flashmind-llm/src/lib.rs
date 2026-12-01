@@ -65,7 +65,11 @@ pub mod responses;
 pub mod sse;
 pub mod three_d;
 pub(crate) mod video_progress;
-#[cfg(any(feature = "openai-realtime", feature = "gemini-live"))]
+#[cfg(any(
+    feature = "openai-realtime",
+    feature = "gemini-live",
+    feature = "elevenlabs-agents"
+))]
 pub mod voice;
 pub mod wire_types;
 

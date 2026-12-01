@@ -19,7 +19,7 @@ use url::Url;
 use super::realtime::{self, RealtimeTranscription, RealtimeTranscriptionRequest};
 use crate::http::{add_extra_args, http_client_builder};
 
-const DEFAULT_BASE_URL: &str = "https://api.elevenlabs.io/";
+pub(super) const DEFAULT_BASE_URL: &str = "https://api.elevenlabs.io/";
 const MAX_VOICE_PAGES: usize = 100;
 
 /// ElevenLabs speech synthesis and realtime transcription provider.
