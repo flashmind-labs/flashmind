@@ -4,7 +4,7 @@
 //! the client pushes microphone audio through a [`VoiceSink`] and reads
 //! [`VoiceEvent`] values (agent audio, transcripts, tool calls) from
 //! [`VoiceEvents`]. Provider modules build sessions with
-//! [`VoiceSession::from_parts`].
+//! `VoiceSession::from_parts`.
 
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
