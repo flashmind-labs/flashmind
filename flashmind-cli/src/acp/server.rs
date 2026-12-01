@@ -44,7 +44,7 @@ use super::open::{Opened, Opener, Saved};
 use super::settings::{Settings, parse_level};
 use super::steering::{self, SteeringRequest, SteeringResponse};
 use super::system::SystemInstructions;
-use super::updates::Updates;
+use super::updates::{Held, Updates};
 use super::usage::Meter;
 use crate::interactive::{context_pct, current_git_branch, export_markdown, prompt_input};
 use crate::presence::{Presence, Updates as PresenceUpdates};
@@ -1130,6 +1130,7 @@ impl Session {
             meter,
             size: agent.context_window(),
             updates: Updates::default(),
+            held: Held::default(),
         };
         let result = async {
             if cancel.is_cancelled() {
@@ -1414,6 +1415,7 @@ struct TurnUpdates<'a> {
     meter: &'a mut Meter,
     size: u32,
     updates: Updates,
+    held: Held,
 }
 
 impl TurnUpdates<'_> {
@@ -1422,10 +1424,20 @@ impl TurnUpdates<'_> {
         stream: &mut (impl Stream<Item = T> + Unpin),
     ) -> Result<Option<T>, Error> {
         loop {
+            let due = self.held.due();
             tokio::select! {
                 biased;
-                Some(job) = self.tasks.next() => self.tasks.publish(self.cx, self.id, job)?,
-                event = stream.next() => return Ok(event),
+                Some(job) = self.tasks.next() => {
+                    self.release()?;
+                    self.tasks.publish(self.cx, self.id, job)?;
+                }
+                () = until(due) => self.release()?,
+                event = stream.next() => {
+                    if event.is_none() {
+                        self.release()?;
+                    }
+                    return Ok(event);
+                }
             }
         }
     }
@@ -1449,10 +1461,11 @@ impl TurnUpdates<'_> {
     fn publish(&mut self, event: &AgentEvent) -> Result<(), Error> {
         self.tasks.drain(self.cx, self.id)?;
         track_foreground(self.foreground, event);
-        for mut update in self.updates.updates(event) {
-            self.tasks.mark(&mut update);
-            self.cx
-                .send_notification(SessionNotification::new(self.id.clone(), update))?;
+        for update in self.updates.updates(event) {
+            if let Some(update) = self.held.hold(update) {
+                self.release()?;
+                self.send(update)?;
+            }
         }
         if self.meter.record(event)
             && let Some(update) = self.meter.update(self.size)
@@ -1461,6 +1474,28 @@ impl TurnUpdates<'_> {
                 .send_notification(SessionNotification::new(self.id.clone(), update))?;
         }
         Ok(())
+    }
+
+    /// Sends the held tool output.
+    fn release(&mut self) -> Result<(), Error> {
+        for update in self.held.take() {
+            self.send(update)?;
+        }
+        Ok(())
+    }
+
+    fn send(&self, mut update: SessionUpdate) -> Result<(), Error> {
+        self.tasks.mark(&mut update);
+        self.cx
+            .send_notification(SessionNotification::new(self.id.clone(), update))
+    }
+}
+
+/// Waits until `due`, or forever when there is none.
+async fn until(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
     }
 }
 

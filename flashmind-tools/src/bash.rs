@@ -259,27 +259,126 @@ async fn capture_output<R: AsyncRead + Unpin>(
     preview: Option<&Mutex<OutputPreview>>,
     handler: Option<&OutputHandler>,
 ) -> io::Result<String> {
-    let mut output = String::new();
+    let mut capture = Capture::default();
     if let Some(pipe) = pipe {
-        let mut reader = BufReader::new(pipe).lines();
-        while let Some(line) = reader.next_line().await? {
+        let mut reader = BufReader::new(pipe);
+        let mut bytes = Vec::new();
+        while let Some(line) = next_line(&mut reader, &mut bytes).await? {
             let visible = crate::utils::strip_ansi(&redact_secrets(&line, secrets));
             let retain = handler.is_none_or(|handler| handler(&visible));
             if !retain {
-                output.clear();
+                capture = Capture::default();
             } else if let Some(preview) = preview {
                 preview
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .push(visible.clone());
             } else {
-                output.push_str(&line);
-                output.push('\n');
+                capture.push(line);
             }
             ctx.progress(&visible);
         }
     }
-    Ok(output)
+    Ok(capture.finish())
+}
+
+/// The most bytes of one output line kept; the rest of the line is dropped.
+const MAX_LINE_BYTES: usize = 16 * 1024;
+/// The most bytes kept from the start, and from the end, of one stream.
+const CAPTURE_BYTES: usize = 48 * 1024;
+/// The most lines kept from the start, and from the end, of one stream.
+const CAPTURE_LINES: usize = 2_000;
+
+/// Reads the next line of `reader` without its line ending, keeping at
+/// most [`MAX_LINE_BYTES`] of it, so output without newlines cannot grow
+/// without end. Invalid UTF-8 is replaced. None at the end of the output.
+async fn next_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    bytes: &mut Vec<u8>,
+) -> io::Result<Option<String>> {
+    bytes.clear();
+    let mut cut = false;
+    let mut read = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        read = true;
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let chunk = &available[..newline.unwrap_or(available.len())];
+        let room = MAX_LINE_BYTES.saturating_sub(bytes.len());
+        bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        cut |= chunk.len() > room;
+        let used = newline.map_or(available.len(), |index| index + 1);
+        reader.consume(used);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if !read {
+        return Ok(None);
+    }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    let mut line = String::from_utf8_lossy(bytes).into_owned();
+    if cut {
+        line.push_str(" [line cut]");
+    }
+    Ok(Some(line))
+}
+
+/// The output of one stream a command keeps for its result: its start and
+/// its end, each bounded, so a command that prints without end cannot fill
+/// memory and the model still sees how it finished.
+#[derive(Default)]
+struct Capture {
+    head: String,
+    head_lines: usize,
+    head_full: bool,
+    tail: VecDeque<String>,
+    tail_bytes: usize,
+    omitted: usize,
+}
+
+impl Capture {
+    fn push(&mut self, line: String) {
+        if !self.head_full
+            && self.head_lines < CAPTURE_LINES
+            && self.head.len() + line.len() < CAPTURE_BYTES
+        {
+            self.head.push_str(&line);
+            self.head.push('\n');
+            self.head_lines += 1;
+            return;
+        }
+        self.head_full = true;
+        self.tail_bytes += line.len() + 1;
+        self.tail.push_back(line);
+        while self.tail_bytes > CAPTURE_BYTES || self.tail.len() > CAPTURE_LINES {
+            let Some(dropped) = self.tail.pop_front() else {
+                break;
+            };
+            self.tail_bytes -= dropped.len() + 1;
+            self.omitted += 1;
+        }
+    }
+
+    fn finish(self) -> String {
+        let mut output = self.head;
+        if self.omitted > 0 {
+            output.push_str(&format!(
+                "[{} lines omitted; redirect the output to a file to keep all of it]\n",
+                self.omitted
+            ));
+        }
+        for line in self.tail {
+            output.push_str(&line);
+            output.push('\n');
+        }
+        output
+    }
 }
 
 struct OutputPreview {
@@ -934,6 +1033,26 @@ mod tests {
         ] {
             assert_eq!(split_trailing_limit(command), None, "{command}");
         }
+    }
+
+    #[tokio::test]
+    async fn endless_output_keeps_its_start_and_end_within_bounds() {
+        let command = "seq 1 300000; head -c 100000 /dev/zero | tr '\\0' x; echo";
+        let result =
+            crate::tests::execute_tool(&make_tool(), "test-id", json!({"command": command}))
+                .await
+                .unwrap();
+        let output = result.output();
+
+        assert!(output.len() < 256 * 1024, "{} bytes", output.len());
+        assert!(output.lines().count() < 10_000);
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines[1], "1");
+        assert!(output.contains("lines omitted"), "{output}");
+        assert!(output.contains("300000\n"));
+        let long = lines.last().unwrap();
+        assert!(long.ends_with(" [line cut]"));
+        assert_eq!(long.len(), MAX_LINE_BYTES + " [line cut]".len());
     }
 
     #[tokio::test]

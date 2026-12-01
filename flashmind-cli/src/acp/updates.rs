@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, SessionUpdate, TextContent, ToolCall, ToolCallContent,
@@ -9,11 +10,73 @@ use agent_client_protocol::v1::schema::{
 };
 use flashmind_types::AgentEvent;
 use serde_json::json;
+use tokio::time::Instant;
 
 use super::media::{ToolMedia, reply_image};
 
 /// The most output of a running tool kept for its live view, in bytes.
 const MAX_PROGRESS: usize = 8 * 1024;
+
+/// How long a tool's newest output waits before it is sent, so a command
+/// that prints fast sends one update per window rather than one per line.
+const PROGRESS_WINDOW: Duration = Duration::from_millis(100);
+
+/// The newest content-only update of each running tool, not yet sent.
+/// Such an update replaces the tool's whole content, so only the newest
+/// one matters; holding it keeps a chatty command from queueing a copy of
+/// its output tail per line faster than the client reads them.
+#[derive(Default)]
+pub(super) struct Held {
+    updates: Vec<ToolCallUpdate>,
+    due: Option<Instant>,
+}
+
+impl Held {
+    /// Holds `update` when it only replaces a tool's content, and gives
+    /// any other update back to be sent after the held ones.
+    pub(super) fn hold(&mut self, update: SessionUpdate) -> Option<SessionUpdate> {
+        let call = match update {
+            SessionUpdate::ToolCallUpdate(call) if content_only(&call.fields) => call,
+            update => return Some(update),
+        };
+        match self
+            .updates
+            .iter_mut()
+            .find(|held| held.tool_call_id == call.tool_call_id)
+        {
+            Some(held) => *held = call,
+            None => self.updates.push(call),
+        }
+        self.due
+            .get_or_insert_with(|| Instant::now() + PROGRESS_WINDOW);
+        None
+    }
+
+    /// When the held updates should go out; none while nothing is held.
+    pub(super) fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// The held updates, oldest tool first.
+    pub(super) fn take(&mut self) -> impl Iterator<Item = SessionUpdate> + use<> {
+        self.due = None;
+        std::mem::take(&mut self.updates)
+            .into_iter()
+            .map(SessionUpdate::ToolCallUpdate)
+    }
+}
+
+/// Whether `fields` only replace a tool's content.
+fn content_only(fields: &ToolCallUpdateFields) -> bool {
+    fields.content.is_some()
+        && fields.kind.is_none()
+        && fields.status.is_none()
+        && fields.title.is_none()
+        && fields.name.is_none()
+        && fields.locations.is_none()
+        && fields.raw_input.is_none()
+        && fields.raw_output.is_none()
+}
 
 /// Turns one turn's events into updates. It remembers what a later event
 /// needs: the files changed by the tool whose result comes next, the output
@@ -337,5 +400,50 @@ mod tests {
         let mut short = "abc".to_owned();
         keep_tail(&mut short, 4);
         assert_eq!(short, "abc");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_output_keeps_the_newest_update_of_each_tool() {
+        let mut updates = Updates::default();
+        let mut held = Held::default();
+        assert_eq!(held.due(), None);
+
+        for line in 0..10_000 {
+            for id in ["a", "b"] {
+                let progress = AgentEvent::ToolProgress {
+                    id: id.into(),
+                    line: line.to_string(),
+                };
+                for update in updates.updates(&progress) {
+                    assert!(held.hold(update).is_none());
+                }
+            }
+        }
+        assert_eq!(held.due(), Some(Instant::now() + PROGRESS_WINDOW));
+        let result = AgentEvent::ToolResult {
+            name: "exec".into(),
+            id: "a".into(),
+            output: "done".into(),
+            success: true,
+            elapsed_ms: 0,
+            sources: Vec::new(),
+        };
+        let finished = updates.updates(&result).pop().unwrap();
+        assert!(held.hold(finished).is_some());
+
+        let released: Vec<_> = held.take().collect();
+        assert_eq!(held.due(), None);
+        let newest: Vec<_> = released
+            .iter()
+            .map(|update| match update {
+                SessionUpdate::ToolCallUpdate(call) => {
+                    let content = call.fields.content.as_ref().unwrap();
+                    let text = serde_json::to_string(content).unwrap();
+                    (call.tool_call_id.0.to_string(), text.contains("9999\""))
+                }
+                other => panic!("unexpected update {other:?}"),
+            })
+            .collect();
+        assert_eq!(newest, [("a".into(), true), ("b".into(), true)]);
     }
 }

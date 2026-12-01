@@ -3735,3 +3735,41 @@ async fn session_meta_turns_off_subagent_tools_on_new_load_and_resume() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn chatty_commands_send_a_few_output_updates_not_one_per_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let script = Script::new([
+        Reply::Exec {
+            command: "seq 1 200000",
+            background: false,
+        },
+        Reply::Text("Done."),
+    ]);
+    connect(script, async |cx, mut updates| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        cx.send_request(PromptRequest::new(session.session_id, text("Count.")))
+            .block_task()
+            .await?;
+        let output: Vec<_> = drain(&mut updates)
+            .into_iter()
+            .filter_map(|update| match update {
+                SessionUpdate::ToolCallUpdate(call) if call.fields.status.is_none() => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert!(!output.is_empty());
+        assert!(output.len() < 1_000, "{} output updates", output.len());
+        let newest = serde_json::to_string(&output.last().unwrap().fields.content).unwrap();
+        assert!(newest.contains("200000"), "{newest}");
+        Ok(())
+    })
+    .await;
+}
