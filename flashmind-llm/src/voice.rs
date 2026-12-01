@@ -72,8 +72,15 @@ pub enum VoiceEvent {
 #[derive(Debug)]
 pub(crate) enum VoiceCommand {
     Audio(Bytes),
-    ToolResult { call_id: String, output: String },
-    Interrupted { played_ms: u32 },
+    ToolResult {
+        call_id: String,
+        output: String,
+    },
+    Interrupted {
+        // Only providers that truncate server-side audio read this.
+        #[cfg_attr(not(feature = "openai-realtime"), allow(dead_code))]
+        played_ms: u32,
+    },
     Close,
 }
 

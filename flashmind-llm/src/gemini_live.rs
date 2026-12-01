@@ -178,9 +178,14 @@ pub async fn gemini_live(
 // Wire mapping
 // ---------------------------------------------------------------------------
 
-/// `NON_BLOCKING` function declarations are not supported by the 3.1 Live models.
+/// Model id prefixes that reject `NON_BLOCKING` function declarations. The
+/// Live API docs list `gemini-3.1-flash-live-preview` as unsupported.
+const BLOCKING_ONLY_MODEL_PREFIXES: &[&str] = &["gemini-3.1-"];
+
 fn supports_non_blocking(model: &str) -> bool {
-    !model.contains("3.1")
+    !BLOCKING_ONLY_MODEL_PREFIXES
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
 }
 
 /// Build the `setup` message for `config`.
@@ -269,8 +274,16 @@ struct ServerMessage {
     server_content: Option<ServerContent>,
     #[serde(default, rename = "toolCall")]
     tool_call: Option<ToolCallMessage>,
+    #[serde(default, rename = "toolCallCancellation")]
+    tool_call_cancellation: Option<ToolCallCancellation>,
     #[serde(default, rename = "goAway")]
     go_away: Option<Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct ToolCallCancellation {
+    #[serde(default)]
+    ids: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -328,8 +341,7 @@ struct FunctionCall {
 
 /// Map one server message to zero or more [`VoiceEvent`] values.
 ///
-/// Unknown or unreadable messages give no output. `error` messages are handled
-/// by [`decode_gemini_event`].
+/// Unknown or unreadable messages give no output.
 fn parse_gemini_event(json: &str, state: &mut GeminiState) -> Vec<VoiceEvent> {
     let message = match serde_json::from_str::<ServerMessage>(json) {
         Ok(message) => message,
@@ -400,6 +412,12 @@ fn parse_gemini_event(json: &str, state: &mut GeminiState) -> Vec<VoiceEvent> {
         }
     }
 
+    if let Some(cancellation) = message.tool_call_cancellation {
+        for id in cancellation.ids {
+            state.call_names.remove(&id);
+        }
+    }
+
     if message.go_away.is_some() {
         out.push(VoiceEvent::Warning(
             "Gemini Live will disconnect soon".into(),
@@ -407,43 +425,6 @@ fn parse_gemini_event(json: &str, state: &mut GeminiState) -> Vec<VoiceEvent> {
     }
 
     out
-}
-
-/// Status codes that end the session. Any other `error` message is a warning.
-const FATAL_ERROR_STATUSES: &[&str] = &[
-    "UNAUTHENTICATED",
-    "PERMISSION_DENIED",
-    "INVALID_ARGUMENT",
-    "NOT_FOUND",
-];
-
-/// Like [`parse_gemini_event`], but handles `error` messages: fatal statuses
-/// fail the session, anything else is a warning.
-fn decode_gemini_event(json: &str, state: &mut GeminiState) -> anyhow::Result<Vec<VoiceEvent>> {
-    #[derive(Deserialize)]
-    struct Envelope {
-        #[serde(default)]
-        error: Option<WireError>,
-    }
-    #[derive(Deserialize)]
-    struct WireError {
-        #[serde(default)]
-        status: Option<String>,
-        #[serde(default)]
-        message: Option<String>,
-    }
-
-    if let Ok(Envelope { error: Some(error) }) = serde_json::from_str::<Envelope>(json) {
-        let status = error.status.unwrap_or_default();
-        let message = error.message.unwrap_or_default();
-        if FATAL_ERROR_STATUSES.contains(&status.as_str()) {
-            bail!("Gemini Live error ({status}): {message}");
-        }
-
-        return Ok(vec![VoiceEvent::Warning(format!("{status}: {message}"))]);
-    }
-
-    Ok(parse_gemini_event(json, state))
 }
 
 fn command_message(command: VoiceCommand, state: &mut GeminiState) -> Vec<Value> {
@@ -460,7 +441,7 @@ fn command_message(command: VoiceCommand, state: &mut GeminiState) -> Vec<Value>
             }
             let mut response = json!({ "output": output });
             if state.non_blocking {
-                response["scheduling"] = json!("INTERRUPT");
+                response["scheduling"] = json!("WHEN_IDLE");
             }
             let mut function = json!({ "id": call_id, "response": response });
             if let Some(name) = name {
@@ -516,24 +497,23 @@ async fn run_session(
                         if matches!(frame.close_code(), None | Some(CloseCode::Normal)) {
                             break Ok(());
                         }
-                        break Err(anyhow!("Gemini closed the live session: {:?}", frame.close_code()));
+                        let reason = frame.close_reason().ok().flatten().unwrap_or_default();
+                        break Err(anyhow!(
+                            "Gemini closed the live session ({:?}): {reason}",
+                            frame.close_code()
+                        ));
                     }
                     _ => continue,
                 };
-                match decode_gemini_event(text, &mut state) {
-                    Ok(parsed) => {
-                        let mut open = true;
-                        for event in parsed {
-                            if events.send(Ok(event)).await.is_err() {
-                                open = false;
-                                break;
-                            }
-                        }
-                        if !open {
-                            break Ok(());
-                        }
+                let mut open = true;
+                for event in parse_gemini_event(text, &mut state) {
+                    if events.send(Ok(event)).await.is_err() {
+                        open = false;
+                        break;
                     }
-                    Err(error) => break Err(error),
+                }
+                if !open {
+                    break Ok(());
                 }
             }
         }
@@ -731,6 +711,26 @@ mod tests {
     }
 
     #[test]
+    fn tool_call_cancellation_forgets_the_call() {
+        let mut state = GeminiState::default();
+        parse(
+            json!({"toolCall": {"functionCalls": [{"id": "a", "name": "f"}, {"id": "b", "name": "g"}]}}),
+            &mut state,
+        );
+        let events = parse(json!({"toolCallCancellation": {"ids": ["a"]}}), &mut state);
+        assert!(events.is_empty());
+        assert!(!state.call_names.contains_key("a"));
+        assert!(state.call_names.contains_key("b"));
+    }
+
+    #[test]
+    fn non_blocking_is_skipped_only_for_listed_prefixes() {
+        assert!(!supports_non_blocking("gemini-3.1-flash-live-preview"));
+        assert!(supports_non_blocking("gemini-3.8-live"));
+        assert!(supports_non_blocking("gemini-2.5-flash-native-audio"));
+    }
+
+    #[test]
     fn go_away_warns_and_unknown_messages_give_nothing() {
         let mut state = GeminiState::default();
         assert!(matches!(
@@ -739,21 +739,6 @@ mod tests {
         ));
         assert!(parse(json!({"sessionResumptionUpdate": {}}), &mut state).is_empty());
         assert!(parse_gemini_event("not json", &mut state).is_empty());
-    }
-
-    #[test]
-    fn errors_warn_or_fail_by_status() {
-        let mut state = GeminiState::default();
-        let fatal =
-            json!({"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "bad model"}});
-        let error = decode_gemini_event(&fatal.to_string(), &mut state).unwrap_err();
-        assert!(error.to_string().contains("bad model"));
-
-        let benign = json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "busy"}});
-        assert_eq!(
-            decode_gemini_event(&benign.to_string(), &mut state).unwrap(),
-            vec![VoiceEvent::Warning("UNAVAILABLE: busy".into())]
-        );
     }
 
     #[test]
@@ -826,7 +811,7 @@ mod tests {
         assert_eq!(function["id"], "fc_1");
         assert_eq!(function["name"], "ask_assistant");
         assert_eq!(function["response"]["output"], "ok");
-        assert_eq!(function["response"]["scheduling"], "INTERRUPT");
+        assert_eq!(function["response"]["scheduling"], "WHEN_IDLE");
 
         assert!(command_message(VoiceCommand::Interrupted { played_ms: 5 }, &mut state).is_empty());
     }
