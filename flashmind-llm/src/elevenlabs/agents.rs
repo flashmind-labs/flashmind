@@ -116,75 +116,99 @@ pub async fn create_voice_agent(
     api_key: &SecretString,
     config: &VoiceSessionConfig,
 ) -> anyhow::Result<String> {
-    #[derive(Deserialize)]
-    struct Created {
-        #[serde(default)]
-        id: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct CreatedAgent {
-        agent_id: String,
+    let api = HttpAgentApi {
+        client: http_client()?,
+        api_key,
+        config,
+    };
+
+    create_agent_with_tools(&api, &config.tools).await
+}
+
+/// The account calls [`create_agent_with_tools`] needs. A trait (not closures)
+/// so the futures are provably `Send`, and so tests can fake the account.
+trait AgentApi {
+    fn create_tool(&self, tool: &VoiceTool) -> impl Future<Output = anyhow::Result<String>> + Send;
+    fn create_agent(
+        &self,
+        tool_ids: &[String],
+    ) -> impl Future<Output = anyhow::Result<String>> + Send;
+    fn delete_tool(&self, id: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
+}
+
+struct HttpAgentApi<'a> {
+    client: Client,
+    api_key: &'a SecretString,
+    config: &'a VoiceSessionConfig,
+}
+
+impl AgentApi for HttpAgentApi<'_> {
+    async fn create_tool(&self, tool: &VoiceTool) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct Created {
+            #[serde(default)]
+            id: Option<String>,
+        }
+
+        let created: Created = send_json(
+            self.client
+                .post(api_url("v1/convai/tools")?)
+                .json(&tool_create_body(tool)),
+            self.api_key,
+            "creating an ElevenLabs client tool",
+        )
+        .await?;
+
+        created.id.filter(|id| !id.is_empty()).ok_or_else(|| {
+            anyhow!(
+                "ElevenLabs returned no id for the client tool {}",
+                tool.name
+            )
+        })
     }
 
-    let client = http_client()?;
+    async fn create_agent(&self, tool_ids: &[String]) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct CreatedAgent {
+            agent_id: String,
+        }
 
-    create_agent_with_tools(
-        &config.tools,
-        async |tool| {
-            let created: Created = send_json(
-                client
-                    .post(api_url("v1/convai/tools")?)
-                    .json(&tool_create_body(tool)),
-                api_key,
-                "creating an ElevenLabs client tool",
-            )
-            .await?;
-            created.id.filter(|id| !id.is_empty()).ok_or_else(|| {
-                anyhow!(
-                    "ElevenLabs returned no id for the client tool {}",
-                    tool.name
-                )
-            })
-        },
-        async |tool_ids| {
-            let created: CreatedAgent = send_json(
-                client
-                    .post(api_url("v1/convai/agents/create")?)
-                    .json(&agent_create_body(config, tool_ids)),
-                api_key,
-                "creating the ElevenLabs agent",
-            )
-            .await?;
-            Ok(created.agent_id)
-        },
-        async |id| {
-            let url = api_url(&format!("v1/convai/tools/{id}"))?;
-            client
-                .delete(url)
-                .header("xi-api-key", api_key.expose_secret())
-                .send()
-                .await
-                .map_err(|error| anyhow!("{}", error.without_url()))?
-                .error_for_status()
-                .map_err(|error| anyhow!("{}", error.without_url()))?;
-            Ok(())
-        },
-    )
-    .await
+        let created: CreatedAgent = send_json(
+            self.client
+                .post(api_url("v1/convai/agents/create")?)
+                .json(&agent_create_body(self.config, tool_ids)),
+            self.api_key,
+            "creating the ElevenLabs agent",
+        )
+        .await?;
+
+        Ok(created.agent_id)
+    }
+
+    async fn delete_tool(&self, id: &str) -> anyhow::Result<()> {
+        self.client
+            .delete(api_url(&format!("v1/convai/tools/{id}"))?)
+            .header("xi-api-key", self.api_key.expose_secret())
+            .send()
+            .await
+            .map_err(|error| anyhow!("{}", error.without_url()))?
+            .error_for_status()
+            .map_err(|error| anyhow!("{}", error.without_url()))?;
+
+        Ok(())
+    }
 }
 
 /// Create every tool, then the agent. If any step fails, delete the tools made
 /// so far (best effort) and return the original error.
 async fn create_agent_with_tools(
+    api: &impl AgentApi,
     tools: &[VoiceTool],
-    mut create_tool: impl AsyncFnMut(&VoiceTool) -> anyhow::Result<String>,
-    create_agent: impl AsyncFnOnce(&[String]) -> anyhow::Result<String>,
-    mut delete_tool: impl AsyncFnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
     let mut tool_ids: Vec<String> = Vec::with_capacity(tools.len());
     let mut result = Ok(String::new());
     for tool in tools {
-        match create_tool(tool).await {
+        match api.create_tool(tool).await {
             Ok(id) => tool_ids.push(id),
             Err(error) => {
                 result = Err(error);
@@ -193,12 +217,12 @@ async fn create_agent_with_tools(
         }
     }
     if result.is_ok() {
-        result = create_agent(&tool_ids).await;
+        result = api.create_agent(&tool_ids).await;
     }
 
     if result.is_err() {
         for id in &tool_ids {
-            if let Err(error) = delete_tool(id).await {
+            if let Err(error) = api.delete_tool(id).await {
                 tracing::debug!(
                     error = format!("{error:#}"),
                     "could not delete an ElevenLabs client tool"
@@ -906,76 +930,99 @@ mod tests {
         assert_eq!(over["tts"]["voice_id"], true);
     }
 
-    #[tokio::test]
-    async fn failed_creation_deletes_the_tools_made_so_far() {
-        use std::cell::RefCell;
+    struct FakeApi {
+        fail_tool: Option<&'static str>,
+        fail_agent: bool,
+        deleted: std::sync::Mutex<Vec<String>>,
+    }
 
-        let tools: Vec<VoiceTool> = ["a", "b", "c"]
+    impl FakeApi {
+        fn new(fail_tool: Option<&'static str>, fail_agent: bool) -> Self {
+            Self {
+                fail_tool,
+                fail_agent,
+                deleted: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn deleted(&self) -> Vec<String> {
+            self.deleted.lock().map(|d| d.clone()).unwrap_or_default()
+        }
+    }
+
+    impl AgentApi for FakeApi {
+        async fn create_tool(&self, tool: &VoiceTool) -> anyhow::Result<String> {
+            if self.fail_tool == Some(tool.name.as_str()) {
+                bail!("tool {} failed", tool.name)
+            }
+            Ok(format!("id_{}", tool.name))
+        }
+
+        async fn create_agent(&self, tool_ids: &[String]) -> anyhow::Result<String> {
+            assert_eq!(tool_ids.len(), 3);
+            if self.fail_agent {
+                bail!("agent failed")
+            }
+            Ok("agent_1".into())
+        }
+
+        async fn delete_tool(&self, id: &str) -> anyhow::Result<()> {
+            if let Ok(mut deleted) = self.deleted.lock() {
+                deleted.push(id.to_string());
+            }
+            if id == "id_a" {
+                bail!("delete failed")
+            }
+            Ok(())
+        }
+    }
+
+    fn three_tools() -> Vec<VoiceTool> {
+        ["a", "b", "c"]
             .iter()
             .map(|name| VoiceTool {
                 name: (*name).into(),
                 description: String::new(),
                 parameters: json!({}),
             })
-            .collect();
-        let deleted = RefCell::new(Vec::new());
+            .collect()
+    }
 
-        // Tool "c" fails: "a" and "b" are deleted, the original error returns.
-        let error = create_agent_with_tools(
-            &tools,
-            async |tool| {
-                if tool.name == "c" {
-                    bail!("tool c failed")
-                }
-                Ok(format!("id_{}", tool.name))
-            },
-            async |_| Ok("agent".to_string()),
-            async |id| {
-                deleted.borrow_mut().push(id.to_string());
-                if id == "id_a" {
-                    bail!("delete failed")
-                }
-                Ok(())
-            },
-        )
-        .await
-        .unwrap_err();
+    #[tokio::test]
+    async fn failed_tool_creation_deletes_the_tools_made_so_far() {
+        let api = FakeApi::new(Some("c"), false);
+        let error = create_agent_with_tools(&api, &three_tools())
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), "tool c failed");
-        assert_eq!(*deleted.borrow(), vec!["id_a", "id_b"]);
+        assert_eq!(api.deleted(), vec!["id_a", "id_b"]);
+    }
 
-        // Agent creation fails: all three are deleted.
-        deleted.borrow_mut().clear();
-        let error = create_agent_with_tools(
-            &tools,
-            async |tool| Ok(format!("id_{}", tool.name)),
-            async |ids| {
-                assert_eq!(ids.len(), 3);
-                bail!("agent failed")
-            },
-            async |id| {
-                deleted.borrow_mut().push(id.to_string());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap_err();
+    #[tokio::test]
+    async fn failed_agent_creation_deletes_every_tool() {
+        let api = FakeApi::new(None, true);
+        let error = create_agent_with_tools(&api, &three_tools())
+            .await
+            .unwrap_err();
         assert_eq!(error.to_string(), "agent failed");
-        assert_eq!(deleted.borrow().len(), 3);
+        assert_eq!(api.deleted().len(), 3);
+    }
 
-        // Success deletes nothing.
-        deleted.borrow_mut().clear();
-        let id = create_agent_with_tools(
-            &tools,
-            async |tool| Ok(format!("id_{}", tool.name)),
-            async |_| Ok("agent_1".to_string()),
-            async |id| {
-                deleted.borrow_mut().push(id.to_string());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
+    #[tokio::test]
+    async fn success_deletes_nothing() {
+        let api = FakeApi::new(None, false);
+        let id = create_agent_with_tools(&api, &three_tools()).await.unwrap();
         assert_eq!(id, "agent_1");
-        assert!(deleted.borrow().is_empty());
+        assert!(api.deleted().is_empty());
+    }
+
+    #[test]
+    fn public_futures_are_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let key = SecretString::from("k");
+        let config = config();
+        assert_send(&create_voice_agent(&key, &config));
+        assert_send(&list_voices(&key));
+        assert_send(&elevenlabs_agent(&key, "agent", config.clone()));
     }
 }
