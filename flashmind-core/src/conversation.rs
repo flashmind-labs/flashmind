@@ -14,7 +14,7 @@
 //! 2. **User/Assistant turns** are appended as exchanges flow
 //! 3. **Tool results** are inserted after tool calls resolve
 //! 4. **Memories** can be injected from RAG lookups
-//! 5. **Compaction** replaces earlier entries with a summary when context pressure hits
+//! 5. **Compaction** records a summary checkpoint when context pressure hits while preserving earlier entries for replay
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -437,7 +437,7 @@ impl ConversationEntry {
         }
     }
 
-    /// Create a compaction summary entry that replaces truncated history.
+    /// Create a compaction summary checkpoint for earlier history.
     pub fn summary(content: impl Into<String>) -> Self {
         Self {
             kind: EntryKind::Developer {
@@ -1044,10 +1044,10 @@ impl Conversation {
         self.add(ConversationEntry::agent_progress(id, content));
     }
 
-    /// Collect all memory IDs referenced in this conversation's entries.
+    /// Collect all memory IDs referenced in this conversation's active entries.
     pub fn memory_ids(&self) -> HashSet<&str> {
         let mut set = HashSet::new();
-        for entry in &self.entries {
+        for entry in &self.entries[self.active_start()..] {
             if let EntryKind::Developer {
                 tag: Some(t),
                 metadata: Some(m),
@@ -1207,11 +1207,13 @@ impl Conversation {
     fn messages_for_model(&self, model: Option<&Model>, use_checkpoint: bool) -> Vec<Message> {
         let mut msgs = Vec::with_capacity(self.entries.len());
         let replay_start = model.map_or(0, |model| self.reasoning_replay_start(model));
-        let mut start = 0;
-        if let Some((index, checkpoint)) = model
+        let summary = self.entries.iter().rposition(ConversationEntry::is_summary);
+        let native = model
             .filter(|_| use_checkpoint)
             .and_then(|model| self.native_checkpoint(model))
-        {
+            .filter(|(index, _)| summary.is_none_or(|summary| *index > summary));
+        let mut start = 0;
+        if let Some((index, checkpoint)) = native {
             msgs.extend(
                 self.entries
                     .iter()
@@ -1228,6 +1230,20 @@ impl Conversation {
                     .map(ConversationEntry::to_message),
             );
             start = index + 1;
+        } else if let Some(index) = summary {
+            msgs.extend(
+                self.entries
+                    .iter()
+                    .take(self.compaction_prefix())
+                    .map(ConversationEntry::to_message),
+            );
+            msgs.extend(
+                self.entries[..index]
+                    .iter()
+                    .filter(|entry| entry.is_interaction_mode())
+                    .map(ConversationEntry::to_message),
+            );
+            start = index;
         }
 
         let tools = self
@@ -1307,18 +1323,20 @@ impl Conversation {
 
     /// Prefer native compaction, otherwise summarize entries via an LLM call.
     ///
-    /// Native checkpoints retain the transcript for model switches. The local
-    /// fallback below replaces older entries after a nonempty summary succeeds.
+    /// Both native checkpoints and local summaries keep earlier transcript
+    /// entries intact so replay and UI views retain full history; wire-format
+    /// requests start at the latest checkpoint.
     ///
     /// # Local fallback
     ///
-    /// 1. Collects summarizable entries (excludes system prompt, memories, reminders, empty)
+    /// 1. Collects summarizable entries since the last summary (excludes system prompt, memories, reminders, empty)
     /// 2. Sizes the input to fit the compaction model's context window
     /// 3. Sanitizes the input: drops `Assistant.tool_calls` and converts `Tool`
     ///    entries to developer messages so the request has no orphaned tool refs
     /// 4. Sends to the LLM with [`COMPACTION_PROMPT`] under a hard timeout
-    /// 5. On success, replaces the conversation body with a single summary entry
-    ///    (memories and reminders are stripped only after the LLM call succeeds)
+    /// 5. On success, inserts a summary checkpoint at the kept boundary while
+    ///    keeping earlier entries intact (memories and reminders in the kept
+    ///    tail are stripped only after the LLM call succeeds)
     ///
     /// Returns `Ok(Some(summary))` on success, `Ok(None)` when there is nothing
     /// to summarize or the model returned empty output, and `Err` on stream
@@ -1343,17 +1361,17 @@ impl Conversation {
         model: &Model,
         keep_recent_turns: usize,
     ) -> anyhow::Result<Option<CompactionResult>> {
-        let prefix = self.compaction_prefix();
+        let start = self.active_start();
 
-        // Walk backwards through the original entries counting user messages
+        // Walk backwards through the active entries counting user messages
         // as turn starts. Everything from the Nth-from-last user message
         // onward is kept verbatim.
         let keep_from = if keep_recent_turns == 0 {
             self.entries.len()
         } else {
             let mut turns_seen = 0usize;
-            let mut split = prefix;
-            for i in (prefix..self.entries.len()).rev() {
+            let mut split = start;
+            for i in (start..self.entries.len()).rev() {
                 if self.entries[i].is_user() {
                     turns_seen += 1;
                     if turns_seen >= keep_recent_turns {
@@ -1386,15 +1404,17 @@ impl Conversation {
     }
 
     pub(crate) fn has_compaction_input(&self, keep_recent_tokens: u32) -> bool {
+        let start = self.active_start();
+        let keep_from = self.keep_recent_from(keep_recent_tokens);
         self.entries
+            .get(start..keep_from)
+            .unwrap_or_default()
             .iter()
-            .take(self.keep_recent_from(keep_recent_tokens))
-            .skip(self.compaction_prefix())
-            .any(is_summarizable)
+            .any(|entry| is_summarizable(entry) && !entry.is_summary())
     }
 
     fn keep_recent_from(&self, keep_recent_tokens: u32) -> usize {
-        let prefix = self.compaction_prefix();
+        let start = self.active_start();
 
         if keep_recent_tokens == 0 {
             self.entries.len()
@@ -1406,7 +1426,7 @@ impl Conversation {
             // user message we've decided to keep.
             let mut split = self.entries.len();
             let mut current_turn_chars = None;
-            for i in (prefix..self.entries.len()).rev() {
+            for i in (start..self.entries.len()).rev() {
                 acc = acc.saturating_add(self.entries[i].request_bytes());
                 if self.entries[i].is_user() {
                     split = i;
@@ -1479,6 +1499,15 @@ impl Conversation {
         }
     }
 
+    /// Where the active LLM context starts: the latest summary checkpoint if
+    /// present, otherwise right after the leading system prompt.
+    fn active_start(&self) -> usize {
+        self.entries
+            .iter()
+            .rposition(ConversationEntry::is_summary)
+            .unwrap_or_else(|| self.compaction_prefix())
+    }
+
     fn compaction_request(&self, model: &Model) -> CompletionRequest {
         let messages = self.to_messages_for_model(model);
         let mut request = if let Some(context) =
@@ -1501,8 +1530,7 @@ impl Conversation {
         provider: &dyn LlmProvider,
         model: &Model,
     ) -> anyhow::Result<Option<CompactionResult>> {
-        if !self
-            .entries
+        if !self.entries[self.active_start()..]
             .iter()
             .any(|entry| entry.is_user() || entry.is_assistant())
         {
@@ -1568,9 +1596,10 @@ impl Conversation {
         }))
     }
 
-    /// Shared compaction body: summarize the entries before `keep_from` into a
-    /// single summary entry, keeping `entries[keep_from..]` verbatim. Returns
-    /// `Ok(None)` when there is nothing to summarize.
+    /// Shared compaction body: summarize active entries before `keep_from`
+    /// into a summary checkpoint at `keep_from`, preserving earlier entries
+    /// and keeping `entries[keep_from..]` verbatim after the checkpoint.
+    /// Returns `Ok(None)` when there is nothing new to summarize.
     async fn compact_from(
         &mut self,
         provider: &dyn LlmProvider,
@@ -1588,18 +1617,17 @@ impl Conversation {
         if let Some(result) = self.compact_natively(provider, model).await? {
             return Ok(Some(result));
         }
-        let prefix = self.compaction_prefix();
-        let has_system = prefix == 1;
+        let start = self.active_start();
+        if keep_from <= start {
+            return Ok(None);
+        }
 
-        let to_summarize: Vec<&ConversationEntry> = self
-            .entries
+        let to_summarize: Vec<&ConversationEntry> = self.entries[start..keep_from]
             .iter()
-            .take(keep_from)
-            .skip(prefix)
             .filter(|e| is_summarizable(e))
             .collect();
 
-        if to_summarize.is_empty() {
+        if !to_summarize.iter().any(|e| !e.is_summary()) {
             return Ok(None);
         }
 
@@ -1792,28 +1820,33 @@ impl Conversation {
 
         let continuation = self.continuation_after(keep_from);
 
-        // The LLM call succeeded — now we can safely mutate the conversation.
-        // Collect the tail entries we want to keep before mutating.
-        let tail: Vec<ConversationEntry> = self.entries[keep_from..]
-            .iter()
-            .filter(|e| !e.is_memory() && !e.is_reminder() && !e.is_interaction_mode())
-            .cloned()
+        // The LLM call succeeded: insert the summary at the compaction
+        // boundary without discarding earlier transcript entries, and strip
+        // transient memories and reminders from the kept tail.
+        let mut removed_before_turn = 0usize;
+        let turn_start = self.last_turn_start.unwrap_or(0);
+        let tail: Vec<ConversationEntry> = self
+            .entries
+            .drain(keep_from..)
+            .enumerate()
+            .filter_map(|(offset, entry)| {
+                let drop = entry.is_memory() || entry.is_reminder();
+                if drop && keep_from + offset < turn_start {
+                    removed_before_turn += 1;
+                }
+                (!drop).then_some(entry)
+            })
             .collect();
 
-        let mut new_entries = Vec::new();
-        if has_system {
-            new_entries.push(self.entries[0].clone());
+        self.entries
+            .push(ConversationEntry::summary(summary.clone()));
+        self.entries.extend(tail);
+        self.entries.extend(continuation);
+        if let Some(turn_start) = &mut self.last_turn_start
+            && *turn_start >= keep_from
+        {
+            *turn_start = *turn_start + 1 - removed_before_turn;
         }
-        new_entries.extend(
-            self.entries
-                .iter()
-                .filter(|entry| entry.is_interaction_mode())
-                .cloned(),
-        );
-        new_entries.push(ConversationEntry::summary(summary.clone()));
-        new_entries.extend(tail);
-        new_entries.extend(continuation);
-        self.entries = new_entries;
 
         Ok(Some(CompactionResult { summary, usage }))
     }
@@ -1827,13 +1860,14 @@ impl Conversation {
             .count()
     }
 
-    /// Truncate tool result outputs longer than `max_bytes` to save context.
-    /// Appends `\n[truncated]` to indicate the output was cut.
-    /// Returns the number of entries truncated.
+    /// Truncate tool result outputs longer than `max_bytes` in the active
+    /// context to save context. Appends `\n[truncated]` to indicate the output
+    /// was cut. Returns the number of entries truncated.
     pub fn truncate_long_tool_outputs(&mut self, max_bytes: usize) -> usize {
         let mut count = 0;
+        let start = self.active_start();
 
-        for entry in &mut self.entries {
+        for entry in &mut self.entries[start..] {
             if !entry.is_tool() {
                 continue;
             }
@@ -1858,12 +1892,14 @@ impl Conversation {
     }
 
     /// Replace binary content parts (images, documents, video, audio) with
-    /// text placeholders across all user entries. Returns the number of parts
-    /// replaced. This frees large base64 payloads that can cause context overflow.
+    /// text placeholders across active user and tool entries. Returns the
+    /// number of parts replaced. This frees large base64 payloads that can
+    /// cause context overflow without mutating archived pre-compaction history.
     pub fn strip_binary_parts(&mut self) -> usize {
         let mut count = 0;
+        let start = self.active_start();
 
-        for entry in &mut self.entries {
+        for entry in &mut self.entries[start..] {
             let parts = match &mut entry.kind {
                 EntryKind::User {
                     parts: Some(parts), ..
@@ -3308,9 +3344,13 @@ mod tests {
             assert!(
                 matches!(events.as_slice(), [AgentEvent::Compacted(summary)] if summary == "conversation summary")
             );
-            assert_eq!(conv.entries().len(), 2);
-            assert!(conv.entries()[0].is_system());
-            assert!(conv.entries()[1].is_summary());
+            let messages = conv.to_messages();
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].role, Role::System);
+            assert_eq!(messages[1].role, Role::Developer);
+            assert_eq!(messages[1].content, "conversation summary");
+            assert_eq!(conv.entries().len(), 6);
+            assert!(conv.entries().last().unwrap().is_summary());
         }
 
         #[tokio::test]
@@ -3382,7 +3422,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn happy_path_replaces_body_with_summary() {
+        async fn happy_path_appends_summary_and_keeps_history() {
             let mut conv = Conversation::with_system("sys");
             conv.add(ConversationEntry::memory("old fact", "m1", 0.9));
             conv.add(ConversationEntry::user("hello"));
@@ -3402,10 +3442,16 @@ mod tests {
                 result.unwrap().map(|r| r.summary),
                 Some("a brief summary".to_string())
             );
-            assert_eq!(conv.entries().len(), 2);
-            assert!(conv.entries()[0].is_system());
-            assert!(conv.entries()[1].is_summary());
-            assert_eq!(conv.entries()[1].content(), "a brief summary");
+            let messages = conv.to_messages();
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].role, Role::System);
+            assert_eq!(messages[1].role, Role::Developer);
+            assert_eq!(messages[1].content, "a brief summary");
+            assert_eq!(conv.entries().len(), 5);
+            assert_eq!(conv.entries()[2].content(), "hello");
+            assert_eq!(conv.entries()[3].content(), "hi there");
+            assert!(conv.entries()[4].is_summary());
+            assert_eq!(conv.entries()[4].content(), "a brief summary");
 
             // The captured request must NOT include any memory entries.
             let reqs = captured.lock().unwrap();
@@ -3440,14 +3486,21 @@ mod tests {
                 result.unwrap().map(|r| r.summary),
                 Some("summary of old stuff".to_string())
             );
-            // system + summary + recent user + recent assistant
-            assert_eq!(conv.entries().len(), 4);
-            assert!(conv.entries()[0].is_system());
-            assert!(conv.entries()[1].is_summary());
-            assert!(conv.entries()[2].is_user());
-            assert_eq!(conv.entries()[2].content(), "recent question");
-            assert!(conv.entries()[3].is_assistant());
-            assert_eq!(conv.entries()[3].content(), "recent answer");
+            // Active wire messages: system + summary + recent user + recent assistant
+            let messages = conv.to_messages();
+            assert_eq!(messages.len(), 4);
+            assert_eq!(messages[0].role, Role::System);
+            assert_eq!(messages[1].content, "summary of old stuff");
+            assert_eq!(messages[2].role, Role::User);
+            assert_eq!(messages[2].content, "recent question");
+            assert_eq!(messages[3].role, Role::Assistant);
+            assert_eq!(messages[3].content, "recent answer");
+            // Full transcript retains older turns before the summary checkpoint
+            assert_eq!(conv.entries().len(), 8);
+            assert_eq!(conv.entries()[1].content(), "old question 1");
+            assert!(conv.entries()[5].is_summary());
+            assert_eq!(conv.entries()[6].content(), "recent question");
+            assert_eq!(conv.entries()[7].content(), "recent answer");
 
             // The recent entries must NOT appear in the summarization request.
             let reqs = captured.lock().unwrap();
@@ -3485,11 +3538,16 @@ mod tests {
                 .await;
 
             assert!(result.unwrap().is_some());
-            // system + summary + user + assistant(tool_calls) + tool + assistant
-            assert_eq!(conv.entries().len(), 6);
-            assert!(conv.entries()[2].is_user());
-            assert_eq!(conv.entries()[2].content(), "search for X");
-            assert!(conv.entries()[4].is_tool());
+            // Active wire messages: system + summary + user + assistant(tool_calls) + tool + assistant
+            let messages = conv.to_messages();
+            assert_eq!(messages.len(), 6);
+            assert_eq!(messages[2].role, Role::User);
+            assert_eq!(messages[2].content, "search for X");
+            assert_eq!(messages[4].role, Role::Tool);
+            // Full transcript keeps older turn before the summary
+            assert_eq!(conv.entries().len(), 8);
+            assert_eq!(conv.entries()[1].content(), "old msg");
+            assert!(conv.entries()[3].is_summary());
         }
 
         // -------------------------------------------------------------------
@@ -3519,12 +3577,15 @@ mod tests {
                 .await;
 
             assert!(result.unwrap().is_some());
-            // system + summary + recent user + recent assistant
-            assert_eq!(conv.entries().len(), 4);
-            assert!(conv.entries()[1].is_summary());
-            assert!(conv.entries()[2].is_user());
-            assert_eq!(conv.entries()[2].content(), "recent question");
-            assert_eq!(conv.entries()[3].content(), "recent answer");
+            // Active wire messages: system + summary + recent user + recent assistant
+            let messages = conv.to_messages();
+            assert_eq!(messages.len(), 4);
+            assert_eq!(messages[1].content, "summary");
+            assert_eq!(messages[2].role, Role::User);
+            assert_eq!(messages[2].content, "recent question");
+            assert_eq!(messages[3].content, "recent answer");
+            assert_eq!(conv.entries().len(), 8);
+            assert!(conv.entries()[5].is_summary());
         }
 
         #[tokio::test]
@@ -3578,12 +3639,15 @@ mod tests {
                 .await;
 
             assert!(result.unwrap().is_some());
+            let messages = conv.to_messages();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[1].content, "summary");
+            assert!(messages[2].content.starts_with(CONTINUATION_NOTE));
+            assert!(messages[2].content.ends_with("fix the failing test"));
             let entries = conv.entries();
-            assert_eq!(entries.len(), 3);
-            assert!(entries[1].is_summary());
-            assert!(entries[2].is_reminder());
-            assert!(entries[2].content().starts_with(CONTINUATION_NOTE));
-            assert!(entries[2].content().ends_with("fix the failing test"));
+            assert_eq!(entries.len(), 6);
+            assert!(entries[4].is_summary());
+            assert!(entries[5].is_reminder());
         }
 
         #[tokio::test]
@@ -3603,7 +3667,9 @@ mod tests {
             let last = conv.entries().last().unwrap();
             assert!(last.is_reminder());
             assert!(last.content().ends_with("fix the failing test"));
-            assert_eq!(conv.entries().iter().filter(|e| e.is_reminder()).count(), 1);
+            let messages = conv.to_messages();
+            assert_eq!(messages.len(), 3);
+            assert!(messages[2].content.ends_with("fix the failing test"));
         }
 
         #[tokio::test]
@@ -3619,10 +3685,14 @@ mod tests {
                 .await
                 .unwrap();
 
+            let messages = conv.to_messages();
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[1].content, "summary");
+            assert!(messages[2].content.ends_with("long task"));
             let entries = conv.entries();
-            assert_eq!(entries.len(), 3);
-            assert!(entries[1].is_summary());
-            assert!(entries[2].content().ends_with("long task"));
+            assert_eq!(entries.len(), 8);
+            assert!(entries[6].is_summary());
+            assert!(entries[7].is_reminder());
         }
 
         #[tokio::test]
@@ -3638,9 +3708,119 @@ mod tests {
                 .await
                 .unwrap();
 
-            let entries = conv.entries();
-            assert_eq!(entries[2].content(), "long task");
-            assert!(!entries.iter().any(ConversationEntry::is_reminder));
+            let messages = conv.to_messages();
+            assert_eq!(messages[1].content, "summary");
+            assert_eq!(messages[2].content, "long task");
+            assert!(!conv.entries().iter().any(ConversationEntry::is_reminder));
+        }
+
+        #[tokio::test]
+        async fn iterative_compaction_keeps_full_history_and_summarizes_only_active_window() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::user("turn 1"));
+            conv.add(ConversationEntry::assistant("reply 1"));
+            conv.add(ConversationEntry::user("turn 2"));
+            conv.add(ConversationEntry::assistant("reply 2"));
+
+            let first = MockProvider::new(vec![
+                Ok(StreamEvent::ContentDelta("summary 1".into())),
+                Ok(StreamEvent::Finished(FinishReason::Stop)),
+            ]);
+            conv.compact_with_llm_keeping(&first, &test_model(), 1)
+                .await
+                .unwrap()
+                .unwrap();
+
+            conv.add(ConversationEntry::user("turn 3"));
+            conv.add(ConversationEntry::assistant("reply 3"));
+
+            let second = MockProvider::new(vec![
+                Ok(StreamEvent::ContentDelta("summary 2".into())),
+                Ok(StreamEvent::Finished(FinishReason::Stop)),
+            ]);
+            let captured = second.captured();
+            conv.compact_with_llm_keeping(&second, &test_model(), 1)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Second compaction sees summary 1 + turn 2, never pre-summary turn 1.
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(reqs[0].messages[0].content.contains("Update the existing"));
+            assert!(reqs[0].messages.iter().any(|m| m.content == "summary 1"));
+            assert!(reqs[0].messages.iter().any(|m| m.content == "turn 2"));
+            assert!(reqs[0].messages.iter().all(|m| m.content != "turn 1"));
+            assert!(reqs[0].messages.iter().all(|m| m.content != "turn 3"));
+
+            // Wire messages start at summary 2 and keep turn 3.
+            let wire: Vec<_> = conv.to_messages().into_iter().map(|m| m.content).collect();
+            assert_eq!(wire, ["sys", "summary 2", "turn 3", "reply 3"]);
+
+            // Full transcript preserves every user/assistant turn in order.
+            let visible: Vec<_> = conv
+                .entries()
+                .iter()
+                .filter(|e| e.is_user() || e.is_assistant())
+                .map(ConversationEntry::content)
+                .collect();
+            assert_eq!(
+                visible,
+                [
+                    "turn 1", "reply 1", "turn 2", "reply 2", "turn 3", "reply 3"
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn compaction_without_new_turns_after_summary_is_a_noop() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::user("turn 1"));
+            conv.add(ConversationEntry::assistant("reply 1"));
+            conv.compact_with_llm_keeping(&summary_provider(), &test_model(), 0)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let unused = MockProvider::new(vec![]);
+            assert!(
+                conv.compact_with_llm_keeping(&unused, &test_model(), 0)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let events: Vec<_> =
+                crate::compaction::compact_manually(&mut conv, &unused, &test_model())
+                    .collect()
+                    .await;
+            assert!(
+                matches!(events.as_slice(), [AgentEvent::Status(msg)] if msg == "Nothing to summarize.")
+            );
+            assert!(unused.captured().lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn active_window_helpers_preserve_archived_history() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::memory("old memory", "mem-old", 0.9));
+            conv.add(ConversationEntry::user_with_parts(
+                "see image",
+                vec![ContentPart::Image {
+                    media_type: "image/png".into(),
+                    data: "base64data".into(),
+                }],
+            ));
+            conv.add(ConversationEntry::tool("c1", "x".repeat(500)));
+            conv.add(ConversationEntry::assistant("noted"));
+            conv.compact_with_llm_keeping(&summary_provider(), &test_model(), 0)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(conv.memory_ids().is_empty());
+            assert_eq!(conv.strip_binary_parts(), 0);
+            assert_eq!(conv.truncate_long_tool_outputs(50), 0);
+            assert_eq!(conv.entries()[3].content().len(), 500);
         }
 
         #[tokio::test]

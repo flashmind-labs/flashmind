@@ -461,6 +461,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn llm_summary_compaction_survives_database_reload_without_losing_the_transcript() {
+        use async_trait::async_trait;
+        use flashmind_types::{
+            CompletionRequest, CompletionStream, FinishReason, LlmProvider, Provider, StreamEvent,
+        };
+        struct SummaryProvider;
+        #[async_trait]
+        impl LlmProvider for SummaryProvider {
+            fn name(&self) -> &str {
+                "summary"
+            }
+            fn provider(&self) -> Provider {
+                Provider::OpenRouter
+            }
+            fn complete(&self, _: CompletionRequest) -> CompletionStream {
+                Box::pin(futures_util::stream::iter([
+                    Ok(StreamEvent::ContentDelta("brief summary".into())),
+                    Ok(StreamEvent::Finished(FinishReason::Stop)),
+                ]))
+            }
+        }
+        let model = "openrouter:example/model".parse().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("sessions");
+        let store = open_session_directory(database.clone()).await.unwrap();
+        let mut conversation = Conversation::with_system("original instructions");
+        conversation.add(ConversationEntry::user("first task"));
+        conversation.add(ConversationEntry::assistant("first answer"));
+        conversation.add(ConversationEntry::user("second task"));
+        conversation.add(ConversationEntry::assistant("second answer"));
+        conversation
+            .compact_with_llm_keeping(&SummaryProvider, &model, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        save_turn(&store, "example", &conversation).await.unwrap();
+        drop(store);
+
+        let store = open_session_directory(database).await.unwrap();
+        let restored = load_conversation_from(&store, "example", "original instructions")
+            .await
+            .unwrap();
+        let visible: Vec<_> = restored
+            .entries()
+            .iter()
+            .filter(|entry| entry.is_user() || entry.is_assistant())
+            .map(ConversationEntry::content)
+            .collect();
+        assert_eq!(
+            visible,
+            ["first task", "first answer", "second task", "second answer"]
+        );
+        let wire: Vec<_> = restored
+            .to_messages_for_model(&model)
+            .into_iter()
+            .map(|message| message.content)
+            .collect();
+        assert_eq!(
+            wire,
+            [
+                "original instructions",
+                "brief summary",
+                "second task",
+                "second answer",
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn reasoning_state_survives_saving_and_reopening_a_session() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("sessions");

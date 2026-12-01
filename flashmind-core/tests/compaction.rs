@@ -241,10 +241,17 @@ async fn context_overflow_recovery_only_reports_success_for_a_summary() {
                         );
                     } else {
                         assert!(events.iter().any(|event| matches!(event, AgentEvent::Compacted(summary) if summary.starts_with("Conversation summary."))));
-                        assert!(conversation.entries()[1].is_summary());
+                        assert!(
+                            conversation
+                                .entries()
+                                .iter()
+                                .any(|entry| entry.is_summary())
+                        );
+                        let messages = conversation.to_messages();
+                        assert!(messages[1].content.starts_with("Conversation summary."));
                         if attempt == 1 {
                             assert_eq!(
-                                conversation.entries().last().unwrap().content(),
+                                messages.last().unwrap().content,
                                 "Recent context. ".repeat(6_000)
                             );
                         }
@@ -325,10 +332,16 @@ async fn summarizes_older_history_when_recent_budget_is_exceeded() {
         .await;
 
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(conversation.entries().len(), 4);
-    assert!(conversation.entries()[1].is_summary());
-    assert_eq!(conversation.entries()[2].content(), "Question 7");
-    assert_eq!(conversation.entries()[3].content(), "Answer 7");
+    let messages = conversation.to_messages();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1].content, "Conversation summary.");
+    assert_eq!(messages[2].content, "Question 7");
+    assert_eq!(messages[3].content, "Answer 7");
+    assert_eq!(conversation.entries().len(), 18);
+    assert_eq!(conversation.entries()[1].content(), "Question 0");
+    assert!(conversation.entries()[15].is_summary());
+    assert_eq!(conversation.entries()[16].content(), "Question 7");
+    assert_eq!(conversation.entries()[17].content(), "Answer 7");
     assert!(events.iter().any(
         |event| matches!(event, AgentEvent::Compacted(text) if text == "Conversation summary.")
     ));

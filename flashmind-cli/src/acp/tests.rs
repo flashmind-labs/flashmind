@@ -1673,6 +1673,102 @@ async fn compact_is_offered_and_summarizes_the_conversation() {
 }
 
 #[tokio::test]
+async fn load_session_replays_history_from_before_compaction() {
+    use agent_client_protocol::v1::schema::LoadSessionRequest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let database = dir.path().join("sessions");
+    let first = Script::new([
+        Reply::Text("First answer."),
+        Reply::Text("Summary of first turn."),
+        Reply::Text("Second answer."),
+    ]);
+    let saved_id = Arc::new(Mutex::new(None));
+    let id_slot = saved_id.clone();
+    connect_opener(
+        PersistentScript {
+            database: database.clone(),
+            script: first.clone(),
+        },
+        async move |cx, mut updates| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let id = cx
+                .send_request(NewSessionRequest::new(cwd.clone()))
+                .block_task()
+                .await?
+                .session_id;
+            *id_slot.lock().unwrap() = Some(id.clone());
+            cx.send_request(PromptRequest::new(id.clone(), text("First question.")))
+                .block_task()
+                .await?;
+            cx.send_request(PromptRequest::new(id.clone(), text("/compact")))
+                .block_task()
+                .await?;
+            cx.send_request(PromptRequest::new(id, text("Second question.")))
+                .block_task()
+                .await?;
+            let _ = drain(&mut updates);
+            Ok(())
+        },
+    )
+    .await;
+
+    {
+        let requests = first.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[2]
+                .messages
+                .iter()
+                .any(|message| message.content == "Summary of first turn.")
+        );
+        assert!(
+            requests[2]
+                .messages
+                .iter()
+                .all(|message| message.content != "First question."
+                    && message.content != "First answer.")
+        );
+    }
+
+    let id = saved_id.lock().unwrap().clone().unwrap();
+    let resumed = Script::new([Reply::Text("Third answer.")]);
+    let cwd = dir.path().to_path_buf();
+    connect_opener(
+        PersistentScript {
+            database,
+            script: resumed.clone(),
+        },
+        async move |cx, mut updates| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            cx.send_request(LoadSessionRequest::new(id, cwd))
+                .block_task()
+                .await?;
+            let replay = drain(&mut updates);
+            let users: Vec<_> = replay
+                .iter()
+                .filter_map(|update| match update {
+                    SessionUpdate::UserMessageChunk(chunk) => match &chunk.content {
+                        ContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(users, ["First question.", "Second question."]);
+            assert_eq!(message(&replay), "First answer.Second answer.");
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn a_skill_is_offered_and_runs_with_its_instructions() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();

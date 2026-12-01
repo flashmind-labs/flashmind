@@ -79,7 +79,7 @@ pub fn compact_manually<'a>(
 ) -> impl Stream<Item = AgentEvent> + 'a {
     async_stream::stream! {
         let entries_before = conversation.to_messages_for_model(model).len();
-        if conversation.summarizable_entry_count() == 0 {
+        if !conversation.has_compaction_input(0) {
             yield AgentEvent::Status("Nothing to summarize.".into());
             return;
         }

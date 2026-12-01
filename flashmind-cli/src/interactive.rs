@@ -1901,9 +1901,8 @@ pub async fn run_interactive(
                 }
                 "retry" => {
                     let extra = args.trim();
-                    // Find the last user message before popping
-                    let last_user_msg = conversation
-                        .entries()
+                    // Find the last user message after the latest compaction summary
+                    let last_user_msg = restore_conversation_entries(conversation)
                         .iter()
                         .rev()
                         .find(|e| e.is_user())
@@ -2597,13 +2596,15 @@ pub async fn run_interactive(
 // ---------------------------------------------------------------------------
 
 fn undo_conversation(conversation: &mut Conversation, display: &mut Option<DisplayLog>) -> bool {
-    let Some(index) = conversation
-        .entries()
+    let entries = conversation.entries();
+    let start = entries
         .iter()
-        .rposition(|entry| entry.is_user())
-    else {
+        .rposition(ConversationEntry::is_summary)
+        .map_or(0, |index| index + 1);
+    let Some(offset) = entries[start..].iter().rposition(|entry| entry.is_user()) else {
         return false;
     };
+    let index = start + offset;
     conversation.entries_mut().truncate(index);
     conversation.mark_turn_start();
     if let Some(log) = display {
@@ -2821,8 +2822,7 @@ fn sync_workspace_context(agent: &Agent, conversation: &mut Conversation) {
         return;
     };
     let metadata = serde_json::json!({"working_dir": path, "claude": crate::is_claude_model(&agent.llm().model)});
-    let previous = conversation
-        .entries()
+    let previous = restore_conversation_entries(conversation)
         .iter()
         .rev()
         .find_map(|entry| match &entry.kind {
@@ -4144,6 +4144,8 @@ mod tests {
     #[test]
     fn conversation_undo_handles_partial_turns_and_compaction() {
         let mut conversation = Conversation::with_system("instructions");
+        conversation.add(ConversationEntry::user("before compaction"));
+        conversation.add(ConversationEntry::assistant("old reply"));
         conversation.add(ConversationEntry::summary("earlier conversation"));
         let mut display = None;
         assert!(!undo_conversation(&mut conversation, &mut display));
@@ -4151,8 +4153,9 @@ mod tests {
         conversation.mark_turn_start();
         conversation.add(ConversationEntry::assistant("partial reply"));
         assert!(undo_conversation(&mut conversation, &mut display));
-        assert_eq!(conversation.entries().len(), 2);
-        assert!(conversation.entries()[1].is_summary());
+        assert_eq!(conversation.entries().len(), 4);
+        assert_eq!(conversation.entries()[1].content(), "before compaction");
+        assert!(conversation.entries()[3].is_summary());
         assert!(conversation.last_turn().is_empty());
         assert!(!undo_conversation(&mut conversation, &mut display));
     }
