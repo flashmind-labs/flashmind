@@ -5,7 +5,7 @@
 //! input and output transcription), then streams `realtimeInput` audio (16 kHz
 //! PCM) up and maps server messages (24 kHz PCM audio) to [`VoiceEvent`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -238,6 +238,8 @@ fn gemini_setup(config: &VoiceSessionConfig) -> Value {
 struct GeminiState {
     /// Function name by call id, needed to answer a call.
     call_names: HashMap<String, String>,
+    /// Ids of calls the server cancelled; their results are dropped.
+    cancelled: HashSet<String>,
     /// Whether tools were declared `NON_BLOCKING` (then results carry a scheduling hint).
     non_blocking: bool,
     /// User transcript chunks of the current turn, not yet finalized.
@@ -415,6 +417,7 @@ fn parse_gemini_event(json: &str, state: &mut GeminiState) -> Vec<VoiceEvent> {
     if let Some(cancellation) = message.tool_call_cancellation {
         for id in cancellation.ids {
             state.call_names.remove(&id);
+            state.cancelled.insert(id);
         }
     }
 
@@ -435,6 +438,9 @@ fn command_message(command: VoiceCommand, state: &mut GeminiState) -> Vec<Value>
             },
         })],
         VoiceCommand::ToolResult { call_id, output } => {
+            if state.cancelled.remove(&call_id) {
+                return Vec::new();
+            }
             let name = state.call_names.remove(&call_id);
             if name.is_none() {
                 tracing::warn!(call_id = %call_id, "Tool result for an unknown Gemini call");
@@ -721,6 +727,22 @@ mod tests {
         assert!(events.is_empty());
         assert!(!state.call_names.contains_key("a"));
         assert!(state.call_names.contains_key("b"));
+    }
+
+    #[test]
+    fn tool_results_for_cancelled_calls_are_dropped() {
+        let mut state = GeminiState::default();
+        parse(
+            json!({"toolCall": {"functionCalls": [{"id": "a", "name": "f"}]}}),
+            &mut state,
+        );
+        parse(json!({"toolCallCancellation": {"ids": ["a"]}}), &mut state);
+        let result = |id: &str| VoiceCommand::ToolResult {
+            call_id: id.into(),
+            output: "ok".into(),
+        };
+        assert!(command_message(result("a"), &mut state).is_empty());
+        assert!(!command_message(result("b"), &mut state).is_empty());
     }
 
     #[test]
