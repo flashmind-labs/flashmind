@@ -128,35 +128,86 @@ pub async fn create_voice_agent(
 
     let client = http_client()?;
 
-    let mut tool_ids = Vec::with_capacity(config.tools.len());
-    for tool in &config.tools {
-        let created: Created = send_json(
-            client
-                .post(api_url("v1/convai/tools")?)
-                .json(&tool_create_body(tool)),
-            api_key,
-            "creating an ElevenLabs client tool",
-        )
-        .await?;
-        let id = created.id.filter(|id| !id.is_empty()).ok_or_else(|| {
-            anyhow!(
-                "ElevenLabs returned no id for the client tool {}",
-                tool.name
+    create_agent_with_tools(
+        &config.tools,
+        async |tool| {
+            let created: Created = send_json(
+                client
+                    .post(api_url("v1/convai/tools")?)
+                    .json(&tool_create_body(tool)),
+                api_key,
+                "creating an ElevenLabs client tool",
             )
-        })?;
-        tool_ids.push(id);
+            .await?;
+            created.id.filter(|id| !id.is_empty()).ok_or_else(|| {
+                anyhow!(
+                    "ElevenLabs returned no id for the client tool {}",
+                    tool.name
+                )
+            })
+        },
+        async |tool_ids| {
+            let created: CreatedAgent = send_json(
+                client
+                    .post(api_url("v1/convai/agents/create")?)
+                    .json(&agent_create_body(config, tool_ids)),
+                api_key,
+                "creating the ElevenLabs agent",
+            )
+            .await?;
+            Ok(created.agent_id)
+        },
+        async |id| {
+            let url = api_url(&format!("v1/convai/tools/{id}"))?;
+            client
+                .delete(url)
+                .header("xi-api-key", api_key.expose_secret())
+                .send()
+                .await
+                .map_err(|error| anyhow!("{}", error.without_url()))?
+                .error_for_status()
+                .map_err(|error| anyhow!("{}", error.without_url()))?;
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Create every tool, then the agent. If any step fails, delete the tools made
+/// so far (best effort) and return the original error.
+async fn create_agent_with_tools(
+    tools: &[VoiceTool],
+    mut create_tool: impl AsyncFnMut(&VoiceTool) -> anyhow::Result<String>,
+    create_agent: impl AsyncFnOnce(&[String]) -> anyhow::Result<String>,
+    mut delete_tool: impl AsyncFnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    let mut tool_ids: Vec<String> = Vec::with_capacity(tools.len());
+    let mut result = Ok(String::new());
+    for tool in tools {
+        match create_tool(tool).await {
+            Ok(id) => tool_ids.push(id),
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    if result.is_ok() {
+        result = create_agent(&tool_ids).await;
     }
 
-    let created: CreatedAgent = send_json(
-        client
-            .post(api_url("v1/convai/agents/create")?)
-            .json(&agent_create_body(config, &tool_ids)),
-        api_key,
-        "creating the ElevenLabs agent",
-    )
-    .await?;
+    if result.is_err() {
+        for id in &tool_ids {
+            if let Err(error) = delete_tool(id).await {
+                tracing::debug!(
+                    error = format!("{error:#}"),
+                    "could not delete an ElevenLabs client tool"
+                );
+            }
+        }
+    }
 
-    Ok(created.agent_id)
+    result
 }
 
 /// List the voices available to the account, in the order ElevenLabs returns
@@ -183,7 +234,7 @@ pub async fn list_voices(api_key: &SecretString) -> anyhow::Result<Vec<ElevenVoi
     let client = http_client()?;
     let mut voices = Vec::new();
     let mut token: Option<String> = None;
-    for _ in 0..MAX_VOICE_PAGES {
+    for page_number in 0..MAX_VOICE_PAGES {
         let mut url = api_url("v2/voices")?;
         url.query_pairs_mut()
             .append_pair("page_size", &VOICE_PAGE_SIZE.to_string());
@@ -197,7 +248,15 @@ pub async fn list_voices(api_key: &SecretString) -> anyhow::Result<Vec<ElevenVoi
             preview_url: voice.preview_url.filter(|url| !url.is_empty()),
         }));
         match page.next_page_token {
-            Some(next) if page.has_more && !next.is_empty() => token = Some(next),
+            Some(next) if page.has_more && !next.is_empty() => {
+                if page_number + 1 == MAX_VOICE_PAGES {
+                    tracing::debug!(
+                        voices = voices.len(),
+                        "ElevenLabs voice list truncated at the page cap"
+                    );
+                }
+                token = Some(next);
+            }
             _ => break,
         }
     }
@@ -845,5 +904,78 @@ mod tests {
         let over = &body["platform_settings"]["overrides"]["conversation_config_override"];
         assert_eq!(over["agent"]["prompt"]["prompt"], true);
         assert_eq!(over["tts"]["voice_id"], true);
+    }
+
+    #[tokio::test]
+    async fn failed_creation_deletes_the_tools_made_so_far() {
+        use std::cell::RefCell;
+
+        let tools: Vec<VoiceTool> = ["a", "b", "c"]
+            .iter()
+            .map(|name| VoiceTool {
+                name: (*name).into(),
+                description: String::new(),
+                parameters: json!({}),
+            })
+            .collect();
+        let deleted = RefCell::new(Vec::new());
+
+        // Tool "c" fails: "a" and "b" are deleted, the original error returns.
+        let error = create_agent_with_tools(
+            &tools,
+            async |tool| {
+                if tool.name == "c" {
+                    bail!("tool c failed")
+                }
+                Ok(format!("id_{}", tool.name))
+            },
+            async |_| Ok("agent".to_string()),
+            async |id| {
+                deleted.borrow_mut().push(id.to_string());
+                if id == "id_a" {
+                    bail!("delete failed")
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "tool c failed");
+        assert_eq!(*deleted.borrow(), vec!["id_a", "id_b"]);
+
+        // Agent creation fails: all three are deleted.
+        deleted.borrow_mut().clear();
+        let error = create_agent_with_tools(
+            &tools,
+            async |tool| Ok(format!("id_{}", tool.name)),
+            async |ids| {
+                assert_eq!(ids.len(), 3);
+                bail!("agent failed")
+            },
+            async |id| {
+                deleted.borrow_mut().push(id.to_string());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "agent failed");
+        assert_eq!(deleted.borrow().len(), 3);
+
+        // Success deletes nothing.
+        deleted.borrow_mut().clear();
+        let id = create_agent_with_tools(
+            &tools,
+            async |tool| Ok(format!("id_{}", tool.name)),
+            async |_| Ok("agent_1".to_string()),
+            async |id| {
+                deleted.borrow_mut().push(id.to_string());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, "agent_1");
+        assert!(deleted.borrow().is_empty());
     }
 }
