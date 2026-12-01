@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use url::Url;
+use yawc::close::CloseCode;
 use yawc::{Frame, HttpRequestBuilder, OpCode, Options, TcpWebSocket, WebSocket};
 
 use crate::http::websocket_tls_config;
@@ -130,7 +131,8 @@ fn openai_session_update(config: &VoiceSessionConfig) -> Value {
 /// Playback bookkeeping carried across server events.
 #[derive(Debug, Default)]
 struct OpenAiState {
-    /// Item that carried the latest agent audio, the target of a truncate.
+    /// Item that carried the current response's audio, the target of a truncate.
+    /// Cleared when the response ends.
     last_audio_item: Option<String>,
 }
 
@@ -222,16 +224,26 @@ fn parse_openai_event(json: &str, state: &mut OpenAiState) -> Vec<VoiceEvent> {
                 arguments,
             }]
         }
-        "response.done" => vec![VoiceEvent::TurnDone],
+        "response.done" => {
+            state.last_audio_item = None;
+            vec![VoiceEvent::TurnDone]
+        }
         _ => Vec::new(),
     }
 }
 
-/// Like [`parse_openai_event`], but turns `error` events into errors.
-///
-/// Rejections of our own `response.cancel` and `conversation.item.truncate`
-/// are expected during barge-in (the server may already have cancelled) and
-/// become [`VoiceEvent::Warning`].
+/// Error codes that end the session. Every other `error` event is recoverable
+/// (for example `conversation_already_has_active_response`) and becomes a
+/// [`VoiceEvent::Warning`].
+const FATAL_ERROR_CODES: &[&str] = &[
+    "invalid_api_key",
+    "authentication_error",
+    "session_expired",
+    "insufficient_quota",
+];
+
+/// Like [`parse_openai_event`], but handles `error` events: fatal codes fail
+/// the session, anything else is a warning.
 fn decode_openai_event(json: &str, state: &mut OpenAiState) -> anyhow::Result<Vec<VoiceEvent>> {
     #[derive(Deserialize)]
     struct Envelope {
@@ -257,10 +269,11 @@ fn decode_openai_event(json: &str, state: &mut OpenAiState) -> anyhow::Result<Ve
         });
         let code = error.code.unwrap_or_default();
         let message = error.message.unwrap_or_default();
-        if code.starts_with("response_cancel") || code.starts_with("item_truncate") {
-            return Ok(vec![VoiceEvent::Warning(message)]);
+        if FATAL_ERROR_CODES.contains(&code.as_str()) {
+            bail!("OpenAI realtime error ({code}): {message}");
         }
-        bail!("OpenAI realtime error ({code}): {message}");
+
+        return Ok(vec![VoiceEvent::Warning(format!("{code}: {message}"))]);
     }
 
     Ok(parse_openai_event(json, state))
@@ -330,7 +343,12 @@ async fn run_session(
                 };
                 match frame.opcode() {
                     OpCode::Text => {}
-                    OpCode::Close => break Err(anyhow!("OpenAI closed the realtime session")),
+                    OpCode::Close => {
+                        if matches!(frame.close_code(), None | Some(CloseCode::Normal)) {
+                            break Ok(());
+                        }
+                        break Err(anyhow!("OpenAI closed the realtime session: {:?}", frame.close_code()));
+                    }
                     _ => continue,
                 }
                 match decode_openai_event(frame.as_str(), &mut state) {
@@ -497,16 +515,18 @@ mod tests {
     }
 
     #[test]
-    fn errors_fail_except_expected_barge_in_rejections() {
+    fn recoverable_errors_warn_and_fatal_errors_fail() {
         let mut state = OpenAiState::default();
-        let fatal = json!({"type": "error", "error": {"type": "invalid_request_error", "code": "invalid_api_key", "message": "bad key"}});
+        let fatal = json!({"type": "error", "error": {"type": "authentication_error", "code": "invalid_api_key", "message": "bad key"}});
         let error = decode_openai_event(&fatal.to_string(), &mut state).unwrap_err();
         assert!(error.to_string().contains("bad key"));
 
-        let benign = json!({"type": "error", "error": {"code": "response_cancel_not_active", "message": "nothing to cancel"}});
+        let benign = json!({"type": "error", "error": {"code": "conversation_already_has_active_response", "message": "busy"}});
         assert_eq!(
             decode_openai_event(&benign.to_string(), &mut state).unwrap(),
-            vec![VoiceEvent::Warning("nothing to cancel".into())]
+            vec![VoiceEvent::Warning(
+                "conversation_already_has_active_response: busy".into()
+            )]
         );
     }
 
@@ -567,5 +587,23 @@ mod tests {
         assert_eq!(messages[1]["type"], "conversation.item.truncate");
         assert_eq!(messages[1]["item_id"], "item_3");
         assert_eq!(messages[1]["audio_end_ms"], 700);
+    }
+
+    #[test]
+    fn interrupt_after_finished_response_does_not_truncate() {
+        let mut state = OpenAiState::default();
+        parse(
+            json!({
+                "type": "response.output_audio.delta",
+                "item_id": "item_1",
+                "delta": STANDARD.encode([0u8, 0]),
+            }),
+            &mut state,
+        );
+        parse(json!({"type": "response.done"}), &mut state);
+
+        let messages = command_message(VoiceCommand::Interrupted { played_ms: 5 }, &mut state);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["type"], "response.cancel");
     }
 }
