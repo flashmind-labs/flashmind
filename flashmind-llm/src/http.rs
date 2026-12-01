@@ -34,7 +34,12 @@ fn tls_config() -> rustls::ClientConfig {
 
 /// TLS settings for WebSocket connections. The upgrade needs HTTP/1.1, so
 /// this offers no other ALPN protocol.
-#[cfg(any(feature = "mistral-realtime", feature = "elevenlabs-realtime"))]
+#[cfg(any(
+    feature = "mistral-realtime",
+    feature = "elevenlabs-realtime",
+    feature = "openai-realtime",
+    feature = "gemini-live"
+))]
 pub(crate) fn websocket_tls_config() -> Arc<rustls::ClientConfig> {
     install_crypto_provider();
     let mut config = tls_config();

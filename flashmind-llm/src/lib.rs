@@ -48,6 +48,8 @@
 pub mod anthropic;
 pub mod decisions;
 pub mod elevenlabs;
+#[cfg(feature = "gemini-live")]
+pub mod gemini_live;
 pub mod http;
 pub mod image_edit;
 pub mod mistral;
@@ -63,7 +65,7 @@ pub mod responses;
 pub mod sse;
 pub mod three_d;
 pub(crate) mod video_progress;
-#[cfg(feature = "openai-realtime")]
+#[cfg(any(feature = "openai-realtime", feature = "gemini-live"))]
 pub mod voice;
 pub mod wire_types;
 
