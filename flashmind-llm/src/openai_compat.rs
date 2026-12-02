@@ -9,6 +9,7 @@ use url::Url;
 pub(crate) mod boundless_credits;
 pub(crate) mod fireworks_images;
 pub(crate) mod models;
+pub use models::subq_pricing;
 pub(crate) mod openai_edit;
 pub(crate) mod together_video;
 pub(crate) mod venice_edit;
@@ -37,6 +38,7 @@ pub enum OpenAiCompatProfile {
     Moonshot,
     Zai,
     Boundless,
+    Subq,
     Vllm,
 }
 
@@ -53,6 +55,7 @@ impl OpenAiCompatProfile {
             Self::Moonshot => Some("https://api.moonshot.ai/v1"),
             Self::Zai => Some("https://api.z.ai/api/paas/v4"),
             Self::Boundless => Some("https://api.inference.boundless.network/v1"),
+            Self::Subq => Some("https://api.subq.ai/v1"),
             Self::Generic | Self::Vllm => None,
         }
     }
@@ -69,6 +72,7 @@ impl OpenAiCompatProfile {
             Some("api.moonshot.ai") => Self::Moonshot,
             Some("api.z.ai") => Self::Zai,
             Some("api.inference.boundless.network") => Self::Boundless,
+            Some("api.subq.ai") => Self::Subq,
             _ => Self::Generic,
         }
     }
@@ -102,7 +106,12 @@ impl OpenAiCompatProfile {
         }
         if matches!(
             self,
-            Self::Generic | Self::DeepSeek | Self::Moonshot | Self::Zai | Self::Boundless
+            Self::Generic
+                | Self::DeepSeek
+                | Self::Moonshot
+                | Self::Zai
+                | Self::Boundless
+                | Self::Subq
         ) {
             fields.remove("parallel_tool_calls");
         }
@@ -202,6 +211,20 @@ impl OpenAiCompatProfile {
                     .map_or_else(|| "none".to_owned(), |level| level.to_string());
                 fields.insert("reasoning_effort".into(), json!(effort));
             }
+            Self::Subq => {
+                // Savant fixes temperature at 1 and rejects any other value, or
+                // reasoning_effort = "none", with HTTP 400.
+                fields.remove("temperature");
+                if enabled {
+                    let effort = match request.reasoning {
+                        ReasoningLevel::Minimal | ReasoningLevel::Low => "low",
+                        ReasoningLevel::Medium | ReasoningLevel::High => "high",
+                        ReasoningLevel::XHigh | ReasoningLevel::Max => "max",
+                        ReasoningLevel::Off => unreachable!(),
+                    };
+                    fields.insert("reasoning_effort".into(), json!(effort));
+                }
+            }
             _ => {}
         }
         if self == Self::Together && enabled && model.to_ascii_lowercase().contains("/glm-5.3") {
@@ -216,7 +239,7 @@ impl OpenAiCompatProfile {
                     continue;
                 }
                 let field = match self {
-                    Self::OpenAi => None,
+                    Self::OpenAi | Self::Subq => None,
                     Self::Groq | Self::Vllm => Some("reasoning"),
                     Self::Venice
                     | Self::DeepSeek
@@ -303,6 +326,7 @@ mod tests {
             OpenAiCompatProfile::Moonshot,
             OpenAiCompatProfile::Zai,
             OpenAiCompatProfile::Boundless,
+            OpenAiCompatProfile::Subq,
             OpenAiCompatProfile::Vllm,
         ] {
             for received_field in ["reasoning", "reasoning_content"] {
@@ -343,7 +367,7 @@ mod tests {
                 let mut body = serde_json::to_value(base).unwrap();
                 profile.prepare_body(&mut body, &request, None, &[]);
                 let expected = match profile {
-                    OpenAiCompatProfile::OpenAi => None,
+                    OpenAiCompatProfile::OpenAi | OpenAiCompatProfile::Subq => None,
                     OpenAiCompatProfile::Groq | OpenAiCompatProfile::Vllm => Some("reasoning"),
                     OpenAiCompatProfile::Generic | OpenAiCompatProfile::Together => {
                         Some(received_field)
@@ -425,6 +449,7 @@ mod tests {
                 "https://api.inference.boundless.network/v1",
                 "/v1/chat/completions",
             ),
+            ("https://api.subq.ai/v1", "/v1/chat/completions"),
             (
                 "https://proxy.example/gateway/v1",
                 "/gateway/v1/chat/completions",
@@ -467,6 +492,7 @@ mod tests {
             OpenAiCompatProfile::Moonshot,
             OpenAiCompatProfile::Zai,
             OpenAiCompatProfile::Boundless,
+            OpenAiCompatProfile::Subq,
         ] {
             let url = Url::parse(profile.default_url().unwrap()).unwrap();
             assert_eq!(OpenAiCompatProfile::for_url(&url), profile);
@@ -531,6 +557,7 @@ mod tests {
             OpenAiCompatProfile::DeepSeek,
             OpenAiCompatProfile::Fireworks,
             OpenAiCompatProfile::Boundless,
+            OpenAiCompatProfile::Subq,
         ] {
             assert!(
                 body(profile, "custom:example", None)
@@ -597,6 +624,27 @@ mod tests {
         assert_eq!(effort(Moonshot, "moonshot:kimi-k3.1", Max), "high");
         assert_eq!(effort(Boundless, "boundless:example", Minimal), "low");
         assert_eq!(effort(Boundless, "boundless:example", Max), "high");
+        assert_eq!(effort(Subq, "subq:subq-savant-1.4", Minimal), "low");
+        assert_eq!(effort(Subq, "subq:subq-savant-1.4", Medium), "high");
+        assert_eq!(effort(Subq, "subq:subq-savant-1.4", XHigh), "max");
+        assert_eq!(effort(Subq, "subq:subq-savant-1.4", Max), "max");
+    }
+
+    #[test]
+    fn subq_omits_temperature_and_keeps_default_reasoning_when_off() {
+        let mut request = CompletionRequest::new("subq:subq-savant-1.4".parse().unwrap(), vec![]);
+        request.sampling.temperature = Some("0.2".parse().unwrap());
+        let (base, _) = build_openai_compat_request(&request, &RequestConfig::default());
+        let mut off = serde_json::to_value(base).unwrap();
+        OpenAiCompatProfile::Subq.prepare_body(&mut off, &request, None, &[]);
+        assert!(off.get("temperature").is_none());
+        assert!(off.get("reasoning_effort").is_none());
+        assert!(off.get("parallel_tool_calls").is_none());
+
+        let on = body(OpenAiCompatProfile::Subq, "subq:subq-savant-1.4", None);
+        assert_eq!(on["reasoning_effort"], "high");
+        assert!(on["messages"][0].get("reasoning").is_none());
+        assert!(on["messages"][0].get("reasoning_content").is_none());
     }
 
     #[test]

@@ -31,7 +31,7 @@ use crate::http::{
     stt_stream, tts_stream, wait_for_rate_limit,
 };
 use crate::openai_compat::boundless_credits::Credits;
-use crate::openai_compat::models::{CatalogModel, ModelsResponse};
+use crate::openai_compat::models::{CatalogModel, ModelsResponse, subq_model_defaults};
 use crate::openai_compat::{OpenAiCompatProfile, endpoint_url};
 use crate::oss_capabilities;
 use crate::request_builder::{RequestConfig, build_openai_compat_request};
@@ -291,10 +291,21 @@ impl LlmProvider for OpenAiProvider {
             return model.info.context_length;
         }
         let url = self.url_for_model("v1/models", model.name());
-        self.fetch_models(url).await?;
-        self.cached_model(model.capability_name())
-            .or_else(|| self.cached_model(model.name()))
-            .and_then(|model| model.info.context_length)
+        let profile = self
+            .profile
+            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&url));
+        if let Some(_) = self.fetch_models(url).await
+            && let Some(length) = self
+                .cached_model(model.capability_name())
+                .or_else(|| self.cached_model(model.name()))
+                .and_then(|model| model.info.context_length)
+        {
+            return Some(length);
+        }
+        (profile == OpenAiCompatProfile::Subq)
+            .then(|| subq_model_defaults(model.capability_name()))
+            .flatten()
+            .map(|defaults| defaults.context_length)
     }
 
     async fn capabilities(&self, model: &flashmind_types::Model) -> ModelCapabilities {
@@ -306,15 +317,22 @@ impl LlmProvider for OpenAiProvider {
         {
             return known.info.capabilities;
         }
+        let url = self.url_for_model("v1/models", model.name());
+        let profile = self
+            .profile
+            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&url));
         // Discovery is optional; fall back to known local capabilities if unavailable.
-        if let Some(models) = self
-            .fetch_models(self.url_for_model("v1/models", model.name()))
-            .await
+        if let Some(models) = self.fetch_models(url).await
             && let Some(known) = models
                 .iter()
                 .find(|entry| entry.id == model.capability_name() || entry.id == model.name())
         {
             return known.capabilities;
+        }
+        if profile == OpenAiCompatProfile::Subq
+            && let Some(defaults) = subq_model_defaults(lookup_name)
+        {
+            return defaults.capabilities;
         }
 
         // First check our registry of known open-source models
@@ -1643,5 +1661,36 @@ mod tests {
         let source = serde_json::json!({"b": 2});
         deep_merge(&mut target, &source);
         assert_eq!(target, serde_json::json!({"a": 1, "b": 2}));
+    }
+
+    #[tokio::test]
+    async fn subq_latest_alias_resolves_context_window_and_capabilities() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"object":"list","data":[{"id":"subq-savant-1.4","name":"SubQ Savant 1.4","created":0}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let provider = OpenAiProvider::builder(format!("http://{addr}/v1"))
+            .name("subq")
+            .provider(Provider::Custom("subq".into()))
+            .profile(OpenAiCompatProfile::Subq)
+            .api_key("test-key")
+            .build()
+            .unwrap();
+        let alias: flashmind_types::Model = "subq:subq-savant-latest".parse().unwrap();
+        assert_eq!(provider.context_window(&alias).await, Some(4_000_000));
+        let caps = provider.capabilities(&alias).await;
+        assert!(caps.tool_calling && caps.images && caps.documents && caps.reasoning);
     }
 }

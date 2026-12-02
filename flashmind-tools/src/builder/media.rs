@@ -41,6 +41,7 @@ pub(super) fn register(
         ApiKey::ElevenLabs,
         ApiKey::Meshy,
         ApiKey::Tripo,
+        ApiKey::Subq,
     ]
     .into_iter()
     .filter_map(|kind| {
@@ -284,6 +285,7 @@ mod tests {
             (ApiKey::Moonshot, vec![]),
             (ApiKey::Zai, vec!["generate_image"]),
             (ApiKey::KimiCode, vec![]),
+            (ApiKey::Subq, vec!["decision"]),
             (ApiKey::Firecrawl, vec![]),
         ] {
             let registry = ToolBuilder::new()
@@ -295,7 +297,7 @@ mod tests {
             let mut names = registry.list();
             names.sort();
             let mut expected = expected;
-            if !expected.is_empty() {
+            if !expected.is_empty() && key != ApiKey::Subq {
                 expected.push("list_models");
             }
             expected.sort();

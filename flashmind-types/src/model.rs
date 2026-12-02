@@ -170,6 +170,9 @@ pub enum ApiKey {
     /// DeepSeek API key.
     #[strum(serialize = "deepseek")]
     DeepSeek,
+    /// SubQ API key.
+    #[strum(serialize = "subq")]
+    Subq,
     /// Firecrawl API key.
     #[strum(serialize = "firecrawl")]
     Firecrawl,
@@ -197,6 +200,7 @@ impl ApiKey {
             Self::Together => "TOGETHER_API_KEY",
             Self::Fireworks => "FIREWORKS_API_KEY",
             Self::DeepSeek => "DEEPSEEK_API_KEY",
+            Self::Subq => "SUBQ_API_KEY",
             Self::Firecrawl => "FIRECRAWL_API_KEY",
         }
     }
@@ -230,6 +234,7 @@ impl ApiKey {
             Self::Together => "Together",
             Self::Fireworks => "Fireworks",
             Self::DeepSeek => "DeepSeek",
+            Self::Subq => "SubQ",
             Self::Firecrawl => "Firecrawl",
         }
     }
@@ -763,6 +768,7 @@ mod tests {
                 &[][..],
                 "DeepSeek",
             ),
+            (ApiKey::Subq, "subq", "SUBQ_API_KEY", &[][..], "SubQ"),
             (
                 ApiKey::Firecrawl,
                 "firecrawl",

@@ -188,6 +188,7 @@ const PROVIDERS: &[&str] = &[
     "kimi-code",
     "zai",
     "boundless",
+    "subq",
 ];
 
 pub(crate) fn providers() -> Suggestions<Provider> {

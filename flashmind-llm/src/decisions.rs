@@ -38,10 +38,11 @@ impl DecisionProvider for OpenRouterProvider {
 }
 
 /// Native APIs whose request envelopes differ from OpenRouter's.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionApi {
     OpenAi,
     Gemini,
+    Subq,
 }
 
 impl DecisionApi {
@@ -49,6 +50,7 @@ impl DecisionApi {
         match self {
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
+            Self::Subq => "subq",
         }
     }
 }
@@ -66,6 +68,7 @@ impl NativeDecisionProvider {
         let endpoint = match api {
             DecisionApi::OpenAi => "https://api.openai.com/v1/decisions",
             DecisionApi::Gemini => "https://generativelanguage.googleapis.com/v1beta/decisions",
+            DecisionApi::Subq => "https://api.subq.ai/v1/systemone",
         };
         Ok(Self {
             api,
@@ -139,6 +142,7 @@ impl NativeDecisionProvider {
                 }).collect::<anyhow::Result<_>>()?;
                 Ok(json!({"model": request.model, "input": input, "questions": questions}))
             }
+            DecisionApi::Subq => Ok(serde_json::to_value(request)?),
         }
     }
 
@@ -208,6 +212,29 @@ impl NativeDecisionProvider {
                     },
                 })
             }
+            DecisionApi::Subq => {
+                #[derive(Deserialize)]
+                struct Response {
+                    #[serde(default)]
+                    id: Option<String>,
+                    model: String,
+                    answers: BTreeMap<String, Value>,
+                    #[serde(default)]
+                    usage: JevUsage,
+                }
+                let response: Response = serde_json::from_value(response)?;
+                ensure!(
+                    response.answers.keys().eq(request.questions.keys()),
+                    "decision response question names do not match request"
+                );
+                Ok(JevResponse {
+                    id: response.id,
+                    model: response.model,
+                    provider: Some(self.api.name().into()),
+                    answers: response.answers,
+                    usage: response.usage,
+                })
+            }
         }
     }
 }
@@ -218,6 +245,7 @@ impl DecisionProvider for NativeDecisionProvider {
         match self.api {
             DecisionApi::OpenAi => ApiKey::OpenAi,
             DecisionApi::Gemini => ApiKey::Gemini,
+            DecisionApi::Subq => ApiKey::Subq,
         }
     }
 
@@ -225,6 +253,7 @@ impl DecisionProvider for NativeDecisionProvider {
         match self.api {
             DecisionApi::OpenAi => "gpt-6-luna",
             DecisionApi::Gemini => "gemini-decision-1",
+            DecisionApi::Subq => "subq-snap-1.2",
         }
     }
 
@@ -233,7 +262,9 @@ impl DecisionProvider for NativeDecisionProvider {
         let response = send_with_retry(|| {
             let builder = self.client.post(&self.endpoint).json(&payload);
             match self.api {
-                DecisionApi::OpenAi => builder.bearer_auth(self.key.expose_secret()),
+                DecisionApi::OpenAi | DecisionApi::Subq => {
+                    builder.bearer_auth(self.key.expose_secret())
+                }
                 DecisionApi::Gemini => builder.header("x-goog-api-key", self.key.expose_secret()),
             }
         })
@@ -399,8 +430,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subq_sends_systemone_request_and_maps_response() {
+        let body = json!({
+            "model": "subq-snap-1.2",
+            "answers": {
+                "urgent": {"type": "noul", "noul": 0.92},
+                "team": {"type": "choice", "choice": "billing", "probabilities": {"billing": 1, "other": 0}, "confidence": 1},
+                "severity": {"type": "score", "score": 0.85, "legend": {"0": "low", "1": "high"}, "probabilities": {"0": 0.15, "1": 0.85}, "confidence": 0.7}
+            },
+            "usage": {"input_tokens": 477, "output_tokens": 0}
+        });
+        let (endpoint, task) = server("200 OK", body.clone()).await;
+        let provider = NativeDecisionProvider::new(DecisionApi::Subq, "test-key".into())
+            .unwrap()
+            .with_endpoint(endpoint);
+        let mut input = request();
+        input.model = provider.default_model().into();
+        let response = provider.decide(input.clone()).await.unwrap();
+        let wire = task.await.unwrap();
+        assert!(
+            wire.to_ascii_lowercase()
+                .contains("authorization: bearer test-key")
+        );
+        let payload: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(payload["model"], "subq-snap-1.2");
+        assert_eq!(payload["state"], json!({"ticket": "Payment failed"}));
+        assert_eq!(
+            payload["questions"],
+            serde_json::to_value(&input.questions).unwrap()
+        );
+        assert_eq!(response.model, "subq-snap-1.2");
+        assert_eq!(response.provider.as_deref(), Some("subq"));
+        assert_eq!(response.answers["urgent"]["noul"], 0.92);
+        assert_eq!(response.usage.input_tokens, 477);
+        assert_eq!(response.usage.output_tokens, 0);
+        assert_eq!(provider.api_key(), ApiKey::Subq);
+    }
+
+    #[tokio::test]
     async fn errors_do_not_expose_upstream_body() {
-        for api in [DecisionApi::OpenAi, DecisionApi::Gemini] {
+        for api in [DecisionApi::OpenAi, DecisionApi::Gemini, DecisionApi::Subq] {
             let (endpoint, task) = server(
                 "401 Unauthorized",
                 json!({"error": "secret-key and private state"}),
@@ -437,5 +506,7 @@ mod tests {
         }
         let provider = NativeDecisionProvider::new(DecisionApi::Gemini, "test-key".into()).unwrap();
         assert!(provider.parse_response(json!({"answers": {}, "usage": {"total_input_tokens": 1, "total_output_tokens": 0}}), &request()).is_err());
+        let provider = NativeDecisionProvider::new(DecisionApi::Subq, "test-key".into()).unwrap();
+        assert!(provider.parse_response(json!({"model": "subq-snap-1.2", "answers": {}, "usage": {"input_tokens": 1, "output_tokens": 0}}), &request()).is_err());
     }
 }

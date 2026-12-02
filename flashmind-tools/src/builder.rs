@@ -1808,7 +1808,12 @@ mod decision_tests {
             let builder = ToolBuilder::new().decision_with_keys(|_| key.map(str::to_owned));
             assert!(!builder.tool_names().iter().any(|name| name == "decision"));
         }
-        for supported in [ApiKey::OpenRouter, ApiKey::OpenAi, ApiKey::Gemini] {
+        for supported in [
+            ApiKey::OpenRouter,
+            ApiKey::OpenAi,
+            ApiKey::Gemini,
+            ApiKey::Subq,
+        ] {
             let builder = ToolBuilder::new()
                 .decision_with_keys(|key| (key == supported).then(|| "test-key".into()));
             assert!(builder.tool_names().iter().any(|name| name == "decision"));

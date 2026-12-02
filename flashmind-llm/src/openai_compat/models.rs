@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::DateTime;
 use flashmind_types::llm::ImageModelCapabilities;
-use flashmind_types::{ModelCapabilities, ModelInfo, ModelPricing};
+use flashmind_types::{ModelCapabilities, ModelCategory, ModelInfo, ModelPricing};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
@@ -42,6 +42,7 @@ pub(crate) struct ModelEntry {
     context_length: Option<u32>,
     max_completion_tokens: Option<u32>,
     display_name: Option<String>,
+    name: Option<String>,
     #[serde(default)]
     pricing: Prices,
     model_spec: Option<VeniceSpec>,
@@ -65,8 +66,16 @@ impl ModelEntry {
     }
 
     pub(crate) fn into_info(self, profile: OpenAiCompatProfile) -> ModelInfo {
-        let context_length = self.context_length();
-        let mut capabilities = oss_capabilities::get_oss_capabilities_or_default(&self.id);
+        let subq = (profile == OpenAiCompatProfile::Subq)
+            .then(|| subq_model_defaults(&self.id))
+            .flatten();
+        let context_length = self
+            .context_length()
+            .or_else(|| subq.as_ref().map(|defaults| defaults.context_length));
+        let mut capabilities = subq
+            .as_ref()
+            .map(|defaults| defaults.capabilities)
+            .unwrap_or_else(|| oss_capabilities::get_oss_capabilities_or_default(&self.id));
         let pricing = match profile {
             OpenAiCompatProfile::Venice => {
                 if let Some(spec) = &self.model_spec {
@@ -77,6 +86,10 @@ impl ModelEntry {
                 }
             }
             OpenAiCompatProfile::Together => self.pricing.per_token(),
+            OpenAiCompatProfile::Subq => subq
+                .as_ref()
+                .map(|defaults| defaults.pricing.clone())
+                .unwrap_or_default(),
             _ => ModelPricing::default(),
         };
         if matches!(
@@ -90,6 +103,9 @@ impl ModelEntry {
             capabilities.reasoning = true;
             capabilities.tool_calling = true;
         }
+        let categories = subq
+            .and_then(|defaults| defaults.categories)
+            .unwrap_or_else(|| capabilities.categories());
         ModelInfo {
             image: self
                 .model_spec
@@ -105,16 +121,69 @@ impl ModelEntry {
                 })
                 .unwrap_or_default(),
             id: self.id,
-            name: self.display_name,
+            name: self.display_name.or(self.name),
             created_at: self
                 .created
+                .filter(|&created| created > 0)
                 .and_then(|created| DateTime::from_timestamp(created, 0)),
             context_length,
             max_completion_tokens: self.max_completion_tokens,
-            categories: capabilities.categories(),
+            categories,
             capabilities,
             pricing,
         }
+    }
+}
+
+pub(crate) struct SubqModelDefaults {
+    pub context_length: u32,
+    pub capabilities: ModelCapabilities,
+    pub categories: Option<Vec<ModelCategory>>,
+    pub pricing: ModelPricing,
+}
+
+/// Published metadata for SubQ models and `-latest` aliases, which `/v1/models`
+/// omits or exposes without token limits and pricing.
+pub fn subq_pricing(id: &str) -> Option<ModelPricing> {
+    subq_model_defaults(id).map(|defaults| defaults.pricing)
+}
+
+pub(crate) fn subq_model_defaults(id: &str) -> Option<SubqModelDefaults> {
+    if id.starts_with("subq-savant") {
+        Some(SubqModelDefaults {
+            context_length: 4_000_000,
+            capabilities: ModelCapabilities {
+                tool_calling: true,
+                images: true,
+                documents: true,
+                reasoning: true,
+                ..Default::default()
+            },
+            categories: None,
+            pricing: ModelPricing {
+                prompt: Some(Decimal::new(1, 7)),
+                completion: Some(Decimal::new(5, 7)),
+                cache_read: Some(Decimal::new(1, 8)),
+                ..Default::default()
+            },
+        })
+    } else if id.starts_with("subq-snap") {
+        // Snap runs only on /v1/systemone, so keep it out of Chat model pickers.
+        Some(SubqModelDefaults {
+            context_length: 393_216,
+            capabilities: ModelCapabilities {
+                images: true,
+                ..Default::default()
+            },
+            categories: Some(vec![ModelCategory::Vision]),
+            pricing: ModelPricing {
+                prompt: Some(Decimal::new(4, 8)),
+                completion: Some(Decimal::ZERO),
+                ..Default::default()
+            },
+        })
+    } else {
+        None
     }
 }
 
@@ -278,5 +347,36 @@ mod tests {
         assert_eq!(info.max_completion_tokens, Some(8000));
         assert!(info.capabilities.reasoning);
         assert_eq!(info.pricing.prompt, None);
+    }
+
+    #[test]
+    fn subq_catalog_populates_savant_and_keeps_snap_out_of_chat() {
+        let list: ModelsResponse = serde_json::from_value(json!({
+            "object": "list",
+            "data": [
+                {"id": "subq-savant-1.4", "name": "SubQ Savant 1.4", "object": "model", "created": 0},
+                {"id": "subq-snap-1.2", "name": "SubQ Snap 1.2", "object": "model", "created": 0}
+            ]
+        }))
+        .unwrap();
+        let mut entries = list.entries().into_iter();
+        let savant = entries.next().unwrap().into_info(OpenAiCompatProfile::Subq);
+        assert_eq!(savant.name.as_deref(), Some("SubQ Savant 1.4"));
+        assert_eq!(savant.created_at, None);
+        assert_eq!(savant.context_length, Some(4_000_000));
+        assert!(savant.capabilities.tool_calling && savant.capabilities.reasoning);
+        assert!(savant.capabilities.images && savant.capabilities.documents);
+        assert!(ModelCategory::Chat.matches(&savant));
+        assert_eq!(savant.pricing.prompt, Some(Decimal::new(1, 7)));
+        assert_eq!(savant.pricing.completion, Some(Decimal::new(5, 7)));
+        assert_eq!(savant.pricing.cache_read, Some(Decimal::new(1, 8)));
+
+        let snap = entries.next().unwrap().into_info(OpenAiCompatProfile::Subq);
+        assert_eq!(snap.name.as_deref(), Some("SubQ Snap 1.2"));
+        assert_eq!(snap.context_length, Some(393_216));
+        assert!(!ModelCategory::Chat.matches(&snap));
+        assert!(ModelCategory::Vision.matches(&snap));
+        assert_eq!(snap.pricing.prompt, Some(Decimal::new(4, 8)));
+        assert_eq!(snap.pricing.completion, Some(Decimal::ZERO));
     }
 }

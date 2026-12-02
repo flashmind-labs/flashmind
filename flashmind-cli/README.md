@@ -86,10 +86,11 @@ provider. `persona` and `system_prompt` cannot be combined.
 Other frontmatter settings, including tools, permissions, and hooks, are not
 applied and are reported when switching personas or spawning workers.
 
-Run a typed Jev decision with `flsh decide [-m MODEL] [FILE]`. The request is
-JSON read from the file or stdin, and the response is JSON on stdout. Configure
-an OpenRouter API key as for other OpenRouter commands. The default model is
-`jev-latest`. See the [request example](skills/jev/SKILL.md).
+Run a typed decision with `flsh decide [-m MODEL] [FILE]`. The request is JSON
+read from the file or stdin, and the response is JSON on stdout. Pass an
+OpenRouter model (default `jev-latest`) or a prefixed native model such as
+`subq:subq-snap-1.2`, `openai:gpt-6-luna`, or `gemini:gemini-decision-1`. See
+the [request example](skills/jev/SKILL.md).
 
 ## MCP servers
 

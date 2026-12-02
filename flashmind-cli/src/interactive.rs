@@ -996,6 +996,7 @@ pub(crate) fn configured_providers(config: &Config) -> Vec<(&str, Provider)> {
         ("Kimi Code", "kimi-code"),
         ("Z.ai", "zai"),
         ("Boundless", "boundless"),
+        ("SubQ", "subq"),
         ("Venice", "venice"),
         ("Groq", "groq"),
         ("Together", "together"),

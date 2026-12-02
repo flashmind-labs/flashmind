@@ -183,6 +183,7 @@ pub fn build_provider(provider: &Provider, config: &Config) -> Result<Arc<dyn Ll
                         | "zai"
                         | "kimi-code"
                         | "boundless"
+                        | "subq"
                         | "venice"
                         | "groq"
                         | "together"
@@ -248,6 +249,11 @@ pub async fn fetch_pricing(provider: &Arc<dyn LlmProvider>, model: &Model) -> Mo
         .iter()
         .find(|m| m.id == format!("{}:{name}", model.provider))
         .map(|m| m.pricing.clone())
+        .or_else(|| {
+            matches!(&model.provider, Provider::Custom(provider) if provider == "subq")
+                .then(|| flashmind_llm::openai_compat::subq_pricing(name))
+                .flatten()
+        })
         .unwrap_or_default();
     if pricing.prompt.is_none() || pricing.completion.is_none() {
         pricing.reference = crate::reference_prices::lookup(model).await;
@@ -319,6 +325,7 @@ mod tests {
             "moonshot",
             "zai",
             "boundless",
+            "subq",
         ] {
             let config: Config =
                 toml::from_str(&format!("[providers.{name}]\napi_key = \"example-key\"\n"))
@@ -334,7 +341,14 @@ mod tests {
 
     #[test]
     fn compatible_providers_work_with_only_an_environment_key() {
-        for name in ["venice", "groq", "together", "fireworks", "deepseek"] {
+        for name in [
+            "venice",
+            "groq",
+            "together",
+            "fireworks",
+            "deepseek",
+            "subq",
+        ] {
             let provider: Provider = name.parse().unwrap();
             let mut config = Config::default();
             assert!(build_provider(&provider, &config).is_err(), "{name}");
@@ -359,10 +373,10 @@ mod tests {
     fn key_only_providers_work_without_provider_sections() {
         let config: Config =
             toml::from_str(
-                "moonshot_api_key = 'example-key'\nzai_api_key = 'example-key'\nboundless_api_key = 'example-key'\n",
+                "moonshot_api_key = 'example-key'\nzai_api_key = 'example-key'\nboundless_api_key = 'example-key'\nsubq_api_key = 'example-key'\n",
             )
             .unwrap();
-        for name in ["moonshot", "zai", "boundless"] {
+        for name in ["moonshot", "zai", "boundless", "subq"] {
             let provider: Provider = name.parse().unwrap();
             assert_eq!(
                 build_provider(&provider, &config).unwrap().provider(),

@@ -36,7 +36,12 @@ impl DecisionTool {
         mut read_key: impl FnMut(ApiKey) -> Option<String>,
     ) -> anyhow::Result<Option<Self>> {
         let mut providers: Vec<(ApiKey, Arc<dyn DecisionProvider>)> = Vec::new();
-        for key_kind in [ApiKey::OpenRouter, ApiKey::OpenAi, ApiKey::Gemini] {
+        for key_kind in [
+            ApiKey::OpenRouter,
+            ApiKey::OpenAi,
+            ApiKey::Gemini,
+            ApiKey::Subq,
+        ] {
             let Some(key) = read_key(key_kind).filter(|key| !key.trim().is_empty()) else {
                 continue;
             };
@@ -44,6 +49,7 @@ impl DecisionTool {
                 ApiKey::OpenRouter => Arc::new(OpenRouterProvider::new(key)),
                 ApiKey::OpenAi => Arc::new(NativeDecisionProvider::new(DecisionApi::OpenAi, key)?),
                 ApiKey::Gemini => Arc::new(NativeDecisionProvider::new(DecisionApi::Gemini, key)?),
+                ApiKey::Subq => Arc::new(NativeDecisionProvider::new(DecisionApi::Subq, key)?),
                 _ => continue,
             };
             providers.push((key_kind, provider));
@@ -59,7 +65,7 @@ impl Tool for DecisionTool {
     }
 
     fn description(&self) -> &str {
-        "Run typed decisions on context supplied as state. Use OpenRouter for any namespaced decision model (such as cloudflare/clef), or native OpenAI or Gemini. Defaults to the first configured provider in that order and its default model. Ask named yes/no (noul), classification (choice), or ordered rating (score) questions. Returns JSON with typed answers, model, provider, ID, and usage."
+        "Run typed decisions on context supplied as state. Use OpenRouter for any namespaced decision model (such as cloudflare/clef), or native OpenAI, Gemini, or SubQ. Defaults to the first configured provider in that order and its default model. Ask named yes/no (noul), classification (choice), or ordered rating (score) questions. Returns JSON with typed answers, model, provider, ID, and usage."
     }
 
     fn parameters(&self) -> Value {
@@ -67,8 +73,8 @@ impl Tool for DecisionTool {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "provider": {"type": "string", "enum": ["openrouter", "openai", "gemini"], "description": "Backend to charge. Must have a configured API key."},
-                "model": {"type": "string", "description": "Decision model ID. Defaults: OpenRouter jev-latest, OpenAI gpt-6-luna, Gemini gemini-decision-1."},
+                "provider": {"type": "string", "enum": ["openrouter", "openai", "gemini", "subq"], "description": "Backend to charge. Must have a configured API key."},
+                "model": {"type": "string", "description": "Decision model ID. Defaults: OpenRouter jev-latest, OpenAI gpt-6-luna, Gemini gemini-decision-1, SubQ subq-snap-1.2."},
                 "state": {"description": "Context to evaluate: a string, object, or array", "type": ["string", "object", "array"]},
                 "questions": {
                     "type": "object",
@@ -320,7 +326,7 @@ mod tests {
         assert_eq!(schema["required"], json!(["state", "questions"]));
         assert_eq!(
             schema["properties"]["provider"]["enum"],
-            json!(["openrouter", "openai", "gemini"])
+            json!(["openrouter", "openai", "gemini", "subq"])
         );
         let variants = schema["properties"]["questions"]["additionalProperties"]["oneOf"]
             .as_array()
@@ -343,12 +349,18 @@ mod tests {
                 .iter()
                 .map(|(key, _)| *key)
                 .collect::<Vec<_>>(),
-            [ApiKey::OpenRouter, ApiKey::OpenAi, ApiKey::Gemini]
+            [
+                ApiKey::OpenRouter,
+                ApiKey::OpenAi,
+                ApiKey::Gemini,
+                ApiKey::Subq,
+            ]
         );
         for (key, expected_model) in [
             (ApiKey::OpenRouter, JEV_LATEST_MODEL),
             (ApiKey::OpenAi, "gpt-6-luna"),
             (ApiKey::Gemini, "gemini-decision-1"),
+            (ApiKey::Subq, "subq-snap-1.2"),
         ] {
             let tool =
                 DecisionTool::from_keys(|candidate| (candidate == key).then(|| "test-key".into()))
