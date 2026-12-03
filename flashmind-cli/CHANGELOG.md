@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0 - 2026-12-03
+
+### Changed
+
+- Sessions and subagents in the same directory now share the provider's
+  prompt cache. Requests carry a key derived from the working directory, so
+  OpenRouter and OpenAI-style providers route them to the same backend.
+  OpenRouter's Sessions view now groups requests by directory, not by session.
+- The date and git branch moved to the end of the system prompt, so a new
+  session reuses the cached tools and instructions of the last one.
+- On Anthropic models, direct or through OpenRouter, tools and the system
+  prompt are cached for one hour instead of five minutes.
+- Periodic reminders stay in the conversation instead of being moved or
+  removed, so each request extends the previous one and reads it from cache.
+
 ## 0.3.23 - 2026-12-03
 
 ### Added
