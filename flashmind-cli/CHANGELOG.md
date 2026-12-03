@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.22 - 2026-12-03
+
+### Added
+
+- SubQ provider support: set `SUBQ_API_KEY` (or `providers.subq.api_key` /
+  `subq_api_key`) and select `subq:subq-savant-1.4` or `subq:subq-savant-latest`
+  for chat, and `subq:subq-snap-1.2` in `flsh decide` and the `decision` tool.
+- `flsh decide` also accepts `openai:` and `gemini:` model prefixes for native
+  decision endpoints.
+
+### Fixed
+
+- Bound `exec` command output in memory while preserving secret redaction across
+  cut lines, and coalesce live ACP tool output updates to at most once per
+  100 ms, flushing held output before job events and on turn errors.
+
 ## 0.3.21 - 2026-12-01
 
 ### Changed
