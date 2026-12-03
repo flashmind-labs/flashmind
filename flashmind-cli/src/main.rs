@@ -15,6 +15,7 @@ mod metadata;
 mod model_completion;
 mod models;
 mod ocr;
+mod oneshot_jobs;
 #[cfg(feature = "openai-login")]
 mod openai_login;
 mod ops;
@@ -39,7 +40,7 @@ mod usage;
 
 use std::convert::Infallible;
 use std::fmt::{Debug, Formatter};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -59,7 +60,7 @@ use tokio::sync::RwLock;
 
 use crate::config::{Config, load_config};
 use crate::instructions::{global_level, is_claude_model, project_instructions};
-use crate::interactive::{SessionState, run_interactive, run_oneshot, run_resume};
+use crate::interactive::{OneShot, SessionState, run_interactive, run_oneshot, run_resume};
 use crate::ops::{run_clean, run_logs};
 use crate::paths::skill_flag_dirs;
 use crate::provider::{build_provider, fetch_pricing, resolve_model};
@@ -103,7 +104,7 @@ pub struct Cli {
     #[arg(long, visible_alias = "key", global = true)]
     api_key: Option<ApiKey>,
 
-    /// One-shot prompt — prints the response and exits
+    /// One-shot prompt: prints the response and exits. Pass - to read it from stdin
     #[arg(short, long)]
     prompt: Option<String>,
 
@@ -390,7 +391,10 @@ async fn main() -> Result<()> {
         original_hook(info);
     }));
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if cli.prompt.as_deref() == Some("-") {
+        cli.prompt = Some(media::input_text(None)?);
+    }
     anyhow::ensure!(
         !cli.ephemeral || cli.command.is_none(),
         "--ephemeral is only supported for new chat sessions"
@@ -555,7 +559,7 @@ async fn main() -> Result<()> {
         pricing,
         context_window,
         always_skills,
-        ..
+        jobs,
     } = start_session(
         &cli,
         &config,
@@ -601,8 +605,15 @@ async fn main() -> Result<()> {
         run_oneshot(
             &mut agent,
             &mut conversation,
-            prompt,
-            cli.json,
+            OneShot {
+                prompt,
+                json: cli.json,
+                final_check: config
+                    .final_check
+                    .unwrap_or(false)
+                    .then_some(prompt::FINAL_CHECK),
+                jobs: Some(jobs.clone()),
+            },
             &pricing,
             &store,
             &session_key,
@@ -619,6 +630,16 @@ async fn main() -> Result<()> {
         }
         presence.shutdown().await;
         tool_sync.shutdown().await;
+        let running = jobs.running();
+        if running > 0 {
+            eprintln!("Left {running} background process(es) running.");
+            drop(writer);
+            io::stdout().flush()?;
+            io::stderr().flush()?;
+            // Returning would drop the runtime, and with it the jobs, which
+            // kill their processes when dropped.
+            std::process::exit(0);
+        }
     } else {
         run_interactive(
             &mut agent,
@@ -716,6 +737,14 @@ pub(crate) async fn start_session(
         skill_provider,
         jobs,
     } = build_tools(config, provider.clone(), llm_config.clone(), None).await;
+    if cli.prompt.is_some() {
+        // A one-shot run ends with its answer; a server it started is meant to
+        // stay up, so its jobs outlive it (see the end of `main`).
+        jobs.outlive_session();
+        // Nobody can move a long command to the background by hand, so a
+        // command that would otherwise hold the turn moves there by itself.
+        jobs.background_after(std::time::Duration::from_secs(90));
+    }
 
     if let Err(error) = tool_sync
         .connect_servers(
@@ -770,6 +799,9 @@ pub(crate) async fn start_session(
         },
     };
     system_prompt.push_str(prompt::PERSONA_INSTRUCTIONS);
+    if cli.prompt.is_some() {
+        system_prompt.push_str(prompt::ONESHOT_INSTRUCTIONS);
+    }
     system_prompt.push_str(&project_instructions(
         cwd,
         global_level(),
@@ -793,7 +825,12 @@ pub(crate) async fn start_session(
     let tool_reminder = prompt::tool_reminder(&tools);
     let mut agent = Agent::builder(provider.clone())
         .periodic_reminder(tool_reminder)
-        .user_update_reminder(prompt::USER_UPDATE_REMINDER)
+        // A one-shot run has no user waiting for progress, so it gets time nudges instead.
+        .user_update_reminder(if cli.prompt.is_some() {
+            prompt::ONESHOT_TIME_REMINDER
+        } else {
+            prompt::USER_UPDATE_REMINDER
+        })
         .tools(tools)
         .background_events(events)
         .llm(llm_config)

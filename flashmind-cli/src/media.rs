@@ -204,7 +204,7 @@ fn parse_name<T: FromStr>(value: &str) -> Result<T, String> {
 }
 
 /// Returns the argument, or stdin when it is absent.
-fn input_text(arg: Option<String>) -> Result<String> {
+pub(crate) fn input_text(arg: Option<String>) -> Result<String> {
     let text = match arg {
         Some(text) => text,
         None => {

@@ -23,7 +23,7 @@ class HarborAgentTests(unittest.IsolatedAsyncioTestCase):
             extra_env={"OPENROUTER_API_KEY": "test-key"},
         )
 
-    async def test_prompt_is_one_shell_argument_and_only_selected_credentials_are_sent(
+    async def test_prompt_reaches_stdin_from_a_file_and_only_selected_credentials_are_sent(
         self,
     ):
         prompt = "Fix 'quotes', $(false), `false`, and\nnewlines."
@@ -36,14 +36,23 @@ class HarborAgentTests(unittest.IsolatedAsyncioTestCase):
         call = self.agent.exec_as_agent.call_args.kwargs
         arguments = shlex.split(call["command"])
         self.assertNotIn("--tools", arguments)
-        self.assertEqual(arguments[arguments.index("--prompt") + 1], prompt)
+        self.assertEqual(arguments[arguments.index("--prompt") + 1], "-")
+        self.assertEqual(arguments[arguments.index("<") + 1], "/tmp/flashmind-harness/prompt.md")
+        self.assertNotIn("quotes", call["command"])
+        uploads = {
+            upload.kwargs["filename"]: upload.kwargs
+            for upload in self.agent._upload_config_text.call_args_list
+        }
+        self.assertEqual(uploads["prompt.md"]["content"], prompt)
+        self.assertEqual(
+            uploads["prompt.md"]["remote_path"], "/tmp/flashmind-harness/prompt.md"
+        )
         self.assertEqual(
             arguments[arguments.index("--model") + 1], "openrouter:example/model"
         )
         self.assertEqual(call["env"]["OPENROUTER_API_KEY"], "test-key")
         self.assertNotIn("ANTHROPIC_API_KEY", call["env"])
-        config = self.agent._upload_config_text.call_args.kwargs["content"]
-        self.assertNotIn("test-key", config)
+        self.assertNotIn("test-key", uploads["config.toml"]["content"])
 
     async def test_selected_tools_reach_the_cli_and_result_metadata(self):
         agent = FlashmindAgent(
@@ -68,6 +77,25 @@ class HarborAgentTests(unittest.IsolatedAsyncioTestCase):
             context.metadata["tools"],
             ["read", "write", "edit", "find", "exec", "process"],
         )
+
+    async def test_final_check_reaches_the_config(self):
+        for value, expected in [("true", True), ("false", False)]:
+            agent = FlashmindAgent(
+                logs_dir=self.root,
+                binary_path=str(self.root / "flsh"),
+                model_name="openrouter/example/model",
+                extra_env={"OPENROUTER_API_KEY": "test-key"},
+                final_check=value,
+            )
+            agent.exec_as_agent = AsyncMock()
+            agent._upload_config_text = AsyncMock()
+            await agent.run("task", AsyncMock(), AgentContext())
+            config = next(
+                upload.kwargs["content"]
+                for upload in agent._upload_config_text.call_args_list
+                if upload.kwargs["filename"] == "config.toml"
+            )
+            self.assertEqual("final_check = true" in config, expected)
 
     def test_invalid_tool_lists_are_rejected_before_running(self):
         for tools in ["", "read,", "read,,exec", "read;exec"]:

@@ -2926,8 +2926,12 @@ async fn oneshot_model_failure_keeps_the_input_and_completed_tool_result() {
     let error = crate::interactive::run_oneshot(
         &mut agent,
         &mut conversation,
-        "One-shot prompt.".into(),
-        false,
+        crate::interactive::OneShot {
+            prompt: "One-shot prompt.".into(),
+            json: false,
+            final_check: None,
+            jobs: None,
+        },
         &ModelPricing::default(),
         &store,
         &key,

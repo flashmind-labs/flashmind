@@ -727,11 +727,26 @@ pub(crate) fn prompt_input(cwd: &Path, prompt: String) -> AgentInput {
     }
 }
 
+/// What a `--prompt` run asks and how it reports.
+pub struct OneShot<'a> {
+    pub prompt: String,
+    /// Print every agent event as a JSON line.
+    pub json: bool,
+    /// A second turn sent after the answer, asking the model to verify it.
+    pub final_check: Option<&'a str>,
+    /// The run's background jobs, reported to the model as they end.
+    pub jobs: Option<flashmind_tools::background::Jobs>,
+}
+
 pub async fn run_oneshot(
     agent: &mut Agent,
     conversation: &mut Conversation,
-    prompt: String,
-    json: bool,
+    OneShot {
+        prompt,
+        json,
+        final_check,
+        jobs,
+    }: OneShot<'_>,
     pricing: &ModelPricing,
     store: &SessionStore,
     key: &str,
@@ -753,64 +768,87 @@ pub async fn run_oneshot(
         Ok(())
     };
     let cancel = CancellationToken::new();
-    let cwd = agent.working_dir().unwrap_or(Path::new("."));
-    let input = prompt_input(cwd, prompt);
-    let mut run = AgentRun::new(conversation, input, None);
-    save_turn(store, key, conversation).await?;
-    let result: Result<String> = async {
-        loop {
-            let boundary = {
-                let mut step = run.advance(agent, conversation, &cancel);
-                while let Some(event) = step.next().await {
-                    render(event)?;
-                }
-                step.take_result()
-                    .context("Agent step ended without a result")??
-            };
-            match boundary {
-                RunBoundary::Checkpoint(_) => save_turn(store, key, conversation).await?,
-                RunBoundary::Tools(calls) => {
-                    let mut interrupted = false;
-                    for batch in agent.tool_batches(&calls) {
-                        let mut execution = agent.stream_tool_batch(&batch, &cancel);
-                        while let Some(event) = execution.next().await {
-                            match event {
-                                ToolBatchEvent::Event(event) => render(event)?,
-                                ToolBatchEvent::Completed { tool, .. } => {
-                                    interrupted |= tool.result.is_interrupt();
-                                    let events = record_tool(tool, conversation);
-                                    save_turn(store, key, conversation).await?;
-                                    for event in events {
-                                        render(event)?;
+    let cwd = agent.working_dir().unwrap_or(Path::new(".")).to_path_buf();
+    let mut watch = jobs.map(crate::oneshot_jobs::JobWatch::new);
+    // A final check is a second user turn, sent once the first one has ended.
+    let mut inputs = std::collections::VecDeque::from([prompt_input(&cwd, prompt)]);
+    inputs.extend(final_check.map(|check| prompt_input(&cwd, check.to_owned())));
+    let mut result: Result<String> = Ok(String::new());
+    while let Some(input) = inputs.pop_front() {
+        let mut run = AgentRun::new(conversation, input, None);
+        save_turn(store, key, conversation).await?;
+        result = async {
+            loop {
+                let boundary = {
+                    let mut step = run.advance(agent, conversation, &cancel);
+                    while let Some(event) = step.next().await {
+                        render(event)?;
+                    }
+                    step.take_result()
+                        .context("Agent step ended without a result")??
+                };
+                match boundary {
+                    RunBoundary::Checkpoint(_) => save_turn(store, key, conversation).await?,
+                    RunBoundary::Tools(calls) => {
+                        let mut interrupted = false;
+                        for batch in agent.tool_batches(&calls) {
+                            let mut execution = agent.stream_tool_batch(&batch, &cancel);
+                            while let Some(event) = execution.next().await {
+                                match event {
+                                    ToolBatchEvent::Event(event) => render(event)?,
+                                    ToolBatchEvent::Completed { tool, .. } => {
+                                        interrupted |= tool.result.is_interrupt();
+                                        let events = record_tool(tool, conversation);
+                                        save_turn(store, key, conversation).await?;
+                                        for event in events {
+                                            render(event)?;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if interrupted {
-                            let content = conversation
-                                .entries()
-                                .iter()
-                                .rfind(|entry| entry.is_assistant())
-                                .map_or_else(String::new, |entry| entry.content().to_owned());
-                            answer_open_tool_calls(conversation, "Tool execution was interrupted.");
-                            return Ok(content);
+                            if interrupted {
+                                let content = conversation
+                                    .entries()
+                                    .iter()
+                                    .rfind(|entry| entry.is_assistant())
+                                    .map_or_else(String::new, |entry| entry.content().to_owned());
+                                answer_open_tool_calls(
+                                    conversation,
+                                    "Tool execution was interrupted.",
+                                );
+                                return Ok(content);
+                            }
                         }
                     }
+                    RunBoundary::Done(content) => return Ok(content),
+                    RunBoundary::BeforeModel => {
+                        if let Some(note) = watch.as_mut().and_then(|watch| watch.ended_note()) {
+                            conversation.add(ConversationEntry::system_message(note));
+                        }
+                    }
+                    RunBoundary::Settling => {}
                 }
-                RunBoundary::Done(content) => return Ok(content),
-                RunBoundary::BeforeModel | RunBoundary::Settling => {}
             }
         }
-    }
-    .await;
-    run.finish(conversation);
-    if result.is_err() {
-        answer_open_tool_calls(conversation, "The turn ended before this tool completed.");
-    }
-    save_turn(store, key, conversation).await?;
-    match &result {
-        Ok(content) => render(AgentEvent::Done(content.clone()))?,
-        Err(error) => render(AgentEvent::Error(error.to_string()))?,
+        .await;
+        run.finish(conversation);
+        if result.is_err() {
+            answer_open_tool_calls(conversation, "The turn ended before this tool completed.");
+        }
+        save_turn(store, key, conversation).await?;
+        match &result {
+            Ok(content) => render(AgentEvent::Done(content.clone()))?,
+            Err(error) => render(AgentEvent::Error(error.to_string()))?,
+        }
+        if result.is_err() {
+            break;
+        }
+        if let Some(prompt) = watch
+            .as_mut()
+            .and_then(|watch| watch.still_running_prompt())
+        {
+            inputs.push_front(prompt_input(&cwd, prompt));
+        }
     }
     store.update_session_usage(key, &usage, None).await?;
     result?;

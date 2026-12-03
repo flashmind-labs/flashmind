@@ -1,8 +1,10 @@
 //! Shell tasks that outlive a turn and remain owned by the tool registry.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -11,6 +13,7 @@ use flashmind_types::utils::truncate_utf8;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -86,6 +89,8 @@ struct BackgroundJob {
     cancel: CancellationToken,
     state: Arc<Mutex<ProcessState>>,
     task: Option<JoinHandle<ToolResult>>,
+    /// Becomes true once the job has recorded its result.
+    finished: watch::Receiver<bool>,
 }
 
 impl BackgroundJob {
@@ -117,6 +122,11 @@ impl Drop for BackgroundJob {
 struct Processes {
     jobs: Mutex<Vec<BackgroundJob>>,
     observer: Mutex<Option<UnboundedSender<JobEvent>>>,
+    /// Jobs still running when the session ends are left running.
+    outlive_session: AtomicBool,
+    /// Milliseconds after which a foreground command with no timeout moves
+    /// to the background; zero leaves it in the foreground.
+    background_after_ms: AtomicU64,
 }
 
 impl Processes {
@@ -195,6 +205,60 @@ impl Jobs {
         job.cancel.cancel();
         true
     }
+
+    /// Tells the model that background jobs keep running after the session
+    /// ends. The owner must then end the process without dropping the jobs,
+    /// since a dropped job kills its process: see [`Jobs::running`].
+    pub fn outlive_session(&self) {
+        self.processes
+            .outlive_session
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Moves a foreground command that sets no timeout to the background
+    /// once it has run for `after`, so a long command returns control.
+    pub fn background_after(&self, after: Duration) {
+        let millis = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+        self.processes
+            .background_after_ms
+            .store(millis, Ordering::Relaxed);
+    }
+
+    /// The status line and last `lines` lines of output of a retained job.
+    pub fn tail(&self, id: Uuid, lines: usize) -> Option<String> {
+        let jobs = self
+            .processes
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let job = jobs.iter().find(|job| job.id == id)?;
+        let output = job
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .output(id);
+        let mut all = output.lines();
+        let status = all.next().unwrap_or_default();
+        let rest: Vec<&str> = all.collect();
+        let start = rest.len().saturating_sub(lines);
+        Some(
+            std::iter::once(status)
+                .chain(rest[start..].iter().copied())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// The number of jobs still running.
+    pub fn running(&self) -> usize {
+        self.processes
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|job| !job.is_finished())
+            .count()
+    }
 }
 
 fn make_room(jobs: &mut Vec<BackgroundJob>) -> bool {
@@ -212,8 +276,48 @@ fn background_result(call_id: &str, id: Uuid) -> ToolResult {
     ToolResult::success(
         call_id,
         format!(
-            "Started background process {id}. Use process with action=status to read output, or action=stop to stop it. Startup has not been verified."
+            "Started background process {id}. Use process with action=wait to wait for it to finish, action=status to read its output, or action=stop to stop it. Startup has not been verified."
         ),
+    )
+}
+
+macro_rules! exec_description {
+    ($lifetime:literal) => {
+        concat!(
+            "Execute a shell command using bash, or sh if bash is unavailable. Set run_in_background=true for servers, watchers, or other long-running commands. \
+            Background execution returns a process ID immediately; use process to read output or stop it. \
+            Run the command directly, without nohup, setsid, or a trailing &. ",
+            $lifetime,
+            " Starting a task does not confirm readiness: check its output and verify the service before reporting success. \
+            Foreground commands return stdout and stderr with the exit code and have no timeout by default. \
+            Set timeout_secs for an optional limit (max 1800). \
+            Set head and/or tail to limit returned output (at most 1000 lines total). \
+            Commands already start in your working directory. Do not prefix them with cd to that directory."
+        )
+    };
+}
+
+const EXEC_DESCRIPTION: &str = exec_description!(
+    "Background tasks survive turn cancellation and stop when this agent session exits."
+);
+const EXEC_DESCRIPTION_OUTLIVING: &str = exec_description!(
+    "Background tasks survive turn cancellation and keep running after this agent session exits, so a service started this way stays up when you finish."
+);
+
+/// `command` with its output sent to `log`, which is followed into the job's
+/// pipe. The job reads its output as before, but the command never writes to
+/// that pipe, so it keeps running cleanly once this process, the pipe's reader,
+/// has exited. The command shares the shell's process group, so stopping the
+/// job still stops it, and the job exits with the command's status.
+fn outliving_command(command: &str, log: &Path) -> String {
+    let log = format!("'{}'", log.display().to_string().replace('\'', r"'\''"));
+    format!(
+        "{{ {command}\n}} > {log} 2>&1 & pid=$!\n\
+        if tail --pid=$pid -n 0 /dev/null 2>/dev/null; then\n\
+        tail -n +1 -F --pid=$pid {log} 2>/dev/null; wait $pid\n\
+        else\n\
+        tail -n +1 -f {log} 2>/dev/null & follow=$!; wait $pid; status=$?; kill $follow 2>/dev/null; exit $status\n\
+        fi"
     )
 }
 
@@ -243,8 +347,13 @@ impl BackgroundExecTool {
         }
     }
 
-    fn spawn_job(&self, ctx: &ToolContext<'_>, cwd: PathBuf, foreground: bool) -> BackgroundJob {
-        let id = Uuid::new_v4();
+    fn spawn_job(
+        &self,
+        id: Uuid,
+        ctx: &ToolContext<'_>,
+        cwd: PathBuf,
+        foreground: bool,
+    ) -> BackgroundJob {
         let cancel = CancellationToken::new();
         let state = Arc::new(Mutex::new(ProcessState {
             progress: if foreground {
@@ -264,6 +373,7 @@ impl BackgroundExecTool {
         let call_id = ctx.tool_call_id.to_owned();
         let args = ctx.args.clone();
         let retain_preview = args.get("head").is_some() || args.get("tail").is_some();
+        let (finish, finished) = watch::channel(false);
         let task = tokio::spawn(async move {
             let context = ToolContext::new(&call_id, args, Some(&cwd), &task_cancel);
             let output_state = task_state.clone();
@@ -308,6 +418,7 @@ impl BackgroundExecTool {
                 state.result = Some(summary);
                 ended_event(job_id, &state)
             };
+            finish.send_replace(true);
             if let (Some(event), Some(processes)) = (ended, processes.upgrade()) {
                 processes.notify(event);
             }
@@ -318,6 +429,7 @@ impl BackgroundExecTool {
             cancel,
             state,
             task: Some(task),
+            finished,
         }
     }
 }
@@ -344,15 +456,11 @@ impl Tool for BackgroundExecTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a shell command using bash, or sh if bash is unavailable. Set run_in_background=true for servers, watchers, or other long-running commands. \
-        Background execution returns a process ID immediately; use process to read output or stop it. \
-        Run the command directly, without nohup, setsid, or a trailing &. \
-        Background tasks survive turn cancellation and stop when this agent session exits. \
-        Starting a task does not confirm readiness: check its output and verify the service before reporting success. \
-        Foreground commands return stdout and stderr with the exit code and have no timeout by default. \
-        Set timeout_secs for an optional limit (max 1800). \
-        Set head and/or tail to limit returned output (at most 1000 lines total). \
-        Commands already start in your working directory. Do not prefix them with cd to that directory."
+        if self.processes.outlive_session.load(Ordering::Relaxed) {
+            EXEC_DESCRIPTION_OUTLIVING
+        } else {
+            EXEC_DESCRIPTION
+        }
     }
 
     fn parameters(&self) -> Value {
@@ -416,17 +524,33 @@ impl Tool for BackgroundExecTool {
                     "Background process limit reached (32). Stop a process first.",
                 ));
             }
-            let job = self.spawn_job(&ctx, cwd, false);
-            let id = job.id;
+            let id = Uuid::new_v4();
+            if self.processes.outlive_session.load(Ordering::Relaxed) {
+                let log = std::env::temp_dir().join(format!("flsh-job-{id}.log"));
+                ctx.args["command"] = json!(outliving_command(command, &log));
+            }
+            let job = self.spawn_job(id, &ctx, cwd, false);
             self.processes.announce(&job, ctx.tool_call_id, command);
             jobs.push(job);
             return Ok(background_result(ctx.tool_call_id, id));
         }
         let request = request.context("foreground execution requires a background control")?;
-        let mut job = self.spawn_job(&ctx, cwd, true);
+        let mut job = self.spawn_job(Uuid::new_v4(), &ctx, cwd, true);
+        let after = match self.processes.background_after_ms.load(Ordering::Relaxed) {
+            0 => None,
+            _ if ctx.args.get("timeout_secs").is_some() => None,
+            millis => Some(Duration::from_millis(millis)),
+        };
+        let automatic = async move {
+            match after {
+                Some(after) => tokio::time::sleep(after).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(automatic);
         let mut can_background = true;
         loop {
-            tokio::select! {
+            let automatic = tokio::select! {
                 biased;
                 () = ctx.cancel_token().cancelled() => {
                     return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
@@ -434,24 +558,37 @@ impl Tool for BackgroundExecTool {
                 result = job.task.as_mut().context("foreground execution has no task")? => {
                     return result.context("foreground command task failed");
                 }
-                () = request.requested(), if can_background => {
-                    let mut jobs = self.processes.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                    if !make_room(&mut jobs) {
-                        ctx.progress("Background process limit reached (32). This command is still running in the foreground.");
-                        can_background = false;
-                        continue;
-                    }
-                    {
-                        let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
-                        state.progress = None;
-                        state.background = true;
-                    }
-                    let id = job.id;
-                    self.processes.announce(&job, ctx.tool_call_id, command);
-                    jobs.push(job);
-                    return Ok(background_result(ctx.tool_call_id, id));
-                }
+                () = request.requested(), if can_background => false,
+                () = &mut automatic, if can_background => true,
             };
+            let mut jobs = self
+                .processes
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !make_room(&mut jobs) {
+                ctx.progress("Background process limit reached (32). This command is still running in the foreground.");
+                can_background = false;
+                continue;
+            }
+            {
+                let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.progress = None;
+                state.background = true;
+            }
+            let id = job.id;
+            self.processes.announce(&job, ctx.tool_call_id, command);
+            jobs.push(job);
+            if automatic {
+                let secs = after.map_or(0, |after| after.as_secs());
+                return Ok(ToolResult::success(
+                    ctx.tool_call_id,
+                    format!(
+                        "Still running after {secs} s, so it continues as background process {id}. Use process with action=status to read its output so far, or action=stop to stop it. Set timeout_secs on a command to keep it in the foreground."
+                    ),
+                ));
+            }
+            return Ok(background_result(ctx.tool_call_id, id));
         }
     }
 }
@@ -466,14 +603,19 @@ pub struct ProcessTool {
 enum Action {
     List,
     Status,
+    Wait,
     Stop,
 }
+
+const DEFAULT_WAIT_SECS: u64 = 60;
+const MAX_WAIT_SECS: u64 = 600;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProcessArgs {
     action: Action,
     id: Option<Uuid>,
+    timeout_secs: Option<u64>,
 }
 
 #[async_trait]
@@ -487,8 +629,9 @@ impl Tool for ProcessTool {
     }
 
     fn description(&self) -> &str {
-        "List background shell tasks, read their latest output and completion status, or stop one. \
-        Use the process ID returned by exec with run_in_background=true. Output retains the last 100 lines. \
+        "List background shell tasks, read their latest output and completion status, wait for one to finish, or stop one. \
+        Use the process ID returned by exec. wait returns when the task finishes or after timeout_secs (default 60, max 600), whichever comes first. \
+        Output retains the last 100 lines. \
         Up to 32 tasks are retained; completed tasks may be removed when new tasks start."
     }
 
@@ -497,8 +640,9 @@ impl Tool for ProcessTool {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "action": { "type": "string", "enum": ["list", "status", "stop"] },
-                "id": { "type": "string", "description": "Process ID, required for status and stop." }
+                "action": { "type": "string", "enum": ["list", "status", "wait", "stop"] },
+                "id": { "type": "string", "description": "Process ID, required for status, wait and stop." },
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "description": "Longest time wait blocks, in seconds. Defaults to 60." }
             },
             "required": ["action"]
         })
@@ -509,9 +653,13 @@ impl Tool for ProcessTool {
         if matches!(args.action, Action::List) && ctx.args.get("id").is_some() {
             anyhow::bail!("id is not supported by list");
         }
+        if !matches!(args.action, Action::Wait) && args.timeout_secs.is_some() {
+            anyhow::bail!("timeout_secs is only supported by wait");
+        }
         let state;
         let task;
         let id;
+        let mut finished;
         {
             let mut jobs = self
                 .processes
@@ -543,7 +691,7 @@ impl Tool for ProcessTool {
             let Some(requested_id) = args.id else {
                 return Ok(ToolResult::failure(
                     ctx.tool_call_id,
-                    "id is required for status and stop",
+                    "id is required for status, wait and stop",
                 ));
             };
             id = requested_id;
@@ -554,6 +702,7 @@ impl Tool for ProcessTool {
                 ));
             };
             state = job.state.clone();
+            finished = job.finished.clone();
             if matches!(args.action, Action::Stop) {
                 job.cancel.cancel();
             }
@@ -563,6 +712,8 @@ impl Tool for ProcessTool {
                 None
             };
         }
+        // A finished job's task was taken above, so only a running one is waited for.
+        let wait = matches!(args.action, Action::Wait) && task.is_none();
         if let Some(task) = task
             && let Err(error) = task.await
         {
@@ -570,6 +721,20 @@ impl Tool for ProcessTool {
                 ctx.tool_call_id,
                 format!("Background process task failed: {error}"),
             ));
+        }
+        if wait {
+            let limit = args
+                .timeout_secs
+                .unwrap_or(DEFAULT_WAIT_SECS)
+                .clamp(1, MAX_WAIT_SECS);
+            tokio::select! {
+                // An error means the job is gone, which also ends the wait.
+                _ = finished.wait_for(|done| *done) => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(limit)) => {}
+                () = ctx.cancel_token().cancelled() => {
+                    return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
+                }
+            }
         }
         let output = state.lock().unwrap_or_else(|e| e.into_inner()).output(id);
         Ok(ToolResult::success(ctx.tool_call_id, output))
@@ -1008,5 +1173,188 @@ mod tests {
             );
             assert!(reader.wait().await.unwrap().success());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn outliving_jobs_write_to_a_file_and_keep_their_exit_status() {
+        for outlive in [false, true] {
+            let cwd = tempdir().unwrap();
+            let exec = BackgroundExecTool::new(Arc::new(shell(cwd.path())));
+            if outlive {
+                exec.jobs().outlive_session();
+            }
+            let result = crate::tests::execute_tool(
+                &exec,
+                "test",
+                json!({
+                    "command": "readlink /proc/self/fd/1; readlink /proc/self/fd/2 >&2; exit 7",
+                    "run_in_background": true
+                }),
+            )
+            .await
+            .unwrap();
+            let id = process_id(&result);
+            let task = exec.processes.jobs.lock().unwrap()[0].task.take().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let status = crate::tests::execute_tool(
+                &exec.process_tool(),
+                "status",
+                json!({ "action": "status", "id": id.to_string() }),
+            )
+            .await
+            .unwrap()
+            .output();
+            assert!(status.contains("[exit code: 7]"), "{status}");
+            let log = format!("flsh-job-{id}.log");
+            // Status repeats the live lines in the final result.
+            let targets: std::collections::BTreeSet<&str> = status
+                .lines()
+                .filter(|line| line.contains("pipe:[") || line.contains(&log))
+                .collect();
+            // Both streams share one log, or each has its own pipe.
+            assert_eq!(targets.len(), if outlive { 1 } else { 2 }, "{status}");
+            assert!(
+                targets.iter().all(|line| line.contains(&log) == outlive),
+                "{status}"
+            );
+            if outlive {
+                std::fs::remove_file(std::env::temp_dir().join(log)).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn long_foreground_commands_move_to_the_background_unless_timed() {
+        let cwd = tempdir().unwrap();
+        let exec = BackgroundExecTool::new(Arc::new(shell(cwd.path())));
+        let jobs = exec.jobs();
+        jobs.background_after(Duration::from_millis(200));
+        let cancel = CancellationToken::new();
+        let run = |args: Value| {
+            let request = BackgroundRequest::default();
+            let exec = &exec;
+            let cancel = &cancel;
+            async move {
+                exec.execute(
+                    ToolContext::new("test", args, None, cancel).with_background_request(&request),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let moved = run(json!({ "command": "sleep 30" })).await;
+        assert!(
+            moved.output().starts_with("Still running after"),
+            "{}",
+            moved.output()
+        );
+        assert_eq!(jobs.running(), 1);
+        let id = moved
+            .output()
+            .split("background process ")
+            .nth(1)
+            .and_then(|rest| rest.split('.').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(jobs.stop(id));
+
+        let timed = run(json!({ "command": "sleep 0.5; printf done", "timeout_secs": 10 })).await;
+        assert!(timed.is_success(), "{}", timed.output());
+        assert!(timed.output().contains("done"), "{}", timed.output());
+    }
+
+    #[tokio::test]
+    async fn wait_returns_when_the_job_finishes_or_its_timeout_passes() {
+        let cwd = tempdir().unwrap();
+        let exec = BackgroundExecTool::new(Arc::new(shell(cwd.path())));
+        let process = exec.process_tool();
+        let start = |command: &'static str| {
+            crate::tests::execute_tool(
+                &exec,
+                "test",
+                json!({ "command": command, "run_in_background": true }),
+            )
+        };
+        let wait = |id: Uuid, secs: u64| {
+            crate::tests::execute_tool(
+                &process,
+                "wait",
+                json!({ "action": "wait", "id": id.to_string(), "timeout_secs": secs }),
+            )
+        };
+
+        let quick = process_id(&start("sleep 0.3; printf finished").await.unwrap());
+        let done = tokio::time::timeout(Duration::from_secs(5), wait(quick, 30))
+            .await
+            .unwrap()
+            .unwrap()
+            .output();
+        assert!(done.contains(": completed"), "{done}");
+        assert!(done.contains("finished"), "{done}");
+
+        let slow = process_id(&start("sleep 30").await.unwrap());
+        let pending = tokio::time::timeout(Duration::from_secs(5), wait(slow, 1))
+            .await
+            .unwrap()
+            .unwrap()
+            .output();
+        assert!(pending.contains(": running"), "{pending}");
+        assert!(exec.jobs().stop(slow));
+
+        assert!(
+            crate::tests::execute_tool(
+                &process,
+                "status",
+                json!({ "action": "status", "id": slow.to_string(), "timeout_secs": 1 }),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn outliving_jobs_are_described_and_counted_while_they_run() {
+        let cwd = tempdir().unwrap();
+        let exec = BackgroundExecTool::new(Arc::new(shell(cwd.path())));
+        let jobs = exec.jobs();
+        assert!(
+            exec.description()
+                .contains("stop when this agent session exits")
+        );
+        jobs.outlive_session();
+        assert!(
+            exec.description()
+                .contains("keep running after this agent session exits")
+        );
+
+        let start = |command: &'static str| {
+            crate::tests::execute_tool(
+                &exec,
+                "test",
+                json!({ "command": command, "run_in_background": true }),
+            )
+        };
+        let server = process_id(&start("sleep 30").await.unwrap());
+        process_id(&start("exit 0").await.unwrap());
+        let finished = exec.processes.jobs.lock().unwrap()[1].task.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), finished)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(jobs.running(), 1);
+
+        assert!(jobs.stop(server));
+        let stopped = exec.processes.jobs.lock().unwrap()[0].task.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(jobs.running(), 0);
     }
 }

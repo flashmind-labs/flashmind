@@ -111,6 +111,9 @@ pub struct Config {
     pub model: Option<String>,
     pub system_prompt: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
+    /// With `--prompt`, send one more turn after the answer that asks the
+    /// model to verify each requirement before it finishes.
+    pub final_check: Option<bool>,
 
     pub elevenlabs_api_key: Option<ApiKey>,
     pub meshy_api_key: Option<ApiKey>,

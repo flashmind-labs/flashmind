@@ -21,6 +21,9 @@ REPO = Path(__file__).resolve().parents[1]
 DEFAULT_BINARY = REPO / "target/x86_64-unknown-linux-musl/debug/flsh"
 REMOTE_BINARY = "/installed-agent/flsh"
 REMOTE_HOME = "/tmp/flashmind-harness"
+# The task text goes through stdin, not argv: an agent's `pkill -f <name>`
+# would otherwise match flsh whenever the task mentions that name.
+REMOTE_PROMPT = f"{REMOTE_HOME}/prompt.md"
 
 
 def model_parts(model: str) -> tuple[str, str]:
@@ -44,6 +47,7 @@ class FlashmindAgent(BaseInstalledAgent):
         binary_path: str = str(DEFAULT_BINARY),
         reasoning: str = "medium",
         tools: str | None = None,
+        final_check: bool | str = False,
         **kwargs,
     ):
         if reasoning not in {"off", "low", "medium", "high"}:
@@ -67,6 +71,8 @@ class FlashmindAgent(BaseInstalledAgent):
         with self.binary_path.open("rb") as binary:
             self.binary_sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
         self.reasoning = reasoning
+        # Harbor passes --ak values as strings.
+        self.final_check = str(final_check).lower() in {"true", "1", "yes"}
         super().__init__(*args, **kwargs)
         if not self.model_name:
             raise ValueError("Pass --model with an explicit provider and model")
@@ -107,7 +113,8 @@ class FlashmindAgent(BaseInstalledAgent):
         await self.exec_as_agent(environment, command=f"mkdir -p {REMOTE_HOME}")
         await self._upload_config_text(
             environment,
-            content=f'reasoning = "{self.reasoning}"\n',
+            content=f'reasoning = "{self.reasoning}"\n'
+            + ("final_check = true\n" if self.final_check else ""),
             remote_path=f"{REMOTE_HOME}/config.toml",
             filename="config.toml",
         )
@@ -120,11 +127,17 @@ class FlashmindAgent(BaseInstalledAgent):
         ]
         if self.tool_names is not None:
             arguments.extend(["--tools", ",".join(self.tool_names)])
-        arguments.extend(["--prompt", instruction])
+        await self._upload_config_text(
+            environment,
+            content=instruction,
+            remote_path=REMOTE_PROMPT,
+            filename="prompt.md",
+        )
+        arguments.extend(["--prompt", "-"])
         command = shlex.join(arguments)
         await self.exec_as_agent(
             environment,
-            command=f"{command} > {logs}/events.jsonl 2> {logs}/stderr.txt",
+            command=f"{command} < {REMOTE_PROMPT} > {logs}/events.jsonl 2> {logs}/stderr.txt",
             env=env,
         )
 
@@ -134,6 +147,7 @@ class FlashmindAgent(BaseInstalledAgent):
             "binary_sha256": self.binary_sha256,
             "reasoning": self.reasoning,
             "tools": self.tool_names,
+            "final_check": self.final_check,
         }
         events = self.logs_dir / "events.jsonl"
         if events.exists():
