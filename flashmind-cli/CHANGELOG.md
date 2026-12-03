@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.23 - 2026-12-03
+
+### Added
+
+- `--prompt -` reads the one-shot prompt from stdin, so it stays out of the
+  process list.
+- `process` gains `action=wait` to block until a background job finishes, up
+  to `timeout_secs`.
+- `final_check = true` in config adds a self-check turn to one-shot runs.
+
+### Changed
+
+- One-shot runs keep background processes running after `flsh` exits, so a
+  service started for the task stays up. Their output goes to a log file.
+- In one-shot runs, a foreground command still running after 90 s moves to
+  the background unless it sets `timeout_secs`.
+- One-shot runs tell the model when a background job ends, with its status
+  and last output lines, and ask once about jobs still running when it
+  answers. The system prompt gains rules for working without a user.
+
 ## 0.3.22 - 2026-12-03
 
 ### Added
