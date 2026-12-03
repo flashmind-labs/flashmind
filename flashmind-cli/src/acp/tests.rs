@@ -3476,16 +3476,13 @@ fn project_cache_routing_is_stable_and_scoped_to_the_directory() {
     std::fs::create_dir(&first).unwrap();
     std::fs::create_dir(&second).unwrap();
 
-    let first_cache = super::open::project_cache_key(&first).unwrap();
-    let second_cache = super::open::project_cache_key(&first.join(".")).unwrap();
+    let first_cache = crate::session::cache_key(&first).unwrap();
+    let second_cache = crate::session::cache_key(&first.join(".")).unwrap();
 
     assert_eq!(first_cache, second_cache);
     assert_eq!(first_cache.as_str().len(), 64);
-    assert_ne!(
-        first_cache,
-        super::open::project_cache_key(&second).unwrap()
-    );
-    assert!(super::open::project_cache_key(&root.path().join("missing")).is_err());
+    assert_ne!(first_cache, crate::session::cache_key(&second).unwrap());
+    assert!(crate::session::cache_key(&root.path().join("missing")).is_err());
 }
 
 #[cfg(unix)]
@@ -3498,8 +3495,8 @@ fn project_cache_routing_resolves_directory_symlinks() {
     std::os::unix::fs::symlink(&project, &alias).unwrap();
 
     assert_eq!(
-        super::open::project_cache_key(&project).unwrap(),
-        super::open::project_cache_key(&alias).unwrap(),
+        crate::session::cache_key(&project).unwrap(),
+        crate::session::cache_key(&alias).unwrap(),
     );
 }
 

@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 
 use flashmind_core::{CompletedToolCall, Conversation, ConversationEntry, EntryKind};
 use flashmind_memory::session::{SessionEntry, SessionEntryKind, SessionStore, SessionSummary};
-use flashmind_types::AgentEvent;
+use flashmind_types::{AgentEvent, SessionId};
 
 use crate::paths::data_dir;
 
@@ -64,6 +65,27 @@ pub async fn list_all_sessions() -> Result<Vec<(SessionStore, Vec<SessionSummary
 
 pub fn new_session_key() -> String {
     format!("session_{}", uuid::Uuid::new_v4().as_simple())
+}
+
+/// Provider cache routing shared by every session and subagent in `dir`.
+///
+/// They share their tools and most of their system prompt, so one key per
+/// directory sends them to the same backend, where they can read each other's
+/// prompt cache. The canonical path is hashed, so aliases share a key and the
+/// path never leaves the machine.
+pub fn cache_key(dir: &Path) -> Result<SessionId> {
+    let dir = dir
+        .canonicalize()
+        .context("resolving the cache directory")?;
+    let mut hash = Sha256::new();
+    hash.update(b"flsh:project-cache:v1\0");
+    hash.update(dir.as_os_str().as_encoded_bytes());
+    let key: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    key.parse().map_err(Into::into)
 }
 
 pub fn conv_to_session(entry: &ConversationEntry, chat_key: &str, turn_index: i64) -> SessionEntry {

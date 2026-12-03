@@ -651,7 +651,7 @@ mod tests {
         let CodingTools { registry, .. } =
             build_coding_tools(&Config::default(), provider, llm, skills).await;
 
-        let prompt = crate::prompt::default_prompt(&registry, Path::new("/"));
+        let prompt = crate::prompt::default_prompt(&registry);
         let reminder = crate::prompt::tool_reminder(&registry);
         assert!(reminder.contains("tail: 40"));
         assert!(reminder.contains("Read a file before editing"));

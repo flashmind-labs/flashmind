@@ -146,12 +146,12 @@ const TOOL_RULES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The default system prompt for a session whose tools are `tools`, run in
-/// `cwd`.
-pub fn default_prompt(tools: &ToolRegistry, cwd: &Path) -> String {
+/// The default system prompt for a session whose tools are `tools`. It holds
+/// nothing that changes between sessions, so they can share its cache; the
+/// session appends [`environment`] last.
+pub fn default_prompt(tools: &ToolRegistry) -> String {
     let mut prompt = String::from(BASE);
     prompt.push_str(&tool_rules(tools));
-    prompt.push_str(&environment(cwd));
     prompt
 }
 
@@ -194,8 +194,10 @@ fn tool_rules(tools: &ToolRegistry) -> String {
     out
 }
 
-/// The working directory, platform, date and git branch.
-fn environment(cwd: &Path) -> String {
+/// The working directory, platform, date and git branch. The date and branch
+/// change between sessions, so this goes at the end of the system prompt,
+/// after everything that sessions in one directory share.
+pub fn environment(cwd: &Path) -> String {
     let mut out = format!(
         "\n\n# Environment\n\n- Working directory: {}\n- Platform: {}\n- Date: {}",
         cwd.display(),

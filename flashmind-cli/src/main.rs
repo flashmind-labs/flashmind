@@ -560,15 +560,7 @@ async fn main() -> Result<()> {
         context_window,
         always_skills,
         jobs,
-    } = start_session(
-        &cli,
-        &config,
-        &model,
-        &session_key,
-        &std::env::current_dir()?,
-        true,
-    )
-    .await?;
+    } = start_session(&cli, &config, &model, &std::env::current_dir()?, true).await?;
 
     let store = if cli.ephemeral {
         session::open_ephemeral_store().await?
@@ -711,13 +703,12 @@ pub(crate) struct Startup {
 }
 
 /// Build the provider, tools, system prompt and agent for `model`, tagging
-/// requests with `session_key`. Without `subagent_tools` the model gets none of
-/// the tools that spawn or control agents.
+/// requests with the cache key of `cwd`. Without `subagent_tools` the model
+/// gets none of the tools that spawn or control agents.
 pub(crate) async fn start_session(
     cli: &Cli,
     config: &Config,
     model: &Model,
-    session_key: &str,
     cwd: &Path,
     subagent_tools: bool,
 ) -> Result<Startup> {
@@ -726,7 +717,7 @@ pub(crate) async fn start_session(
     let reasoning = config.reasoning.unwrap_or(ReasoningLevel::Off);
     let llm_config = AgentLlmConfig::new(model.clone())
         .with_reasoning(reasoning)
-        .with_session_id(session_key.parse::<SessionId>()?);
+        .with_session_id(session::cache_key(cwd)?);
 
     let ToolSetup {
         subagents,
@@ -775,10 +766,10 @@ pub(crate) async fn start_session(
     tool_sync.sync(&mut tools).await;
 
     let custom_prompt = cli.system.as_deref().or(config.system_prompt.as_deref());
-    let mut system_prompt = match &cli.command {
+    let (mut system_prompt, with_environment) = match &cli.command {
         #[cfg(feature = "acp")]
         Some(Command::Acp { system }) => {
-            let mut prompt = prompt::default_prompt(&tools, cwd);
+            let mut prompt = prompt::default_prompt(&tools);
             for custom in [
                 config.system_prompt.as_deref(),
                 cli.system.as_deref(),
@@ -791,11 +782,11 @@ pub(crate) async fn start_session(
                 prompt.push_str("\n\n");
                 prompt.push_str(custom);
             }
-            prompt
+            (prompt, true)
         }
         _ => match custom_prompt {
-            Some(prompt) => prompt.to_owned(),
-            None => prompt::default_prompt(&tools, cwd),
+            Some(prompt) => (prompt.to_owned(), false),
+            None => (prompt::default_prompt(&tools), true),
         },
     };
     system_prompt.push_str(prompt::PERSONA_INSTRUCTIONS);
@@ -820,6 +811,10 @@ pub(crate) async fn start_session(
         &skill_flag_dirs()?,
     );
     system_prompt.push_str(&always_skills.prompt);
+    // Last, so the date and branch do not split the prefix sessions share.
+    if with_environment {
+        system_prompt.push_str(&prompt::environment(cwd));
+    }
 
     let auto_compact = config.auto_compact_for(model);
     let tool_reminder = prompt::tool_reminder(&tools);
@@ -1267,6 +1262,25 @@ mod cli_tests {
     }
 
     #[tokio::test]
+    async fn sessions_in_one_directory_share_a_cacheable_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = Cli::try_parse_from(["flsh"]).unwrap();
+        let model = "ollama:example".parse().unwrap();
+        let startup = start_session(&cli, &Config::default(), &model, dir.path(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            startup.agent.llm().session_id,
+            Some(session::cache_key(dir.path()).unwrap())
+        );
+        // The date and branch differ between sessions, so they come last.
+        let environment = prompt::environment(dir.path());
+        assert!(startup.system_prompt.ends_with(&environment));
+        assert_eq!(startup.system_prompt.matches("# Environment").count(), 1);
+        startup.tool_sync.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn sessions_without_subagent_tools_are_not_told_to_delegate() {
         use flashmind_tools::subagent::SUBAGENT_TOOL_NAMES;
 
@@ -1274,17 +1288,10 @@ mod cli_tests {
         let cli = Cli::try_parse_from(["flsh"]).unwrap();
         let model = "ollama:example".parse().unwrap();
         for subagent_tools in [true, false] {
-            let key = session::new_session_key();
-            let startup = start_session(
-                &cli,
-                &Config::default(),
-                &model,
-                &key,
-                dir.path(),
-                subagent_tools,
-            )
-            .await
-            .unwrap();
+            let startup =
+                start_session(&cli, &Config::default(), &model, dir.path(), subagent_tools)
+                    .await
+                    .unwrap();
             let tools = startup.agent.tools().list();
             for name in SUBAGENT_TOOL_NAMES {
                 assert_eq!(tools.contains(name), subagent_tools, "{name}");
@@ -1338,16 +1345,9 @@ mod cli_tests {
                 anthropic_api_key: Some("example-key".into()),
                 ..Default::default()
             };
-            let startup = start_session(
-                &cli,
-                &config,
-                &model,
-                &session::new_session_key(),
-                &cwd,
-                true,
-            )
-            .await
-            .unwrap();
+            let startup = start_session(&cli, &config, &model, &cwd, true)
+                .await
+                .unwrap();
             let system = &startup.system_prompt;
             assert!(system.starts_with("You are an agent running"));
             assert!(system.contains("Example ACP project rules."));
@@ -1393,7 +1393,6 @@ mod cli_tests {
             &cli,
             &config,
             &"ollama:example".parse().unwrap(),
-            &session::new_session_key(),
             dir.path(),
             true,
         )
@@ -1433,9 +1432,8 @@ mod cli_tests {
         };
         let cli = Cli::try_parse_from(["flsh"]).unwrap();
         let model = "ollama:example".parse().unwrap();
-        let key = session::new_session_key();
         tokio::select! {
-            result = start_session(&cli, &config, &model, &key, Path::new("."), true) => {
+            result = start_session(&cli, &config, &model, Path::new("."), true) => {
                 let startup = result.unwrap();
                 startup.tool_sync.shutdown().await;
             }

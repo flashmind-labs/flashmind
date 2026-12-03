@@ -1528,9 +1528,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn periodic_reminders_reach_the_model_without_accumulating() {
-        use flashmind_types::Role;
-
+    async fn periodic_reminders_are_appended_without_editing_history() {
         for delay_secs in [0, 60] {
             for enabled in [false, true] {
                 let mut replies = Vec::new();
@@ -1581,43 +1579,65 @@ mod tests {
                 );
                 let requests = provider.requests.lock().unwrap();
                 assert_eq!(requests.len(), 22);
+                let due_rounds: &[usize] = if enabled { &[10, 20] } else { &[] };
                 for (round, messages) in requests.iter().enumerate() {
-                    let due_rounds = [10, 20];
-                    let last_due = due_rounds.iter().rev().find(|due| **due <= round);
-                    let reminders: Vec<_> = messages
-                        .iter()
-                        .filter(|message| message.content == "Keep live output visible.")
-                        .collect();
-                    assert_eq!(reminders.len(), usize::from(enabled && last_due.is_some()));
-                    if let Some(reminder) = reminders.first() {
-                        assert_eq!(reminder.role, Role::Developer);
-                        let position = messages
-                            .iter()
-                            .position(|message| message.content == reminder.content)
-                            .unwrap();
-                        assert_eq!(
-                            messages[..position]
-                                .iter()
-                                .filter(|message| message.role == Role::Tool)
-                                .count(),
-                            *last_due.unwrap()
-                        );
-                    }
+                    let due: Vec<_> = due_rounds.iter().filter(|due| **due <= round).collect();
+                    assert_reminders_at(messages, "Keep live output visible.", &due);
                 }
-                assert!(
-                    !conversation
+                assert_requests_extend_each_other(&requests);
+                assert_eq!(
+                    conversation
                         .entries()
                         .iter()
-                        .any(ConversationEntry::is_reminder)
+                        .filter(|entry| entry.is_reminder())
+                        .count(),
+                    due_rounds.len()
                 );
             }
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn user_update_reminders_follow_visible_text_and_repeat_without_duplicates() {
-        use flashmind_types::Role;
+    /// `content` appears once after each of `due` tool results, in order.
+    fn assert_reminders_at(messages: &[Message], content: &str, due: &[&usize]) {
+        let positions: Vec<_> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message.content == content)
+            .map(|(position, _)| position)
+            .collect();
+        assert_eq!(positions.len(), due.len());
+        for (position, due) in positions.into_iter().zip(due) {
+            assert_eq!(messages[position].role, flashmind_types::Role::Developer);
+            let tools = messages[..position]
+                .iter()
+                .filter(|message| message.role == flashmind_types::Role::Tool)
+                .count();
+            assert_eq!(tools, **due);
+        }
+    }
 
+    /// Each request repeats the previous one as its prefix, so the provider
+    /// can serve it from its cache.
+    fn assert_requests_extend_each_other(requests: &[Vec<Message>]) {
+        for pair in requests.windows(2) {
+            let [previous, next] = pair else {
+                unreachable!("windows(2) yields pairs")
+            };
+            assert!(next.len() > previous.len());
+            // The local timestamp is set per request and never sent.
+            let wire = |message: &Message| {
+                let mut value = serde_json::to_value(message).unwrap();
+                value.as_object_mut().unwrap().remove("timestamp");
+                value
+            };
+            for (before, after) in previous.iter().zip(next) {
+                assert_eq!(wire(before), wire(after));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_update_reminders_follow_visible_text_and_keep_history() {
         for give_updates in [false, true] {
             let mut replies = Vec::new();
             for round in 0..9 {
@@ -1666,39 +1686,12 @@ mod tests {
             );
             let requests = provider.requests.lock().unwrap();
             assert_eq!(requests.len(), 10);
+            let due_rounds: &[usize] = if give_updates { &[7] } else { &[4, 7] };
             for (round, messages) in requests.iter().enumerate() {
-                let reminders: Vec<_> = messages
-                    .iter()
-                    .filter(|message| message.content == "Give a progress update.")
-                    .collect();
-                let first_due = if give_updates { 7 } else { 4 };
-                assert_eq!(
-                    reminders.len(),
-                    usize::from(round >= first_due),
-                    "round {round}, updates {give_updates}"
-                );
-                if let Some(reminder) = reminders.first() {
-                    assert_eq!(reminder.role, Role::Developer);
-                    let position = messages
-                        .iter()
-                        .position(|message| message.content == reminder.content)
-                        .unwrap();
-                    let last_due = if round >= 7 { 7 } else { 4 };
-                    assert_eq!(
-                        messages[..position]
-                            .iter()
-                            .filter(|message| message.role == Role::Tool)
-                            .count(),
-                        last_due
-                    );
-                }
+                let due: Vec<_> = due_rounds.iter().filter(|due| **due <= round).collect();
+                assert_reminders_at(messages, "Give a progress update.", &due);
             }
-            assert!(
-                !conversation
-                    .entries()
-                    .iter()
-                    .any(ConversationEntry::is_reminder)
-            );
+            assert_requests_extend_each_other(&requests);
         }
     }
 

@@ -27,6 +27,7 @@ use crate::http::{
 use crate::sse::{
     StreamWatchdog, content_filter_error, stream_error_kind, stream_timeouts_for_model,
 };
+use crate::wire_types::ApiCacheControl;
 use flashmind_types::message::{ContentPart, Message, Role};
 use flashmind_types::model::ReasoningLevel;
 use flashmind_types::{
@@ -102,14 +103,16 @@ struct AnthropicRequest {
     model: String,
     /// Maximum output tokens — required by Anthropic (we use context window as default).
     max_tokens: u32,
-    /// System prompt (top-level in Anthropic API, not a message).
+    /// System prompt (top-level in Anthropic API, not a message), with a
+    /// one-hour breakpoint so later conversations can read tools and system
+    /// from the cache.
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<String>,
+    system: Option<[AnthropicSystemBlock; 1]>,
     /// Message history.
     messages: Vec<AnthropicMessage>,
     stream: bool,
     /// Automatically cache the growing prompt with the default five-minute TTL.
-    cache_control: AnthropicCacheControl,
+    cache_control: ApiCacheControl,
     /// Tool definitions (Anthropic format).
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<AnthropicTool>>,
@@ -136,9 +139,10 @@ struct AnthropicRequest {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum AnthropicCacheControl {
-    Ephemeral,
+#[serde(tag = "type", rename = "text")]
+struct AnthropicSystemBlock {
+    text: String,
+    cache_control: ApiCacheControl,
 }
 
 #[derive(Serialize)]
@@ -547,10 +551,15 @@ fn build_api_request(request: &CompletionRequest) -> AnthropicRequest {
     AnthropicRequest {
         model: request.model.name().to_string(),
         max_tokens: request.max_tokens.unwrap_or(default_max_tokens),
-        system,
+        system: system.filter(|text| !text.is_empty()).map(|text| {
+            [AnthropicSystemBlock {
+                text,
+                cache_control: ApiCacheControl::ONE_HOUR,
+            }]
+        }),
         messages,
         stream: true,
-        cache_control: AnthropicCacheControl::Ephemeral,
+        cache_control: ApiCacheControl::EPHEMERAL,
         tools,
         thinking,
         output_config,
@@ -1425,7 +1434,7 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains(&format!("anthropic-beta: {COMPACTION_BETA}"))
         );
-        assert_eq!(captured.body["system"], "original instructions");
+        assert_eq!(captured.body["system"][0]["text"], "original instructions");
         assert_eq!(captured.body["tools"][0]["name"], "lookup");
         assert_eq!(captured.body["thinking"]["budget_tokens"], 64_000);
         assert_eq!(captured.body["max_tokens"], 68_096);
@@ -1734,7 +1743,14 @@ mod tests {
             first["cache_control"],
             serde_json::json!({"type": "ephemeral"})
         );
-        assert_eq!(first["system"], "You are helpful");
+        assert_eq!(
+            first["system"],
+            serde_json::json!([{
+                "type": "text",
+                "text": "You are helpful",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"},
+            }])
+        );
         assert_eq!(first["messages"][0]["content"], "Read the file");
         assert_eq!(first["tools"][0]["name"], "file_read");
 

@@ -720,13 +720,14 @@ fn build_api_request(
     }
 }
 
-/// Puts a cache breakpoint on the last of the leading system messages.
+/// Puts a one-hour cache breakpoint on the last of the leading system messages.
 ///
 /// Anthropic caches tools, then system, then messages, so this breakpoint
 /// covers the tool definitions and the system prompt. Those are the same for
 /// every conversation that shares them, which lets a new conversation read
-/// them from the cache. The top-level `cache_control` adds a second, rolling
-/// breakpoint at the end of the conversation; Anthropic allows four.
+/// them from the cache, even one started later. The top-level `cache_control`
+/// adds a second, rolling five-minute breakpoint at the end of the
+/// conversation; Anthropic allows four, longer lifetimes first.
 fn mark_static_prefix(messages: &mut [ApiMessage]) {
     let leading = messages
         .iter()
@@ -741,12 +742,12 @@ fn mark_static_prefix(messages: &mut [ApiMessage]) {
             let text = mem::take(text);
             last.content = ApiContent::Parts(vec![ApiContentPart::Text {
                 text,
-                cache_control: Some(ApiCacheControl::EPHEMERAL),
+                cache_control: Some(ApiCacheControl::ONE_HOUR),
             }]);
         }
         ApiContent::Parts(parts) => {
             if let Some(ApiContentPart::Text { cache_control, .. }) = parts.last_mut() {
-                *cache_control = Some(ApiCacheControl::EPHEMERAL);
+                *cache_control = Some(ApiCacheControl::ONE_HOUR);
             }
         }
         ApiContent::NativeParts(_) => {}
@@ -2730,7 +2731,7 @@ mod tests {
                 "content": [{
                     "type": "text",
                     "text": "You are Beep.",
-                    "cache_control": { "type": "ephemeral" },
+                    "cache_control": { "type": "ephemeral", "ttl": "1h" },
                 }],
             })
         );

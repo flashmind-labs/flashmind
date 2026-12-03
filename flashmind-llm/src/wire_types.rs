@@ -95,13 +95,31 @@ pub enum ApiContentPart {
 pub struct ApiCacheControl {
     #[serde(rename = "type")]
     pub kind: ApiCacheKind,
+    /// How long the entry lives; the provider default (five minutes) when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<ApiCacheTtl>,
 }
 
 impl ApiCacheControl {
     /// The default five-minute cache.
     pub const EPHEMERAL: Self = Self {
         kind: ApiCacheKind::Ephemeral,
+        ttl: None,
     };
+
+    /// A one-hour cache, for a prefix that later sessions read. On a request
+    /// that also has five-minute breakpoints, it must come before them.
+    pub const ONE_HOUR: Self = Self {
+        kind: ApiCacheKind::Ephemeral,
+        ttl: Some(ApiCacheTtl::OneHour),
+    };
+}
+
+/// Cache lifetimes longer than the provider default.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiCacheTtl {
+    #[serde(rename = "1h")]
+    OneHour,
 }
 
 /// The cache types a breakpoint can ask for.

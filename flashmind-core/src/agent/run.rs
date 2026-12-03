@@ -325,7 +325,8 @@ impl AgentRun {
         self.phase = Phase::Done;
         conversation.strip_agent_progress();
         conversation.strip_memories();
-        conversation.strip_reminders();
+        // Reminders stay: the next request must repeat this one's prefix to
+        // read it from the provider's cache.
         metrics::gauge!("agent.conversation.entries").set(conversation.entries().len() as f64);
         metrics::histogram!("agent.turn.duration_seconds")
             .record(self.started.elapsed().as_secs_f64());

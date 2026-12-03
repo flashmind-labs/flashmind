@@ -399,7 +399,8 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<DisplayEven
             } if tag == "summary" => {
                 events.push(agent(AgentEvent::Compacted(content.clone())));
             }
-            EntryKind::Developer { tag: Some(tag), .. } if tag == "interaction_mode" => {}
+            EntryKind::Developer { tag: Some(tag), .. }
+                if tag == "interaction_mode" || tag == "reminder" => {}
             EntryKind::Developer { content, .. } => {
                 events.push(agent(AgentEvent::Status(content.clone())));
             }
@@ -948,15 +949,7 @@ pub async fn run_resume(
         context_window,
         always_skills,
         ..
-    } = crate::start_session(
-        cli,
-        config,
-        &model,
-        &chat_key,
-        &std::env::current_dir()?,
-        true,
-    )
-    .await?;
+    } = crate::start_session(cli, config, &model, &std::env::current_dir()?, true).await?;
 
     let mut conversation = load_conversation_from(store, &chat_key, &system_prompt).await?;
 
@@ -1788,7 +1781,6 @@ pub async fn run_interactive(
                         &mut writer,
                         store.claim_writer(&session_key)?,
                     ));
-                    agent.llm_mut().session_id = Some(session_key.parse()?);
                     presence.switch(&session_key, agent.working_dir().unwrap_or(Path::new(".")));
                     *conversation = Conversation::with_system(&system_prompt);
                     conversation.set_interaction_mode(repl.mode());
@@ -2079,7 +2071,9 @@ pub async fn run_interactive(
                             *store = new_store.clone();
                             drop(std::mem::replace(&mut writer, new_writer));
                             session_key = chosen.summary.chat_key.clone();
-                            agent.llm_mut().session_id = Some(session_key.parse()?);
+                            if let Some(dir) = agent.working_dir() {
+                                agent.llm_mut().session_id = Some(crate::session::cache_key(dir)?);
+                            }
                             *conversation =
                                 load_conversation_from(store, &session_key, &system_prompt).await?;
                             presence.switch(
@@ -2226,7 +2220,6 @@ pub async fn run_interactive(
                         log.rewrite_required = true;
                         save_display_log(log, &mut repl, conversation)?;
                     }
-                    agent.llm_mut().session_id = Some(session_key.parse()?);
                     presence.switch(&session_key, agent.working_dir().unwrap_or(Path::new(".")));
                     title.switch(Some(fork_title.clone()));
                     presence_updates.title(&session_key, &fork_title);
@@ -3077,7 +3070,6 @@ fn resume_queued_turn(
     }
     conversation.strip_agent_progress();
     conversation.strip_memories();
-    conversation.strip_reminders();
     if !steer(repl, conversation, display_log)? {
         return Ok(false);
     }

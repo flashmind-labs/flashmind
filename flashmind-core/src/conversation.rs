@@ -1025,9 +1025,10 @@ impl Conversation {
         self.add(ConversationEntry::reminder(content));
     }
 
-    /// Move this reminder to the end without removing unrelated reminders.
+    /// Append this reminder. Earlier copies stay where they are: removing one
+    /// would edit history the provider already cached and re-bill everything
+    /// after it.
     pub(crate) fn refresh_periodic_reminder(&mut self, content: &str) {
-        self.remove_unbound_reminders(Some(content));
         self.add(ConversationEntry::reminder(content));
     }
 
@@ -2628,7 +2629,7 @@ mod tests {
     }
 
     #[test]
-    fn periodic_reminder_preserves_other_reminders() {
+    fn periodic_reminders_append_without_moving_earlier_copies() {
         let mut conv = Conversation::new();
         conv.refresh_periodic_reminder("tool rules");
         conv.add(ConversationEntry::reminder("continue the reply"));
@@ -2638,7 +2639,7 @@ mod tests {
             .iter()
             .map(ConversationEntry::content)
             .collect();
-        assert_eq!(contents, ["continue the reply", "tool rules"]);
+        assert_eq!(contents, ["tool rules", "continue the reply", "tool rules"]);
     }
 
     #[test]

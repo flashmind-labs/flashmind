@@ -19,9 +19,9 @@ path = "src/main.rs"
 [features]
 default = ["acp", "openai-login", "clipboard", "mistral-realtime", "markdown", "fuzzy-completion", "http-compression", "http2", "request-compression", "self-update"]
 full = ["acp", "openai-login", "clipboard", "mistral-realtime", "markdown", "fuzzy-completion", "http-compression", "http2", "request-compression", "self-update"]
-acp = ["dep:agent-client-protocol", "dep:sha2"]
-openai-login = ["dep:jsonwebtoken", "dep:sha2", "reqwest/form"]
-self-update = ["dep:self-replace", "dep:sha2"]
+acp = ["dep:agent-client-protocol"]
+openai-login = ["dep:jsonwebtoken", "reqwest/form"]
+self-update = ["dep:self-replace"]
 clipboard = ["flashmind-tui/clipboard"]
 mistral-realtime = ["flashmind-llm/mistral-realtime"]
 markdown = ["flashmind-tui/markdown"]
@@ -48,7 +48,7 @@ futures-util = { workspace = true }
 async-stream = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls-no-provider"] }
 jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_crypto"], optional = true }
-sha2 = { workspace = true, optional = true }
+sha2 = { workspace = true }
 self-replace = { version = "1.5", optional = true }
 secrecy = "0.10"
 
@@ -75,6 +75,5 @@ strum = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
-sha2 = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "net"] }
 tokio-util = { workspace = true }
