@@ -269,6 +269,11 @@ mod tests {
     #[test]
     fn ten_thousand_turns_stay_under_the_transcript_budget() {
         let mut repl = Repl::new(config());
+        let source = Arc::new(Pages {
+            pages: Mutex::new(Vec::new()),
+            asked: Mutex::new(Vec::new()),
+        });
+        repl.set_history_source(source, None);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let mut most_lines = 0;
         for number in 0..10_000 {
