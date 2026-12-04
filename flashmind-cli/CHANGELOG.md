@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.4 - 2026-12-04
+
+### Fixed
+
+- A subagent's progress now shows while the parent is idle. Before, its card
+  only appeared and updated while the parent was replying, so a running
+  subagent looked stuck until the next message.
+
 ## 0.4.3 - 2026-12-04
 
 ### Fixed
