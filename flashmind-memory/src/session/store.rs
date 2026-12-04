@@ -472,12 +472,9 @@ impl SessionStore {
                 if !path.exists() {
                     return Ok(BackReader::Stack(Vec::new()));
                 }
-                let header = current_header(dir, key, &path)?;
+                current_header(dir, key, &path)?;
                 Ok(BackReader::File(Box::new(FileBack::open(
-                    &path,
-                    header.len,
-                    before.saturating_add(header.len),
-                    BACK_BLOCK,
+                    &path, before, BACK_BLOCK,
                 )?)))
             }
         }
@@ -497,11 +494,10 @@ impl SessionStore {
                         Vec::new().into_iter().enumerate(),
                     )));
                 }
-                let header = current_header(dir, key, &path)?;
-                Ok(PositionReader(PositionSource::File(
-                    Box::new(FileReader::open(&path)?),
-                    header.len,
-                )))
+                current_header(dir, key, &path)?;
+                Ok(PositionReader(PositionSource::File(Box::new(
+                    FileReader::open(&path)?,
+                ))))
             }
         }
     }
@@ -904,6 +900,8 @@ struct FileReader {
     parent: Option<uuid::Uuid>,
     /// Bytes read so far, which is where the next line starts.
     position: u64,
+    /// Bytes of the first line, from the same open file as the lines.
+    header_len: u64,
 }
 
 impl FileReader {
@@ -919,6 +917,7 @@ impl FileReader {
             legacy: header.legacy,
             parent: None,
             position: header.len,
+            header_len: header.len,
         })
     }
 
@@ -992,7 +991,7 @@ pub struct PositionReader(PositionSource);
 
 enum PositionSource {
     Memory(std::iter::Enumerate<std::vec::IntoIter<Result<SessionEntry>>>),
-    File(Box<FileReader>, u64),
+    File(Box<FileReader>),
 }
 
 impl Iterator for PositionReader {
@@ -1003,12 +1002,13 @@ impl Iterator for PositionReader {
             PositionSource::Memory(lines) => lines
                 .next()
                 .map(|(at, line)| line.map(|entry| (at as u64, entry))),
-            PositionSource::File(reader, header_len) => {
-                let start = reader.position - *header_len;
-                reader
-                    .next_entry()
-                    .map(|entry| entry.map(|entry| (start, entry)))
-                    .transpose()
+            PositionSource::File(reader) => {
+                let start = reader.position.checked_sub(reader.header_len);
+                let entry = reader.next_entry().transpose()?;
+                Some(match start {
+                    Some(start) => entry.map(|entry| (start, entry)),
+                    None => Err(anyhow::anyhow!("transcript position before its first line")),
+                })
             }
         }
     }
@@ -1052,9 +1052,17 @@ pub struct FileBack {
 }
 
 impl FileBack {
-    fn open(path: &Path, header_len: u64, before: u64, block: usize) -> Result<Self> {
+    /// Open a transcript to read backward from `before`, a position counted
+    /// from the end of its first line. The first line is read through the
+    /// same open file as the rest, which a rewrite of the first line
+    /// replaces with another file.
+    fn open(path: &Path, before: u64, block: usize) -> Result<Self> {
         let mut file = File::open(path)?;
+        let header = read_header_from(path, &mut BufReader::new(&mut file))?;
+        ensure!(!header.legacy, "transcript is in the first file format");
+        let header_len = header.len;
         let len = file.metadata()?.len();
+        let before = before.saturating_add(header_len);
         // A position a caller got from `append` is a line boundary. The end
         // of the file may follow a write that did not finish.
         let position = if before >= len {
@@ -1063,10 +1071,9 @@ impl FileBack {
             before
         }
         .max(header_len);
-        let key = read_header(path)?.key;
         Ok(Self {
             file,
-            key,
+            key: header.key,
             header_len,
             block,
             position,
@@ -1085,7 +1092,9 @@ impl FileBack {
         let Some((start, line)) = self.ready.pop() else {
             return Ok(None);
         };
-        let start = start - self.header_len;
+        let start = start
+            .checked_sub(self.header_len)
+            .context("line before the first line")?;
         let record: MessageRecord =
             serde_json::from_slice(&line).context("invalid session record")?;
         let entry = record.into_entry()?;
@@ -1642,8 +1651,7 @@ mod tests {
 
         // Every block size, including ones smaller than a line.
         for block in [1, 7, 64, 500, BACK_BLOCK] {
-            let back =
-                FileBack::open(&path, read_header(&path).unwrap().len, u64::MAX, block).unwrap();
+            let back = FileBack::open(&path, u64::MAX, block).unwrap();
             let mut offsets = Vec::new();
             let mut got = Vec::new();
             for line in BackReader::File(Box::new(back)) {
@@ -1781,6 +1789,32 @@ mod tests {
             .map(|line| line.unwrap().1.content)
             .collect();
         assert_eq!(text, ["later", "saved"]);
+    }
+
+    #[tokio::test]
+    async fn readers_keep_their_own_first_line_when_the_file_is_replaced_under_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "example";
+        let store = SessionStore::open(dir.path()).unwrap();
+        let entries: Vec<_> = (0..20)
+            .map(|n| entry(key, &format!("line {n}"), 0))
+            .collect();
+        store.append(key, &entries, None).await.unwrap();
+
+        let mut back = store.read_back(key, u64::MAX).unwrap();
+        let mut forward = store.read_positions(key).unwrap();
+        // The first line is rewritten, which puts a new file in place.
+        store
+            .update_title(key, &"a title that makes the first line longer ".repeat(30))
+            .await
+            .unwrap();
+        let back: Vec<_> = back.by_ref().map(|line| line.unwrap().1.content).collect();
+        assert_eq!(back.len(), 20);
+        assert_eq!(back[0], "line 19");
+        let forward: Vec<_> = forward.by_ref().map(|line| line.unwrap()).collect();
+        assert_eq!(forward.len(), 20);
+        assert_eq!(forward[0].0, 0);
+        assert!(forward.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
 
     #[tokio::test]

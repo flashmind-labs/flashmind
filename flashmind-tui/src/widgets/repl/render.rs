@@ -272,15 +272,11 @@ impl<'a> Repl<'a> {
         self.collect_history(false)?;
         self.trim_transcript()?;
         self.request_near_gap();
-        if std::mem::take(&mut self.older_wanted) {
-            self.request_older();
-        }
+        self.start_wanted_page();
         self.draw_once()?;
         // A search or a jump that found nothing above asks for more; the page
         // is drawn when it arrives.
-        if std::mem::take(&mut self.older_wanted) {
-            self.request_older();
-        }
+        self.start_wanted_page();
 
         Ok(())
     }

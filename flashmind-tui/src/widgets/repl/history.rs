@@ -417,16 +417,25 @@ impl Repl<'_> {
         self.collect_history(true).map(drop)
     }
 
-    /// Start reading the next older page.
-    pub(super) fn request_older(&mut self) {
+    /// Start the read that something asked for. The request stays until a
+    /// read starts: another may be running.
+    pub(super) fn start_wanted_page(&mut self) {
+        // With nothing older to read the request is moot.
+        if !self.can_load_older() || (self.older_wanted && self.request_older()) {
+            self.older_wanted = false;
+        }
+    }
+
+    /// Start reading the next older page. Returns whether a read started.
+    pub(super) fn request_older(&mut self) -> bool {
         let Some(source) = self.history_source.clone() else {
-            return;
+            return false;
         };
         let Some(before) = self.history_before else {
-            return;
+            return false;
         };
         if self.history_job.is_some() {
-            return;
+            return false;
         }
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
@@ -436,6 +445,7 @@ impl Repl<'_> {
             kind: JobKind::Older { before },
             result: receiver,
         });
+        true
     }
 
     /// Take in what the reading thread has sent, if it has. With `wait` the
@@ -942,5 +952,33 @@ mod tests {
         let found = repl.search_match.expect("the match survives");
         assert_eq!(now[found].to_string(), text);
         assert_eq!(repl.history_len_when_scrolled, Some(now.len()));
+    }
+    #[test]
+    fn a_wanted_page_waits_for_a_gap_read_to_end_instead_of_being_lost() {
+        let mut repl = Repl::new(config());
+        let (open, gate) = std::sync::mpsc::channel();
+        repl.set_history_source(
+            Arc::new(Gated {
+                gate: Mutex::new(gate),
+            }),
+            Some(10),
+        );
+        // A read of something else is running.
+        let (_sender, receiver) = mpsc::channel();
+        repl.history_job = Some(HistoryJob {
+            kind: JobKind::Gap { start: 1, end: 2 },
+            result: receiver,
+        });
+        repl.older_wanted = true;
+
+        repl.start_wanted_page();
+        assert!(repl.older_wanted, "the request stays while a read runs");
+
+        repl.history_job = None;
+        repl.start_wanted_page();
+        assert!(!repl.older_wanted);
+        assert!(repl.history_job.is_some());
+        open.send(()).unwrap();
+        assert!(repl.collect_history(true).unwrap());
     }
 }
