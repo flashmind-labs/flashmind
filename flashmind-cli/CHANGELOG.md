@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.3 - 2026-12-04
+
+### Fixed
+
+- A model picked while a call is running now takes over when that call
+  breaks and is retried, instead of only from the next turn. The retry says
+  which model it uses.
+
 ## 0.4.2 - 2026-12-04
 
 ### Fixed
