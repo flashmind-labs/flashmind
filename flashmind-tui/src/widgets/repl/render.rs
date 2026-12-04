@@ -270,6 +270,7 @@ impl<'a> Repl<'a> {
     /// Draw the transcript and input with the current application state.
     pub fn draw_input(&mut self) -> io::Result<()> {
         self.trim_transcript()?;
+        self.fill_near_gaps()?;
         loop {
             if std::mem::take(&mut self.older_wanted) {
                 self.load_older()?;

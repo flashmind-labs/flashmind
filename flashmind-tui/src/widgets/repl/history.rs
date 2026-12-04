@@ -32,12 +32,35 @@ pub struct HistoryPage {
     pub older: Option<u64>,
 }
 
+/// A turn run of history between two positions of the source.
+pub struct GapPage {
+    /// Oldest event first.
+    pub events: Vec<HistoryEvent>,
+    /// Where what is still missing begins, or `None` if the span is shown.
+    pub rest: Option<u64>,
+}
+
 /// Where older history comes from. Positions are the source's own: the
 /// transcript starts at one and a page ends where the next older one begins.
 pub trait HistorySource: Send + Sync {
     /// The page of history that ends at `before`.
     fn older(&self, before: u64) -> Result<HistoryPage, String>;
+
+    /// The start of the history from `start` up to `end`.
+    fn span(&self, start: u64, end: u64) -> Result<GapPage, String>;
 }
+
+/// A prompt, or a gap row, of the transcript and where the source has it.
+#[derive(Clone, Copy)]
+pub(super) struct Mark {
+    pub line: usize,
+    pub offset: u64,
+    /// For a gap row, where the history it stands for ends.
+    pub gap_end: Option<u64>,
+}
+
+/// Screens of rows around the viewport that stay loaded.
+const NEAR_SCREENS: usize = 2;
 
 impl Repl<'_> {
     /// Use `source` for what is older than the transcript, which now starts
@@ -47,6 +70,11 @@ impl Repl<'_> {
         self.history_before = older;
         self.older_wanted = false;
         self.prompt_marks.clear();
+        self.prompt_marks.extend(older.map(|offset| Mark {
+            line: 0,
+            offset,
+            gap_end: None,
+        }));
     }
 
     /// Note that the latest prompt in the transcript is saved from `offset`
@@ -59,8 +87,12 @@ impl Repl<'_> {
             .ok()
             .flatten();
         if let Some(line) = last {
-            self.prompt_marks.retain(|(at, _)| *at < line);
-            self.prompt_marks.push((line, offset));
+            self.prompt_marks.retain(|mark| mark.line < line);
+            self.prompt_marks.push(Mark {
+                line,
+                offset,
+                gap_end: None,
+            });
         }
     }
 
@@ -83,13 +115,15 @@ impl Repl<'_> {
         self.print_lines(&lines)
     }
 
-    /// Drop the oldest turns once the transcript is over its budget. A turn
-    /// goes whole, never the latest one, and not while it is on screen.
+    /// Keep the transcript within its budget. The oldest turns are dropped,
+    /// and when someone is reading them, the turns far below the screen
+    /// become a gap row instead. A turn goes whole, never the latest one.
     pub(super) fn trim_transcript(&mut self) -> io::Result<()> {
         let (len, prompts) = self
             .tui
             .with_lines(|lines| (lines.len(), prompt_lines(lines).collect::<Vec<_>>()))?;
-        if len <= TRANSCRIPT_MAX_LINES {
+        // Rows are known after a draw; until then positions are guesses.
+        if len <= TRANSCRIPT_MAX_LINES || self.transcript_layout.rows() == 0 {
             return Ok(());
         }
         // A turn can go once a later one has begun, and its prompt is saved
@@ -99,8 +133,8 @@ impl Repl<'_> {
         let older: Vec<(usize, Option<u64>)> = if self.history_source.is_some() {
             self.prompt_marks
                 .iter()
-                .filter(|(line, _)| *line < last)
-                .map(|&(line, offset)| (line, Some(offset)))
+                .filter(|mark| mark.line < last && mark.gap_end.is_none())
+                .map(|mark| (mark.line, Some(mark.offset)))
                 .collect()
         } else {
             prompts
@@ -120,7 +154,7 @@ impl Repl<'_> {
         let visible = usize::from(self.transcript_area.height);
         if !self.transcript_scroll.following && self.transcript_scroll.top < rows + visible {
             // Someone is reading that part.
-            return Ok(());
+            return self.collapse_far_turns(last);
         }
         self.tui.drop_front(cut)?;
         self.transcript_layout.invalidate();
@@ -129,12 +163,154 @@ impl Repl<'_> {
         if offset.is_some() {
             self.history_before = offset;
         }
-        self.prompt_marks.retain(|(line, _)| *line >= cut);
-        for (line, _) in &mut self.prompt_marks {
-            *line -= cut;
+        self.prompt_marks.retain(|mark| mark.line >= cut);
+        for mark in &mut self.prompt_marks {
+            mark.line -= cut;
         }
 
         Ok(())
+    }
+
+    /// Turn the saved turns far below the screen, up to the latest one, into
+    /// one gap row.
+    fn collapse_far_turns(&mut self, last: usize) -> io::Result<()> {
+        let visible = usize::from(self.transcript_area.height);
+        let limit = self.transcript_scroll.top + (NEAR_SCREENS + 2) * visible;
+        let Some(end) = self
+            .prompt_marks
+            .iter()
+            .find(|mark| mark.line == last && mark.gap_end.is_none())
+            .map(|mark| mark.offset)
+        else {
+            return Ok(());
+        };
+        let Some(first) = self
+            .prompt_marks
+            .iter()
+            .find(|mark| mark.line < last && self.transcript_layout.entry_row(mark.line) >= limit)
+            .copied()
+        else {
+            return Ok(());
+        };
+        if last - first.line < 2 {
+            return Ok(());
+        }
+        let row = Line::from(Span::styled(
+            "  ... earlier turns are not loaded, scroll down to load them ...",
+            S_DIM,
+        ));
+        self.tui.collapse(first.line, last, row)?;
+        let removed = last - first.line - 1;
+        self.transcript_layout.invalidate();
+        self.search_match = self.search_match.filter(|&index| index < first.line);
+        self.selection = None;
+        self.copy_pending = false;
+        self.prompt_marks
+            .retain(|mark| mark.line < first.line || mark.line >= last);
+        for mark in &mut self.prompt_marks {
+            if mark.line >= last {
+                mark.line -= removed;
+            }
+        }
+        let at = self
+            .prompt_marks
+            .partition_point(|mark| mark.line < first.line);
+        self.prompt_marks.insert(
+            at,
+            Mark {
+                line: first.line,
+                offset: first.offset,
+                gap_end: Some(end),
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Load the part of a gap row the screen is about to reach.
+    pub(super) fn fill_near_gaps(&mut self) -> io::Result<()> {
+        let Some(source) = self.history_source.clone() else {
+            return Ok(());
+        };
+        if self.transcript_layout.rows() == 0 {
+            return Ok(());
+        }
+        let visible = usize::from(self.transcript_area.height);
+        let limit = self.transcript_scroll.top + (NEAR_SCREENS + 1) * visible;
+        if let Some(index) = self.prompt_marks.iter().position(|mark| {
+            mark.gap_end.is_some() && self.transcript_layout.entry_row(mark.line) < limit
+        }) {
+            let gap = self.prompt_marks[index];
+            let end = gap.gap_end.unwrap_or(gap.offset);
+            let page = match source.span(gap.offset, end) {
+                Ok(page) => page,
+                Err(error) => {
+                    self.prompt_marks.remove(index);
+                    self.toast = Some((format!("Could not read history: {error}"), self.tick));
+                    return Ok(());
+                }
+            };
+            let rest = page.rest.map(|offset| Mark {
+                line: 0,
+                offset,
+                gap_end: Some(end),
+            });
+            let trailing = rest.map(|_| {
+                Line::from(Span::styled(
+                    "  ... earlier turns are not loaded, scroll down to load them ...",
+                    S_DIM,
+                ))
+            });
+            let added = self.render_at(page.events, gap.line, 1, trailing.clone())?;
+            // The gap row is replaced; what follows moves by the difference.
+            let shown = added - usize::from(trailing.is_some());
+            self.prompt_marks.remove(index);
+            for mark in &mut self.prompt_marks[index..] {
+                mark.line = mark.line + added - 1;
+            }
+            let mut put = vec![Mark {
+                line: gap.line,
+                offset: gap.offset,
+                gap_end: None,
+            }];
+            if let Some(mut rest) = rest {
+                rest.line = gap.line + shown;
+                put.push(rest);
+            }
+            for (n, mark) in put.into_iter().enumerate() {
+                self.prompt_marks.insert(index + n, mark);
+            }
+            self.transcript_layout.invalidate();
+            self.search_match = self
+                .search_match
+                .map(|at| if at > gap.line { at + added - 1 } else { at });
+            self.selection = None;
+            self.copy_pending = false;
+            // Rows above the gap did not change, so the view stays.
+        }
+
+        Ok(())
+    }
+
+    /// Render history events into the transcript in place of `remove` lines
+    /// from line `at`, followed by `trailing`. Returns how many lines went in.
+    fn render_at(
+        &mut self,
+        events: Vec<HistoryEvent>,
+        at: usize,
+        remove: usize,
+        trailing: Option<Line<'static>>,
+    ) -> io::Result<usize> {
+        // The events go through the usual calls, beside a turn that may be
+        // running: they get their own renderer and their own transcript.
+        let blank = self.renderer.blank_copy();
+        let running = std::mem::replace(&mut self.renderer, blank);
+        self.tui.begin_prepend()?;
+        let shown = self.show_history(events);
+        let added = self.tui.finish_splice(at, remove, trailing);
+        self.renderer = running;
+        shown?;
+        added
     }
 
     /// Move what points into the transcript after `lines` lines, or `rows`
@@ -178,17 +354,7 @@ impl Repl<'_> {
             }
         };
         self.history_before = page.older;
-        let events = page.events;
-        // The page goes through the usual calls, beside a turn that may be
-        // running: it gets its own renderer and its own transcript.
-        let blank = self.renderer.blank_copy();
-        let running = std::mem::replace(&mut self.renderer, blank);
-        self.tui.begin_prepend()?;
-        let shown = self.show_history(events);
-        let added = self.tui.finish_prepend();
-        self.renderer = running;
-        shown?;
-        let added = added?;
+        let added = self.render_at(page.events, 0, 0, None)?;
         let width = self.transcript_layout.width().max(1);
         let rows = self.tui.with_lines(|lines| {
             let mut layout = TranscriptLayout::default();
@@ -197,8 +363,18 @@ impl Repl<'_> {
         })?;
         self.transcript_layout.invalidate();
         self.shift_down(added, rows);
-        for (line, _) in &mut self.prompt_marks {
-            *line += added;
+        for mark in &mut self.prompt_marks {
+            mark.line += added;
+        }
+        if let Some(offset) = page.older {
+            self.prompt_marks.insert(
+                0,
+                Mark {
+                    line: 0,
+                    offset,
+                    gap_end: None,
+                },
+            );
         }
 
         Ok(())
@@ -329,6 +505,13 @@ mod tests {
                 older,
             })
         }
+
+        fn span(&self, _: u64, _: u64) -> Result<GapPage, String> {
+            Ok(GapPage {
+                events: Vec::new(),
+                rest: None,
+            })
+        }
     }
 
     #[test]
@@ -400,5 +583,106 @@ mod tests {
                 .any(|line| line.to_string().contains("answer 2999"))
         );
         assert!(repl.history_before.is_none());
+    }
+    /// Turns 0..total, each a question and an answer, read in pages of 30.
+    struct Turns {
+        total: u64,
+    }
+
+    impl Turns {
+        const PAGE: u64 = 30;
+
+        fn events(from: u64, to: u64) -> Vec<HistoryEvent> {
+            (from..to)
+                .flat_map(|n| {
+                    [
+                        HistoryEvent::User(format!("question {n}")),
+                        HistoryEvent::Agent(AgentEvent::TextDelta(format!("answer {n}\n"))),
+                    ]
+                })
+                .collect()
+        }
+    }
+
+    impl HistorySource for Turns {
+        fn older(&self, before: u64) -> Result<HistoryPage, String> {
+            let start = before.saturating_sub(Self::PAGE);
+            Ok(HistoryPage {
+                events: Self::events(start, before.min(self.total)),
+                older: (start > 0).then_some(start),
+            })
+        }
+
+        fn span(&self, start: u64, end: u64) -> Result<GapPage, String> {
+            let to = (start + Self::PAGE).min(end);
+            Ok(GapPage {
+                events: Self::events(start, to),
+                rest: (to < end).then_some(to),
+            })
+        }
+    }
+
+    fn numbers(repl: &Repl<'_>, word: &str) -> Vec<u64> {
+        repl.tui
+            .transcript_lines()
+            .iter()
+            .filter_map(|line| {
+                line.to_string()
+                    .trim()
+                    .trim_start_matches('\u{25cf}')
+                    .trim()
+                    .strip_prefix(word)
+                    .and_then(|rest| rest.trim().parse().ok())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn paging_back_through_ten_thousand_turns_stays_bounded_and_scrolling_down_restores_them() {
+        let total = 10_000;
+        let mut repl = Repl::new(config());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        repl.set_history_source(Arc::new(Turns { total }), Some(total - Turns::PAGE));
+        repl.show_history(Turns::events(total - Turns::PAGE, total))
+            .unwrap();
+        turn(&mut repl, total as usize);
+        repl.mark_prompt_offset(total);
+        draw(&mut repl, &mut terminal);
+
+        // Read back to the very first turn, always from the top of the screen.
+        let mut most = 0;
+        while repl.can_load_older() {
+            repl.transcript_scroll.jump_to(0);
+            repl.load_older().unwrap();
+            draw(&mut repl, &mut terminal);
+            repl.trim_transcript().unwrap();
+            draw(&mut repl, &mut terminal);
+            most = most.max(repl.tui.transcript_lines().len());
+        }
+        assert!(most <= TRANSCRIPT_MAX_LINES, "{most}");
+        assert!(repl.tui.fold_count() <= TRANSCRIPT_MAX_LINES);
+        assert_eq!(numbers(&repl, "question").first(), Some(&0));
+        assert!(repl.prompt_marks.iter().any(|mark| mark.gap_end.is_some()));
+
+        // Read forward again, a little at a time.
+        for _ in 0..20_000 {
+            let gaps = repl.prompt_marks.iter().any(|mark| mark.gap_end.is_some());
+            if !gaps && repl.transcript_scroll.top >= repl.transcript_scroll.max {
+                break;
+            }
+            let top = repl.transcript_scroll.top + 60;
+            repl.transcript_scroll.jump_to(top);
+            repl.fill_near_gaps().unwrap();
+            draw(&mut repl, &mut terminal);
+            repl.trim_transcript().unwrap();
+            draw(&mut repl, &mut terminal);
+            assert!(repl.tui.transcript_lines().len() <= TRANSCRIPT_MAX_LINES + 400);
+        }
+
+        let questions = numbers(&repl, "question");
+        let answers = numbers(&repl, "answer");
+        assert_eq!(questions.last(), Some(&total));
+        assert!(questions.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        assert_eq!(answers, questions);
     }
 }

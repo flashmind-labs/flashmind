@@ -22,7 +22,7 @@ use flashmind_memory::session::{SessionStore, SessionWriter};
 use flashmind_skills::{DiskSkillProvider, SkillProvider};
 use flashmind_tools::persona::PersonaSource;
 use flashmind_tui::styles::{S_AGENT, S_DIM, S_TOOL_FAIL};
-use flashmind_tui::widgets::repl::{HistoryEvent, HistoryPage, HistorySource};
+use flashmind_tui::widgets::repl::{GapPage, HistoryEvent, HistoryPage, HistorySource};
 use flashmind_tui::widgets::{
     ChoiceOption, ChoicePicker, ChoicePickerAction, PastedImage, StatusInfo,
 };
@@ -41,7 +41,7 @@ use crate::metadata::{MetadataLoader, ModelMetadata};
 use crate::provider::{build_provider, fetch_pricing};
 use crate::session::{
     Before, answer_open_tool_calls, append_unsaved, append_unsaved_offset, format_session_age,
-    load_conversation_from, new_session_key, read_page, record_tool, skip_at,
+    load_conversation_from, new_session_key, read_page, read_span, record_tool, skip_at,
 };
 use crate::session_title::{PendingTitle, TitleWriter};
 use crate::setup::{run_choice, run_choice_action};
@@ -91,6 +91,15 @@ impl HistorySource for TranscriptHistory {
             })
         };
         read().map_err(|error| error.to_string())
+    }
+
+    fn span(&self, start: u64, end: u64) -> Result<GapPage, String> {
+        let (entries, rest) = read_span(&self.store, &self.key, Before(start), Before(end))
+            .map_err(|error| error.to_string())?;
+        Ok(GapPage {
+            events: conversation_display_events(&entries),
+            rest: rest.map(|before| before.0),
+        })
     }
 }
 

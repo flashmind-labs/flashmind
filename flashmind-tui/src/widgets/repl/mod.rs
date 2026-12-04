@@ -27,7 +27,7 @@ mod input;
 mod render;
 mod stream_output;
 pub mod subagents;
-pub use history::{HistoryEvent, HistoryPage, HistorySource};
+pub use history::{GapPage, HistoryEvent, HistoryPage, HistorySource};
 mod transcript_view;
 mod turn;
 
@@ -452,7 +452,7 @@ pub struct Repl<'a> {
     /// Where the history older than the transcript ends, if there is any.
     history_before: Option<u64>,
     /// Transcript line of a prompt, and where the source has it from.
-    prompt_marks: Vec<(usize, u64)>,
+    prompt_marks: Vec<history::Mark>,
     /// Something asked for older history: the scroll reached the first row,
     /// or a search or prompt jump found nothing above.
     older_wanted: bool,

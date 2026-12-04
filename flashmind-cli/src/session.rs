@@ -524,6 +524,63 @@ pub(crate) fn skip_at(store: &SessionStore, chat_key: &str, before: Before) -> R
     Ok(skip)
 }
 
+/// Entries of a span read for a gap row before it is cut at a prompt.
+const SPAN_SCAN: usize = 120;
+
+/// The start of the transcript between `start` and `end`, which a gap row
+/// stands for: about a page, ending before a user entry, and where the rest
+/// begins. Lines are read backward from the end, since what a rewind undid
+/// is only known that way.
+pub(crate) fn read_span(
+    store: &SessionStore,
+    chat_key: &str,
+    start: Before,
+    end: Before,
+) -> Result<(Vec<ConversationEntry>, Option<Before>)> {
+    let mut skip = 0;
+    // The oldest entries found come last, so those are the ones kept.
+    let mut found = std::collections::VecDeque::new();
+    let mut newer = None;
+    for line in store.read_back(chat_key, Before::END.0)? {
+        let (at, line) = line?;
+        if at < start.0 {
+            break;
+        }
+        let Some(entry) = shown(&line, &mut skip) else {
+            continue;
+        };
+        if at >= end.0 {
+            continue;
+        }
+        found.push_back((at, entry));
+        if found.len() > SPAN_SCAN
+            && let Some((dropped, _)) = found.pop_front()
+        {
+            newer = Some(dropped);
+        }
+    }
+    let found: Vec<_> = found.into_iter().rev().collect();
+    let boundary = found
+        .iter()
+        .enumerate()
+        .skip(PAGE_ENTRIES)
+        .find(|(_, (_, entry))| entry.is_user())
+        .map(|(index, _)| index);
+    let (kept, rest) = match boundary {
+        Some(index) => (index, Some(Before(found[index].0))),
+        None => (found.len(), newer.map(Before)),
+    };
+
+    Ok((
+        found
+            .into_iter()
+            .take(kept)
+            .map(|(_, entry)| entry)
+            .collect(),
+        rest,
+    ))
+}
+
 /// Read the page of the transcript that ends at `before`, reading the file
 /// backward. A rewind adds what it undid to `skip`, and the entries it undid
 /// consume it, so they are not shown. `skip` carries to the next page.
@@ -1545,6 +1602,56 @@ mod tests {
                 .all(|page| page.first().is_some_and(|c| c.starts_with('q')))
         );
         let got: Vec<String> = pages.into_iter().rev().flatten().collect();
+        assert_eq!(got, live);
+    }
+    #[tokio::test]
+    async fn a_gap_is_read_forward_in_chunks_that_match_the_visible_transcript() {
+        let store = open_ephemeral_store().await.unwrap();
+        let mut lines = Vec::new();
+        let mut live = Vec::new();
+        for turn in 0..200 {
+            lines.push(transcript_line(
+                SessionEntryKind::User,
+                &format!("q{turn}"),
+                None,
+            ));
+            lines.push(transcript_line(
+                SessionEntryKind::Assistant,
+                &format!("a{turn}"),
+                None,
+            ));
+            live.push(format!("q{turn}"));
+            live.push(format!("a{turn}"));
+            if turn % 9 == 4 {
+                lines.push(transcript_line(
+                    SessionEntryKind::Developer {
+                        tag: Some("rewind".into()),
+                    },
+                    "",
+                    Some(serde_json::json!({"dropped": 2})),
+                ));
+                live.truncate(live.len() - 2);
+            }
+        }
+        store.append("example", &lines, None).await.unwrap();
+
+        let mut start = Before(0);
+        let mut got = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let (entries, rest) = read_span(&store, "example", start, Before::END).unwrap();
+            assert!(!entries.is_empty());
+            got.extend(entries.iter().map(|entry| entry.content().to_owned()));
+            chunks += 1;
+            match rest {
+                Some(rest) => {
+                    assert!(rest.0 > start.0);
+                    start = rest;
+                }
+                None => break,
+            }
+        }
+        assert!(chunks > 1);
         assert_eq!(got, live);
     }
 }

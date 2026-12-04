@@ -248,22 +248,65 @@ impl Tui {
         Ok(())
     }
 
-    /// Put the transcript back behind the lines rendered since
-    /// [`Self::begin_prepend`]. Returns how many lines came before it.
-    pub(crate) fn finish_prepend(&self) -> io::Result<usize> {
+    /// Put the transcript back with the lines rendered since
+    /// [`Self::begin_prepend`] in place of `remove` of its lines from line
+    /// `at` on, followed by `trailing`. Returns how many lines went in.
+    pub(crate) fn finish_splice(
+        &self,
+        at: usize,
+        remove: usize,
+        trailing: Option<Line<'static>>,
+    ) -> io::Result<usize> {
         let mut state = self.lock_state()?;
         let Some(stash) = state.stashed.take() else {
             return Ok(0);
         };
-        let added = state.lines.len();
-        let added_folds = state.folds.len();
-        state.lines.extend(stash.lines);
-        for mut fold in stash.folds {
-            fold.start += added;
-            state.folds.push(fold);
+        let mut added: Vec<Line<'static>> = std::mem::take(&mut state.lines);
+        let mut added_folds = std::mem::take(&mut state.folds);
+        added.extend(trailing);
+        let count = added.len();
+        let end = (at + remove).min(stash.lines.len());
+        let mut lines = stash.lines;
+        lines.splice(at..end, added);
+        state.lines = lines;
+        let before = stash.folds.partition_point(|fold| fold.start < at);
+        let mut folds = Vec::with_capacity(stash.folds.len() + added_folds.len());
+        let mut old = stash.folds.into_iter();
+        folds.extend(old.by_ref().take(before));
+        let added_fold_count = added_folds.len();
+        for fold in &mut added_folds {
+            fold.start += at;
         }
-        state.tool_batch = stash.tool_batch.map(|index| index + added_folds);
-        Ok(added)
+        folds.extend(added_folds);
+        let mut removed = 0;
+        for mut fold in old {
+            if fold.start < end {
+                removed += 1;
+                continue;
+            }
+            fold.start = fold.start - end + at + count;
+            folds.push(fold);
+        }
+        state.folds = folds;
+        // A batch inside the replaced lines is gone; one after them moves
+        // behind what was added.
+        state.tool_batch = stash.tool_batch.and_then(|index| {
+            if index < before {
+                Some(index)
+            } else if index < before + removed {
+                None
+            } else {
+                Some(index - removed + added_fold_count)
+            }
+        });
+        Ok(count)
+    }
+
+    /// Replace lines `from..to` of the transcript with one line, and drop
+    /// the blocks in them.
+    pub(crate) fn collapse(&self, from: usize, to: usize, line: Line<'static>) -> io::Result<()> {
+        self.begin_prepend()?;
+        self.finish_splice(from, to - from, Some(line)).map(drop)
     }
 
     pub fn size(&self) -> io::Result<(u16, u16)> {
