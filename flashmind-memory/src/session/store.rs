@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use flashmind_types::{Model, ReasoningLevel, SessionUsage, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
-    io::{BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -72,7 +72,6 @@ impl TurnUsage {
 struct Session {
     entries: Vec<SessionEntry>,
     meta: Metadata,
-    message_ids: Vec<uuid::Uuid>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
@@ -200,6 +199,17 @@ enum Backend {
 #[derive(Clone)]
 pub struct SessionStore {
     backend: Backend,
+    /// Where each open transcript ends, so an append does not reread it.
+    tails: Arc<Mutex<HashMap<String, Tail>>>,
+}
+
+/// The last record of a transcript and the size it was read at.
+#[derive(Clone, Copy)]
+struct Tail {
+    len: u64,
+    last_uuid: Option<uuid::Uuid>,
+    last_id: i64,
+    last_turn: i64,
 }
 
 /// Exclusive access to a file-backed session while its conversation is open.
@@ -264,7 +274,6 @@ impl SessionStore {
                 key,
                 Session {
                     entries,
-                    message_ids: Vec::new(),
                     meta: Metadata {
                         title: summary.title,
                         model: summary.model,
@@ -297,11 +306,13 @@ impl SessionStore {
         fs::create_dir_all(directory.as_ref())?;
         Ok(Self {
             backend: Backend::Files(directory.as_ref().to_owned()),
+            tails: Arc::default(),
         })
     }
     pub fn in_memory() -> Self {
         Self {
             backend: Backend::Memory(Arc::default()),
+            tails: Arc::default(),
         }
     }
 
@@ -327,6 +338,7 @@ impl SessionStore {
         action: impl FnOnce(&mut BTreeMap<String, Session>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let backend = self.backend.clone();
+        let tails = self.tails.clone();
         tokio::task::spawn_blocking(move || match backend {
             Backend::Memory(data) => action(
                 &mut *data
@@ -334,90 +346,35 @@ impl SessionStore {
                     .map_err(|_| anyhow::anyhow!("session lock poisoned"))?,
             ),
             Backend::Files(dir) => {
-                let lock = OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(dir.join(".lock"))?;
-                lock.lock()?;
+                let _lock = lock_directory(&dir)?;
                 let mut sessions = read_sessions(&dir)?;
                 let before = if write { Some(sessions.clone()) } else { None };
                 let result = action(&mut sessions)?;
                 if let Some(before) = before {
                     for (key, session) in &sessions {
                         if before.get(key) != Some(session) {
-                            write_session(&dir, key, session, before.get(key))?;
+                            write_session(&dir, key, session)?;
                         }
                     }
                     for key in before.keys().filter(|key| !sessions.contains_key(*key)) {
                         fs::remove_file(session_path(&dir, key))?;
                     }
-                    #[cfg(unix)]
-                    File::open(&dir)?.sync_all()?;
+                    sync_directory(&dir)?;
+                    tails
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
+                        .clear();
                 }
                 Ok(result)
             }
         })
         .await?
     }
-    pub async fn save_entry(&self, entry: &SessionEntry) -> Result<i64> {
-        let entry = entry.clone();
-        self.access(true, move |data| {
-            let session = data.entry(entry.chat_key.clone()).or_default();
-            let mut entry = entry;
-            entry.id = session
-                .entries
-                .iter()
-                .map(|e| e.id)
-                .max()
-                .unwrap_or(0)
-                .checked_add(1)
-                .context("entry ID overflow")?;
-            let id = entry.id;
-            session.entries.push(entry);
-            Ok(id)
-        })
-        .await
-    }
-    pub async fn save_entries(&self, entries: &[SessionEntry]) -> Result<()> {
-        let entries = entries.to_vec();
-        self.access(true, move |data| {
-            for mut entry in entries {
-                let session = data.entry(entry.chat_key.clone()).or_default();
-                entry.id = session
-                    .entries
-                    .iter()
-                    .map(|e| e.id)
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .context("entry ID overflow")?;
-                session.entries.push(entry);
-            }
-            Ok(())
-        })
-        .await
-    }
-    pub async fn load(&self, key: &str) -> Result<Vec<SessionEntry>> {
-        let key = key.to_owned();
-        self.access(false, move |data| {
-            let mut entries = data
-                .get(&key)
-                .map(|s| s.entries.clone())
-                .unwrap_or_default();
-            entries.sort_by_key(|e| e.turn_index);
-            Ok(entries)
-        })
-        .await
-    }
-    pub async fn rewrite(&self, key: &str, entries: &[SessionEntry]) -> Result<()> {
-        self.rewrite_with_writer(key, entries, None).await
-    }
-
-    /// Keep a writer reservation alive until the blocking rewrite finishes,
+    /// Add entries to the end of a transcript. Ids, turn indexes and message
+    /// links continue from its last line, and each entry is one line written
+    /// in one call. `writer` stays alive until the blocking write finishes,
     /// even if the future awaiting it is dropped.
-    pub async fn rewrite_with_writer(
+    pub async fn append(
         &self,
         key: &str,
         entries: &[SessionEntry],
@@ -429,13 +386,111 @@ impl SessionStore {
         );
         let key = key.to_owned();
         let entries = entries.to_vec();
-        self.access(true, move |data| {
-            data.entry(key).or_default().entries = entries;
-            // The store commits the mutation after this closure returns.
-            Ok(writer)
+        match &self.backend {
+            Backend::Memory(_) => {
+                self.access(true, move |data| {
+                    let session = data.entry(key).or_default();
+                    for mut entry in entries {
+                        entry.id = session
+                            .entries
+                            .iter()
+                            .map(|e| e.id)
+                            .max()
+                            .unwrap_or(0)
+                            .checked_add(1)
+                            .context("entry ID overflow")?;
+                        entry.turn_index = i64::try_from(session.entries.len())?;
+                        session.entries.push(entry);
+                    }
+                    Ok(())
+                })
+                .await
+            }
+            Backend::Files(dir) => {
+                let dir = dir.clone();
+                let tails = self.tails.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _writer = writer;
+                    let _lock = lock_directory(&dir)?;
+                    append_entries(&dir, &tails, &key, entries)
+                })
+                .await?
+            }
+        }
+    }
+
+    /// Read a transcript one entry at a time. A transcript that does not
+    /// exist reads as empty.
+    pub fn read(&self, key: &str) -> Result<EntryReader> {
+        match &self.backend {
+            Backend::Memory(data) => {
+                let mut entries = data
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("session lock poisoned"))?
+                    .get(key)
+                    .map(|s| s.entries.clone())
+                    .unwrap_or_default();
+                entries.sort_by_key(|e| e.turn_index);
+                Ok(EntryReader(ReaderSource::Memory(entries.into_iter())))
+            }
+            Backend::Files(dir) => {
+                let path = session_path(dir, key);
+                if !path.exists() {
+                    return Ok(EntryReader(ReaderSource::Memory(Vec::new().into_iter())));
+                }
+                Ok(EntryReader(ReaderSource::File(Box::new(FileReader::open(
+                    &path,
+                )?))))
+            }
+        }
+    }
+
+    pub async fn load(&self, key: &str) -> Result<Vec<SessionEntry>> {
+        let store = self.clone();
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut entries = store.read(&key)?.collect::<Result<Vec<_>>>()?;
+            entries.sort_by_key(|e| e.turn_index);
+            Ok(entries)
         })
-        .await
-        .map(drop)
+        .await?
+    }
+
+    /// The saved settings of one session, read from its first line alone.
+    /// The entry counts and previews of the summary are left empty.
+    pub async fn header(&self, key: &str) -> Result<Option<SessionSummary>> {
+        let key = key.to_owned();
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let meta = match &store.backend {
+                Backend::Memory(data) => data
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("session lock poisoned"))?
+                    .get(&key)
+                    .map(|s| s.meta.clone()),
+                Backend::Files(dir) => {
+                    let path = session_path(dir, &key);
+                    if !path.exists() {
+                        return Ok(None);
+                    }
+                    Some(read_header(&path)?.meta)
+                }
+            };
+            Ok(meta.map(|m| SessionSummary {
+                chat_key: key,
+                entry_count: 0,
+                last_updated: 0,
+                title: m.title,
+                model: m.model,
+                first_message: None,
+                last_message: None,
+                working_dir: m.working_dir,
+                total_cost: m.total_cost,
+                last_usage: m.last_usage,
+                total_usage: m.total_usage,
+            }))
+        })
+        .await?
     }
     pub async fn delete_session(&self, key: &str) -> Result<u64> {
         let key = key.to_owned();
@@ -549,11 +604,24 @@ impl SessionStore {
         action: impl FnOnce(&mut Metadata) + Send + 'static,
     ) -> Result<()> {
         let key = key.to_owned();
-        self.access(true, move |data| {
-            action(&mut data.entry(key).or_default().meta);
-            Ok(())
-        })
-        .await
+        match &self.backend {
+            Backend::Memory(_) => {
+                self.access(true, move |data| {
+                    action(&mut data.entry(key).or_default().meta);
+                    Ok(())
+                })
+                .await
+            }
+            Backend::Files(dir) => {
+                let dir = dir.clone();
+                let tails = self.tails.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _lock = lock_directory(&dir)?;
+                    update_header(&dir, &tails, &key, action)
+                })
+                .await?
+            }
+        }
     }
     pub async fn save_meta(
         &self,
@@ -579,10 +647,22 @@ impl SessionStore {
     }
     pub async fn reasoning(&self, key: &str) -> Result<Option<ReasoningLevel>> {
         let key = key.to_owned();
-        self.access(false, move |data| {
-            Ok(data.get(&key).and_then(|s| s.meta.reasoning))
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || match &store.backend {
+            Backend::Memory(data) => Ok(data
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session lock poisoned"))?
+                .get(&key)
+                .and_then(|s| s.meta.reasoning)),
+            Backend::Files(dir) => {
+                let path = session_path(dir, &key);
+                if !path.exists() {
+                    return Ok(None);
+                }
+                Ok(read_header(&path)?.meta.reasoning)
+            }
         })
-        .await
+        .await?
     }
     pub async fn update_model(&self, key: &str, model: &Model) -> Result<()> {
         let model = model.to_string();
@@ -661,6 +741,169 @@ fn session_path(dir: &Path, key: &str) -> PathBuf {
         .collect();
     dir.join(format!("{name}.jsonl"))
 }
+
+/// Holds the directory lock until dropped. It orders appends and header
+/// rewrites against each other and against whole-directory operations.
+fn lock_directory(dir: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+struct Header {
+    key: String,
+    meta: Metadata,
+    /// The first line uses the first JSONL format, whose entries differ.
+    legacy: bool,
+    /// Bytes of the header line, newline included.
+    len: u64,
+}
+
+fn parse_header(line: &str) -> Result<(String, Metadata, bool)> {
+    let value: serde_json::Value = serde_json::from_str(line)?;
+    if value.get("record").is_some() {
+        let Record::Header {
+            version,
+            chat_key,
+            metadata,
+        } = serde_json::from_value(value)?
+        else {
+            anyhow::bail!("missing session header");
+        };
+        ensure!(version == 1, "unsupported session version {version}");
+        Ok((chat_key, metadata, true))
+    } else {
+        let header: SessionRecord = serde_json::from_value(value)?;
+        ensure!(
+            header.kind == "system" && header.subtype == "session_metadata",
+            "missing session metadata"
+        );
+        ensure!(
+            header.version == 2,
+            "unsupported session version {}",
+            header.version
+        );
+        Ok((header.session_id, header.metadata, false))
+    }
+}
+
+fn read_header_from(path: &Path, lines: &mut impl BufRead) -> Result<Header> {
+    let mut line = String::new();
+    let len = lines.read_line(&mut line)?;
+    ensure!(
+        line.ends_with('\n'),
+        "missing session header in {}",
+        path.display()
+    );
+    let (key, meta, legacy) = parse_header(&line)?;
+    ensure!(
+        path.parent()
+            .is_some_and(|dir| session_path(dir, &key) == path),
+        "session filename does not match key"
+    );
+    Ok(Header {
+        key,
+        meta,
+        legacy,
+        len: len as u64,
+    })
+}
+
+fn read_header(path: &Path) -> Result<Header> {
+    read_header_from(path, &mut BufReader::new(File::open(path)?))
+}
+
+/// Streams the entries of one transcript. A final line without a newline is
+/// a write that did not finish, and reads as absent.
+struct FileReader {
+    path: PathBuf,
+    lines: BufReader<File>,
+    line: String,
+    key: String,
+    meta: Metadata,
+    legacy: bool,
+    parent: Option<uuid::Uuid>,
+}
+
+impl FileReader {
+    fn open(path: &Path) -> Result<Self> {
+        let mut lines = BufReader::new(File::open(path)?);
+        let header = read_header_from(path, &mut lines)?;
+        Ok(Self {
+            path: path.to_owned(),
+            lines,
+            line: String::new(),
+            key: header.key,
+            meta: header.meta,
+            legacy: header.legacy,
+            parent: None,
+        })
+    }
+
+    fn next_entry(&mut self) -> Result<Option<SessionEntry>> {
+        self.line.clear();
+        if self.lines.read_line(&mut self.line)? == 0 || !self.line.ends_with('\n') {
+            return Ok(None);
+        }
+        let entry = if self.legacy {
+            let Record::Entry { entry } = serde_json::from_str(&self.line)? else {
+                anyhow::bail!("unexpected session header");
+            };
+            entry
+        } else {
+            let record: MessageRecord = serde_json::from_str(&self.line)
+                .with_context(|| format!("invalid session record in {}", self.path.display()))?;
+            ensure!(
+                record.parent_uuid == self.parent,
+                "broken session message chain"
+            );
+            self.parent = Some(record.uuid);
+            record.into_entry()?
+        };
+        ensure!(
+            entry.chat_key == self.key,
+            "entry belongs to another session"
+        );
+        Ok(Some(entry))
+    }
+}
+
+/// The entries of a transcript, read one at a time.
+pub struct EntryReader(ReaderSource);
+
+enum ReaderSource {
+    Memory(std::vec::IntoIter<SessionEntry>),
+    File(Box<FileReader>),
+}
+
+impl Iterator for EntryReader {
+    type Item = Result<SessionEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            ReaderSource::Memory(entries) => entries.next().map(Ok),
+            ReaderSource::File(reader) => reader.next_entry().transpose(),
+        }
+    }
+}
+
+fn read_session(path: &Path) -> Result<Session> {
+    let mut reader = FileReader::open(path)?;
+    let mut entries = Vec::new();
+    while let Some(entry) = reader.next_entry()? {
+        entries.push(entry);
+    }
+    Ok(Session {
+        entries,
+        meta: reader.meta,
+    })
+}
+
 fn read_sessions(dir: &Path) -> Result<BTreeMap<String, Session>> {
     let mut data = BTreeMap::new();
     for file in fs::read_dir(dir)? {
@@ -668,91 +911,32 @@ fn read_sessions(dir: &Path) -> Result<BTreeMap<String, Session>> {
         if path.extension().is_none_or(|e| e != "jsonl") {
             continue;
         }
-        let text = fs::read_to_string(&path)?;
-        let mut lines = text.lines();
-        let header = lines.next().context("missing session header")?;
-        let value: serde_json::Value = serde_json::from_str(header)?;
-        let (chat_key, metadata, legacy) = if value.get("record").is_some() {
-            let Record::Header {
-                version,
-                chat_key,
-                metadata,
-            } = serde_json::from_value(value)?
-            else {
-                anyhow::bail!("missing session header");
-            };
-            ensure!(version == 1, "unsupported session version {version}");
-            (chat_key, metadata, true)
-        } else {
-            let header: SessionRecord = serde_json::from_value(value)?;
-            ensure!(
-                header.kind == "system" && header.subtype == "session_metadata",
-                "missing session metadata"
-            );
-            ensure!(
-                header.version == 2,
-                "unsupported session version {}",
-                header.version
-            );
-            (header.session_id, header.metadata, false)
-        };
-        ensure!(
-            session_path(dir, &chat_key) == path,
-            "session filename does not match key"
-        );
-        let mut entries = Vec::new();
-        let mut message_ids = Vec::new();
-        let mut parent = None;
-        let mut ids = std::collections::HashSet::new();
-        for line in lines {
-            let entry = if legacy {
-                let Record::Entry { entry } = serde_json::from_str(line)? else {
-                    anyhow::bail!("unexpected session header");
-                };
-                entry
-            } else {
-                let record: MessageRecord = serde_json::from_str(line)
-                    .with_context(|| format!("invalid session record in {}", path.display()))?;
-                ensure!(record.parent_uuid == parent, "broken session message chain");
-                ensure!(ids.insert(record.uuid), "duplicate session message UUID");
-                message_ids.push(record.uuid);
-                parent = Some(record.uuid);
-                record.into_entry()?
-            };
-            ensure!(
-                entry.chat_key == chat_key,
-                "entry belongs to another session"
-            );
-            entries.push(entry);
-        }
-        data.insert(
-            chat_key,
-            Session {
-                entries,
-                message_ids,
-                meta: metadata,
-            },
-        );
+        let key = read_header(&path)?.key;
+        data.insert(key, read_session(&path)?);
     }
     Ok(data)
 }
-fn write_session(
-    dir: &Path,
-    key: &str,
-    session: &Session,
-    previous: Option<&Session>,
-) -> Result<()> {
-    let path = session_path(dir, key);
+
+fn sync_directory(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Write a new file next to `path` and move it into place.
+fn replace_file(dir: &Path, path: &Path, fill: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let temporary = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)?;
-        write_session_records(&mut file, key, session, previous)?;
+        fill(&mut file)?;
         file.sync_all()?;
-        fs::rename(&temporary, &path)?;
-        Ok(())
+        fs::rename(&temporary, path)?;
+        sync_directory(dir)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -760,56 +944,171 @@ fn write_session(
     result
 }
 
-fn write_session_records(
-    writer: impl Write,
-    key: &str,
-    session: &Session,
-    previous: Option<&Session>,
-) -> Result<()> {
-    let mut writer = BufWriter::new(writer);
+fn write_header(writer: &mut impl Write, key: &str, meta: &Metadata) -> Result<()> {
     serde_json::to_writer(
-        &mut writer,
+        &mut *writer,
         &SessionRecord {
             kind: "system".into(),
             subtype: "session_metadata".into(),
             version: 2,
             session_id: key.to_owned(),
-            metadata: session.meta.clone(),
+            metadata: meta.clone(),
         },
     )?;
     writer.write_all(b"\n")?;
-    // Rewrites can refresh the system prompt or remove transient context.
-    // Reuse each unchanged message's ID and rebuild the parent links.
-    let mut old_ids = HashMap::<_, VecDeque<_>>::new();
-    if let Some(previous) = previous {
-        for (entry, id) in previous.entries.iter().zip(&previous.message_ids) {
-            old_ids
-                .entry((entry.created_at, entry.content.as_str()))
-                .or_default()
-                .push_back((entry, *id));
-        }
-    }
+    Ok(())
+}
+
+fn write_session(dir: &Path, key: &str, session: &Session) -> Result<()> {
+    replace_file(dir, &session_path(dir, key), |file| {
+        write_session_records(file, key, session)
+    })
+}
+
+fn write_session_records(writer: impl Write, key: &str, session: &Session) -> Result<()> {
+    let mut writer = BufWriter::new(writer);
+    write_header(&mut writer, key, &session.meta)?;
     let mut parent = None;
     for entry in &session.entries {
-        let id = old_ids
-            .get_mut(&(entry.created_at, entry.content.as_str()))
-            .and_then(|candidates| {
-                let index = candidates.iter().position(|(old, _)| {
-                    old.entry_kind == entry.entry_kind
-                        && old.tool_calls == entry.tool_calls
-                        && old.tool_call_id == entry.tool_call_id
-                        && old.tool_name == entry.tool_name
-                        && old.metadata == entry.metadata
-                })?;
-                candidates.remove(index).map(|(_, id)| id)
-            })
-            .unwrap_or_else(uuid::Uuid::new_v4);
-        let record = MessageRecord::from_entry(entry, id, parent)?;
+        let record = MessageRecord::from_entry(entry, uuid::Uuid::new_v4(), parent)?;
         parent = Some(record.uuid);
         serde_json::to_writer(&mut writer, &record)?;
         writer.write_all(b"\n")?;
     }
     writer.flush()?;
+    Ok(())
+}
+
+/// Change the header of a transcript. The body is copied as it is, never
+/// parsed, so the cost does not grow with the session.
+fn update_header(
+    dir: &Path,
+    tails: &Mutex<HashMap<String, Tail>>,
+    key: &str,
+    action: impl FnOnce(&mut Metadata),
+) -> Result<()> {
+    let path = session_path(dir, key);
+    tails
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
+        .remove(key);
+    if !path.exists() {
+        let mut meta = Metadata::default();
+        action(&mut meta);
+        return replace_file(dir, &path, |file| write_header(file, key, &meta));
+    }
+    let header = read_header(&path)?;
+    if header.legacy {
+        let mut session = read_session(&path)?;
+        action(&mut session.meta);
+        return write_session(dir, key, &session);
+    }
+    let mut meta = header.meta.clone();
+    action(&mut meta);
+    if meta == header.meta {
+        return Ok(());
+    }
+    replace_file(dir, &path, |file| {
+        write_header(file, key, &meta)?;
+        let mut body = File::open(&path)?;
+        body.seek(SeekFrom::Start(header.len))?;
+        std::io::copy(&mut body, file)?;
+        Ok(())
+    })
+}
+
+/// Position of the last newline before `end`.
+fn last_newline(file: &mut File, end: u64) -> Result<Option<u64>> {
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut position = end;
+    while position > 0 {
+        let size = position.min(buffer.len() as u64);
+        position -= size;
+        let chunk = &mut buffer[..usize::try_from(size)?];
+        file.seek(SeekFrom::Start(position))?;
+        file.read_exact(chunk)?;
+        if let Some(at) = chunk.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(Some(position + at as u64));
+        }
+    }
+    Ok(None)
+}
+
+/// Find where a transcript ends. A last line without a newline is a write
+/// that did not finish; the writer cuts it off.
+fn read_tail(file: &mut File) -> Result<Tail> {
+    let len = file.metadata()?.len();
+    let last = last_newline(file, len)?.context("missing session header")?;
+    if last + 1 != len {
+        file.set_len(last + 1)?;
+    }
+    let start = last_newline(file, last)?.map(|at| at + 1);
+    let Some(start) = start else {
+        return Ok(Tail {
+            len: last + 1,
+            last_uuid: None,
+            last_id: 0,
+            last_turn: -1,
+        });
+    };
+    let mut line = vec![0u8; usize::try_from(last - start)?];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut line)?;
+    let record: MessageRecord =
+        serde_json::from_slice(&line).context("invalid last session record")?;
+    Ok(Tail {
+        len: last + 1,
+        last_uuid: Some(record.uuid),
+        last_id: record.entry_id,
+        last_turn: record.turn_index,
+    })
+}
+
+fn append_entries(
+    dir: &Path,
+    tails: &Mutex<HashMap<String, Tail>>,
+    key: &str,
+    entries: Vec<SessionEntry>,
+) -> Result<()> {
+    let path = session_path(dir, key);
+    if !path.exists() {
+        replace_file(dir, &path, |file| {
+            write_header(file, key, &Metadata::default())
+        })?;
+    } else if read_header(&path)?.legacy {
+        let session = read_session(&path)?;
+        write_session(dir, key, &session)?;
+    }
+    let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
+    let len = file.metadata()?.len();
+    let cached = tails
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
+        .remove(key)
+        .filter(|tail| tail.len == len);
+    let mut tail = match cached {
+        Some(tail) => tail,
+        None => read_tail(&mut file)?,
+    };
+    let mut line = Vec::new();
+    for mut entry in entries {
+        tail.last_id = tail.last_id.checked_add(1).context("entry ID overflow")?;
+        tail.last_turn = tail.last_turn.checked_add(1).context("turn overflow")?;
+        entry.id = tail.last_id;
+        entry.turn_index = tail.last_turn;
+        let record = MessageRecord::from_entry(&entry, uuid::Uuid::new_v4(), tail.last_uuid)?;
+        line.clear();
+        serde_json::to_writer(&mut line, &record)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        tail.last_uuid = Some(record.uuid);
+    }
+    file.sync_data()?;
+    tail.len = file.metadata()?.len();
+    tails
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
+        .insert(key.to_owned(), tail);
     Ok(())
 }
 
@@ -877,7 +1176,7 @@ mod tests {
     fn session_serialization_batches_small_writes() {
         let session = multiline_session();
         let mut writer = CountingWriter::default();
-        write_session_records(&mut writer, "example", &session, None).unwrap();
+        write_session_records(&mut writer, "example", &session).unwrap();
         assert!(
             writer.writes < session.entries.len(),
             "{} writes for {} records",
@@ -900,9 +1199,11 @@ mod tests {
     fn large_multiline_sessions_round_trip() {
         let directory = tempfile::tempdir().unwrap();
         let session = multiline_session();
-        write_session(directory.path(), "example", &session, None).unwrap();
+        write_session(directory.path(), "example", &session).unwrap();
         assert_eq!(
-            read_sessions(directory.path()).unwrap()["example"].entries,
+            read_session(&session_path(directory.path(), "example"))
+                .unwrap()
+                .entries,
             session.entries
         );
     }
@@ -918,9 +1219,7 @@ mod tests {
                 Ok(())
             }
         }
-        assert!(
-            write_session_records(FailingWriter, "example", &Session::default(), None).is_err()
-        );
+        assert!(write_session_records(FailingWriter, "example", &Session::default()).is_err());
     }
 
     #[tokio::test]
@@ -932,7 +1231,7 @@ mod tests {
         assistant.tool_calls =
             Some(serde_json::json!([{ "id": "call", "name": "example", "arguments": {} }]));
         let entries = [entry("example", "question", 0), assistant];
-        store.rewrite("example", &entries).await.unwrap();
+        store.append("example", &entries, None).await.unwrap();
         let path = session_path(dir.path(), "example");
         let text = fs::read_to_string(&path).unwrap();
         let records: Vec<serde_json::Value> = text
@@ -947,7 +1246,9 @@ mod tests {
         assert_eq!(records[2]["message"]["role"], "assistant");
         assert_eq!(records[2]["message"]["content"], "answer");
         assert!(records[2]["timestamp"].as_str().unwrap().ends_with('Z'));
-        assert_eq!(store.load("example").await.unwrap(), entries);
+        let loaded = store.load("example").await.unwrap();
+        assert_eq!(loaded[1].tool_calls, entries[1].tool_calls);
+        assert_eq!(loaded[1].content, "answer");
         store.update_title("example", "Title").await.unwrap();
         let updated = fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().nth(1), updated.lines().nth(1));
@@ -956,36 +1257,112 @@ mod tests {
         assert_eq!(store.load("example").await.unwrap().len(), 4);
     }
 
+    fn body(path: &Path) -> Vec<u8> {
+        let bytes = fs::read(path).unwrap();
+        let start = bytes.iter().position(|b| *b == b'\n').unwrap() + 1;
+        bytes[start..].to_vec()
+    }
+
     #[tokio::test]
-    async fn rewrites_keep_message_ids_when_system_context_or_positions_change() {
+    async fn appends_extend_the_chain_and_leave_earlier_bytes_alone() {
         let dir = tempfile::tempdir().unwrap();
         let key = "example";
+        let path = session_path(dir.path(), key);
         let store = SessionStore::open(dir.path()).unwrap();
-        let mut system = entry(key, "Initial system context", 0);
-        system.entry_kind = SessionEntryKind::SystemPrompt;
-        let mut answer = entry(key, "Answer", 2);
-        answer.entry_kind = SessionEntryKind::Assistant;
-        let question = entry(key, "Question", 1);
         store
-            .rewrite(key, &[system.clone(), question.clone(), answer.clone()])
+            .append(key, &[entry(key, "one", 7), entry(key, "two", 7)], None)
             .await
             .unwrap();
-        let before = read_sessions(dir.path()).unwrap().remove(key).unwrap();
+        let before = fs::read(&path).unwrap();
 
-        system.content = "Refreshed system context".into();
-        let mut notice = entry(key, "Context notice", 1);
-        notice.entry_kind = SessionEntryKind::Developer { tag: None };
-        let mut question = question;
-        question.turn_index = 2;
-        answer.turn_index = 3;
-        let after = [system, notice, question, answer];
+        // A new handle reads the last line; the same handle uses its cache.
         let reopened = SessionStore::open(dir.path()).unwrap();
-        reopened.rewrite(key, &after).await.unwrap();
-        let stored = read_sessions(dir.path()).unwrap().remove(key).unwrap();
-        assert_eq!(stored.entries, after);
-        assert_eq!(stored.message_ids[2..], before.message_ids[1..]);
-        assert_ne!(stored.message_ids[0], before.message_ids[0]);
+        reopened
+            .append(key, &[entry(key, "three", 0)], None)
+            .await
+            .unwrap();
+        reopened
+            .append(key, &[entry(key, "four", 0)], None)
+            .await
+            .unwrap();
+        let after = fs::read(&path).unwrap();
+        assert!(after.starts_with(&before));
+
+        let records: Vec<serde_json::Value> = String::from_utf8(after)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 4);
+        assert!(records[0]["parentUuid"].is_null());
+        for pair in records.windows(2) {
+            assert_eq!(pair[1]["parentUuid"], pair[0]["uuid"]);
+        }
+        let ids: Vec<_> = records.iter().map(|r| r["entryId"].as_i64()).collect();
+        let turns: Vec<_> = records.iter().map(|r| r["turnIndex"].as_i64()).collect();
+        assert_eq!(ids, [Some(1), Some(2), Some(3), Some(4)]);
+        assert_eq!(turns, [Some(0), Some(1), Some(2), Some(3)]);
+        let loaded = reopened.load(key).await.unwrap();
+        let text: Vec<_> = loaded.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(text, ["one", "two", "three", "four"]);
     }
+
+    #[tokio::test]
+    async fn a_header_change_keeps_the_body_and_later_appends_continue() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "example";
+        let path = session_path(dir.path(), key);
+        let store = SessionStore::open(dir.path()).unwrap();
+        store
+            .append(key, &[entry(key, "one", 0)], None)
+            .await
+            .unwrap();
+        let body_before = body(&path);
+        store.update_title(key, "Title").await.unwrap();
+        assert_eq!(body(&path), body_before);
+        let header: serde_json::Value =
+            serde_json::from_str(fs::read_to_string(&path).unwrap().lines().next().unwrap())
+                .unwrap();
+        assert_eq!(header["metadata"]["title"], "Title");
+
+        store
+            .append(key, &[entry(key, "two", 0)], None)
+            .await
+            .unwrap();
+        assert!(body(&path).starts_with(&body_before));
+        let loaded = store.load(key).await.unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].id, 2);
+        let summary = store.header(key).await.unwrap().unwrap();
+        assert_eq!(summary.title.as_deref(), Some("Title"));
+    }
+
+    #[tokio::test]
+    async fn a_torn_last_line_is_ignored_and_cut_off_by_the_next_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "example";
+        let path = session_path(dir.path(), key);
+        let store = SessionStore::open(dir.path()).unwrap();
+        store
+            .append(key, &[entry(key, "saved", 0)], None)
+            .await
+            .unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"uu");
+        fs::write(&path, &bytes).unwrap();
+
+        let reopened = SessionStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.load(key).await.unwrap().len(), 1);
+        reopened
+            .append(key, &[entry(key, "next", 0)], None)
+            .await
+            .unwrap();
+        let loaded = reopened.load(key).await.unwrap();
+        let text: Vec<_> = loaded.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(text, ["saved", "next"]);
+    }
+
     #[tokio::test]
     async fn reads_previous_jsonl_format_and_upgrades_on_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -1013,13 +1390,14 @@ mod tests {
         assert_eq!(store.load("example").await.unwrap()[0].content, "saved");
     }
     #[tokio::test]
-    async fn rejects_broken_parent_chain_without_overwriting() {
+    async fn rejects_broken_parent_chain() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         store
-            .rewrite(
+            .append(
                 "example",
                 &[entry("example", "one", 0), entry("example", "two", 1)],
+                None,
             )
             .await
             .unwrap();
@@ -1032,8 +1410,13 @@ mod tests {
         records[2]["parentUuid"] = serde_json::Value::Null;
         let broken = records.iter().map(|r| format!("{r}\n")).collect::<String>();
         fs::write(&path, &broken).unwrap();
-        assert!(store.update_title("example", "Title").await.is_err());
-        assert_eq!(fs::read_to_string(path).unwrap(), broken);
+        assert!(store.load("example").await.is_err());
+        store.update_title("example", "Title").await.unwrap();
+        assert_eq!(body(&path), body_of(&broken));
+    }
+
+    fn body_of(text: &str) -> Vec<u8> {
+        text.split_once('\n').unwrap().1.as_bytes().to_vec()
     }
     #[tokio::test]
     async fn a_mixed_model_turn_is_saved_once_with_its_billed_costs() {
@@ -1069,12 +1452,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round_trip_rewrite_branch_and_prune() {
+    async fn round_trip_append_branch_and_prune() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         let key = "../".repeat(100);
         store
-            .rewrite(&key, &[entry(&key, "hello\nworld", 0)])
+            .append(&key, &[entry(&key, "hello\nworld", 0)], None)
             .await
             .unwrap();
         store
@@ -1137,16 +1520,12 @@ mod tests {
             Some(ReasoningLevel::High)
         );
         reopened
-            .rewrite(&key, &[entry(&key, "changed", 0), entry(&key, "second", 1)])
+            .append(&key, &[entry(&key, "second", 0)], None)
             .await
             .unwrap();
-        reopened
-            .rewrite(&key, &[entry(&key, "shortened", 0)])
-            .await
-            .unwrap();
-        assert_eq!(reopened.branch(&key, "branch").await.unwrap(), 1);
+        assert_eq!(reopened.branch(&key, "branch").await.unwrap(), 2);
         assert_eq!(reopened.load("branch").await.unwrap()[0].chat_key, "branch");
-        assert_eq!(reopened.prune(1).await.unwrap(), 2);
+        assert_eq!(reopened.prune(1).await.unwrap(), 4);
         assert!(reopened.list_sessions().await.unwrap().is_empty());
     }
     #[tokio::test]
@@ -1156,7 +1535,8 @@ mod tests {
         let b = SessionStore::open(dir.path()).unwrap();
         let one = entry("same", "one", 0);
         let two = entry("same", "two", 1);
-        let (a, b) = tokio::join!(a.save_entry(&one), b.save_entry(&two));
+        let (one, two) = ([one], [two]);
+        let (a, b) = tokio::join!(a.append("same", &one, None), b.append("same", &two, None));
         a.unwrap();
         b.unwrap();
         assert_eq!(
@@ -1174,14 +1554,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         store
-            .rewrite("key", &[entry("key", "saved", 0)])
+            .append("key", &[entry("key", "saved", 0)], None)
             .await
             .unwrap();
         let path = session_path(dir.path(), "key");
         let mut bytes = fs::read(&path).unwrap();
-        bytes.extend_from_slice(b"{broken");
+        bytes.extend_from_slice(b"{broken\n");
         fs::write(&path, &bytes).unwrap();
-        assert!(store.rewrite("key", &[]).await.is_err());
+        assert!(store.load("key").await.is_err());
+        assert!(store.list_sessions().await.is_err());
         assert_eq!(fs::read(path).unwrap(), bytes);
     }
     #[cfg(feature = "session-sqlite-import")]
