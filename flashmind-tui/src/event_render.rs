@@ -321,7 +321,8 @@ pub struct EventRenderer {
     expand_reasoning: bool,
     /// Terminal width for right-aligned elapsed times.
     width: usize,
-    /// Accumulated output lines for resize redraw.
+    /// Lines the tests read back. The transcript owns the real ones.
+    #[cfg(test)]
     lines: Vec<Line<'static>>,
     /// Whether tool output is shown (true) or collapsed to a hint (false).
     expand_tools: bool,
@@ -401,6 +402,7 @@ impl EventRenderer {
             pending_changes: FileChanges::default(),
             turn_start: None,
             width: 80,
+            #[cfg(test)]
             lines: Vec::new(),
             expand_tools: false,
             compact_commands: false,
@@ -418,6 +420,7 @@ impl EventRenderer {
     /// Also regenerates any separator lines in the buffer to match the new
     /// width, so resize redraws show full-width horizontal rules.
     pub fn set_width(&mut self, width: usize) {
+        #[cfg(test)]
         if width != self.width {
             for line in &mut self.lines {
                 if is_separator_line(line) {
@@ -982,27 +985,32 @@ impl EventRenderer {
         }
     }
 
-    /// Record emitted actions into the internal line buffer for resize redraw.
+    /// Record emitted actions into the test line buffer.
+    #[cfg(test)]
     pub fn record_actions(&mut self, actions: &[RenderAction]) {
         apply_to_lines(&mut self.lines, actions, self.expand_tools);
     }
 
-    /// All accumulated output lines (for resize redraw).
+    /// All accumulated output lines.
+    #[cfg(test)]
     pub fn lines(&self) -> &[Line<'static>] {
         &self.lines
     }
 
-    /// Push an arbitrary line into the buffer (e.g. user echo, greeting).
+    /// Push an arbitrary line into the buffer.
+    #[cfg(test)]
     pub fn push_line(&mut self, line: Line<'static>) {
         self.lines.push(line);
     }
 
-    /// Clear accumulated lines (e.g. on new turn).
+    /// Clear accumulated lines.
+    #[cfg(test)]
     pub fn clear_lines(&mut self) {
         self.lines.clear();
     }
 
     pub(crate) fn clear_transcript(&mut self) {
+        #[cfg(test)]
         self.lines.clear();
         self.text_buffer.clear();
         self.reasoning_buffer.clear();
@@ -1204,11 +1212,13 @@ fn diff_lines(path: &str, diff: &[DiffLine]) -> Vec<Line<'static>> {
     lines
 }
 
+#[cfg(test)]
 fn is_separator_line(line: &Line<'_>) -> bool {
     let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     !text.is_empty() && text.chars().all(|c| c == '\u{2500}')
 }
 
+#[cfg(test)]
 fn make_separator(width: usize) -> Line<'static> {
     Line::from(Span::styled(
         "\u{2500}".repeat(width.saturating_sub(1)),
