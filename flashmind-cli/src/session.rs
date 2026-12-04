@@ -275,6 +275,11 @@ impl Restore {
     }
 
     fn push_entry(&mut self, entry: ConversationEntry) {
+        // Older versions saved what is rebuilt each turn; it is not counted
+        // by compactions and rewinds, so it is left out.
+        if !entry.persists() {
+            return;
+        }
         if entry.is_interaction_mode() {
             self.mode = Some(entry);
         } else if let Some(dropped) = entry.rewound() {
@@ -1018,5 +1023,45 @@ mod tests {
             ]
         );
         assert_eq!(loaded.system_additions, ["extra rules"]);
+    }
+    #[tokio::test]
+    async fn lines_that_are_no_longer_saved_do_not_count_toward_a_rewind() {
+        let store = open_ephemeral_store().await.unwrap();
+        let line = |kind, content: &str, metadata| SessionEntry {
+            id: 0,
+            chat_key: "example".into(),
+            entry_kind: kind,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_name: None,
+            metadata,
+            turn_index: 0,
+            created_at: 100,
+        };
+        let developer = |tag: &str| SessionEntryKind::Developer {
+            tag: Some(tag.into()),
+        };
+        let lines = vec![
+            line(SessionEntryKind::User, "one", None),
+            line(developer("reminder"), "old reminder", None),
+            line(SessionEntryKind::Assistant, "answer one", None),
+            line(developer("memory"), "old memory", None),
+            line(SessionEntryKind::User, "two", None),
+            line(
+                developer("rewind"),
+                "",
+                Some(serde_json::json!({"dropped": 1})),
+            ),
+        ];
+        store.append("example", &lines, None).await.unwrap();
+        let loaded = load_session(&store, "example", "sys").await.unwrap();
+        let text: Vec<_> = loaded
+            .conversation
+            .entries()
+            .iter()
+            .map(ConversationEntry::content)
+            .collect();
+        assert_eq!(text, ["sys", "one", "answer one"]);
     }
 }
