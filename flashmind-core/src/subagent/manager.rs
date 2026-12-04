@@ -27,6 +27,8 @@ pub struct AgentManager {
     gate: Option<Arc<dyn ToolGate>>,
     compaction_override: Option<CompactionOverride>,
     retain_transcript: AtomicBool,
+    /// Fires after any agent's status changes, so waiters re-check it.
+    changed: Arc<Notify>,
 }
 
 impl AgentManager {
@@ -40,6 +42,7 @@ impl AgentManager {
             gate: None,
             compaction_override: None,
             retain_transcript: AtomicBool::new(false),
+            changed: Arc::new(Notify::new()),
         }
     }
 
@@ -53,6 +56,12 @@ impl AgentManager {
     /// Whether a view can open a subagent's conversation.
     pub fn retains_transcript(&self) -> bool {
         self.retain_transcript.load(Ordering::Relaxed)
+    }
+
+    /// Fires after the status of any agent changes. Register with
+    /// `notified()` and `enable()` before reading statuses, so no change is lost.
+    pub(crate) fn changed(&self) -> &Notify {
+        &self.changed
     }
 
     /// Give every agent this manager spawns the same compaction rule.
@@ -162,7 +171,7 @@ impl AgentManager {
             pending_model: None,
         }));
         let status = Arc::new(Mutex::new(AgentStatus::Running { turn: 0 }));
-        let changed = Arc::new(Notify::new());
+        let changed = self.changed.clone();
         let handle = Arc::new(AgentHandle {
             id,
             name: builder.name,

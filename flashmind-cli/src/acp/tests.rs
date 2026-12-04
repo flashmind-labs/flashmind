@@ -1911,10 +1911,24 @@ async fn connect_raw(
     air: bool,
     client: impl AsyncFnOnce(ConnectionTo<AcpAgent>, Raw) -> Result<(), agent_client_protocol::Error>,
 ) {
-    let mut server = Server::new(Scripted {
-        script,
-        pricing: ModelPricing::default(),
-    });
+    connect_raw_opener(
+        Scripted {
+            script,
+            pricing: ModelPricing::default(),
+        },
+        air,
+        client,
+    )
+    .await;
+}
+
+/// [`connect_raw`] over any opener.
+async fn connect_raw_opener(
+    opener: impl Opener,
+    air: bool,
+    client: impl AsyncFnOnce(ConnectionTo<AcpAgent>, Raw) -> Result<(), agent_client_protocol::Error>,
+) {
+    let mut server = Server::new(opener);
     let isolated = tempfile::tempdir().unwrap();
     server.presence_file = Some(isolated.path().join("absent-presence.json"));
     let (updates_tx, updates) = mpsc::unbounded_channel();
@@ -3959,4 +3973,124 @@ async fn a_spawned_agent_is_reported_while_the_parent_is_idle_and_its_card_is_se
         Ok(())
     })
     .await;
+}
+
+/// [`Scripted`] sessions whose subagent manager the test shares.
+struct Managed {
+    scripted: Scripted,
+    manager: Arc<flashmind_core::AgentManager>,
+}
+
+#[async_trait]
+impl Opener for Managed {
+    async fn open(&self, cwd: &Path, resume: Option<&str>, subagents: bool) -> Result<Opened> {
+        let mut opened = self.scripted.open(cwd, resume, subagents).await?;
+        opened.subagents = Some(self.manager.clone());
+        Ok(opened)
+    }
+}
+
+/// A subagent model that answers once the test releases its gate.
+struct GatedModel(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl LlmProvider for GatedModel {
+    fn name(&self) -> &str {
+        "gated"
+    }
+
+    fn provider(&self) -> Provider {
+        Provider::Ollama
+    }
+
+    fn complete(&self, _: CompletionRequest) -> CompletionStream {
+        let gate = self.0.clone();
+        Box::pin(
+            stream::once(async move {
+                gate.notified().await;
+                Ok(StreamEvent::ContentDelta("Result".into()))
+            })
+            .chain(stream::once(async {
+                Ok(StreamEvent::Finished(FinishReason::Stop))
+            })),
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_finished_subagent_wakes_the_idle_session_and_the_client_sees_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let script = Script::new([
+        Reply::Text("One."),
+        Reply::Text("Two."),
+        Reply::Text("Three."),
+    ]);
+    let manager = Arc::new(flashmind_core::AgentManager::new(1, 1));
+    let opener = Managed {
+        scripted: Scripted {
+            script: script.clone(),
+            pricing: ModelPricing::default(),
+        },
+        manager: manager.clone(),
+    };
+    connect_raw_opener(opener, true, async |cx, mut updates| {
+        let session = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        let id = session.session_id;
+        cx.send_request(PromptRequest::new(id.clone(), text("First.")))
+            .block_task()
+            .await?;
+
+        // The parent is idle; the subagent finishes and nobody prompts.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        manager
+            .spawn(
+                flashmind_core::SpawnBuilder::new("Review it.", Arc::new(GatedModel(gate.clone())))
+                    .name("reviewer"),
+            )
+            .await
+            .expect("the subagent starts");
+        gate.notify_one();
+
+        let spawned = next_update(&mut updates, "async_task_spawned").await;
+        assert_eq!(spawned["taskType"], "turn");
+        assert_eq!(spawned["showInTranscript"], false);
+        assert_eq!(spawned["canStop"], false);
+        assert!(spawned.get("toolCallId").is_none(), "{spawned}");
+        let chunk = next_update(&mut updates, "agent_message_chunk").await;
+        assert_eq!(chunk["content"]["text"], "Two.");
+        let ended = next_update(&mut updates, "async_task_state_update").await;
+        assert_eq!(ended["asyncTaskId"], spawned["asyncTaskId"]);
+        assert_eq!(ended["state"], "completed");
+        assert_eq!(script.requests.lock().unwrap().len(), 2);
+
+        cx.send_request(PromptRequest::new(id, text("Later.")))
+            .block_task()
+            .await?;
+        Ok(())
+    })
+    .await;
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let wake = &requests[1].messages;
+    assert_eq!(
+        wake.iter()
+            .filter(|message| message.role == Role::User)
+            .count(),
+        1
+    );
+    assert!(
+        wake.iter()
+            .any(|message| message.content.contains("Subagent reviewer"))
+    );
+    let delivered = |messages: &[flashmind_types::Message]| {
+        messages
+            .iter()
+            .filter(|message| message.content.contains("Subagent reviewer"))
+            .count()
+    };
+    assert_eq!(delivered(&requests[2].messages), 1);
 }

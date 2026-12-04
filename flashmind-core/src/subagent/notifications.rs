@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
+use super::handle::{AgentCompletion, AgentHandle};
 use super::{AgentManager, AgentStatus};
 use crate::{Conversation, ConversationEntry};
 
@@ -57,18 +58,42 @@ impl Notifications {
         self.manager.active_count().await
     }
 
+    /// The response `handle` finished since the last delivery, if any.
+    fn finished_since_delivery(&self, handle: &AgentHandle) -> Option<AgentCompletion> {
+        let offset = self.delivered.get(&handle.id).copied().unwrap_or(0);
+        handle.completion_since(offset)
+    }
+
+    /// Whether [`Self::take`] would return anything, without consuming it.
+    pub fn has_finished(&self) -> bool {
+        self.manager
+            .conversations()
+            .iter()
+            .any(|handle| self.finished_since_delivery(handle).is_some())
+    }
+
+    /// Wait until a response has finished that was not delivered yet.
+    /// Cancel-safe: dropping it loses nothing.
+    pub async fn finished(&self) {
+        loop {
+            let changed = self.manager.changed().notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.has_finished() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// Take every response that finished since the last call.
     pub fn take(&mut self) -> Vec<Notification> {
         let mut finished = Vec::new();
         for handle in self.manager.conversations() {
-            let offset = self.delivered.get(&handle.id).copied().unwrap_or(0);
-            let Some(completion) = handle.completion_since(offset) else {
+            let Some(completion) = self.finished_since_delivery(&handle) else {
                 continue;
             };
             self.delivered.insert(handle.id, completion.responses);
-            if completion.status.is_running() {
-                continue;
-            }
             finished.push(Notification {
                 id: handle.id,
                 name: handle.name.clone(),

@@ -137,7 +137,8 @@ pub(super) enum TaskUpdate {
         description: String,
         show_in_transcript: bool,
         can_stop: bool,
-        tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
     AsyncTaskStateUpdate {
         async_task_id: String,
@@ -218,7 +219,7 @@ impl Tasks {
                     description: command,
                     show_in_transcript: true,
                     can_stop: true,
-                    tool_call_id,
+                    tool_call_id: Some(tool_call_id),
                 }
             }
             JobEvent::Ended { id, end, summary } => TaskUpdate::AsyncTaskStateUpdate {

@@ -37,9 +37,11 @@ use flashmind_types::{AgentEvent, AgentInput, ContentPart};
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 use super::background::{
-    self, BackgroundResponse, BackgroundTaskRequest, Foreground, StopRequest, StopResponse, Tasks,
+    self, BackgroundResponse, BackgroundTaskRequest, Foreground, StopRequest, StopResponse,
+    TaskNotification, TaskState, TaskUpdate, Tasks,
 };
 use super::open::{Opened, Opener, Saved};
 use super::settings::{Settings, parse_level};
@@ -83,6 +85,9 @@ enum Owner {
     /// Idle steering starts a turn owned by the session task. Its request
     /// answers at startup; completion and errors are sent as session updates.
     Steering(Option<Responder<SteeringResponse>>),
+    /// A turn the session starts for finished subagent results. It has no
+    /// request to answer, and errors are sent as session updates.
+    Wake,
 }
 
 struct CancelTurnOnDrop(CancellationToken);
@@ -428,6 +433,7 @@ impl Server {
             notifications: opened.subagents.clone().map(Notifications::new),
             pending: pending.clone(),
             tasks: Tasks::new(events),
+            async_tasks: self.async_tasks.load(Ordering::Relaxed),
             foreground: foreground.clone(),
             steering: steering.clone(),
             opened,
@@ -570,7 +576,7 @@ impl Server {
         match prompt.owner {
             Owner::Prompt(responder) => responder.respond_with_error(error),
             Owner::Steering(Some(responder)) => responder.respond_with_error(error),
-            Owner::Steering(None) => Ok(()),
+            Owner::Steering(None) | Owner::Wake => Ok(()),
         }
     }
 
@@ -788,6 +794,8 @@ struct Session {
     notifications: Option<Notifications>,
     pending: Arc<Mutex<VecDeque<CancellationToken>>>,
     tasks: Tasks,
+    /// The client declared `asyncTasks`, so wake turns are reported as tasks.
+    async_tasks: bool,
     foreground: Foreground,
     steering: Arc<Mutex<steering::State>>,
     /// The session's update state. Spawned agents report between turns, and
@@ -847,6 +855,10 @@ impl Session {
                 }
                 () = until(due) => {
                     self.release_idle()?;
+                    continue;
+                }
+                () = finished(self.notifications.as_ref()) => {
+                    self.wake().await?;
                     continue;
                 }
             };
@@ -935,21 +947,71 @@ impl Session {
                         Error::invalid_request().data("the turn was cancelled before startup")
                     }))?
                 }
-                Owner::Steering(None) => {
-                    if let Err(error) = answer {
-                        self.cx.send_notification(SessionNotification::new(
-                            self.id.clone(),
-                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                ContentBlock::Text(TextContent::new(format!(
-                                    "Turn failed: {error}"
-                                ))),
-                            )),
-                        ))?;
-                    }
-                }
+                Owner::Steering(None) | Owner::Wake => self.report_failure(answer)?,
             }
         }
         Ok(())
+    }
+
+    /// Tells the client about a turn nobody awaits when it failed.
+    fn report_failure(&self, answer: Result<StopReason, Error>) -> Result<(), Error> {
+        if let Err(error) = answer {
+            self.cx.send_notification(SessionNotification::new(
+                self.id.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(format!("Turn failed: {error}")),
+                ))),
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Runs a turn for subagent results that finished while the session was
+    /// idle. The client sees it as a `turn` task, and `session/cancel` reaches it.
+    async fn wake(&mut self) -> Result<(), Error> {
+        if !self
+            .notifications
+            .as_ref()
+            .is_some_and(Notifications::has_finished)
+        {
+            return Ok(());
+        }
+        let token = CancellationToken::new();
+        lock(&self.pending).push_front(token.clone());
+        let task = Uuid::new_v4().to_string();
+        if self.async_tasks {
+            self.cx.send_notification(TaskNotification {
+                session_id: self.id.clone(),
+                update: TaskUpdate::AsyncTaskSpawned {
+                    async_task_id: task.clone(),
+                    name: "Subagent results".to_owned(),
+                    task_type: "turn".to_owned(),
+                    description: String::new(),
+                    show_in_transcript: false,
+                    can_stop: false,
+                    tool_call_id: None,
+                },
+            })?;
+        }
+        let request = PromptRequest::new(self.id.clone(), vec![]);
+        let answer = self.turn(&request, "", &token, &mut Owner::Wake).await;
+        lock(&self.pending).pop_front();
+        if self.async_tasks {
+            let state = match &answer {
+                Ok(StopReason::Cancelled) => TaskState::Stopped,
+                Ok(_) => TaskState::Completed,
+                Err(_) => TaskState::Failed,
+            };
+            self.cx.send_notification(TaskNotification {
+                session_id: self.id.clone(),
+                update: TaskUpdate::AsyncTaskStateUpdate {
+                    async_task_id: task,
+                    state,
+                    summary: None,
+                },
+            })?;
+        }
+        self.report_failure(answer)
     }
 
     /// Answers a command flsh runs itself, without the model.
@@ -1132,11 +1194,14 @@ impl Session {
         self.settings.apply(&mut self.opened).await;
         let conversation = &mut self.opened.conversation;
         let steering = matches!(owner, Owner::Steering(_));
+        let wake = matches!(owner, Owner::Wake);
         if let Some(notifications) = &mut self.notifications {
             notifications.deliver(conversation);
         }
         let entries_before = conversation.entries().len();
-        let input = if steering {
+        let input = if wake {
+            AgentInput::Resume
+        } else if steering {
             conversation.add(steering::entry(&request.prompt));
             AgentInput::Resume
         } else {
@@ -1153,7 +1218,7 @@ impl Session {
             run.finish(conversation);
             return Err(error);
         }
-        if !steering && !cancel.is_cancelled() {
+        if !steering && !wake && !cancel.is_cancelled() {
             self.start_title(text)?;
         }
         let Opened {
@@ -1566,6 +1631,14 @@ impl TurnUpdates<'_> {
         self.tasks.mark(&mut update);
         self.cx
             .send_notification(SessionNotification::new(self.id.clone(), update))
+    }
+}
+
+/// Waits until a subagent response is waiting, or forever without subagents.
+async fn finished(notifications: Option<&Notifications>) {
+    match notifications {
+        Some(notifications) => notifications.finished().await,
+        None => std::future::pending().await,
     }
 }
 
