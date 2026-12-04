@@ -8,19 +8,42 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{Client, Error};
 use flashmind_core::{ConversationEntry, EntryKind};
+use flashmind_memory::session::SessionStore;
+use tokio::sync::mpsc;
+
+use crate::session::session_to_conv;
+
+/// Lines read ahead of the client.
+const LINES_IN_FLIGHT: usize = 32;
 use flashmind_types::ContentPart;
 
-pub(super) fn replay(
+/// Send the saved transcript to the client one line at a time. Only the
+/// line being sent is in memory.
+pub(super) async fn replay(
     cx: &ConnectionTo<Client>,
     id: &SessionId,
-    entries: &[ConversationEntry],
+    store: &SessionStore,
 ) -> Result<(), Error> {
-    for entry in entries {
-        for update in updates(entry) {
+    let lines = store
+        .read(id.0.as_ref())
+        .map_err(|error| Error::internal_error().data(error.to_string()))?;
+    let (sender, mut received) = mpsc::channel(LINES_IN_FLIGHT);
+    let reader = tokio::task::spawn_blocking(move || {
+        for line in lines {
+            if sender.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    while let Some(line) = received.recv().await {
+        let line = line.map_err(|error| Error::internal_error().data(error.to_string()))?;
+        for update in updates(&session_to_conv(&line)) {
             cx.send_notification(SessionNotification::new(id.clone(), update))?;
         }
     }
-    Ok(())
+    reader
+        .await
+        .map_err(|error| Error::internal_error().data(error.to_string()))
 }
 
 fn chunk(text: &str) -> ContentChunk {

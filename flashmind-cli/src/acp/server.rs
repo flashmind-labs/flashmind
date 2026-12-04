@@ -28,6 +28,7 @@ use flashmind_core::{
     AgentRun, CancellationToken, Checkpoint, Conversation, ConversationEntry, EntryKind,
     RunBoundary, ToolBatchEvent,
 };
+use flashmind_memory::session::SessionStore;
 use flashmind_skills::Skill;
 use flashmind_tools::ToolSync;
 use flashmind_tools::background::Jobs;
@@ -100,7 +101,8 @@ struct Handle {
     subagents: bool,
     presence: Presence,
     settings: Arc<Settings>,
-    history: Arc<Mutex<Vec<ConversationEntry>>>,
+    /// Where the transcript is saved, read again to replay it.
+    store: Option<SessionStore>,
     prompts: mpsc::Sender<Prompt>,
     /// The tokens of the prompts sent and not yet answered.
     pending: Arc<Mutex<VecDeque<CancellationToken>>>,
@@ -301,14 +303,16 @@ impl Server {
                         subagents(request.meta.as_ref()),
                     )
                     .await?;
-                let history = {
+                let store = {
                     let sessions = server.lock();
                     let handle = sessions
                         .get(&id)
                         .ok_or_else(|| Error::from(SchemaError::session_not_found(id.clone())))?;
-                    lock(&handle.history).clone()
+                    handle.store.clone()
                 };
-                super::history::replay(&opening, &id, &history)?;
+                if let Some(store) = store {
+                    super::history::replay(&opening, &id, &store).await?;
+                }
                 let options = server.config_options(&id).await?;
                 Ok::<_, Error>((id, options))
             }
@@ -404,7 +408,7 @@ impl Server {
             .save_model()
             .await
             .map_err(|error| failed("could not save the model", &error))?;
-        let history = Arc::new(Mutex::new(opened.conversation.entries().to_vec()));
+        let store = opened.saved.as_ref().map(|saved| saved.store.clone());
         let presence = Presence::with_locator(&opened.key, cwd, self.presence_file.clone());
         if let Some(saved) = &opened.title {
             presence.updates().title(&opened.key, saved);
@@ -418,7 +422,6 @@ impl Server {
             title_attempted: false,
             presence: presence.updates(),
             settings: settings.clone(),
-            history: history.clone(),
             cx: cx.clone(),
             id: id.clone(),
             cwd: cwd.to_path_buf(),
@@ -449,7 +452,7 @@ impl Server {
                 subagents,
                 presence,
                 settings,
-                history,
+                store,
                 prompts,
                 pending,
                 tool_sync,
@@ -778,7 +781,6 @@ struct Session {
     title_attempted: bool,
     presence: PresenceUpdates,
     settings: Arc<Settings>,
-    history: Arc<Mutex<Vec<ConversationEntry>>>,
     cx: ConnectionTo<Client>,
     id: SessionId,
     cwd: PathBuf,
@@ -1160,7 +1162,6 @@ impl Session {
             key,
             saved: saved.as_ref(),
             system_instructions,
-            history: &self.history,
         };
         if let Some(sync) = tool_sync
             && !cancel.is_cancelled()
@@ -1421,7 +1422,6 @@ impl Session {
             key,
             saved: saved.as_ref(),
             system_instructions,
-            history: &self.history,
         }
         .save(conversation)
         .await
@@ -1432,7 +1432,6 @@ struct Transcript<'a> {
     key: &'a str,
     saved: Option<&'a Saved>,
     system_instructions: &'a SystemInstructions,
-    history: &'a Mutex<Vec<ConversationEntry>>,
 }
 
 impl Transcript<'_> {
@@ -1443,7 +1442,6 @@ impl Transcript<'_> {
                 .await
                 .map_err(|error| failed("could not save the transcript", &error))?;
         }
-        *lock(self.history) = conversation.entries().to_vec();
         Ok(())
     }
 

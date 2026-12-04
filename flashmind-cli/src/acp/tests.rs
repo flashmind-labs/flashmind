@@ -350,12 +350,15 @@ impl Opener for Scripted {
             Some(WINDOW),
         );
         agent.llm_mut().reasoning = self.script.initial_reasoning;
+        let key = new_session_key();
+        let saved =
+            super::open::Saved::new(flashmind_memory::session::SessionStore::in_memory(), &key)?;
         Ok(Opened {
-            key: new_session_key(),
+            key,
             agent,
             conversation: crate::session::new_conversation("You are a test."),
             system_instructions: SystemInstructions::default(),
-            saved: None,
+            saved: Some(saved),
             subagents: None,
             tool_sync: None,
             jobs: Some(jobs),
