@@ -996,7 +996,7 @@ fn process_sse_stream(
     start_timeout: Duration,
     idle_timeout: Duration,
 ) -> impl Stream<Item = anyhow::Result<StreamEvent>> {
-    stream! {
+    let events = stream! {
         let stream = response.bytes_stream().eventsource();
         futures_util::pin_mut!(stream);
         let mut watchdog = StreamWatchdog::new(start_timeout, idle_timeout);
@@ -1214,7 +1214,8 @@ fn process_sse_stream(
             )));
         }
         yield Ok(StreamEvent::Finished(finish_reason));
-    }
+    };
+    futures_util::StreamExt::inspect(events, crate::http::renew_on_error)
 }
 
 fn append_block_text(

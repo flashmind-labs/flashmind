@@ -14,7 +14,11 @@ const MAX_SHOWN_ERROR: usize = 200;
 
 /// The provider's error as a retry notice shows it: one sentence, clipped.
 fn shown(reason: &str) -> String {
-    let line = reason.lines().next().unwrap_or_default().trim();
+    let line = reason
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
     let mut shown: String = line.chars().take(MAX_SHOWN_ERROR).collect();
     if shown.len() < line.len() {
         shown.push_str("...");

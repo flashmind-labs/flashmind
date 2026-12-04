@@ -90,6 +90,14 @@ pub(crate) fn renew_streaming_connections() {
     }
 }
 
+/// Renews the streaming connections when a stream yields an error, for
+/// parsers that fail through `?` rather than at one place.
+pub(crate) fn renew_on_error<T>(item: &anyhow::Result<T>) {
+    if item.is_err() {
+        renew_streaming_connections();
+    }
+}
+
 /// Builder for a streaming HTTP client without a total or read timeout.
 pub(crate) fn streaming_client_builder() -> ClientBuilder {
     client_builder()

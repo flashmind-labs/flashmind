@@ -166,7 +166,7 @@ impl LlmProvider for ResponsesProvider {
             }
             return provider.complete(request);
         }
-        let client = self.client.clone();
+        let client = crate::http::streaming_http_client();
         let (start_timeout, idle_timeout) = stream_timeouts_for_model(&request.model, None, None);
         let tokens = self.tokens.clone();
         let url = format!("{}/responses", self.base_url);
@@ -423,7 +423,7 @@ pub(crate) fn process_response_with_timeouts(
                 "OpenAI Responses stream ended before completion",
             ))?;
         }
-    })
+    }.inspect(crate::http::renew_on_error))
 }
 
 fn response_usage(event: &Value) -> Result<Option<TokenUsage>> {
