@@ -95,6 +95,16 @@ pub(super) struct Updates {
 }
 
 impl Updates {
+    /// Forgets what the last turn left for its own tools, and keeps the
+    /// children: their cards are sent once for the life of the session.
+    pub(super) fn begin_turn(&mut self) {
+        let children = std::mem::take(&mut self.children);
+        *self = Self {
+            children,
+            ..Self::default()
+        };
+    }
+
     /// The updates `event` sends; none for an event the client has no use for.
     pub(super) fn updates(&mut self, event: &AgentEvent) -> Vec<SessionUpdate> {
         match event {

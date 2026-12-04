@@ -428,6 +428,8 @@ impl Server {
             foreground: foreground.clone(),
             steering: steering.clone(),
             opened,
+            updates: Updates::default(),
+            held: Held::default(),
             _closed: closed,
         };
         let stop_task = stop.clone();
@@ -786,18 +788,63 @@ struct Session {
     tasks: Tasks,
     foreground: Foreground,
     steering: Arc<Mutex<steering::State>>,
+    /// The session's update state. Spawned agents report between turns, and
+    /// their cards are sent once, so it outlives each turn.
+    updates: Updates,
+    held: Held,
     /// Dropped after session state and its writer reservation.
     _closed: oneshot::Sender<()>,
 }
 
 impl Session {
+    /// Sends the updates of a spawned agent's event between turns.
+    fn publish_idle(&mut self, event: &AgentEvent) -> Result<(), Error> {
+        let mut output = TurnUpdates {
+            cx: &self.cx,
+            id: &self.id,
+            tasks: &mut self.tasks,
+            foreground: &self.foreground,
+            meter: &mut self.opened.meter,
+            size: self.opened.agent.context_window(),
+            updates: &mut self.updates,
+            held: &mut self.held,
+        };
+        output.publish(event)
+    }
+
+    /// Sends the output held since the last event.
+    fn release_idle(&mut self) -> Result<(), Error> {
+        let mut output = TurnUpdates {
+            cx: &self.cx,
+            id: &self.id,
+            tasks: &mut self.tasks,
+            foreground: &self.foreground,
+            meter: &mut self.opened.meter,
+            size: self.opened.agent.context_window(),
+            updates: &mut self.updates,
+            held: &mut self.held,
+        };
+        output.release()
+    }
+
     async fn run(mut self, mut queue: mpsc::Receiver<Prompt>) -> Result<(), Error> {
         loop {
             // A job that ends between turns is reported as it ends.
+            // A spawned agent's events are forwarded as they come, without
+            // starting a turn.
+            let due = self.held.due();
             let prompt = tokio::select! {
                 prompt = queue.recv() => prompt,
                 Some(event) = self.tasks.next() => {
                     self.tasks.publish(&self.cx, &self.id, event)?;
+                    continue;
+                }
+                Some(event) = self.opened.agent.next_background_event() => {
+                    self.publish_idle(&event)?;
+                    continue;
+                }
+                () = until(due) => {
+                    self.release_idle()?;
                     continue;
                 }
             };
@@ -1122,6 +1169,7 @@ impl Session {
         }
         let cost_before = meter.total().clone();
         let turn = steering::Turn::begin(self.steering.clone(), cancel.clone());
+        self.updates.begin_turn();
         let mut output = TurnUpdates {
             cx: &self.cx,
             id: &self.id,
@@ -1129,8 +1177,8 @@ impl Session {
             foreground: &self.foreground,
             meter,
             size: agent.context_window(),
-            updates: Updates::default(),
-            held: Held::default(),
+            updates: &mut self.updates,
+            held: &mut self.held,
         };
         let result = async {
             if cancel.is_cancelled() {
@@ -1426,8 +1474,8 @@ struct TurnUpdates<'a> {
     foreground: &'a Foreground,
     meter: &'a mut Meter,
     size: u32,
-    updates: Updates,
-    held: Held,
+    updates: &'a mut Updates,
+    held: &'a mut Held,
 }
 
 impl TurnUpdates<'_> {

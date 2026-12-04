@@ -24,8 +24,9 @@ use flashmind_tools::image_read::ImageReadTool;
 use flashmind_tools::protected::ProtectedPaths;
 use flashmind_types::tool::{Tool, ToolContext, ToolRegistry, ToolResult};
 use flashmind_types::{
-    AgentLlmConfig, CompletionRequest, CompletionStream, ContentPart, CreditBalance, FinishReason,
-    LlmProvider, ModelCapabilities, ModelPricing, Provider, Role, StreamEvent, TokenUsage,
+    AgentEvent, AgentLlmConfig, CompletionRequest, CompletionStream, ContentPart, CreditBalance,
+    FinishReason, LlmProvider, ModelCapabilities, ModelPricing, Provider, Role, StreamEvent,
+    TokenUsage,
 };
 use futures_util::{StreamExt, stream};
 use rust_decimal::Decimal;
@@ -90,11 +91,17 @@ struct Script {
     balance: Option<CreditBalance>,
     balance_fails: bool,
     skills: Vec<flashmind_skills::Skill>,
+    /// Where a test sends the events of a spawned agent.
+    children: mpsc::UnboundedSender<AgentEvent>,
+    child_events: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
 }
 
 impl Script {
     fn new(replies: impl IntoIterator<Item = Reply>) -> Arc<Self> {
+        let (children, child_events) = mpsc::unbounded_channel();
         Arc::new(Self {
+            children,
+            child_events: Mutex::new(Some(child_events)),
             provider: Provider::Ollama,
             replies: Mutex::new(replies.into_iter().collect()),
             requests: Mutex::new(Vec::new()),
@@ -324,7 +331,11 @@ impl Opener for Scripted {
         if let Some(tool) = &self.script.pending_tool {
             tools.register(tool.clone());
         }
-        let mut agent = Agent::builder(self.script.clone())
+        let mut builder = Agent::builder(self.script.clone());
+        if let Some(events) = self.script.child_events.lock().unwrap().take() {
+            builder = builder.background_events(events);
+        }
+        let mut agent = builder
             .llm(AgentLlmConfig::new(model.clone()))
             .tools(tools)
             .allow_parallel_tool_calls(self.script.pending_tool.is_some())
@@ -3849,6 +3860,99 @@ async fn chatty_commands_send_a_few_output_updates_not_one_per_line() {
         assert!(output.len() < 1_000, "{} output updates", output.len());
         let newest = serde_json::to_string(&output.last().unwrap().fields.content).unwrap();
         assert!(newest.contains("200000"), "{newest}");
+        Ok(())
+    })
+    .await;
+}
+
+/// An event of the spawned agent `flsh-agent:<id>`.
+fn child(id: &str, event: AgentEvent) -> AgentEvent {
+    AgentEvent::SpawnedEvent {
+        id: id.to_owned(),
+        task: "Look around.".to_owned(),
+        model: None,
+        event: Box::new(event),
+    }
+}
+
+/// The ids of the `flsh-agent:` cards among `updates`, and how many of them
+/// are tool calls rather than updates.
+fn cards(updates: &[SessionUpdate]) -> (Vec<String>, usize) {
+    let mut calls = 0;
+    let mut ids = Vec::new();
+    for update in updates {
+        match update {
+            SessionUpdate::ToolCall(call) if call.tool_call_id.0.starts_with("flsh-agent:") => {
+                calls += 1;
+                ids.push(call.tool_call_id.0.to_string());
+            }
+            SessionUpdate::ToolCallUpdate(call)
+                if call.tool_call_id.0.starts_with("flsh-agent:") =>
+            {
+                ids.push(call.tool_call_id.0.to_string());
+            }
+            _ => {}
+        }
+    }
+    (ids, calls)
+}
+
+#[tokio::test]
+async fn a_spawned_agent_is_reported_while_the_parent_is_idle_and_its_card_is_sent_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let script = Script::new([Reply::Text("One."), Reply::Text("Two.")]);
+    let children = script.children.clone();
+    connect(script.clone(), async |cx, mut updates| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let session = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        let id = session.session_id;
+        cx.send_request(PromptRequest::new(id.clone(), text("First.")))
+            .block_task()
+            .await?;
+        drain(&mut updates);
+
+        // No prompt is running: the card and its text still arrive.
+        children
+            .send(child("a1", AgentEvent::TextDelta("Looking.".into())))
+            .unwrap();
+        let mut seen = Vec::new();
+        while cards(&seen).0.len() < 2 {
+            seen.push(updates.recv().await.expect("the connection is open"));
+        }
+        assert_eq!(cards(&seen), (vec!["flsh-agent:a1".to_owned(); 2], 1));
+        assert!(
+            script.requests.lock().unwrap().len() == 1,
+            "no turn started"
+        );
+
+        // The child ends while the parent is idle.
+        children
+            .send(child("a1", AgentEvent::Done("Found it.".into())))
+            .unwrap();
+        loop {
+            if let SessionUpdate::ToolCallUpdate(call) =
+                updates.recv().await.expect("the connection is open")
+                && call.fields.status == Some(ToolCallStatus::Completed)
+            {
+                break;
+            }
+        }
+
+        // The next turn does not send the card again.
+        children
+            .send(child("a1", AgentEvent::TextDelta("More.".into())))
+            .unwrap();
+        cx.send_request(PromptRequest::new(id, text("Second.")))
+            .block_task()
+            .await?;
+        let rest = drain(&mut updates);
+        assert_eq!(cards(&rest).1, 0, "the card is sent once per child");
         Ok(())
     })
     .await;

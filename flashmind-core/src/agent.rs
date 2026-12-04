@@ -400,7 +400,10 @@ impl Agent {
         }
     }
 
-    pub(crate) async fn next_background_event(&self) -> Option<AgentEvent> {
+    /// The next event of a spawned agent, or never when the agent has no
+    /// background channel. Dropping the future before it is ready loses no
+    /// event and releases the channel, so a caller may await it between turns.
+    pub async fn next_background_event(&self) -> Option<AgentEvent> {
         match &self.background_events {
             Some(events) => events.lock().await.recv().await,
             None => futures_util::future::pending().await,
