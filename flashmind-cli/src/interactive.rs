@@ -2184,8 +2184,12 @@ pub async fn run_interactive(
                     } else {
                         args.trim().to_string()
                     };
-                    let output = export_markdown(conversation);
-                    if let Err(e) = std::fs::write(cwd.join(&path), &output) {
+                    let written = match crate::session::export_transcript(store, &session_key).await
+                    {
+                        Ok(output) => std::fs::write(cwd.join(&path), &output).map_err(Into::into),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(e) = written {
                         repl.println(Line::from(Span::styled(
                             format!("  Export failed: {e}"),
                             S_TOOL_FAIL,
@@ -3416,6 +3420,14 @@ fn shorten_dir(d: &str) -> String {
 pub(crate) fn export_markdown(conversation: &Conversation) -> String {
     let mut output = String::new();
     for entry in conversation.entries() {
+        export_entry(&mut output, entry);
+    }
+    output
+}
+
+/// Add one entry to a markdown export.
+pub(crate) fn export_entry(output: &mut String, entry: &ConversationEntry) {
+    {
         match &entry.kind {
             EntryKind::SystemPrompt(s) => {
                 output.push_str("## System Prompt\n\n");
@@ -3443,7 +3455,6 @@ pub(crate) fn export_markdown(conversation: &Conversation) -> String {
             }
         }
     }
-    output
 }
 
 /// Share of the context window `used` takes, as a whole percentage.

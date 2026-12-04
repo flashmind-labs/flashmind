@@ -424,6 +424,31 @@ impl Restore {
     }
 }
 
+/// The whole transcript as markdown, including what compactions removed from
+/// memory and leaving out what a rewind undid.
+pub(crate) async fn export_transcript(store: &SessionStore, chat_key: &str) -> Result<String> {
+    let undone = {
+        let lines = store.read(chat_key)?;
+        tokio::task::spawn_blocking(move || undone_lines(lines)).await??
+    };
+    let lines = store.read(chat_key)?;
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        let mut output = String::new();
+        for (number, line) in lines.enumerate() {
+            let line = line?;
+            if undone.contains(&number) {
+                continue;
+            }
+            let entry = session_to_conv(&line);
+            if entry.persists() && entry.kept().is_none() && entry.rewound().is_none() {
+                crate::interactive::export_entry(&mut output, &entry);
+            }
+        }
+        Ok(output)
+    })
+    .await?
+}
+
 /// Read a transcript line by line into the conversation that continues it.
 pub(crate) async fn load_session(
     store: &SessionStore,
@@ -1247,5 +1272,31 @@ mod tests {
         let mut undone: Vec<_> = undone.into_iter().collect();
         undone.sort();
         assert_eq!(undone, [0, 1, 2, 4]);
+    }
+    #[tokio::test]
+    async fn exports_include_history_a_compaction_removed_from_memory() {
+        let store = open_ephemeral_store().await.unwrap();
+        let mut conversation = new_conversation("sys");
+        conversation.add(ConversationEntry::user("first question"));
+        conversation.add(ConversationEntry::assistant("first answer"));
+        conversation.add(ConversationEntry::user("second question"));
+        conversation.add(ConversationEntry::assistant("second answer"));
+        let queued = conversation.take_unsaved();
+        let mut lines: Vec<_> = queued
+            .iter()
+            .map(|entry| conv_to_session(entry, "example", 0))
+            .collect();
+        lines.push(transcript_line(
+            SessionEntryKind::Developer {
+                tag: Some("summary".into()),
+            },
+            "the summary",
+            Some(serde_json::json!({"kept": 2})),
+        ));
+        store.append("example", &lines, None).await.unwrap();
+
+        let exported = export_transcript(&store, "example").await.unwrap();
+        assert!(exported.contains("first question"));
+        assert!(exported.contains("second answer"));
     }
 }

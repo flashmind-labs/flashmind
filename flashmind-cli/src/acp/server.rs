@@ -1001,7 +1001,14 @@ impl Session {
                 } else {
                     args.to_owned()
                 };
-                let markdown = export_markdown(&self.opened.conversation);
+                let markdown = match &self.opened.saved {
+                    Some(saved) => {
+                        crate::session::export_transcript(&saved.store, &self.opened.key)
+                            .await
+                            .map_err(|error| failed("could not read the transcript", &error))?
+                    }
+                    None => export_markdown(&self.opened.conversation),
+                };
                 tokio::fs::write(self.cwd.join(&path), markdown)
                     .await
                     .map_err(|error| {
