@@ -902,9 +902,9 @@ impl Agent {
 
             // Join display text while preserving reasoning response boundaries.
             let content = match continuation {
-                Some((previous, entry)) => {
+                Some((previous, index)) => {
                     let joined = format!("{}{}", previous, resp.content);
-                    let previous = entry.to_message();
+                    let previous = conversation.entries()[index].to_message();
                     let has_reasoning = previous.reasoning.is_some() || !previous.reasoning_details.is_empty()
                         || resp.reasoning.is_some() || !resp.reasoning_details.is_empty();
                     if has_reasoning {
@@ -912,7 +912,12 @@ impl Agent {
                             &resp.content, resp.reasoning,
                         ).with_reasoning_details(resp.reasoning_details, self.llm.model.clone()).with_reasoning_prefix(resp.reasoning_prefix));
                     } else {
-                        entry.set_content(format!("{}{}", entry.content(), resp.content));
+                        // The first part may be saved already, so the joined
+                        // reply replaces it as a new entry.
+                        let mut merged = conversation.entries()[index].clone();
+                        merged.set_content(format!("{}{}", merged.content(), resp.content));
+                        conversation.truncate(index);
+                        conversation.add(merged);
                     }
                     joined
                 }
@@ -964,7 +969,7 @@ const CONTINUE_NOTE: &str = "Your last reply was cut off at the output limit. Co
 fn continued_reply(
     conversation: &mut Conversation,
     incoming_reasoning: bool,
-) -> Option<(String, &mut ConversationEntry)> {
+) -> Option<(String, usize)> {
     let entries = conversation.entries_mut();
     let n = entries.len();
     if n < 2
@@ -991,7 +996,7 @@ fn continued_reply(
         .filter(|entry| entry.is_assistant())
         .map(ConversationEntry::content)
         .collect();
-    Some((content, &mut entries[n - 2]))
+    Some((content, n - 2))
 }
 
 // ---------------------------------------------------------------------------
@@ -1986,6 +1991,36 @@ mod tests {
         assert!(events.iter().any(
             |event| matches!(event, AgentEvent::Done(text) if text == "| a | 1 |\n| b | 2 |")
         ));
+    }
+
+    #[tokio::test]
+    async fn a_continued_reply_is_queued_whole_after_its_first_part_was_saved() {
+        let provider = Arc::new(MockProvider::new(vec![vec![
+            StreamEvent::ContentDelta("lo".into()),
+            StreamEvent::Finished(FinishReason::Stop),
+        ]]));
+        let mut agent = test_agent(provider);
+        let mut conversation = Conversation::new();
+        conversation.track_saves();
+        conversation.add(ConversationEntry::user("go"));
+        conversation.add(ConversationEntry::assistant("Hel"));
+        conversation.add(ConversationEntry::reminder(CONTINUE_NOTE));
+        conversation.mark_saved();
+
+        agent
+            .start(
+                &mut conversation,
+                CancellationToken::new(),
+                AgentInput::Resume,
+                None,
+            )
+            .collect::<Vec<_>>()
+            .await;
+
+        assert_eq!(assistant_texts(&conversation), ["Hello"]);
+        let queued = conversation.take_unsaved();
+        assert_eq!(queued[0].rewound(), Some(1));
+        assert_eq!(queued[1].content(), "Hello");
     }
 
     #[tokio::test]
