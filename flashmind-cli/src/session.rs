@@ -226,6 +226,10 @@ pub fn session_to_conv(entry: &SessionEntry) -> ConversationEntry {
 /// Developer lines that carry the extra system instructions of an ACP session.
 pub(crate) const SYSTEM_INSTRUCTIONS_TAG: &str = "acp_system_instructions";
 
+/// The result given to a tool call a closed session never saw finish.
+pub(crate) const INTERRUPTED_TOOL: &str =
+    "The previous session ended before this tool result was saved.";
+
 /// What a transcript rebuilds: the conversation that continues it and the
 /// extra system instructions it recorded.
 pub(crate) struct Loaded {
@@ -247,8 +251,98 @@ pub(crate) fn new_conversation(system_prompt: &str) -> Conversation {
 pub(crate) struct Restore {
     system_time: Option<chrono::DateTime<chrono::Utc>>,
     mode: Option<ConversationEntry>,
+    /// How many active entries come before the mode.
+    mode_at: Option<usize>,
     active: Vec<ConversationEntry>,
     additions: Vec<String>,
+}
+
+/// How a transcript line changes the window of lines that make up the
+/// active context.
+enum Line {
+    /// Undo the last lines of the window.
+    Rewind(usize),
+    /// A compaction. `kept` lines before it stay, behind the checkpoint.
+    Checkpoint {
+        kept: Option<usize>,
+        summary: bool,
+    },
+    Plain,
+}
+
+impl Line {
+    fn of(entry: &ConversationEntry) -> Self {
+        if let Some(dropped) = entry.rewound() {
+            Self::Rewind(dropped)
+        } else if entry.is_summary() || entry.is_native_checkpoint() {
+            Self::Checkpoint {
+                kept: entry.kept(),
+                summary: entry.is_summary(),
+            }
+        } else {
+            Self::Plain
+        }
+    }
+
+    /// Apply the line, standing for `item` in the window. Returns what a
+    /// rewind removed.
+    fn apply<T>(self, window: &mut Vec<T>, item: T) -> Vec<T> {
+        match self {
+            Self::Rewind(dropped) => {
+                let keep = window.len().saturating_sub(dropped);
+                return window.split_off(keep);
+            }
+            Self::Checkpoint {
+                kept: Some(kept), ..
+            } => {
+                let tail = window.split_off(window.len().saturating_sub(kept));
+                window.clear();
+                window.push(item);
+                window.extend(tail);
+            }
+            // A summary saved by an older version sits before the entries it
+            // kept, so it replaces what came before.
+            Self::Checkpoint {
+                kept: None,
+                summary: true,
+            } => {
+                window.clear();
+                window.push(item);
+            }
+            Self::Checkpoint {
+                kept: None,
+                summary: false,
+            }
+            | Self::Plain => window.push(item),
+        }
+        Vec::new()
+    }
+}
+
+/// Which lines of a transcript a rewind undid, found without keeping the
+/// lines. The numbers are positions in the transcript.
+pub(crate) fn undone_lines(
+    lines: impl Iterator<Item = Result<SessionEntry>>,
+) -> Result<std::collections::HashSet<usize>> {
+    let mut window = Vec::new();
+    let mut undone = std::collections::HashSet::new();
+    for (number, line) in lines.enumerate() {
+        let line = line?;
+        let counted = match &line.entry_kind {
+            SessionEntryKind::SystemPrompt => false,
+            SessionEntryKind::Developer { tag: Some(tag) } => tag != SYSTEM_INSTRUCTIONS_TAG,
+            _ => true,
+        };
+        if !counted {
+            continue;
+        }
+        let entry = session_to_conv(&line);
+        if !entry.persists() || entry.is_interaction_mode() {
+            continue;
+        }
+        undone.extend(Line::of(&entry).apply(&mut window, number));
+    }
+    Ok(undone)
 }
 
 impl Restore {
@@ -281,31 +375,20 @@ impl Restore {
             return;
         }
         if entry.is_interaction_mode() {
+            // The mode stays where it first appeared.
+            self.mode_at.get_or_insert(self.active.len());
             self.mode = Some(entry);
-        } else if let Some(dropped) = entry.rewound() {
-            let keep = self.active.len().saturating_sub(dropped);
-            self.active.truncate(keep);
-        } else if entry.is_summary() || entry.is_native_checkpoint() {
-            match entry.kept() {
-                Some(kept) => {
-                    let tail = self
-                        .active
-                        .split_off(self.active.len().saturating_sub(kept));
-                    self.active.clear();
-                    self.active.push(entry);
-                    self.active.extend(tail);
-                }
-                // A summary saved by an older version sits before the entries
-                // it kept, so it replaces what came before.
-                None if entry.is_summary() => {
-                    self.active.clear();
-                    self.active.push(entry);
-                }
-                None => self.active.push(entry),
-            }
-        } else {
-            self.active.push(entry);
+            return;
         }
+        let line = Line::of(&entry);
+        let compacts = matches!(line, Line::Checkpoint { kept: Some(_), .. })
+            || matches!(line, Line::Checkpoint { summary: true, .. });
+        line.apply(&mut self.active, entry);
+        if compacts {
+            // A compaction moves the mode ahead of the summary.
+            self.mode_at = self.mode.as_ref().map(|_| 0);
+        }
+        self.mode_at = self.mode_at.map(|at| at.min(self.active.len()));
     }
 
     pub(crate) fn finish(self, system_prompt: &str) -> Loaded {
@@ -315,16 +398,24 @@ impl Restore {
             system.timestamp = time;
         }
         conversation.add(system);
-        for entry in self.mode.into_iter().chain(self.active) {
+        let mut mode = self.mode.zip(self.mode_at);
+        for (index, entry) in self.active.into_iter().enumerate() {
+            if mode.as_ref().is_some_and(|(_, at)| *at == index) {
+                conversation.add(
+                    mode.take()
+                        .map(|(mode, _)| mode)
+                        .unwrap_or_else(|| unreachable!()),
+                );
+            }
             conversation.add(entry);
+        }
+        if let Some((mode, _)) = mode {
+            conversation.add(mode);
         }
         // What is loaded is saved. Answers added below are not.
         conversation.track_saves();
         conversation.mark_saved();
-        answer_open_tool_calls(
-            &mut conversation,
-            "The previous session ended before this tool result was saved.",
-        );
+        answer_open_tool_calls(&mut conversation, INTERRUPTED_TOOL);
 
         Loaded {
             conversation,
@@ -1063,5 +1154,98 @@ mod tests {
             .map(ConversationEntry::content)
             .collect();
         assert_eq!(text, ["sys", "one", "answer one"]);
+    }
+    fn transcript_line(
+        kind: SessionEntryKind,
+        content: &str,
+        metadata: Option<serde_json::Value>,
+    ) -> SessionEntry {
+        SessionEntry {
+            id: 0,
+            chat_key: "example".into(),
+            entry_kind: kind,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_name: None,
+            metadata,
+            turn_index: 0,
+            created_at: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mode_keeps_its_place_until_a_compaction_moves_it() {
+        let store = open_ephemeral_store().await.unwrap();
+        let mode = |instruction: &str| {
+            transcript_line(
+                SessionEntryKind::Developer {
+                    tag: Some("interaction_mode".into()),
+                },
+                instruction,
+                Some(serde_json::json!("read")),
+            )
+        };
+        let text = |loaded: &Loaded| -> Vec<String> {
+            loaded
+                .conversation
+                .entries()
+                .iter()
+                .map(|entry| entry.content().to_owned())
+                .collect()
+        };
+        let mut lines = vec![
+            transcript_line(SessionEntryKind::User, "one", None),
+            transcript_line(SessionEntryKind::Assistant, "answer one", None),
+            mode("first mode"),
+            transcript_line(SessionEntryKind::User, "two", None),
+            mode("second mode"),
+        ];
+        store.append("example", &lines, None).await.unwrap();
+        let loaded = load_session(&store, "example", "sys").await.unwrap();
+        assert_eq!(
+            text(&loaded),
+            ["sys", "one", "answer one", "second mode", "two"]
+        );
+
+        lines = vec![transcript_line(
+            SessionEntryKind::Developer {
+                tag: Some("summary".into()),
+            },
+            "summary",
+            Some(serde_json::json!({"kept": 1})),
+        )];
+        store.append("example", &lines, None).await.unwrap();
+        let loaded = load_session(&store, "example", "sys").await.unwrap();
+        assert_eq!(text(&loaded), ["sys", "second mode", "summary", "two"]);
+    }
+
+    #[tokio::test]
+    async fn undone_lines_are_found_without_keeping_the_transcript() {
+        let developer = |tag: &str| SessionEntryKind::Developer {
+            tag: Some(tag.into()),
+        };
+        let lines = vec![
+            transcript_line(SessionEntryKind::User, "one", None),
+            transcript_line(SessionEntryKind::Assistant, "answer one", None),
+            transcript_line(SessionEntryKind::User, "two", None),
+            transcript_line(
+                developer("rewind"),
+                "",
+                Some(serde_json::json!({"dropped": 1})),
+            ),
+            transcript_line(SessionEntryKind::User, "three", None),
+            // A clear: everything in the window.
+            transcript_line(
+                developer("rewind"),
+                "",
+                Some(serde_json::json!({"dropped": 3})),
+            ),
+            transcript_line(SessionEntryKind::User, "four", None),
+        ];
+        let undone = undone_lines(lines.into_iter().map(Ok)).unwrap();
+        let mut undone: Vec<_> = undone.into_iter().collect();
+        undone.sort();
+        assert_eq!(undone, [0, 1, 2, 4]);
     }
 }

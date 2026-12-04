@@ -11,39 +11,64 @@ use flashmind_core::{ConversationEntry, EntryKind};
 use flashmind_memory::session::SessionStore;
 use tokio::sync::mpsc;
 
-use crate::session::session_to_conv;
+use crate::session::{INTERRUPTED_TOOL, session_to_conv, undone_lines};
 
 /// Lines read ahead of the client.
 const LINES_IN_FLIGHT: usize = 32;
 use flashmind_types::ContentPart;
 
 /// Send the saved transcript to the client one line at a time. Only the
-/// line being sent is in memory.
+/// line being sent is in memory. Lines a rewind undid are left out, and tool
+/// calls that never got a result are answered as a resumed session does.
 pub(super) async fn replay(
     cx: &ConnectionTo<Client>,
     id: &SessionId,
     store: &SessionStore,
 ) -> Result<(), Error> {
-    let lines = store
-        .read(id.0.as_ref())
-        .map_err(|error| Error::internal_error().data(error.to_string()))?;
+    let internal = |error: &dyn std::fmt::Display| Error::internal_error().data(error.to_string());
+    let undone = {
+        let lines = store.read(id.0.as_ref()).map_err(|e| internal(&e))?;
+        tokio::task::spawn_blocking(move || undone_lines(lines))
+            .await
+            .map_err(|e| internal(&e))?
+            .map_err(|e| internal(&e))?
+    };
+    let lines = store.read(id.0.as_ref()).map_err(|e| internal(&e))?;
     let (sender, mut received) = mpsc::channel(LINES_IN_FLIGHT);
     let reader = tokio::task::spawn_blocking(move || {
-        for line in lines {
+        for (number, line) in lines.enumerate() {
+            if undone.contains(&number) {
+                continue;
+            }
             if sender.blocking_send(line).is_err() {
                 break;
             }
         }
     });
+    // The calls of the latest tool round, and which have a result.
+    let mut open: Vec<String> = Vec::new();
     while let Some(line) = received.recv().await {
-        let line = line.map_err(|error| Error::internal_error().data(error.to_string()))?;
-        for update in updates(&session_to_conv(&line)) {
+        let entry = session_to_conv(&line.map_err(|e| internal(&e))?);
+        match &entry.kind {
+            EntryKind::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } if !calls.is_empty() => open = calls.iter().map(|call| call.id.clone()).collect(),
+            EntryKind::Tool { call_id, .. } => open.retain(|id| id != call_id),
+            _ => {}
+        }
+        for update in updates(&entry) {
             cx.send_notification(SessionNotification::new(id.clone(), update))?;
         }
     }
-    reader
-        .await
-        .map_err(|error| Error::internal_error().data(error.to_string()))
+    reader.await.map_err(|e| internal(&e))?;
+    for call_id in open {
+        let answer = ConversationEntry::tool(call_id, INTERRUPTED_TOOL);
+        for update in updates(&answer) {
+            cx.send_notification(SessionNotification::new(id.clone(), update))?;
+        }
+    }
+    Ok(())
 }
 
 fn chunk(text: &str) -> ContentChunk {
