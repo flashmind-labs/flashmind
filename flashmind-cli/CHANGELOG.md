@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.6 - 2026-12-04
+
+### Fixed
+
+- In `flsh acp`, a subagent that finishes, fails or is cancelled while the
+  main agent is idle now wakes it, so the result is handled right away instead
+  of waiting for your next message. Stopping a turn does not start a new one.
+- When a provider keeps cutting off a long response after minutes of thinking
+  with no output, the retry no longer resends the same request. After two
+  such drops it lowers the thinking level one step for the rest of the turn
+  and asks the model to work in smaller steps.
+
 ## 0.4.5 - 2026-12-04
 
 ### Performance
