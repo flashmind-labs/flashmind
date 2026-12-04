@@ -14,7 +14,7 @@
 //! 2. **User/Assistant turns** are appended as exchanges flow
 //! 3. **Tool results** are inserted after tool calls resolve
 //! 4. **Memories** can be injected from RAG lookups
-//! 5. **Compaction** records a summary checkpoint when context pressure hits while preserving earlier entries for replay
+//! 5. **Compaction** replaces everything older than the kept tail with a summary checkpoint. Only the system prompt, interaction mode and the checkpoint onward stay in memory; the transcript on disk keeps the rest
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +37,9 @@ use crate::agent::DEFAULT_KEEP_RECENT_TOKENS;
 use crate::compaction::{COMPACTION_PROMPT, COMPACTION_PROMPT_ITERATIVE, NATIVE_COMPACTION_PROMPT};
 
 const NATIVE_COMPACTION_TAG: &str = "native_compaction";
+
+/// Metadata field of a checkpoint: how many entries before it stay active.
+const KEPT_FIELD: &str = "kept";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NativeCheckpoint {
@@ -439,14 +442,46 @@ impl ConversationEntry {
 
     /// Create a compaction summary checkpoint for earlier history.
     pub fn summary(content: impl Into<String>) -> Self {
+        Self::summary_keeping(content, 0)
+    }
+
+    /// Create a summary checkpoint that keeps the `kept` entries before it
+    /// in the transcript as the start of the active context.
+    fn summary_keeping(content: impl Into<String>, kept: usize) -> Self {
         Self {
             kind: EntryKind::Developer {
                 content: content.into(),
                 tag: Some("summary".into()),
-                metadata: None,
+                metadata: Some(serde_json::json!({ KEPT_FIELD: kept })),
             },
             timestamp: Utc::now(),
         }
+    }
+
+    /// The number of transcript entries just before this checkpoint that stay
+    /// in the active context, for a checkpoint that records it.
+    pub fn kept(&self) -> Option<usize> {
+        match &self.kind {
+            EntryKind::Developer {
+                tag: Some(tag),
+                metadata: Some(metadata),
+                ..
+            } if tag == "summary" || tag == NATIVE_COMPACTION_TAG => {
+                usize::try_from(metadata.get(KEPT_FIELD)?.as_u64()?).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this entry is a native compaction checkpoint.
+    pub fn is_native_checkpoint(&self) -> bool {
+        self.has_tag(NATIVE_COMPACTION_TAG)
+    }
+
+    /// Whether this entry belongs in the saved transcript. Memories,
+    /// reminders and subagent progress are rebuilt for each turn.
+    pub fn persists(&self) -> bool {
+        !self.is_memory() && !self.is_reminder() && !self.is_agent_progress()
     }
 
     // -- Accessors ---------------------------------------------------------
@@ -611,7 +646,8 @@ impl ConversationEntry {
         self.has_tag("reminder")
     }
 
-    fn is_interaction_mode(&self) -> bool {
+    /// Returns `true` if this entry holds the interaction mode instruction.
+    pub fn is_interaction_mode(&self) -> bool {
         self.has_tag("interaction_mode")
     }
 
@@ -655,6 +691,10 @@ pub struct Conversation {
     compaction_context: Option<CompactionContext>,
     #[serde(default, skip)]
     last_turn_start: Option<usize>,
+    /// Entries not yet written to the transcript, oldest first. `None` when
+    /// the conversation is not saved.
+    #[serde(default, skip)]
+    unsaved: Option<Vec<ConversationEntry>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -779,7 +819,7 @@ fn is_summarizable(e: &ConversationEntry) -> bool {
     !e.is_memory()
         && !e.is_reminder()
         && !e.is_interaction_mode()
-        && !e.has_tag(NATIVE_COMPACTION_TAG)
+        && !(e.has_tag(NATIVE_COMPACTION_TAG) && e.kept().is_none())
         && !matches!(e.kind, EntryKind::SystemPrompt(_))
         && (!e.content().is_empty()
             || matches!(&e.kind, EntryKind::Assistant { tool_calls: Some(calls), .. } if !calls.is_empty()))
@@ -824,6 +864,16 @@ impl Conversation {
                 kind,
                 timestamp: Utc::now(),
             });
+            return;
+        }
+        // The saved line is the old mode: write the new one after it.
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.is_interaction_mode())
+            .cloned()
+        {
+            self.enqueue(&entry);
         }
     }
 
@@ -833,6 +883,7 @@ impl Conversation {
             compaction_context: None,
             entries: Vec::new(),
             last_turn_start: None,
+            unsaved: None,
         }
     }
 
@@ -845,7 +896,81 @@ impl Conversation {
 
     /// Append an entry to the conversation.
     pub fn add(&mut self, entry: ConversationEntry) {
+        self.enqueue(&entry);
         self.entries.push(entry);
+    }
+
+    fn enqueue(&mut self, entry: &ConversationEntry) {
+        if let Some(queue) = &mut self.unsaved
+            && entry.persists()
+        {
+            queue.push(entry.clone());
+        }
+    }
+
+    /// Start recording what has to be written to the transcript, beginning
+    /// with every entry now in the conversation.
+    pub fn track_saves(&mut self) {
+        self.unsaved = Some(
+            self.entries
+                .iter()
+                .filter(|entry| entry.persists())
+                .cloned()
+                .collect(),
+        );
+    }
+
+    /// Record that the entries now in the conversation are on disk.
+    pub fn mark_saved(&mut self) {
+        if let Some(queue) = &mut self.unsaved {
+            queue.clear();
+        }
+    }
+
+    /// Take the entries to append to the transcript, oldest first. A
+    /// checkpoint comes after the entries it kept and carries how many.
+    pub fn take_unsaved(&mut self) -> Vec<ConversationEntry> {
+        self.unsaved
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Put back entries from [`take_unsaved`](Self::take_unsaved) that could
+    /// not be written, ahead of anything added since.
+    pub fn restore_unsaved(&mut self, mut entries: Vec<ConversationEntry>) {
+        if let Some(queue) = &mut self.unsaved {
+            entries.append(queue);
+            *queue = entries;
+        }
+    }
+
+    /// Keep only the first `len` entries, and forget the unsaved ones among
+    /// those removed. Entries already written stay in the transcript.
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.entries.len() {
+            return;
+        }
+        let removed = self.entries[len..]
+            .iter()
+            .filter(|entry| entry.persists() && !entry.is_interaction_mode())
+            .count();
+        if let Some(queue) = &mut self.unsaved {
+            let modes = queue.iter().filter(|e| e.is_interaction_mode()).count();
+            let keep = (queue.len() - modes).saturating_sub(removed);
+            let mut seen = 0;
+            queue.retain(|entry| {
+                if entry.is_interaction_mode() {
+                    return true;
+                }
+                seen += 1;
+                seen <= keep
+            });
+        }
+        self.entries.truncate(len);
+        if self.last_turn_start.is_some_and(|start| start > len) {
+            self.last_turn_start = Some(len);
+        }
     }
 
     /// View the entry history.
@@ -884,6 +1009,7 @@ impl Conversation {
         if self.entries.first().is_some_and(|e| e.is_system()) {
             self.entries[0] = entry;
         } else {
+            self.enqueue(&entry);
             self.entries.insert(0, entry);
         }
     }
@@ -1148,13 +1274,23 @@ impl Conversation {
         });
     }
 
+    /// Fingerprint the tools and the entries of the active window before
+    /// `end`: those since the previous checkpoint.
     fn source_digest(&self, end: usize) -> Option<String> {
+        let start = self.entries[..end]
+            .iter()
+            .rposition(ConversationEntry::is_summary)
+            .unwrap_or_else(|| self.compaction_prefix());
+        self.window_digest(&self.entries[start..end])
+    }
+
+    fn window_digest(&self, window: &[ConversationEntry]) -> Option<String> {
         let tools = self
             .compaction_context
             .as_ref()
             .map_or(&[][..], |context| context.tools.as_slice());
         let mut hash = RequestPrefix::new(tools)?;
-        for entry in &self.entries[..end] {
+        for entry in window {
             if !entry.has_tag(NATIVE_COMPACTION_TAG)
                 && !entry.is_memory()
                 && !entry.is_reminder()
@@ -1261,7 +1397,9 @@ impl Conversation {
         let mut hashed = 0;
         let mut parts = Vec::new();
         for (index, entry) in self.entries.iter().enumerate().skip(start) {
-            if entry.has_tag(NATIVE_COMPACTION_TAG) {
+            // A checkpoint that no longer applies still carries its summary,
+            // which is all that is left of the history before it.
+            if entry.has_tag(NATIVE_COMPACTION_TAG) && entry.kept().is_none() {
                 continue;
             }
             if !matches!(entry.kind, EntryKind::Tool { .. }) && !parts.is_empty() {
@@ -1324,9 +1462,9 @@ impl Conversation {
 
     /// Prefer native compaction, otherwise summarize entries via an LLM call.
     ///
-    /// Both native checkpoints and local summaries keep earlier transcript
-    /// entries intact so replay and UI views retain full history; wire-format
-    /// requests start at the latest checkpoint.
+    /// Both native checkpoints and local summaries replace the entries
+    /// before them in memory. The saved transcript keeps them: the checkpoint
+    /// is queued after the entries it keeps and records how many.
     ///
     /// # Local fallback
     ///
@@ -1509,6 +1647,19 @@ impl Conversation {
             .unwrap_or_else(|| self.compaction_prefix())
     }
 
+    /// Remove the entries before `end`, keeping the system prompt and the
+    /// interaction mode. They are in the transcript, which is the only place
+    /// that replays them.
+    fn drop_history(&mut self, end: usize) {
+        let prefix = self.compaction_prefix();
+        let kept: Vec<ConversationEntry> = self
+            .entries
+            .drain(prefix..end.max(prefix))
+            .filter(ConversationEntry::is_interaction_mode)
+            .collect();
+        self.entries.splice(prefix..prefix, kept);
+    }
+
     fn compaction_request(&self, model: &Model) -> CompletionRequest {
         let messages = self.to_messages_for_model(model);
         let mut request = if let Some(context) =
@@ -1552,43 +1703,33 @@ impl Conversation {
             !result.context.is_empty(),
             "Native compaction returned no context"
         );
+        let continuation = self.continuation_after(self.entries.len());
+        // Nothing before the checkpoint stays in memory, so the window it
+        // is checked against holds only the tools.
         let checkpoint = NativeCheckpoint {
             model: model.clone(),
             source_digest: self
-                .source_digest(self.entries.len())
+                .window_digest(&[])
                 .ok_or_else(|| anyhow::anyhow!("Could not fingerprint compaction history"))?,
             context: result.context,
         };
-        let metadata = serde_json::to_value(checkpoint)?;
-        let continuation = self.continuation_after(self.entries.len());
-        // Keep one opaque window per model and the original transcript.
-        let mut removed_before_turn = 0;
-        let turn_start = self.last_turn_start.unwrap_or(0);
-        let mut index = 0;
-        self.entries.retain(|entry| {
-            let same_model = entry.has_tag(NATIVE_COMPACTION_TAG)
-                && matches!(&entry.kind, EntryKind::Developer { metadata: Some(metadata), .. }
-                    if metadata.get("model").and_then(serde_json::Value::as_str)
-                        .and_then(|source| source.parse::<Model>().ok())
-                        .is_some_and(|source| source.provider == model.provider
-                            && source.capability_name() == model.capability_name()));
-            if same_model && index < turn_start {
-                removed_before_turn += 1;
-            }
-            index += 1;
-            !same_model
-        });
-        if let Some(start) = &mut self.last_turn_start {
-            *start -= removed_before_turn;
-        }
-        self.entries.push(ConversationEntry {
+        let mut metadata = serde_json::to_value(checkpoint)?;
+        metadata[KEPT_FIELD] = serde_json::json!(0);
+        let turn_start = self.last_turn_start;
+        // Everything before the checkpoint is in the transcript. Only the
+        // system prompt and the interaction mode stay in memory.
+        self.drop_history(self.entries.len());
+        let checkpoint = ConversationEntry {
             kind: EntryKind::Developer {
                 content: result.summary.clone(),
                 tag: Some(NATIVE_COMPACTION_TAG.into()),
                 metadata: Some(metadata),
             },
             timestamp: Utc::now(),
-        });
+        };
+        self.last_turn_start = turn_start.map(|_| self.entries.len());
+        self.enqueue(&checkpoint);
+        self.entries.push(checkpoint);
         self.entries.extend(continuation);
         tracing::info!(provider = provider.name(), model = %model, entries = self.entries.len(), "Native context checkpoint saved");
         Ok(Some(CompactionResult {
@@ -1598,8 +1739,9 @@ impl Conversation {
     }
 
     /// Shared compaction body: summarize active entries before `keep_from`
-    /// into a summary checkpoint at `keep_from`, preserving earlier entries
-    /// and keeping `entries[keep_from..]` verbatim after the checkpoint.
+    /// into a summary checkpoint at `keep_from`, dropping the entries before it
+    /// except the system prompt and the interaction mode, and keeping
+    /// `entries[keep_from..]` verbatim after the checkpoint.
     /// Returns `Ok(None)` when there is nothing new to summarize.
     async fn compact_from(
         &mut self,
@@ -1677,7 +1819,9 @@ impl Conversation {
         }
 
         // Check if we're updating an existing summary (iterative compaction).
-        let has_prior_summary = entries_for_llm.iter().any(|e| e.is_summary());
+        let has_prior_summary = entries_for_llm
+            .iter()
+            .any(|e| e.is_summary() || e.is_native_checkpoint());
         let system_prompt = if has_prior_summary {
             COMPACTION_PROMPT_ITERATIVE
         } else {
@@ -1832,33 +1976,42 @@ impl Conversation {
 
         let continuation = self.continuation_after(keep_from);
 
-        // The LLM call succeeded: insert the summary at the compaction
-        // boundary without discarding earlier transcript entries, and strip
-        // transient memories and reminders from the kept tail.
-        let mut removed_before_turn = 0usize;
-        let turn_start = self.last_turn_start.unwrap_or(0);
+        // The LLM call succeeded. The summarized entries are in the
+        // transcript already; the summary replaces them in memory. Transient
+        // memories and reminders go from the kept tail.
+        let turn_start = self.last_turn_start;
+        let mut before_turn = 0;
         let tail: Vec<ConversationEntry> = self
             .entries
             .drain(keep_from..)
             .enumerate()
             .filter_map(|(offset, entry)| {
-                let drop = entry.is_memory() || entry.is_reminder();
-                if drop && keep_from + offset < turn_start {
-                    removed_before_turn += 1;
+                let keep = !(entry.is_memory() || entry.is_reminder());
+                if keep && turn_start.is_some_and(|start| keep_from + offset < start) {
+                    before_turn += 1;
                 }
-                (!drop).then_some(entry)
+                keep.then_some(entry)
             })
             .collect();
-
-        self.entries
-            .push(ConversationEntry::summary(summary.clone()));
+        let kept = tail
+            .iter()
+            .filter(|entry| entry.persists() && !entry.is_interaction_mode())
+            .count();
+        self.drop_history(keep_from);
+        let checkpoint = ConversationEntry::summary_keeping(summary.clone(), kept);
+        self.enqueue(&checkpoint);
+        let summary_index = self.entries.len();
+        self.entries.push(checkpoint);
         self.entries.extend(tail);
         self.entries.extend(continuation);
-        if let Some(turn_start) = &mut self.last_turn_start
-            && *turn_start >= keep_from
-        {
-            *turn_start = *turn_start + 1 - removed_before_turn;
-        }
+        // A turn that began in the summarized span now starts at the summary.
+        self.last_turn_start = turn_start.map(|start| {
+            if start < keep_from {
+                summary_index
+            } else {
+                summary_index + 1 + before_turn
+            }
+        });
 
         Ok(Some(CompactionResult { summary, usage }))
     }
@@ -1875,7 +2028,7 @@ impl Conversation {
     /// Replace binary content parts (images, documents, video, audio) with
     /// text placeholders across active user and tool entries. Returns the
     /// number of parts replaced. This frees large base64 payloads that can
-    /// cause context overflow without mutating archived pre-compaction history.
+    /// cause context overflow.
     pub fn strip_binary_parts(&mut self) -> usize {
         let mut count = 0;
         let start = self.active_start();
@@ -2781,7 +2934,7 @@ mod tests {
                     .iter()
                     .map(|message| message.content.as_str())
                     .collect::<Vec<_>>(),
-                ["original instructions", "original task", "original answer"]
+                ["original instructions", "native checkpoint"]
             );
             assert!(
                 other
@@ -2830,18 +2983,17 @@ mod tests {
                 .compact_with_llm_keeping_tokens(&provider, &second, 0)
                 .await
                 .unwrap();
+            // The second checkpoint replaced the first and the history, so the
+            // first model sees only its summary text.
             let first_window = conversation.to_messages_for_model(&first);
-            assert_eq!(first_window.len(), 5);
+            assert_eq!(first_window.len(), 2);
             assert!(
                 first_window
                     .iter()
                     .all(|message| message.reasoning.is_none()
                         && message.reasoning_details.is_empty())
             );
-            assert_eq!(first_window[1].content, "original task");
-            assert_eq!(first_window[2].content, "original answer");
-            assert_eq!(first_window[3].content, "second task");
-            assert_eq!(first_window[4].content, "second answer");
+            assert_eq!(first_window[1].content, "native checkpoint");
             let second_window = conversation.to_messages_for_model(&second);
             assert_eq!(second_window.len(), 2);
             assert!(!second_window[1].reasoning_details.is_empty());
@@ -2867,7 +3019,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn transport_fallback_restores_the_archived_transcript() {
+        async fn transport_fallback_summarizes_the_native_checkpoint() {
             let (mut conversation, model) = native_conversation();
             let provider = NativeProvider::new(NativeOutcome::Success);
             conversation
@@ -2887,8 +3039,8 @@ mod tests {
             while stream.next().await.is_some() {}
             stream.take_result().unwrap().unwrap();
             let captured = provider.local.captured.lock().unwrap();
-            assert_eq!(captured[0].messages[1].content, "original task");
-            assert_eq!(captured[0].messages[2].content, "original answer");
+            assert_eq!(captured[0].messages[1].content, "native checkpoint");
+            assert_eq!(captured[0].messages.len(), 2);
             assert!(
                 captured[0]
                     .messages
@@ -2918,57 +3070,7 @@ mod tests {
             );
             assert_eq!(
                 conversation.to_messages_for_model(&model)[1].content,
-                "original task"
-            );
-        }
-
-        #[tokio::test]
-        async fn edited_local_summaries_invalidate_native_checkpoints() {
-            let (mut conversation, model) = native_conversation();
-            conversation
-                .entries_mut()
-                .insert(1, ConversationEntry::summary("saved constraints"));
-            conversation
-                .compact_with_llm_keeping_tokens(
-                    &NativeProvider::new(NativeOutcome::Success),
-                    &model,
-                    0,
-                )
-                .await
-                .unwrap();
-            conversation.entries_mut()[1].set_content("edited constraints".into());
-            let messages = conversation.to_messages_for_model(&model);
-            assert!(
-                messages
-                    .iter()
-                    .any(|message| message.content == "edited constraints")
-            );
-            assert!(
-                messages
-                    .iter()
-                    .all(|message| message.reasoning_details.is_empty())
-            );
-        }
-
-        #[tokio::test]
-        async fn edited_transcripts_invalidate_native_checkpoints() {
-            let (mut conversation, model) = native_conversation();
-            conversation
-                .compact_with_llm_keeping_tokens(
-                    &NativeProvider::new(NativeOutcome::Success),
-                    &model,
-                    0,
-                )
-                .await
-                .unwrap();
-            conversation.entries_mut()[2].set_content("edited answer".into());
-            let messages = conversation.to_messages_for_model(&model);
-            assert_eq!(messages.len(), 3);
-            assert_eq!(messages[2].content, "edited answer");
-            assert!(
-                messages
-                    .iter()
-                    .all(|message| message.reasoning_details.is_empty())
+                "native checkpoint"
             );
         }
 
@@ -3141,7 +3243,7 @@ mod tests {
             assert_eq!(messages[0].role, Role::System);
             assert_eq!(messages[1].role, Role::Developer);
             assert_eq!(messages[1].content, "conversation summary");
-            assert_eq!(conv.entries().len(), 6);
+            assert_eq!(conv.entries().len(), 2);
             assert!(conv.entries().last().unwrap().is_summary());
         }
 
@@ -3214,7 +3316,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn happy_path_appends_summary_and_keeps_history() {
+        async fn happy_path_replaces_history_with_the_summary() {
             let mut conv = Conversation::with_system("sys");
             conv.add(ConversationEntry::memory("old fact", "m1", 0.9));
             conv.add(ConversationEntry::user("hello"));
@@ -3239,11 +3341,10 @@ mod tests {
             assert_eq!(messages[0].role, Role::System);
             assert_eq!(messages[1].role, Role::Developer);
             assert_eq!(messages[1].content, "a brief summary");
-            assert_eq!(conv.entries().len(), 5);
-            assert_eq!(conv.entries()[2].content(), "hello");
-            assert_eq!(conv.entries()[3].content(), "hi there");
-            assert!(conv.entries()[4].is_summary());
-            assert_eq!(conv.entries()[4].content(), "a brief summary");
+            assert_eq!(conv.entries().len(), 2);
+            assert!(conv.entries()[1].is_summary());
+            assert_eq!(conv.entries()[1].content(), "a brief summary");
+            assert_eq!(conv.entries()[1].kept(), Some(0));
 
             // The captured request must NOT include any memory entries.
             let reqs = captured.lock().unwrap();
@@ -3287,12 +3388,12 @@ mod tests {
             assert_eq!(messages[2].content, "recent question");
             assert_eq!(messages[3].role, Role::Assistant);
             assert_eq!(messages[3].content, "recent answer");
-            // Full transcript retains older turns before the summary checkpoint
-            assert_eq!(conv.entries().len(), 8);
-            assert_eq!(conv.entries()[1].content(), "old question 1");
-            assert!(conv.entries()[5].is_summary());
-            assert_eq!(conv.entries()[6].content(), "recent question");
-            assert_eq!(conv.entries()[7].content(), "recent answer");
+            // Memory holds the system prompt, the summary and the kept turn.
+            assert_eq!(conv.entries().len(), 4);
+            assert!(conv.entries()[1].is_summary());
+            assert_eq!(conv.entries()[1].kept(), Some(2));
+            assert_eq!(conv.entries()[2].content(), "recent question");
+            assert_eq!(conv.entries()[3].content(), "recent answer");
 
             // The recent entries must NOT appear in the summarization request.
             let reqs = captured.lock().unwrap();
@@ -3336,10 +3437,9 @@ mod tests {
             assert_eq!(messages[2].role, Role::User);
             assert_eq!(messages[2].content, "search for X");
             assert_eq!(messages[4].role, Role::Tool);
-            // Full transcript keeps older turn before the summary
-            assert_eq!(conv.entries().len(), 8);
-            assert_eq!(conv.entries()[1].content(), "old msg");
-            assert!(conv.entries()[3].is_summary());
+            assert_eq!(conv.entries().len(), 6);
+            assert!(conv.entries()[1].is_summary());
+            assert_eq!(conv.entries()[1].kept(), Some(4));
         }
 
         // -------------------------------------------------------------------
@@ -3376,8 +3476,8 @@ mod tests {
             assert_eq!(messages[2].role, Role::User);
             assert_eq!(messages[2].content, "recent question");
             assert_eq!(messages[3].content, "recent answer");
-            assert_eq!(conv.entries().len(), 8);
-            assert!(conv.entries()[5].is_summary());
+            assert_eq!(conv.entries().len(), 4);
+            assert!(conv.entries()[1].is_summary());
         }
 
         #[tokio::test]
@@ -3437,9 +3537,9 @@ mod tests {
             assert!(messages[2].content.starts_with(CONTINUATION_NOTE));
             assert!(messages[2].content.ends_with("fix the failing test"));
             let entries = conv.entries();
-            assert_eq!(entries.len(), 6);
-            assert!(entries[4].is_summary());
-            assert!(entries[5].is_reminder());
+            assert_eq!(entries.len(), 3);
+            assert!(entries[1].is_summary());
+            assert!(entries[2].is_reminder());
         }
 
         #[tokio::test]
@@ -3482,9 +3582,9 @@ mod tests {
             assert_eq!(messages[1].content, "summary");
             assert!(messages[2].content.ends_with("long task"));
             let entries = conv.entries();
-            assert_eq!(entries.len(), 8);
-            assert!(entries[6].is_summary());
-            assert!(entries[7].is_reminder());
+            assert_eq!(entries.len(), 3);
+            assert!(entries[1].is_summary());
+            assert!(entries[2].is_reminder());
         }
 
         #[tokio::test]
@@ -3507,7 +3607,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn iterative_compaction_keeps_full_history_and_summarizes_only_active_window() {
+        async fn iterative_compaction_summarizes_only_the_active_window() {
             let mut conv = Conversation::with_system("sys");
             conv.add(ConversationEntry::user("turn 1"));
             conv.add(ConversationEntry::assistant("reply 1"));
@@ -3549,19 +3649,15 @@ mod tests {
             let wire: Vec<_> = conv.to_messages().into_iter().map(|m| m.content).collect();
             assert_eq!(wire, ["sys", "summary 2", "turn 3", "reply 3"]);
 
-            // Full transcript preserves every user/assistant turn in order.
+            // Memory holds only the active window; older turns live in the
+            // transcript.
             let visible: Vec<_> = conv
                 .entries()
                 .iter()
                 .filter(|e| e.is_user() || e.is_assistant())
                 .map(ConversationEntry::content)
                 .collect();
-            assert_eq!(
-                visible,
-                [
-                    "turn 1", "reply 1", "turn 2", "reply 2", "turn 3", "reply 3"
-                ]
-            );
+            assert_eq!(visible, ["turn 3", "reply 3"]);
         }
 
         #[tokio::test]
@@ -3592,7 +3688,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn active_window_helpers_preserve_archived_history() {
+        async fn active_window_helpers_ignore_the_dropped_history() {
             let mut conv = Conversation::with_system("sys");
             conv.add(ConversationEntry::memory("old memory", "mem-old", 0.9));
             conv.add(ConversationEntry::user_with_parts(
@@ -3611,7 +3707,7 @@ mod tests {
 
             assert!(conv.memory_ids().is_empty());
             assert_eq!(conv.strip_binary_parts(), 0);
-            assert_eq!(conv.entries()[3].content().len(), 500);
+            assert_eq!(conv.entries().len(), 2);
         }
 
         #[tokio::test]

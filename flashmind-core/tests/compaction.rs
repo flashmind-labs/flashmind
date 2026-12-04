@@ -337,11 +337,11 @@ async fn summarizes_older_history_when_recent_budget_is_exceeded() {
     assert_eq!(messages[1].content, "Conversation summary.");
     assert_eq!(messages[2].content, "Question 7");
     assert_eq!(messages[3].content, "Answer 7");
-    assert_eq!(conversation.entries().len(), 18);
-    assert_eq!(conversation.entries()[1].content(), "Question 0");
-    assert!(conversation.entries()[15].is_summary());
-    assert_eq!(conversation.entries()[16].content(), "Question 7");
-    assert_eq!(conversation.entries()[17].content(), "Answer 7");
+    assert_eq!(conversation.entries().len(), 4);
+    assert!(conversation.entries()[1].is_summary());
+    assert_eq!(conversation.entries()[1].kept(), Some(2));
+    assert_eq!(conversation.entries()[2].content(), "Question 7");
+    assert_eq!(conversation.entries()[3].content(), "Answer 7");
     assert!(events.iter().any(
         |event| matches!(event, AgentEvent::Compacted(text) if text == "Conversation summary.")
     ));
@@ -471,4 +471,30 @@ async fn automatic_compaction_and_the_next_turn_use_the_selected_model() {
         assert_eq!(models.len(), 3);
         assert!(models.iter().all(|model| model == &selected));
     }
+}
+
+#[tokio::test]
+async fn compaction_queues_the_summary_after_everything_unsaved() {
+    let provider = SummaryProvider::default();
+    let model: Model = "ollama:test".parse().expect("The test model is valid.");
+    let mut conversation = conversation(8, false);
+    conversation.track_saves();
+    conversation.mark_saved();
+    conversation.add(ConversationEntry::user("Question 8"));
+    conversation.add(ConversationEntry::assistant("Answer 8"));
+    conversation.add(ConversationEntry::memory("a fact", "m1", 0.5));
+
+    try_compact(&mut conversation, 128_000, 128_000, 1, &provider, &model)
+        .collect::<Vec<_>>()
+        .await;
+
+    let queued = conversation.take_unsaved();
+    let text: Vec<_> = queued.iter().map(ConversationEntry::content).collect();
+    assert_eq!(text, ["Question 8", "Answer 8", "Conversation summary."]);
+    assert_eq!(queued[2].kept(), Some(2));
+    assert!(conversation.take_unsaved().is_empty());
+
+    conversation.add(ConversationEntry::user("Question 9"));
+    conversation.truncate(conversation.entries().len() - 1);
+    assert!(conversation.take_unsaved().is_empty());
 }
