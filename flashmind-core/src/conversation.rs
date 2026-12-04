@@ -1872,37 +1872,6 @@ impl Conversation {
             .count()
     }
 
-    /// Truncate tool result outputs longer than `max_bytes` in the active
-    /// context to save context. Appends `\n[truncated]` to indicate the output
-    /// was cut. Returns the number of entries truncated.
-    pub fn truncate_long_tool_outputs(&mut self, max_bytes: usize) -> usize {
-        let mut count = 0;
-        let start = self.active_start();
-
-        for entry in &mut self.entries[start..] {
-            if !entry.is_tool() {
-                continue;
-            }
-
-            let content = entry.content();
-            if content.len() <= max_bytes || content.ends_with("[truncated]") {
-                continue;
-            }
-
-            let truncate_at = (0..=max_bytes)
-                .rev()
-                .find(|&i| content.is_char_boundary(i))
-                .unwrap_or(0);
-
-            let mut new_content = content[..truncate_at].to_string();
-            new_content.push_str("\n[truncated]");
-            entry.set_content(new_content);
-            count += 1;
-        }
-
-        count
-    }
-
     /// Replace binary content parts (images, documents, video, audio) with
     /// text placeholders across active user and tool entries. Returns the
     /// number of parts replaced. This frees large base64 payloads that can
@@ -1979,60 +1948,6 @@ impl Conversation {
         }
 
         before - self.entries.len()
-    }
-
-    /// Keep only the system prompt and the last user + assistant entries.
-    ///
-    /// If no user entry exists (e.g. conversation is all tool calls), a
-    /// synthetic "Continue." user message is inserted so the LLM always
-    /// receives at least one user message — OpenAI rejects conversations
-    /// without one.
-    pub fn truncate_to_last_exchange(&mut self) {
-        let system = self.entries.iter().find(|e| e.is_system()).cloned();
-        let last_user = self.entries.iter().rev().find(|e| e.is_user()).cloned();
-        let last_assistant = self
-            .entries
-            .iter()
-            .rev()
-            .find(|e| e.is_assistant())
-            .cloned();
-
-        self.entries.clear();
-
-        if let Some(sys) = system {
-            self.entries.push(sys);
-        }
-        if let Some(user) = last_user {
-            self.entries.push(user);
-        } else {
-            self.entries
-                .push(ConversationEntry::user("Continue.".to_string()));
-        }
-        if let Some(asst) = last_assistant {
-            self.entries.push(asst);
-        }
-    }
-
-    /// Hard-reset the conversation to just the system prompt (if any) and the
-    /// last user entry.
-    ///
-    /// If no user entry exists, a synthetic "Continue." message is inserted
-    /// so the LLM always receives at least one user message.
-    pub fn truncate_to_latest(&mut self) {
-        let system = self.entries.iter().find(|e| e.is_system()).cloned();
-        let last_user = self.entries.iter().rev().find(|e| e.is_user()).cloned();
-
-        self.entries.clear();
-
-        if let Some(sys) = system {
-            self.entries.push(sys);
-        }
-        if let Some(user) = last_user {
-            self.entries.push(user);
-        } else {
-            self.entries
-                .push(ConversationEntry::user("Continue.".to_string()));
-        }
     }
 }
 
@@ -2359,98 +2274,6 @@ mod tests {
     }
 
     #[test]
-    fn test_truncate_to_latest() {
-        let mut conv = Conversation::new();
-        conv.add(ConversationEntry::system("You are helpful"));
-        conv.add(ConversationEntry::user("first question"));
-        conv.add(ConversationEntry::assistant("first answer"));
-        conv.add(ConversationEntry::user("second question"));
-        conv.add(ConversationEntry::assistant("second answer"));
-        conv.add(ConversationEntry::user("third question"));
-
-        conv.truncate_to_latest();
-
-        assert_eq!(conv.entries().len(), 2);
-        assert!(conv.entries()[0].is_system());
-        assert_eq!(conv.entries()[0].content(), "You are helpful");
-        assert!(conv.entries()[1].is_user());
-        assert_eq!(conv.entries()[1].content(), "third question");
-    }
-
-    #[test]
-    fn test_truncate_to_latest_no_system() {
-        let mut conv = Conversation::new();
-        conv.add(ConversationEntry::user("hello"));
-        conv.add(ConversationEntry::assistant("hi"));
-        conv.add(ConversationEntry::user("bye"));
-
-        conv.truncate_to_latest();
-
-        assert_eq!(conv.entries().len(), 1);
-        assert!(conv.entries()[0].is_user());
-        assert_eq!(conv.entries()[0].content(), "bye");
-    }
-
-    #[test]
-    fn test_truncate_long_tool_outputs() {
-        let mut conv = Conversation::new();
-        conv.add(ConversationEntry::user("do stuff"));
-        conv.add(ConversationEntry::tool("c1", "x".repeat(2000)));
-        conv.add(ConversationEntry::tool("c2", "short"));
-        conv.add(ConversationEntry::tool("c3", "y".repeat(1500)));
-
-        let truncated = conv.truncate_long_tool_outputs(1024);
-        assert_eq!(truncated, 2);
-
-        assert!(conv.entries()[1].content().ends_with("\n[truncated]"));
-        assert!(conv.entries()[1].content().len() <= 1024 + "\n[truncated]".len());
-
-        assert_eq!(conv.entries()[2].content(), "short");
-
-        assert!(conv.entries()[3].content().ends_with("\n[truncated]"));
-    }
-
-    #[test]
-    fn test_truncate_long_tool_outputs_leaves_non_tool_entries() {
-        let mut conv = Conversation::new();
-        conv.add(ConversationEntry::user("u".repeat(5000)));
-        conv.add(ConversationEntry::assistant("a".repeat(5000)));
-        conv.add(ConversationEntry::tool("c1", "t".repeat(5000)));
-
-        let truncated = conv.truncate_long_tool_outputs(1024);
-        assert_eq!(truncated, 1);
-
-        assert_eq!(conv.entries()[0].content().len(), 5000);
-        assert_eq!(conv.entries()[1].content().len(), 5000);
-
-        assert!(conv.entries()[2].content().ends_with("\n[truncated]"));
-    }
-
-    #[test]
-    fn test_truncate_long_tool_outputs_unicode_boundary() {
-        let mut conv = Conversation::new();
-        let emoji_content: String = "🔥".repeat(257); // 1028 bytes, just over
-        conv.add(ConversationEntry::tool("c1", &emoji_content));
-
-        let truncated = conv.truncate_long_tool_outputs(1024);
-        assert_eq!(truncated, 1);
-
-        assert!(conv.entries()[0].content().ends_with("\n[truncated]"));
-    }
-
-    #[test]
-    fn test_truncate_long_tool_outputs_idempotent() {
-        let mut conv = Conversation::new();
-        conv.add(ConversationEntry::tool("c1", "x".repeat(2000)));
-
-        let first = conv.truncate_long_tool_outputs(1024);
-        assert_eq!(first, 1);
-
-        let second = conv.truncate_long_tool_outputs(1024);
-        assert_eq!(second, 0);
-    }
-
-    #[test]
     fn test_strip_tool_messages() {
         let mut conv = Conversation::new();
         conv.add(ConversationEntry::system("sys"));
@@ -2530,49 +2353,6 @@ mod tests {
             assert_eq!(parts.len(), 1);
             assert!(matches!(&parts[0], ContentPart::Text { text } if text.contains("report.pdf")));
         }
-    }
-
-    #[test]
-    fn test_truncate_to_last_exchange() {
-        let mut conv = Conversation::new();
-        conv.add(ConversationEntry::system("sys"));
-        conv.add(ConversationEntry::user("q1"));
-        conv.add(ConversationEntry::assistant("a1"));
-        conv.add(ConversationEntry::user("q2"));
-        conv.add(ConversationEntry::assistant_with_tool_calls(
-            "working",
-            vec![ToolCall {
-                id: "c1".into(),
-                name: "exec".into(),
-                arguments: serde_json::json!({}),
-            }],
-            None,
-        ));
-        conv.add(ConversationEntry::tool("c1", "result"));
-        conv.add(ConversationEntry::assistant("final answer"));
-
-        conv.truncate_to_last_exchange();
-
-        assert_eq!(conv.entries().len(), 3);
-        assert!(conv.entries()[0].is_system());
-        assert_eq!(conv.entries()[0].content(), "sys");
-        assert!(conv.entries()[1].is_user());
-        assert_eq!(conv.entries()[1].content(), "q2");
-        assert!(conv.entries()[2].is_assistant());
-        assert_eq!(conv.entries()[2].content(), "final answer");
-    }
-
-    #[test]
-    fn test_truncate_to_last_exchange_no_assistant() {
-        let mut conv = Conversation::new();
-        conv.add(ConversationEntry::system("sys"));
-        conv.add(ConversationEntry::user("hello"));
-
-        conv.truncate_to_last_exchange();
-
-        assert_eq!(conv.entries().len(), 2);
-        assert!(conv.entries()[0].is_system());
-        assert!(conv.entries()[1].is_user());
     }
 
     // -- New tests for new functionality -----------------------------------
@@ -3831,7 +3611,6 @@ mod tests {
 
             assert!(conv.memory_ids().is_empty());
             assert_eq!(conv.strip_binary_parts(), 0);
-            assert_eq!(conv.truncate_long_tool_outputs(50), 0);
             assert_eq!(conv.entries()[3].content().len(), 500);
         }
 
