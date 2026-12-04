@@ -4094,3 +4094,65 @@ async fn a_finished_subagent_wakes_the_idle_session_and_the_client_sees_a_turn()
     };
     assert_eq!(delivered(&requests[2].messages), 1);
 }
+
+#[tokio::test]
+async fn a_result_that_finishes_during_a_stopped_turn_waits_for_the_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let script = Script::new([Reply::Hang("Working."), Reply::Text("Two.")]);
+    let manager = Arc::new(flashmind_core::AgentManager::new(1, 1));
+    let opener = Managed {
+        scripted: Scripted {
+            script: script.clone(),
+            pricing: ModelPricing::default(),
+        },
+        manager: manager.clone(),
+    };
+    connect_raw_opener(opener, true, async |cx, mut updates| {
+        let session = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        let id = session.session_id;
+        let answer = cx.send_request(PromptRequest::new(id.clone(), text("Work.")));
+        next_update(&mut updates, "agent_message_chunk").await;
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let child = manager
+            .spawn(
+                flashmind_core::SpawnBuilder::new("Review it.", Arc::new(GatedModel(gate.clone())))
+                    .name("reviewer"),
+            )
+            .await
+            .expect("the subagent starts");
+        gate.notify_one();
+        manager.wait(child).await.expect("the subagent finishes");
+        cx.send_notification(CancelNotification::new(id.clone()))?;
+        let done = answer.block_task().await?;
+        assert_eq!(done.stop_reason, StopReason::Cancelled);
+
+        cx.send_request(PromptRequest::new(id, text("Later.")))
+            .block_task()
+            .await?;
+        // Updates arrive in order: no wake turn came before the reply.
+        loop {
+            let update = updates.recv().await.expect("the connection is open");
+            assert_ne!(update["sessionUpdate"], "async_task_spawned", "{update}");
+            if update["sessionUpdate"] == "agent_message_chunk"
+                && update["content"]["text"] == "Two."
+            {
+                break;
+            }
+        }
+        Ok(())
+    })
+    .await;
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("Subagent reviewer"))
+    );
+}

@@ -844,6 +844,7 @@ impl Session {
             // starting a turn.
             let due = self.held.due();
             let prompt = tokio::select! {
+                biased;
                 prompt = queue.recv() => prompt,
                 Some(event) = self.tasks.next() => {
                     self.tasks.publish(&self.cx, &self.id, event)?;
@@ -1368,6 +1369,13 @@ impl Session {
             }
             result
         };
+        // A result that finished during a stopped or failed turn is recorded
+        // now, so the next prompt sees it instead of an idle wake.
+        if (cancel.is_cancelled() || result.is_err())
+            && let Some(notifications) = &mut self.notifications
+        {
+            notifications.deliver(conversation);
+        }
         checkpoint.save(conversation).await?;
         if let Some(saved) = saved {
             saved
