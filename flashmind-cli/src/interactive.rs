@@ -152,8 +152,9 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<HistoryEven
             }
             EntryKind::Developer {
                 content, tag: None, ..
-            } if skill_entry(content).is_some() => {
-                skill = skill_entry(content).map(|(name, body)| HistoryEvent::Skill { name, body });
+            } if crate::session::skill_entry(content).is_some() => {
+                skill = crate::session::skill_entry(content)
+                    .map(|(name, body)| HistoryEvent::Skill { name, body });
             }
             EntryKind::Assistant {
                 content, reasoning, ..
@@ -193,14 +194,6 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<HistoryEven
         }
     }
     events
-}
-
-/// The name and instructions in a developer entry that invoked a skill.
-fn skill_entry(content: &str) -> Option<(String, String)> {
-    let rest = content.strip_prefix("<skill name=\"")?;
-    let (name, rest) = rest.split_once("\">\n")?;
-    let body = rest.strip_suffix("\n</skill>")?;
-    Some((name.to_owned(), body.to_owned()))
 }
 
 fn save_pasted_images(images: &[PastedImage]) -> Vec<PathBuf> {

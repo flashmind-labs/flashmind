@@ -496,6 +496,18 @@ pub(crate) struct HistoryPage {
     pub older: Option<Before>,
 }
 
+/// The name and instructions in a developer entry that invoked a skill.
+pub(crate) fn skill_entry(content: &str) -> Option<(String, String)> {
+    let rest = content.strip_prefix("<skill name=\"")?;
+    let (name, rest) = rest.split_once("\">\n")?;
+    let body = rest.strip_suffix("\n</skill>")?;
+    Some((name.to_owned(), body.to_owned()))
+}
+
+fn is_skill(entry: &ConversationEntry) -> bool {
+    matches!(&entry.kind, EntryKind::Developer { content, tag: None, .. } if skill_entry(content).is_some())
+}
+
 /// The entry a transcript line shows, if it is one that counts.
 fn shown(line: &SessionEntry) -> Option<ConversationEntry> {
     if matches!(&line.entry_kind, SessionEntryKind::SystemPrompt) {
@@ -578,6 +590,14 @@ pub(crate) fn read_span(
         .skip(PAGE_ENTRIES)
         .find(|(_, (_, entry))| entry.is_user())
         .map(|(index, _)| index);
+    // A skill block before a prompt goes with it.
+    let boundary = boundary.map(|index| {
+        if index > 0 && is_skill(&found[index - 1].1) {
+            index - 1
+        } else {
+            index
+        }
+    });
     let (kept, rest) = match boundary {
         Some(index) => (index, Some(Before(found[index].0))),
         None => (found.len(), newer.map(Before)),
@@ -603,6 +623,7 @@ pub(crate) fn read_page(
 ) -> Result<HistoryPage> {
     let mut entries = Vec::new();
     let mut oldest = None;
+    let mut boundary = None;
     for line in store.read_back(chat_key, before.0)? {
         let (start, line) = line?;
         if undone.contains(&start) {
@@ -611,12 +632,27 @@ pub(crate) fn read_page(
         let Some(entry) = shown(&line) else {
             continue;
         };
+        if let Some(prompt) = boundary {
+            // A skill block sits just before the prompt it ran with and is
+            // shown with it.
+            if is_skill(&entry) {
+                entries.push(entry);
+                oldest = Some(Before(start));
+            } else {
+                oldest = Some(Before(prompt));
+            }
+            boundary = None;
+            break;
+        }
         let user = entry.is_user();
         entries.push(entry);
         if entries.len() >= PAGE_ENTRIES && user {
-            oldest = Some(Before(start));
-            break;
+            boundary = Some(start);
         }
+    }
+    // The page ran to the start of what there is, right after a prompt.
+    if let Some(prompt) = boundary {
+        oldest = Some(Before(prompt));
     }
     entries.reverse();
 
@@ -1762,5 +1798,71 @@ mod tests {
             .map(ConversationEntry::content)
             .collect();
         assert_eq!(shown, ["u1", "a1", "summary"]);
+    }
+    #[tokio::test]
+    async fn pages_and_gaps_split_before_a_skill_block_not_between_it_and_its_prompt() {
+        let store = open_ephemeral_store().await.unwrap();
+        let mut lines = Vec::new();
+        for turn in 0..120 {
+            lines.push(transcript_line(
+                SessionEntryKind::Developer { tag: None },
+                &format!("<skill name=\"s{turn}\">\nbody {turn}\n</skill>"),
+                None,
+            ));
+            lines.push(transcript_line(
+                SessionEntryKind::User,
+                &format!("q{turn}"),
+                None,
+            ));
+            lines.push(transcript_line(
+                SessionEntryKind::Assistant,
+                &format!("a{turn}"),
+                None,
+            ));
+        }
+        store.append("example", &lines, None).await.unwrap();
+        let undone = Undone::default().get(&store, "example").unwrap();
+
+        let starts_with_skill = |entries: &[ConversationEntry]| {
+            entries
+                .first()
+                .is_some_and(|entry| entry.content().starts_with("<skill"))
+        };
+        let mut before = Before::END;
+        let mut shown = 0;
+        let mut pages = 0;
+        loop {
+            let page = read_page(&store, "example", before, &undone).unwrap();
+            if page.older.is_some() {
+                assert!(starts_with_skill(&page.entries));
+            }
+            shown += page.entries.len();
+            pages += 1;
+            match page.older {
+                Some(older) => before = older,
+                None => break,
+            }
+        }
+        assert!(pages > 1);
+        assert_eq!(shown, 360);
+
+        let mut start = Before(0);
+        let mut spans = 0;
+        loop {
+            let (entries, rest) =
+                read_span(&store, "example", start, Before::END, &undone).unwrap();
+            spans += 1;
+            match rest {
+                Some(rest) => {
+                    // The next chunk starts at a skill block.
+                    let next = read_span(&store, "example", rest, Before::END, &undone).unwrap();
+                    assert!(starts_with_skill(&next.0));
+                    assert!(!entries.last().is_some_and(is_skill));
+                    start = rest;
+                }
+                None => break,
+            }
+        }
+        assert!(spans > 1);
     }
 }
