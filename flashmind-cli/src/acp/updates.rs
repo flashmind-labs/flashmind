@@ -118,7 +118,7 @@ impl Updates {
                 let mut updates = Vec::new();
                 if !self.children.contains_key(id) {
                     updates.push(SessionUpdate::ToolCall(
-                        ToolCall::new(owner.clone(), task.clone())
+                        ToolCall::new(owner.clone(), task.to_string())
                             .name("flsh_agent")
                             .raw_input(json!({"flshAgent": true, "name": id, "model": model.as_ref().map(ToString::to_string)}))
                             .status(ToolCallStatus::InProgress),

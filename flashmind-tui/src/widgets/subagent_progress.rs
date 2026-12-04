@@ -2,6 +2,7 @@
 //!
 //! Renders completed tool history in a compact progress section for active agents.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use flashmind_types::utils::truncate_utf8;
@@ -20,7 +21,7 @@ const MAX_COMPLETED_TOOLS_SHOWN: usize = 3;
 #[derive(Debug)]
 struct SubagentEntry {
     id: String,
-    task: String,
+    task: Arc<str>,
     model: Option<Model>,
     completed_tools: Vec<String>,
     started_at: Instant,
@@ -190,7 +191,7 @@ impl SubagentProgress {
                 Span::styled(text, S_SUBAGENT),
                 Span::styled(format!("{padding}{status}"), S_DIM),
             ]));
-            let task = info.map_or(entry.task.as_str(), |info| info.task.as_str());
+            let task = info.map_or(&*entry.task, |info| info.task.as_str());
             let has_more = task.lines().count() > 1;
             let task = task
                 .lines()
@@ -243,7 +244,7 @@ mod tests {
     fn spawn_event(id: &str, task: &str, inner: AgentEvent) -> AgentEvent {
         AgentEvent::SpawnedEvent {
             id: id.to_string(),
-            task: task.to_string(),
+            task: task.into(),
             model: None,
             event: Box::new(inner),
         }
@@ -254,7 +255,7 @@ mod tests {
         let mut progress = SubagentProgress::new();
         progress.handle_event(&AgentEvent::SpawnedEvent {
             id: "abcdef12".into(),
-            task: "review changes ".repeat(20),
+            task: "review changes ".repeat(20).into(),
             model: Some("openrouter:example/reviewer".parse().unwrap()),
             event: Box::new(AgentEvent::TextDelta(String::new())),
         });

@@ -223,7 +223,7 @@ pub enum AgentEvent {
     /// A spawned agent produced an event while running in parallel.
     SpawnedEvent {
         id: String,
-        task: String,
+        task: Arc<str>,
         model: Option<Model>,
         event: Box<AgentEvent>,
     },

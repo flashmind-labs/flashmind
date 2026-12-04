@@ -65,7 +65,7 @@ impl Notifications {
             let Some(completion) = handle.completion_since(offset) else {
                 continue;
             };
-            self.delivered.insert(handle.id, completion.event_count);
+            self.delivered.insert(handle.id, completion.responses);
             if completion.status.is_running() {
                 continue;
             }
@@ -86,11 +86,20 @@ impl Notifications {
 
     /// Add finished responses to `conversation`. Returns whether any arrived,
     /// so an idle parent knows to run another turn.
+    ///
+    /// Without a retained transcript nobody can open the conversation to
+    /// send a follow-up, so a delivered agent is closed and its history
+    /// released.
     pub fn deliver(&mut self, conversation: &mut Conversation) -> bool {
-        let messages = self.take_completed();
-        let delivered = !messages.is_empty();
-        for message in messages {
-            conversation.add(message);
+        let finished = self.take();
+        let delivered = !finished.is_empty();
+        for notification in finished {
+            conversation.add(notification.entry());
+            if !self.manager.retains_transcript()
+                && let Ok(handle) = self.manager.conversation(notification.id)
+            {
+                handle.close_if_idle();
+            }
         }
         delivered
     }
@@ -246,5 +255,28 @@ mod tests {
         assert!(entry.content().starts_with("Subagent worker ("));
         assert!(entry.content().contains("completed:\nAll good."));
         assert!(entry.content().contains("Task: Inspect the code."));
+    }
+
+    #[tokio::test]
+    async fn delivered_agents_close_unless_a_view_can_open_them() {
+        for retained in [false, true] {
+            let manager = Arc::new(AgentManager::new(1, 1));
+            manager.retain_transcript(retained);
+            let mut notifications = Notifications::new(manager.clone());
+            let id = manager
+                .spawn(SpawnBuilder::new(
+                    "Inspect the code.",
+                    Arc::new(FailingProvider),
+                ))
+                .await
+                .unwrap();
+            assert!(manager.wait(id).await.is_err());
+            let mut conversation = Conversation::new();
+            assert!(notifications.deliver(&mut conversation));
+            let handle = manager.conversation(id).unwrap();
+            assert_eq!(handle.is_closed(), !retained);
+            manager.remove_closed();
+            assert_eq!(manager.conversations().len(), usize::from(retained));
+        }
     }
 }

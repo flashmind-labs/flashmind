@@ -18,6 +18,8 @@ pub struct SubagentConversations {
 
 impl SubagentConversations {
     pub fn new(manager: Arc<AgentManager>) -> Self {
+        // This view opens the conversations, so they keep what it shows.
+        manager.retain_transcript(true);
         Self { manager }
     }
 }
@@ -197,6 +199,7 @@ mod tests {
     #[tokio::test]
     async fn completed_agents_leave_the_view_but_keep_their_results() {
         let manager = Arc::new(AgentManager::new(1, 1));
+        let source = SubagentConversations::new(manager.clone());
         let gate = Arc::new(Notify::new());
         let provider = Arc::new(GatedProvider(gate.clone()));
         let id = manager
@@ -206,7 +209,6 @@ mod tests {
             ))
             .await
             .unwrap();
-        let source = SubagentConversations::new(manager.clone());
         assert_eq!(
             source.list().iter().map(|info| info.id).collect::<Vec<_>>(),
             [id]

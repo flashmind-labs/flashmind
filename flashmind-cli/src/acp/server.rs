@@ -1156,6 +1156,7 @@ impl Session {
             key,
             saved,
             system_instructions,
+            subagents,
             ..
         } = &mut self.opened;
         let checkpoint = Transcript {
@@ -1296,6 +1297,10 @@ impl Session {
             result
         };
         checkpoint.save(conversation).await?;
+        if let Some(manager) = subagents {
+            // The results are delivered; the closed agents can go.
+            manager.remove_closed();
+        }
         if let Some(saved) = saved {
             saved
                 .store

@@ -53,7 +53,11 @@ pub enum SubagentEvent {
 }
 
 pub(crate) struct SessionState {
+    /// The display transcript, kept only when the manager retains it.
     pub events: Vec<SubagentEvent>,
+    pub retain: bool,
+    /// How many responses have finished, however many events are kept.
+    pub responses: usize,
     pub queue: VecDeque<ConversationEntry>,
     pub active: bool,
     pub closed: bool,
@@ -75,24 +79,54 @@ pub struct AgentHandle {
     pub(crate) changed: Arc<Notify>,
 }
 
-/// A finished response and its position in the retained transcript.
+/// A finished response and how many responses the agent has finished.
 pub struct AgentCompletion {
-    pub event_count: usize,
+    pub responses: usize,
     pub status: AgentStatus,
 }
 
+impl SessionState {
+    /// Keep an event for the display transcript, if it is kept at all.
+    pub(crate) fn record(&mut self, event: SubagentEvent) {
+        if self.retain {
+            self.events.push(event);
+        }
+    }
+}
+
 impl AgentHandle {
-    /// Return a new completion after `offset`, keeping status and transcript consistent.
+    /// Return a new completion after the first `offset` responses.
     pub fn completion_since(&self, offset: usize) -> Option<AgentCompletion> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.events.len() <= offset {
+        if state.responses <= offset {
             return None;
         }
         let status = self.status();
         status.is_finished().then(|| AgentCompletion {
-            event_count: state.events.len(),
+            responses: state.responses,
             status,
         })
+    }
+
+    /// End the conversation if it is idle, so its agent and history are
+    /// released. Returns whether it is closed.
+    pub fn close_if_idle(&self) -> bool {
+        let closed = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.active && state.queue.is_empty() && self.status().is_finished() {
+                state.closed = true;
+            }
+            state.closed
+        };
+        if closed {
+            self.wake.notify_one();
+        }
+        closed
+    }
+
+    /// Whether the conversation has ended and takes no more messages.
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
     }
 
     /// Model used for the current response, or the most recent model request.
@@ -171,9 +205,8 @@ impl AgentHandle {
                 state.cancel.cancel();
                 None
             } else if had_queued {
-                state
-                    .events
-                    .push(SubagentEvent::Agent(AgentEvent::Cancelled));
+                state.record(SubagentEvent::Agent(AgentEvent::Cancelled));
+                state.responses += 1;
                 *self.status.lock().unwrap_or_else(|e| e.into_inner()) = AgentStatus::Cancelled;
                 Some(state.model.clone())
             } else {
@@ -184,7 +217,7 @@ impl AgentHandle {
             if let Some(sender) = &self.event_sender {
                 let _ = sender.send(AgentEvent::SpawnedEvent {
                     id: self.id.to_string(),
-                    task: self.task.clone(),
+                    task: self.task.as_str().into(),
                     model: Some(model),
                     event: Box::new(AgentEvent::Cancelled),
                 });

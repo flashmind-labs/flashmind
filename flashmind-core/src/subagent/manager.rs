@@ -1,6 +1,7 @@
 //! Spawning, retained conversations, and control of child agents.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::{FutureExt, StreamExt};
@@ -25,6 +26,7 @@ pub struct AgentManager {
     event_sender: Option<mpsc::UnboundedSender<AgentEvent>>,
     gate: Option<Arc<dyn ToolGate>>,
     compaction_override: Option<CompactionOverride>,
+    retain_transcript: AtomicBool,
 }
 
 impl AgentManager {
@@ -37,7 +39,28 @@ impl AgentManager {
             event_sender: None,
             gate: None,
             compaction_override: None,
+            retain_transcript: AtomicBool::new(false),
         }
+    }
+
+    /// Keep each agent's display transcript, for a view that opens its
+    /// conversation. Text and reasoning are kept as one event per run, and
+    /// tool progress is not kept. Applies to agents spawned afterwards.
+    pub fn retain_transcript(&self, retain: bool) {
+        self.retain_transcript.store(retain, Ordering::Relaxed);
+    }
+
+    /// Whether a view can open a subagent's conversation.
+    pub fn retains_transcript(&self) -> bool {
+        self.retain_transcript.load(Ordering::Relaxed)
+    }
+
+    /// Forget closed conversations that have finished, so their handles go.
+    pub fn remove_closed(&self) {
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|handle| !(handle.is_closed() && handle.is_finished()));
     }
 
     /// Give every agent this manager spawns the same compaction rule.
@@ -136,6 +159,8 @@ impl AgentManager {
         let wake = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new(SessionState {
             events: Vec::new(),
+            retain: self.retains_transcript(),
+            responses: 0,
             queue: VecDeque::new(),
             active: false,
             closed: false,
@@ -180,7 +205,7 @@ impl AgentManager {
         let state_on_panic = state.clone();
         let ctx = SpawnContext {
             id,
-            task: handle.task.clone(),
+            task: handle.task.as_str().into(),
             event_sender: self.event_sender.clone(),
             agent,
             conversation,
@@ -318,7 +343,7 @@ impl AgentManager {
 
 struct SpawnContext {
     id: Uuid,
-    task: String,
+    task: Arc<str>,
     event_sender: Option<mpsc::UnboundedSender<AgentEvent>>,
     agent: Agent,
     conversation: Conversation,
@@ -353,14 +378,14 @@ async fn run_agent(mut ctx: SpawnContext) {
         ctx.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .events
-            .push(SubagentEvent::User(entry.clone()));
+            .record(SubagentEvent::User(entry.clone()));
         ctx.conversation.add(entry);
         let mut outcome = AgentStatus::Completed {
             result: String::new(),
         };
         let mut saw_cancelled = false;
         let mut turn_count = 0;
+        let mut text = RunOfText::default();
         {
             let stream = ctx.agent.start_with_model_changes(
                 &mut ctx.conversation,
@@ -398,11 +423,12 @@ async fn run_agent(mut ctx: SpawnContext) {
                     }
                     _ => {}
                 }
-                ctx.state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .events
-                    .push(SubagentEvent::Agent(event.clone()));
+                {
+                    let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.retain {
+                        text.keep(&event, &mut state);
+                    }
+                }
                 if let Some(sender) = &ctx.event_sender {
                     let _ = sender.send(AgentEvent::SpawnedEvent {
                         id: ctx.id.to_string(),
@@ -421,13 +447,13 @@ async fn run_agent(mut ctx: SpawnContext) {
         }
         let emit_cancelled = {
             let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            text.flush(&mut state);
             state.active = false;
+            state.responses += 1;
             let emit = if cancel.is_cancelled() {
                 outcome = AgentStatus::Cancelled;
                 if !saw_cancelled {
-                    state
-                        .events
-                        .push(SubagentEvent::Agent(AgentEvent::Cancelled));
+                    state.record(SubagentEvent::Agent(AgentEvent::Cancelled));
                     Some(state.model.clone())
                 } else {
                     None
@@ -454,6 +480,47 @@ async fn run_agent(mut ctx: SpawnContext) {
             });
         }
         ctx.changed.notify_waiters();
+    }
+}
+
+/// Text and reasoning deltas of one run, kept as a single event each. A
+/// delta per token would cost more than the text itself.
+#[derive(Default)]
+struct RunOfText {
+    reasoning: bool,
+    text: String,
+}
+
+impl RunOfText {
+    /// Keep `event` for the transcript.
+    fn keep(&mut self, event: &AgentEvent, state: &mut SessionState) {
+        match event {
+            AgentEvent::TextDelta(delta) | AgentEvent::ReasoningDelta(delta) => {
+                let reasoning = matches!(event, AgentEvent::ReasoningDelta(_));
+                if reasoning != self.reasoning {
+                    self.flush(state);
+                    self.reasoning = reasoning;
+                }
+                self.text.push_str(delta);
+            }
+            AgentEvent::ToolProgress { .. } => {}
+            _ => {
+                self.flush(state);
+                state.record(SubagentEvent::Agent(event.clone()));
+            }
+        }
+    }
+
+    fn flush(&mut self, state: &mut SessionState) {
+        if self.text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.text);
+        state.record(SubagentEvent::Agent(if self.reasoning {
+            AgentEvent::ReasoningDelta(text)
+        } else {
+            AgentEvent::TextDelta(text)
+        }));
     }
 }
 
@@ -804,8 +871,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transcripts_are_not_kept_unless_a_view_asks_for_them() {
+        let manager = AgentManager::new(1, 1);
+        let provider = Arc::new(RecordingProvider::default());
+        let id = manager
+            .spawn(SpawnBuilder::new("Inspect the code.", provider))
+            .await
+            .unwrap();
+        manager.wait(id).await.unwrap();
+        let handle = manager.conversation(id).unwrap();
+        assert!(handle.events_since(0).is_empty());
+        let completion = handle.completion_since(0).unwrap();
+        assert_eq!(completion.responses, 1);
+        assert!(handle.completion_since(1).is_none());
+    }
+
+    #[tokio::test]
+    async fn retained_transcripts_merge_deltas_and_skip_tool_progress() {
+        let mut state = SessionState {
+            events: Vec::new(),
+            retain: true,
+            responses: 0,
+            queue: VecDeque::new(),
+            active: false,
+            closed: false,
+            cancel: CancellationToken::new(),
+            model: "ollama:example".parse().unwrap(),
+            pending_model: None,
+        };
+        let mut text = RunOfText::default();
+        for event in [
+            AgentEvent::TextDelta("Hel".into()),
+            AgentEvent::TextDelta("lo".into()),
+            AgentEvent::ToolProgress {
+                id: "call".into(),
+                line: "output".into(),
+            },
+            AgentEvent::Done("Hello".into()),
+        ] {
+            text.keep(&event, &mut state);
+        }
+        text.flush(&mut state);
+        assert_eq!(state.events.len(), 2);
+        assert!(matches!(
+            &state.events[0],
+            SubagentEvent::Agent(AgentEvent::TextDelta(text)) if text == "Hello"
+        ));
+        assert!(matches!(
+            &state.events[1],
+            SubagentEvent::Agent(AgentEvent::Done(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn follow_up_retains_history_and_wait_keeps_the_conversation() {
         let manager = AgentManager::new(1, 1);
+        manager.retain_transcript(true);
         let provider = Arc::new(RecordingProvider::default());
         let id = manager
             .spawn(
