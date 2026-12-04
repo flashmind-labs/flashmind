@@ -25,8 +25,8 @@ use agent_client_protocol::{
 use flashmind_core::compaction::compact_manually;
 use flashmind_core::subagent::Notifications;
 use flashmind_core::{
-    AgentRun, CancellationToken, Conversation, ConversationEntry, EntryKind, RunBoundary,
-    ToolBatchEvent,
+    AgentRun, CancellationToken, Checkpoint, Conversation, ConversationEntry, EntryKind,
+    RunBoundary, ToolBatchEvent,
 };
 use flashmind_skills::Skill;
 use flashmind_tools::ToolSync;
@@ -1165,6 +1165,15 @@ impl Session {
                             checkpoint.save(conversation).await?;
                         }
                         checkpoint.deliver(&turn, conversation, false).await?;
+                    }
+                    Ok(RunBoundary::Checkpoint(Checkpoint::Recovery)) => {
+                        // A model picked during the turn takes over the retry.
+                        if self.settings.apply_to(agent, output.meter).await {
+                            output.size = agent.context_window();
+                            let model = &agent.llm().model;
+                            output
+                                .publish(&AgentEvent::Status(format!("Retrying with {model}.")))?;
+                        }
                     }
                     Ok(RunBoundary::Checkpoint(_)) => {}
                     Ok(RunBoundary::Tools(calls)) => {

@@ -56,6 +56,10 @@ enum Reply {
         release: Arc<tokio::sync::Notify>,
     },
     Fail,
+    /// Sends text, waits for `release`, then breaks like a dropped stream.
+    Broken {
+        release: Arc<tokio::sync::Notify>,
+    },
     /// Calls `attach` on the file at this path.
     Attach(&'static str),
     /// Calls `exec` with this command.
@@ -234,6 +238,18 @@ impl LlmProvider for Script {
                     stream::once(async move {
                         release.notified().await;
                         Ok(StreamEvent::Finished(FinishReason::Stop))
+                    }),
+                ),
+            ),
+            Some(Reply::Broken { release }) => Box::pin(
+                stream::iter([Ok(StreamEvent::ContentDelta("Working.".into()))]).chain(
+                    stream::once(async move {
+                        release.notified().await;
+                        Err(flashmind_types::LlmError::new(
+                            flashmind_types::LlmErrorKind::StreamError,
+                            "Example connection lost.",
+                        )
+                        .into())
                     }),
                 ),
             ),
@@ -2378,6 +2394,69 @@ impl Opener for SwitchingScript {
         );
         Ok(self.second.clone())
     }
+}
+
+#[tokio::test]
+async fn a_model_picked_during_a_broken_call_takes_the_retry() {
+    use agent_client_protocol::v1::schema::SetSessionConfigOptionRequest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let first = Script::new([Reply::Broken {
+        release: release.clone(),
+    }]);
+    let mut second = Script::new([Reply::Text("Recovered.")]);
+    Arc::get_mut(&mut second).unwrap().provider = Provider::OpenRouter;
+    connect_opener(
+        SwitchingScript {
+            first: first.clone(),
+            second: second.clone(),
+        },
+        async |cx, mut updates| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let id = cx
+                .send_request(NewSessionRequest::new(dir.path().to_path_buf()))
+                .block_task()
+                .await?
+                .session_id;
+            let answer = cx.send_request(PromptRequest::new(id.clone(), text("Work")));
+            while !matches!(
+                updates.recv().await.unwrap(),
+                SessionUpdate::AgentMessageChunk(_)
+            ) {}
+            cx.send_request(SetSessionConfigOptionRequest::new(
+                id.clone(),
+                "model",
+                "openrouter:vendor/second",
+            ))
+            .block_task()
+            .await?;
+            release.notify_one();
+            assert_eq!(answer.block_task().await?.stop_reason, StopReason::EndTurn);
+            assert_eq!(first.requests.lock().unwrap().len(), 1);
+            assert_eq!(second.requests.lock().unwrap().len(), 1);
+            let mut notices = Vec::new();
+            while let Ok(update) = updates.try_recv() {
+                if let SessionUpdate::AgentThoughtChunk(chunk) = update
+                    && chunk
+                        .meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.contains_key("flsh/notice"))
+                    && let ContentBlock::Text(text) = chunk.content
+                {
+                    notices.push(text.text);
+                }
+            }
+            assert_eq!(
+                notices.last().map(String::as_str),
+                Some("Retrying with openrouter:vendor/second.")
+            );
+            Ok(())
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ use agent_client_protocol::{
     Error,
     v1::schema::{SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption},
 };
+use flashmind_core::Agent;
 use flashmind_memory::session::SessionStore;
 use flashmind_types::{LlmProvider, Model, ModelCapabilities, ModelPricing, ReasoningLevel};
 use tokio::time::timeout;
@@ -19,6 +20,7 @@ use tokio::time::timeout;
 use super::{
     open::{Opened, Opener},
     server::failed,
+    usage::Meter,
 };
 use crate::provider::fetch_pricing;
 
@@ -138,21 +140,25 @@ impl Settings {
 
     /// The running call keeps its model; the next turn uses the latest selection.
     pub(super) async fn apply(&self, opened: &mut Opened) {
+        self.apply_to(&mut opened.agent, &mut opened.meter).await;
+    }
+
+    /// Puts the latest selection on `agent`, between turns or before a
+    /// retry. Says whether the model changed.
+    pub(super) async fn apply_to(&self, agent: &mut Agent, meter: &mut Meter) -> bool {
         let selected = self.selected.lock().await;
-        if opened.agent.llm().model != selected.model {
-            opened.agent.set_provider(selected.provider.clone());
-            opened.agent.llm_mut().model = selected.model.clone();
-            opened
-                .agent
-                .apply_features(selected.capabilities, selected.context_window);
+        let switched = agent.llm().model != selected.model;
+        if switched {
+            agent.set_provider(selected.provider.clone());
+            agent.llm_mut().model = selected.model.clone();
+            agent.apply_features(selected.capabilities, selected.context_window);
             self.images
                 .store(selected.capabilities.images, Ordering::Relaxed);
-            self.opener.configure_model(&mut opened.agent);
-            opened
-                .meter
-                .switch_model(selected.model.clone(), selected.pricing.clone());
+            self.opener.configure_model(agent);
+            meter.switch_model(selected.model.clone(), selected.pricing.clone());
         }
-        opened.agent.llm_mut().reasoning = *self.level.lock().await;
+        agent.llm_mut().reasoning = *self.level.lock().await;
+        switched
     }
 
     pub(super) fn images(&self) -> bool {
