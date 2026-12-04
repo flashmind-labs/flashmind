@@ -463,6 +463,74 @@ pub(crate) async fn export_transcript(store: &SessionStore, chat_key: &str) -> R
     .await?
 }
 
+/// Entries a page of history holds, before it is extended to start at a user
+/// entry.
+const PAGE_ENTRIES: usize = 40;
+
+/// Where history stops: lines before it are older than what a page holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Before(pub u64);
+
+impl Before {
+    /// Before the whole transcript, so the newest page.
+    pub(crate) const END: Self = Self(u64::MAX);
+}
+
+/// A page of the transcript, oldest entry first.
+pub(crate) struct HistoryPage {
+    pub entries: Vec<ConversationEntry>,
+    /// Where the next older page ends, or `None` if this one reached the
+    /// start of the transcript.
+    pub older: Option<Before>,
+}
+
+/// Read the page of the transcript that ends at `before`, reading the file
+/// backward. A rewind adds what it undid to `skip`, and the entries it undid
+/// consume it, so they are not shown. `skip` carries to the next page.
+pub(crate) fn read_page(
+    store: &SessionStore,
+    chat_key: &str,
+    before: Before,
+    skip: &mut usize,
+) -> Result<HistoryPage> {
+    let mut entries = Vec::new();
+    let mut oldest = None;
+    for line in store.read_back(chat_key, before.0)? {
+        let (start, line) = line?;
+        if matches!(&line.entry_kind, SessionEntryKind::SystemPrompt) {
+            continue;
+        }
+        if matches!(&line.entry_kind, SessionEntryKind::Developer { tag: Some(tag) } if tag == SYSTEM_INSTRUCTIONS_TAG)
+        {
+            continue;
+        }
+        let entry = session_to_conv(&line);
+        if let Some(dropped) = entry.rewound() {
+            *skip += dropped;
+            continue;
+        }
+        if !entry.persists() || entry.is_interaction_mode() {
+            continue;
+        }
+        if *skip > 0 {
+            *skip -= 1;
+            continue;
+        }
+        let user = entry.is_user();
+        entries.push(entry);
+        if entries.len() >= PAGE_ENTRIES && user {
+            oldest = Some(Before(start));
+            break;
+        }
+    }
+    entries.reverse();
+
+    Ok(HistoryPage {
+        entries,
+        older: oldest,
+    })
+}
+
 /// Read a transcript line by line into the conversation that continues it.
 pub(crate) async fn load_session(
     store: &SessionStore,
@@ -1335,5 +1403,110 @@ mod tests {
         let exported = export_transcript(&store, "example").await.unwrap();
         assert!(exported.contains("first question"));
         assert!(exported.contains("second answer"));
+    }
+    #[tokio::test]
+    async fn history_pages_leave_out_what_a_clear_or_undo_hid() {
+        let store = open_ephemeral_store().await.unwrap();
+        let rewind = |dropped: u64| {
+            transcript_line(
+                SessionEntryKind::Developer {
+                    tag: Some("rewind".into()),
+                },
+                "",
+                Some(serde_json::json!({ "dropped": dropped })),
+            )
+        };
+        let lines = vec![
+            transcript_line(SessionEntryKind::User, "before the clear", None),
+            transcript_line(SessionEntryKind::Assistant, "old answer", None),
+            rewind(2),
+            transcript_line(SessionEntryKind::User, "kept", None),
+            transcript_line(SessionEntryKind::Assistant, "kept answer", None),
+            transcript_line(SessionEntryKind::User, "undone", None),
+            rewind(1),
+            transcript_line(SessionEntryKind::User, "last", None),
+        ];
+        store.append("example", &lines, None).await.unwrap();
+        let mut skip = 0;
+        let page = read_page(&store, "example", Before::END, &mut skip).unwrap();
+        let text: Vec<_> = page
+            .entries
+            .iter()
+            .map(ConversationEntry::content)
+            .collect();
+        assert_eq!(text, ["kept", "kept answer", "last"]);
+        assert!(page.older.is_none());
+    }
+
+    #[tokio::test]
+    async fn reading_pages_backward_finds_what_forward_loading_does_not_undo() {
+        let store = open_ephemeral_store().await.unwrap();
+        let mut lines = Vec::new();
+        let mut live = Vec::new();
+        for turn in 0..60 {
+            lines.push(transcript_line(
+                SessionEntryKind::User,
+                &format!("q{turn}"),
+                None,
+            ));
+            lines.push(transcript_line(
+                SessionEntryKind::Assistant,
+                &format!("a{turn}"),
+                None,
+            ));
+            live.push(format!("q{turn}"));
+            live.push(format!("a{turn}"));
+            if turn % 7 == 3 {
+                // Undo the turn just written.
+                lines.push(transcript_line(
+                    SessionEntryKind::Developer {
+                        tag: Some("rewind".into()),
+                    },
+                    "",
+                    Some(serde_json::json!({"dropped": 2})),
+                ));
+                live.truncate(live.len() - 2);
+            }
+        }
+        store.append("example", &lines, None).await.unwrap();
+
+        let forward = undone_lines(store.read("example").unwrap()).unwrap();
+        let expected: Vec<String> = store
+            .read("example")
+            .unwrap()
+            .map(Result::unwrap)
+            .enumerate()
+            .filter(|(number, line)| {
+                !forward.contains(number)
+                    && !matches!(&line.entry_kind, SessionEntryKind::Developer { .. })
+            })
+            .map(|(_, line)| line.content)
+            .collect();
+        assert_eq!(expected, live);
+
+        let mut skip = 0;
+        let mut before = Before::END;
+        let mut pages = Vec::new();
+        loop {
+            let page = read_page(&store, "example", before, &mut skip).unwrap();
+            pages.push(
+                page.entries
+                    .iter()
+                    .map(|e| e.content().to_owned())
+                    .collect::<Vec<_>>(),
+            );
+            match page.older {
+                Some(older) => before = older,
+                None => break,
+            }
+        }
+        assert!(pages.len() > 1);
+        assert!(
+            pages[1..]
+                .iter()
+                .all(|page| page.first().is_some_and(|c| c.starts_with('q')))
+        );
+        let got: Vec<String> = pages.into_iter().rev().flatten().collect();
+        assert_eq!(got, live);
     }
 }

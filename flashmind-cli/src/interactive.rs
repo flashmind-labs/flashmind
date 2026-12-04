@@ -41,8 +41,8 @@ use crate::config::Config;
 use crate::metadata::{MetadataLoader, ModelMetadata};
 use crate::provider::{build_provider, fetch_pricing};
 use crate::session::{
-    answer_open_tool_calls, append_unsaved, format_session_age, load_conversation_from,
-    new_session_key, record_tool,
+    Before, answer_open_tool_calls, append_unsaved, format_session_age, load_conversation_from,
+    new_session_key, read_page, record_tool,
 };
 use crate::session_title::{PendingTitle, TitleWriter};
 use crate::setup::{run_choice, run_choice_action};
@@ -278,10 +278,6 @@ fn save_display_log(
 }
 
 fn replay_display_log(repl: &mut Repl<'_>, events: &[DisplayEvent]) -> io::Result<()> {
-    const LARGE_LOG_EVENTS: usize = 10_000;
-    if events.len() > LARGE_LOG_EVENTS {
-        repl.set_expand_tools(true)?;
-    }
     for event in events {
         match event {
             DisplayEvent::User { text } => {
@@ -313,16 +309,11 @@ fn show_skill(repl: &mut Repl<'_>, name: &str, body: &str) -> io::Result<()> {
     repl.print_lines(&lines)
 }
 
-/// Restore the latest compaction summary and all subsequent events.
-fn replay_session(
-    repl: &mut Repl<'_>,
-    display_log: Option<&DisplayLog>,
-    conversation: &Conversation,
-) -> io::Result<()> {
-    match display_log.filter(|log| !log.events.is_empty()) {
-        Some(log) => replay_display_log(repl, log.restore_events()),
-        None => replay_conversation(repl, restore_conversation_entries(conversation)),
-    }
+/// Show the newest page of the saved transcript.
+fn replay_history(repl: &mut Repl<'_>, store: &SessionStore, key: &str) -> io::Result<()> {
+    let mut skip = 0;
+    let page = read_page(store, key, Before::END, &mut skip).map_err(io::Error::other)?;
+    replay_display_log(repl, &conversation_display_events(&page.entries))
 }
 
 fn restore_conversation_entries(conversation: &Conversation) -> &[ConversationEntry] {
@@ -334,21 +325,7 @@ fn restore_conversation_entries(conversation: &Conversation) -> &[ConversationEn
     &entries[start..]
 }
 
-fn replay_transcript(
-    repl: &mut Repl<'_>,
-    display_log: Option<&DisplayLog>,
-    conversation: &Conversation,
-) -> io::Result<()> {
-    match display_log.filter(|log| !log.events.is_empty()) {
-        Some(log) => replay_display_log(repl, &log.events),
-        None => replay_conversation(repl, conversation.entries()),
-    }
-}
-
-fn replay_conversation(repl: &mut Repl<'_>, entries: &[ConversationEntry]) -> io::Result<()> {
-    replay_display_log(repl, &conversation_display_events(entries))
-}
-
+/// What shows a page of the transcript on the screen.
 fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<DisplayEvent> {
     let tool_names: HashMap<&str, &str> = entries
         .iter()
@@ -361,6 +338,9 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<DisplayEven
         .collect();
     let agent = |event| DisplayEvent::Agent { event };
     let mut events = Vec::new();
+    // A skill entry comes before the message it was invoked with, and is
+    // shown after it.
+    let mut skill = None;
     for entry in entries {
         match &entry.kind {
             EntryKind::SystemPrompt(_) => {}
@@ -368,6 +348,12 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<DisplayEven
                 events.push(DisplayEvent::User {
                     text: content.clone(),
                 });
+                events.extend(skill.take());
+            }
+            EntryKind::Developer {
+                content, tag: None, ..
+            } if skill_entry(content).is_some() => {
+                skill = skill_entry(content).map(|(name, body)| DisplayEvent::Skill { name, body });
             }
             EntryKind::Assistant {
                 content, reasoning, ..
@@ -407,6 +393,14 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<DisplayEven
         }
     }
     events
+}
+
+/// The name and instructions in a developer entry that invoked a skill.
+fn skill_entry(content: &str) -> Option<(String, String)> {
+    let rest = content.strip_prefix("<skill name=\"")?;
+    let (name, rest) = rest.split_once("\">\n")?;
+    let body = rest.strip_suffix("\n</skill>")?;
+    Some((name.to_owned(), body.to_owned()))
 }
 
 fn save_pasted_images(images: &[PastedImage]) -> Vec<PathBuf> {
@@ -1422,7 +1416,7 @@ pub async fn run_interactive(
             &state.always_skills,
         ))?;
     }
-    replay_session(&mut repl, display_log.as_ref(), conversation)?;
+    replay_history(&mut repl, store, &session_key)?;
 
     // Restore running cost and last token usage from the session state (resume).
     let mut usage = state.usage;
@@ -1928,7 +1922,7 @@ pub async fn run_interactive(
                             .filter(|entry| entry.is_user())
                             .count();
                         repl.clear_transcript()?;
-                        replay_transcript(&mut repl, display_log.as_ref(), conversation)?;
+                        replay_history(&mut repl, store, &session_key)?;
                         refresh_status(
                             &mut repl,
                             &active,
@@ -1967,8 +1961,9 @@ pub async fn run_interactive(
                         if let Some(log) = display_log.as_mut() {
                             log.log_user(&retry_msg);
                         }
+                        append_unsaved(store, &session_key, conversation, None).await?;
                         repl.clear_transcript()?;
-                        replay_transcript(&mut repl, display_log.as_ref(), conversation)?;
+                        replay_history(&mut repl, store, &session_key)?;
                         conversation.add(ConversationEntry::user(&retry_msg));
                         conversation.mark_turn_start();
                         run_turn_loop(
@@ -2123,7 +2118,7 @@ pub async fn run_interactive(
                                 conversation,
                             ));
                             repl.clear_transcript()?;
-                            replay_session(&mut repl, display_log.as_ref(), conversation)?;
+                            replay_history(&mut repl, store, &session_key)?;
                             let title = chosen
                                 .summary
                                 .title
@@ -4282,19 +4277,6 @@ mod tests {
     }
 
     #[test]
-    fn large_display_logs_restore_with_tools_expanded() {
-        let mut repl = Repl::new(flashmind_tui::ReplConfig::default());
-        let event = DisplayEvent::Agent {
-            event: AgentEvent::ToolProgress {
-                id: "example".into(),
-                line: "output".into(),
-            },
-        };
-        replay_display_log(&mut repl, &vec![event; 10_001]).unwrap();
-        assert!(repl.expand_tools());
-    }
-
-    #[test]
     fn opening_an_old_log_prunes_it_on_save() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("display.jsonl");
@@ -4332,27 +4314,6 @@ mod tests {
             &log.restore_events()[0],
             DisplayEvent::User { text } if text == "First question."
         ));
-    }
-
-    #[test]
-    fn restore_does_not_replay_events_before_a_clear() {
-        let mut log = DisplayLog::new(PathBuf::from("unused"));
-        log.log_event(&AgentEvent::Compacted("Old summary.".into()));
-        log.events.push(DisplayEvent::Clear);
-        log.log_user("New question.");
-        log.log_event(&AgentEvent::TextDelta("New answer.".into()));
-        assert!(matches!(
-            log.restore_events(),
-            [
-                DisplayEvent::Clear,
-                DisplayEvent::User { .. },
-                DisplayEvent::Agent {
-                    event: AgentEvent::TextDelta(_)
-                },
-            ]
-        ));
-        log.clear();
-        assert!(matches!(log.restore_events(), [DisplayEvent::Clear]));
     }
 
     #[test]
