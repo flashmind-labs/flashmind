@@ -498,3 +498,25 @@ async fn compaction_queues_the_summary_after_everything_unsaved() {
     conversation.truncate(conversation.entries().len() - 1);
     assert!(conversation.take_unsaved().is_empty());
 }
+
+#[test]
+fn truncating_saved_entries_queues_a_rewind_for_them_only() {
+    let mut conversation = Conversation::with_system("sys");
+    conversation.add(ConversationEntry::user("one"));
+    conversation.add(ConversationEntry::assistant("answer one"));
+    conversation.track_saves();
+    conversation.mark_saved();
+    conversation.add(ConversationEntry::user("two"));
+    conversation.add(ConversationEntry::assistant("answer two"));
+    conversation.add(ConversationEntry::user("three"));
+    assert_eq!(conversation.take_unsaved().len(), 3);
+    conversation.add(ConversationEntry::assistant("answer three"));
+
+    // Everything from "two" to "three" is saved, "answer three" is not.
+    conversation.truncate(3);
+
+    let queued = conversation.take_unsaved();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].rewound(), Some(3));
+    assert_eq!(conversation.entries().len(), 3);
+}

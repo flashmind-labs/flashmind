@@ -38,6 +38,12 @@ use crate::compaction::{COMPACTION_PROMPT, COMPACTION_PROMPT_ITERATIVE, NATIVE_C
 
 const NATIVE_COMPACTION_TAG: &str = "native_compaction";
 
+/// Tag of the transcript line that records a rewind.
+const REWIND_TAG: &str = "rewind";
+
+/// Metadata field of a rewind line: how many entries it undoes.
+const DROPPED_FIELD: &str = "dropped";
+
 /// Metadata field of a checkpoint: how many entries before it stay active.
 const KEPT_FIELD: &str = "kept";
 
@@ -469,6 +475,31 @@ impl ConversationEntry {
             } if tag == "summary" || tag == NATIVE_COMPACTION_TAG => {
                 usize::try_from(metadata.get(KEPT_FIELD)?.as_u64()?).ok()
             }
+            _ => None,
+        }
+    }
+
+    /// A transcript line that undoes the last `dropped` entries. It is never
+    /// part of the conversation.
+    fn rewind(dropped: usize) -> Self {
+        Self {
+            kind: EntryKind::Developer {
+                content: String::new(),
+                tag: Some(REWIND_TAG.into()),
+                metadata: Some(serde_json::json!({ DROPPED_FIELD: dropped })),
+            },
+            timestamp: Utc::now(),
+        }
+    }
+
+    /// How many entries a rewind line undoes, if this entry is one.
+    pub fn rewound(&self) -> Option<usize> {
+        match &self.kind {
+            EntryKind::Developer {
+                tag: Some(tag),
+                metadata: Some(metadata),
+                ..
+            } if tag == REWIND_TAG => usize::try_from(metadata.get(DROPPED_FIELD)?.as_u64()?).ok(),
             _ => None,
         }
     }
@@ -945,8 +976,9 @@ impl Conversation {
         }
     }
 
-    /// Keep only the first `len` entries, and forget the unsaved ones among
-    /// those removed. Entries already written stay in the transcript.
+    /// Keep only the first `len` entries. Unsaved ones among those removed
+    /// are forgotten; saved ones stay in the transcript, and a rewind line
+    /// queued after the rest tells a reader to undo them.
     pub fn truncate(&mut self, len: usize) {
         if len >= self.entries.len() {
             return;
@@ -955,21 +987,27 @@ impl Conversation {
             .iter()
             .filter(|entry| entry.persists() && !entry.is_interaction_mode())
             .count();
-        if let Some(queue) = &mut self.unsaved {
-            let modes = queue.iter().filter(|e| e.is_interaction_mode()).count();
-            let keep = (queue.len() - modes).saturating_sub(removed);
-            let mut seen = 0;
-            queue.retain(|entry| {
-                if entry.is_interaction_mode() {
-                    return true;
-                }
-                seen += 1;
-                seen <= keep
-            });
-        }
         self.entries.truncate(len);
         if self.last_turn_start.is_some_and(|start| start > len) {
             self.last_turn_start = Some(len);
+        }
+        let Some(queue) = &mut self.unsaved else {
+            return;
+        };
+        // Unsaved entries are the newest, so they go first.
+        let unsaved = queue.iter().filter(|e| !e.is_interaction_mode()).count();
+        let forgotten = removed.min(unsaved);
+        let mut keep = unsaved - forgotten;
+        queue.retain(|entry| {
+            if entry.is_interaction_mode() {
+                return true;
+            }
+            let kept = keep > 0;
+            keep = keep.saturating_sub(1);
+            kept
+        });
+        if removed > forgotten {
+            queue.push(ConversationEntry::rewind(removed - forgotten));
         }
     }
 
