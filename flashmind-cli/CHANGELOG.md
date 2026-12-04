@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.1 - 2026-12-04
+
+### Fixed
+
+- OpenRouter requests with reasoning off (including context compaction) now
+  send `reasoning.enabled = false` so default-on reasoning models do not spend
+  the output token budget on thinking and return an empty summary. Endpoints
+  where reasoning is mandatory fall back automatically and are remembered for
+  the session.
+- Empty compaction responses now log the finish reason, reasoning length, and
+  token usage.
+
 ## 0.4.0 - 2026-12-03
 
 ### Changed
