@@ -18,7 +18,7 @@ use super::usage::Meter;
 
 use crate::config::Config;
 use crate::provider::fetch_pricing;
-use crate::session::{load_conversation_from, new_session_key, open_session_store_for};
+use crate::session::{load_session, new_conversation, new_session_key, open_session_store_for};
 use crate::session_title::TitleWriter;
 use crate::{Cli, Startup, start_session};
 
@@ -112,15 +112,14 @@ impl Opener for FlshOpener {
         let mut title = None;
         let model = match resume {
             Some(key) => {
-                let sessions = store.list_sessions().await?;
-                let summary = sessions
-                    .iter()
-                    .find(|summary| summary.chat_key == key)
+                let summary = store
+                    .header(key)
+                    .await?
                     .with_context(|| format!("no saved session {key} in {}", cwd.display()))?;
-                let model = crate::interactive::resume_model(&self.cli, &self.config, summary)?;
+                let model = crate::interactive::resume_model(&self.cli, &self.config, &summary)?;
                 saved_usage = Some((
-                    crate::interactive::summary_totals(summary),
-                    crate::interactive::summary_usage(summary),
+                    crate::interactive::summary_totals(&summary),
+                    crate::interactive::summary_usage(&summary),
                 ));
                 title = summary.title.clone();
                 model
@@ -155,13 +154,18 @@ impl Opener for FlshOpener {
         if let Some((total, last)) = saved_usage {
             meter = meter.resumed(total, last);
         }
-        let mut conversation = match resume {
-            Some(_) => load_conversation_from(store, &key, &system_prompt).await?,
-            None => Conversation::with_system(&system_prompt),
-        };
-        let system_instructions = match resume {
-            Some(_) => SystemInstructions::restore(store, &key, &mut conversation).await?,
-            None => SystemInstructions::default(),
+        let (conversation, system_instructions) = match resume {
+            Some(_) => {
+                let loaded = load_session(store, &key, &system_prompt).await?;
+                let mut conversation = loaded.conversation;
+                let instructions =
+                    SystemInstructions::restore(&mut conversation, &loaded.system_additions);
+                (conversation, instructions)
+            }
+            None => (
+                new_conversation(&system_prompt),
+                SystemInstructions::default(),
+            ),
         };
         Ok(Opened {
             key,

@@ -1,26 +1,30 @@
 //! Additional system instructions entered during an ACP session.
 
+use std::sync::Mutex;
+
 use anyhow::Result;
-use flashmind_core::Conversation;
-use flashmind_memory::session::{SessionEntryKind, SessionStore};
+use flashmind_core::{Conversation, ConversationEntry, EntryKind};
 
 use super::open::Saved;
-use crate::session::conv_to_session;
-
-const METADATA_KEY: &str = "acp_system_instructions";
+use crate::session::{SYSTEM_INSTRUCTIONS_TAG, append_unsaved_after};
 
 #[derive(Default)]
 pub(crate) struct SystemInstructions {
-    additions: Vec<String>,
+    /// Additions the transcript does not have yet.
+    unsaved: Mutex<Vec<String>>,
 }
 
 impl SystemInstructions {
-    pub(super) fn append(&mut self, conversation: &mut Conversation, instructions: &str) {
+    pub(super) fn append(&self, conversation: &mut Conversation, instructions: &str) {
+        Self::apply(conversation, instructions);
+        lock(&self.unsaved).push(instructions.to_owned());
+    }
+
+    fn apply(conversation: &mut Conversation, instructions: &str) {
         let mut system = Self::current(conversation).to_owned();
         system.push_str("\n\n");
         system.push_str(instructions);
         conversation.set_system(system);
-        self.additions.push(instructions.to_owned());
     }
 
     pub(super) fn current(conversation: &Conversation) -> &str {
@@ -31,56 +35,54 @@ impl SystemInstructions {
             .map_or("", |entry| entry.content())
     }
 
-    /// Reapply session additions after refreshing the launch prompt and files.
-    pub(super) async fn restore(
-        store: &SessionStore,
-        key: &str,
-        conversation: &mut Conversation,
-    ) -> Result<Self> {
-        let entries = store.load(key).await?;
-        let additions = entries
-            .iter()
-            .find(|entry| matches!(entry.entry_kind, SessionEntryKind::SystemPrompt))
-            .and_then(|entry| entry.metadata.as_ref())
-            .and_then(|metadata| metadata.get(METADATA_KEY))
-            .cloned()
-            .map(serde_json::from_value::<Vec<String>>)
-            .transpose()?
-            .unwrap_or_default();
-        let mut instructions = Self::default();
+    /// Reapply the additions a transcript recorded after refreshing the
+    /// launch prompt and files.
+    pub(super) fn restore(conversation: &mut Conversation, additions: &[String]) -> Self {
         let timestamp = conversation.entries().first().map(|entry| entry.timestamp);
         for addition in additions {
-            instructions.append(conversation, &addition);
+            Self::apply(conversation, addition);
         }
         if let Some(timestamp) = timestamp
             && let Some(system) = conversation.entries_mut().first_mut()
         {
             system.timestamp = timestamp;
         }
-        Ok(instructions)
+        Self::default()
     }
 
+    /// Append the new additions and the conversation's unsaved entries.
     pub(super) async fn save(
         &self,
         saved: &Saved,
         key: &str,
-        conversation: &Conversation,
+        conversation: &mut Conversation,
     ) -> Result<()> {
-        let mut entries: Vec<_> = conversation
-            .entries()
+        let additions = std::mem::take(&mut *lock(&self.unsaved));
+        let lines = additions
             .iter()
-            .enumerate()
-            .map(|(index, entry)| conv_to_session(entry, key, index as i64))
+            .map(|addition| ConversationEntry {
+                kind: EntryKind::Developer {
+                    content: addition.clone(),
+                    tag: Some(SYSTEM_INSTRUCTIONS_TAG.into()),
+                    metadata: None,
+                },
+                timestamp: chrono::Utc::now(),
+            })
             .collect();
-        if let Some(system) = entries
-            .iter_mut()
-            .find(|entry| matches!(entry.entry_kind, SessionEntryKind::SystemPrompt))
-        {
-            system.metadata = Some(serde_json::json!({ METADATA_KEY: self.additions }));
+        let result =
+            append_unsaved_after(&saved.store, key, conversation, saved.writer.clone(), lines)
+                .await;
+        if result.is_err() {
+            let mut unsaved = lock(&self.unsaved);
+            let newer = std::mem::replace(&mut *unsaved, additions);
+            unsaved.extend(newer);
         }
-        saved
-            .store
-            .rewrite_with_writer(key, &entries, saved.writer.clone())
-            .await
+        result
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -353,7 +353,7 @@ impl Opener for Scripted {
         Ok(Opened {
             key: new_session_key(),
             agent,
-            conversation: Conversation::with_system("You are a test."),
+            conversation: crate::session::new_conversation("You are a test."),
             system_instructions: SystemInstructions::default(),
             saved: None,
             subagents: None,
@@ -2664,10 +2664,10 @@ impl Opener for PersistentScript {
         let saved = Saved::new(store, &opened.key)?;
         let store = &saved.store;
         if let Some(key) = resume {
-            opened.conversation =
-                crate::session::load_conversation_from(store, key, "test").await?;
+            let loaded = crate::session::load_session(store, key, "test").await?;
+            opened.conversation = loaded.conversation;
             opened.system_instructions =
-                SystemInstructions::restore(store, key, &mut opened.conversation).await?;
+                SystemInstructions::restore(&mut opened.conversation, &loaded.system_additions);
             let summary = store
                 .list_sessions()
                 .await?

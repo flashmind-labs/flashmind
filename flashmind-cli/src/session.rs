@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
 use flashmind_core::{CompletedToolCall, Conversation, ConversationEntry, EntryKind};
-use flashmind_memory::session::{SessionEntry, SessionEntryKind, SessionStore, SessionSummary};
+use flashmind_memory::session::{
+    SessionEntry, SessionEntryKind, SessionStore, SessionSummary, SessionWriter,
+};
 use flashmind_types::{AgentEvent, SessionId};
 
 use crate::paths::data_dir;
@@ -220,33 +223,138 @@ pub fn session_to_conv(entry: &SessionEntry) -> ConversationEntry {
     }
 }
 
+/// Developer lines that carry the extra system instructions of an ACP session.
+pub(crate) const SYSTEM_INSTRUCTIONS_TAG: &str = "acp_system_instructions";
+
+/// What a transcript rebuilds: the conversation that continues it and the
+/// extra system instructions it recorded.
+pub(crate) struct Loaded {
+    pub conversation: Conversation,
+    pub system_additions: Vec<String>,
+}
+
+/// A new conversation that writes everything it holds to its transcript.
+pub(crate) fn new_conversation(system_prompt: &str) -> Conversation {
+    let mut conversation = Conversation::with_system(system_prompt);
+    conversation.track_saves();
+    conversation
+}
+
+/// Rebuilds the active conversation from the lines of a transcript, read in
+/// order. A compaction line keeps only the lines it says it kept, so memory
+/// holds the active window and no more.
+#[derive(Default)]
+pub(crate) struct Restore {
+    system_time: Option<chrono::DateTime<chrono::Utc>>,
+    mode: Option<ConversationEntry>,
+    active: Vec<ConversationEntry>,
+    additions: Vec<String>,
+}
+
+impl Restore {
+    pub(crate) fn push(&mut self, line: &SessionEntry) {
+        match &line.entry_kind {
+            SessionEntryKind::SystemPrompt => {
+                self.system_time
+                    .get_or_insert_with(|| session_to_conv(line).timestamp);
+                // Sessions saved by older versions kept them here.
+                if let Some(old) = line
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get(SYSTEM_INSTRUCTIONS_TAG))
+                    .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+                {
+                    self.additions = old;
+                }
+            }
+            SessionEntryKind::Developer { tag: Some(tag) } if tag == SYSTEM_INSTRUCTIONS_TAG => {
+                self.additions.push(line.content.clone());
+            }
+            _ => self.push_entry(session_to_conv(line)),
+        }
+    }
+
+    fn push_entry(&mut self, entry: ConversationEntry) {
+        if entry.is_interaction_mode() {
+            self.mode = Some(entry);
+        } else if let Some(dropped) = entry.rewound() {
+            let keep = self.active.len().saturating_sub(dropped);
+            self.active.truncate(keep);
+        } else if entry.is_summary() || entry.is_native_checkpoint() {
+            match entry.kept() {
+                Some(kept) => {
+                    let tail = self
+                        .active
+                        .split_off(self.active.len().saturating_sub(kept));
+                    self.active.clear();
+                    self.active.push(entry);
+                    self.active.extend(tail);
+                }
+                // A summary saved by an older version sits before the entries
+                // it kept, so it replaces what came before.
+                None if entry.is_summary() => {
+                    self.active.clear();
+                    self.active.push(entry);
+                }
+                None => self.active.push(entry),
+            }
+        } else {
+            self.active.push(entry);
+        }
+    }
+
+    pub(crate) fn finish(self, system_prompt: &str) -> Loaded {
+        let mut conversation = Conversation::new();
+        let mut system = ConversationEntry::system(system_prompt);
+        if let Some(time) = self.system_time {
+            system.timestamp = time;
+        }
+        conversation.add(system);
+        for entry in self.mode.into_iter().chain(self.active) {
+            conversation.add(entry);
+        }
+        // What is loaded is saved. Answers added below are not.
+        conversation.track_saves();
+        conversation.mark_saved();
+        answer_open_tool_calls(
+            &mut conversation,
+            "The previous session ended before this tool result was saved.",
+        );
+
+        Loaded {
+            conversation,
+            system_additions: self.additions,
+        }
+    }
+}
+
+/// Read a transcript line by line into the conversation that continues it.
+pub(crate) async fn load_session(
+    store: &SessionStore,
+    chat_key: &str,
+    system_prompt: &str,
+) -> Result<Loaded> {
+    let lines = store.read(chat_key)?;
+    let restore = tokio::task::spawn_blocking(move || -> Result<Restore> {
+        let mut restore = Restore::default();
+        for line in lines {
+            restore.push(&line?);
+        }
+        Ok(restore)
+    })
+    .await??;
+
+    Ok(restore.finish(system_prompt))
+}
+
 pub async fn load_conversation_from(
     store: &SessionStore,
     chat_key: &str,
     system_prompt: &str,
 ) -> Result<Conversation> {
-    let mut conversation = Conversation::new();
-    let entries = store.load(chat_key).await?;
-    let mut system = ConversationEntry::system(system_prompt);
-    if let Some(stored) = entries
-        .iter()
-        .find(|entry| matches!(entry.entry_kind, SessionEntryKind::SystemPrompt))
-    {
-        system.timestamp = session_to_conv(stored).timestamp;
-    }
-    conversation.add(system);
-    for entry in &entries {
-        if matches!(entry.entry_kind, SessionEntryKind::SystemPrompt) {
-            continue;
-        }
-        conversation.add(session_to_conv(entry));
-    }
-    answer_open_tool_calls(
-        &mut conversation,
-        "The previous session ended before this tool result was saved.",
-    );
-
-    Ok(conversation)
+    Ok(load_session(store, chat_key, system_prompt)
+        .await?
+        .conversation)
 }
 
 /// Keep an interrupted tool's output in history along with its display event.
@@ -290,22 +398,45 @@ pub(crate) fn answer_open_tool_calls(conversation: &mut Conversation, output: &s
         .filter(|call| !answered.contains(call.id.as_str()))
         .map(|call| ConversationEntry::tool(&call.id, output))
         .collect();
-    conversation.entries_mut().extend(missing);
+    for entry in missing {
+        conversation.add(entry);
+    }
 }
 
-pub async fn save_turn(
+/// Append what the conversation has not saved yet to its transcript. The
+/// entries stay queued if the write fails.
+pub async fn append_unsaved(
     store: &SessionStore,
     chat_key: &str,
-    conversation: &Conversation,
+    conversation: &mut Conversation,
+    writer: Option<Arc<SessionWriter>>,
 ) -> Result<()> {
-    let entries: Vec<SessionEntry> = conversation
-        .entries()
-        .iter()
-        .enumerate()
-        .map(|(i, e)| conv_to_session(e, chat_key, i as i64))
-        .collect();
+    append_unsaved_after(store, chat_key, conversation, writer, Vec::new()).await
+}
 
-    store.rewrite(chat_key, &entries).await?;
+/// Like [`append_unsaved`], with lines of the session that are not part of
+/// the conversation written first.
+pub(crate) async fn append_unsaved_after(
+    store: &SessionStore,
+    chat_key: &str,
+    conversation: &mut Conversation,
+    writer: Option<Arc<SessionWriter>>,
+    extra: Vec<ConversationEntry>,
+) -> Result<()> {
+    let unsaved = conversation.take_unsaved();
+    if unsaved.is_empty() && extra.is_empty() {
+        return Ok(());
+    }
+    let entries: Vec<SessionEntry> = extra
+        .iter()
+        .chain(&unsaved)
+        .map(|entry| conv_to_session(entry, chat_key, 0))
+        .collect();
+    if let Err(error) = store.append(chat_key, &entries, writer).await {
+        conversation.restore_unsaved(unsaved);
+        return Err(error);
+    }
+
     Ok(())
 }
 
@@ -350,9 +481,11 @@ mod tests {
     #[tokio::test]
     async fn ephemeral_sessions_are_not_available_to_a_new_store() {
         let store = open_ephemeral_store().await.unwrap();
-        let mut conversation = Conversation::with_system("Instructions");
+        let mut conversation = new_conversation("Instructions");
         conversation.add(ConversationEntry::user("Private prompt"));
-        save_turn(&store, "example", &conversation).await.unwrap();
+        append_unsaved(&store, "example", &mut conversation, None)
+            .await
+            .unwrap();
         assert_eq!(store.list_sessions().await.unwrap().len(), 1);
         drop(store);
 
@@ -364,7 +497,7 @@ mod tests {
     async fn resuming_accounts_for_unfinished_tool_calls_once() {
         let store = open_ephemeral_store().await.unwrap();
         let key = "example";
-        let mut conversation = Conversation::with_system("Example instructions.");
+        let mut conversation = new_conversation("Example instructions.");
         conversation.add(ConversationEntry::user("Use both tools."));
         let calls = ["pending", "completed"].map(|id| flashmind_types::ToolCall {
             id: id.into(),
@@ -377,9 +510,11 @@ mod tests {
             None,
         ));
         conversation.add(ConversationEntry::tool("completed", "Saved result."));
-        save_turn(&store, key, &conversation).await.unwrap();
+        append_unsaved(&store, key, &mut conversation, None)
+            .await
+            .unwrap();
 
-        let restored = load_conversation_from(&store, key, "Example instructions.")
+        let mut restored = load_conversation_from(&store, key, "Example instructions.")
             .await
             .unwrap();
         assert_eq!(restored.entries()[3].content(), "Saved result.");
@@ -387,7 +522,9 @@ mod tests {
             restored.entries()[4].content(),
             "The previous session ended before this tool result was saved."
         );
-        save_turn(&store, key, &restored).await.unwrap();
+        append_unsaved(&store, key, &mut restored, None)
+            .await
+            .unwrap();
         let replayed = load_conversation_from(&store, key, "Example instructions.")
             .await
             .unwrap();
@@ -403,7 +540,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_compaction_checkpoints_survive_database_reload_without_losing_the_transcript() {
+    async fn native_compaction_checkpoints_survive_database_reload_and_the_transcript_keeps_history()
+     {
         use async_trait::async_trait;
         use flashmind_types::{
             CompletionRequest, CompletionStream, LlmProvider, NativeCompaction,
@@ -450,7 +588,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let database = directory.path().join("sessions");
             let store = open_session_directory(database.clone()).await.unwrap();
-            let mut conversation = Conversation::with_system("original instructions");
+            let mut conversation = new_conversation("original instructions");
             conversation.add(ConversationEntry::user("original task"));
             conversation.add(ConversationEntry::assistant("original answer"));
             conversation
@@ -461,7 +599,9 @@ mod tests {
             let expected = conversation.to_messages_for_model(&model)[1]
                 .reasoning_details
                 .clone();
-            save_turn(&store, "example", &conversation).await.unwrap();
+            append_unsaved(&store, "example", &mut conversation, None)
+                .await
+                .unwrap();
             drop(store);
             let store = open_session_directory(database).await.unwrap();
             let restored = load_conversation_from(&store, "example", "original instructions")
@@ -477,13 +617,29 @@ mod tests {
                     .iter()
                     .map(|message| message.content.as_str())
                     .collect::<Vec<_>>(),
-                ["original instructions", "original task", "original answer"]
+                ["original instructions", "native checkpoint"]
+            );
+            let transcript: Vec<_> = store
+                .load("example")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.content)
+                .collect();
+            assert_eq!(
+                &transcript[..4],
+                [
+                    "original instructions",
+                    "original task",
+                    "original answer",
+                    "native checkpoint"
+                ]
             );
         }
     }
 
     #[tokio::test]
-    async fn llm_summary_compaction_survives_database_reload_without_losing_the_transcript() {
+    async fn llm_summary_compaction_reloads_the_active_window_and_the_transcript_keeps_history() {
         use async_trait::async_trait;
         use flashmind_types::{
             CompletionRequest, CompletionStream, FinishReason, LlmProvider, Provider, StreamEvent,
@@ -508,7 +664,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("sessions");
         let store = open_session_directory(database.clone()).await.unwrap();
-        let mut conversation = Conversation::with_system("original instructions");
+        let mut conversation = new_conversation("original instructions");
         conversation.add(ConversationEntry::user("first task"));
         conversation.add(ConversationEntry::assistant("first answer"));
         conversation.add(ConversationEntry::user("second task"));
@@ -518,7 +674,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        save_turn(&store, "example", &conversation).await.unwrap();
+        append_unsaved(&store, "example", &mut conversation, None)
+            .await
+            .unwrap();
         drop(store);
 
         let store = open_session_directory(database).await.unwrap();
@@ -531,8 +689,22 @@ mod tests {
             .filter(|entry| entry.is_user() || entry.is_assistant())
             .map(ConversationEntry::content)
             .collect();
+        assert_eq!(visible, ["second task", "second answer"]);
+        let transcript: Vec<_> = store
+            .load("example")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    entry.entry_kind,
+                    SessionEntryKind::User | SessionEntryKind::Assistant
+                )
+            })
+            .map(|entry| entry.content)
+            .collect();
         assert_eq!(
-            visible,
+            transcript,
             ["first task", "first answer", "second task", "second answer"]
         );
         let wire: Vec<_> = restored
@@ -570,10 +742,12 @@ mod tests {
         {
             *reasoning_prefix = Some("example-fingerprint".into());
         }
-        let mut conversation = Conversation::with_system("Example instructions.");
+        let mut conversation = new_conversation("Example instructions.");
         conversation.add(ConversationEntry::user("Example question."));
         conversation.add(original.clone());
-        save_turn(&store, "example", &conversation).await.unwrap();
+        append_unsaved(&store, "example", &mut conversation, None)
+            .await
+            .unwrap();
         drop(store);
         let store = open_session_directory(database).await.unwrap();
         let restored = load_conversation_from(&store, "example", "Example instructions.")
@@ -611,10 +785,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("sessions");
         let store = open_session_directory(database.clone()).await.unwrap();
-        let mut conversation = Conversation::with_system("Example instructions.");
+        let mut conversation = new_conversation("Example instructions.");
         conversation.set_interaction_mode(InteractionMode::Read);
         conversation.add(ConversationEntry::user("Example question."));
-        save_turn(&store, "example", &conversation).await.unwrap();
+        append_unsaved(&store, "example", &mut conversation, None)
+            .await
+            .unwrap();
         drop(store);
         let store = open_session_directory(database).await.unwrap();
         let restored = load_conversation_from(&store, "example", "Example instructions.")
@@ -630,7 +806,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("sessions");
         let store = open_session_directory(database.clone()).await.unwrap();
-        let mut conversation = Conversation::with_system("Example instructions.");
+        let mut conversation = new_conversation("Example instructions.");
         conversation.add(ConversationEntry::assistant_with_tool_calls(
             "",
             vec![ToolCall {
@@ -648,7 +824,9 @@ mod tests {
                 data: "aW1hZ2U=".into(),
             }],
         ));
-        save_turn(&store, "example", &conversation).await.unwrap();
+        append_unsaved(&store, "example", &mut conversation, None)
+            .await
+            .unwrap();
         drop(store);
         let store = open_session_directory(database).await.unwrap();
         let restored = load_conversation_from(&store, "example", "Example instructions.")
@@ -695,8 +873,9 @@ mod tests {
         {
             let store = open_session_directory(database.clone()).await.unwrap();
             let mut conversation = Conversation::new();
+            conversation.track_saves();
             conversation.add(ConversationEntry::user("Example task"));
-            save_turn(&store, "example-session", &conversation)
+            append_unsaved(&store, "example-session", &mut conversation, None)
                 .await
                 .unwrap();
             store
@@ -727,5 +906,117 @@ mod tests {
                 .iter()
                 .any(|entry| entry.is_user() && entry.content() == "Example task")
         );
+    }
+    #[tokio::test]
+    async fn every_save_appends_lines_and_a_reload_continues_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("sessions");
+        let store = open_session_directory(database.clone()).await.unwrap();
+        let mut conversation = new_conversation("Example instructions.");
+        let mut sizes = Vec::new();
+        for turn in 0..3 {
+            conversation.add(ConversationEntry::user(format!("question {turn}")));
+            conversation.add(ConversationEntry::assistant(format!("answer {turn}")));
+            append_unsaved(&store, "example", &mut conversation, None)
+                .await
+                .unwrap();
+            let files: Vec<_> = std::fs::read_dir(&database)
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+                .collect();
+            assert_eq!(files.len(), 1);
+            sizes.push(std::fs::read(&files[0]).unwrap());
+        }
+        for pair in sizes.windows(2) {
+            assert!(pair[1].starts_with(&pair[0]));
+        }
+        // A save with nothing new writes nothing.
+        append_unsaved(&store, "example", &mut conversation, None)
+            .await
+            .unwrap();
+
+        let mut restored = load_conversation_from(&store, "example", "Example instructions.")
+            .await
+            .unwrap();
+        assert_eq!(restored.entries().len(), conversation.entries().len());
+        assert!(restored.take_unsaved().is_empty());
+        restored.add(ConversationEntry::user("question 3"));
+        append_unsaved(&store, "example", &mut restored, None)
+            .await
+            .unwrap();
+        let lines = store.load("example").await.unwrap();
+        assert_eq!(lines.len(), conversation.entries().len() + 1);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.content == "question 3")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn rewinds_and_checkpoints_shape_the_loaded_window() {
+        let store = open_ephemeral_store().await.unwrap();
+        let line = |kind, content: &str, metadata| SessionEntry {
+            id: 0,
+            chat_key: "example".into(),
+            entry_kind: kind,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_name: None,
+            metadata,
+            turn_index: 0,
+            created_at: 100,
+        };
+        let developer = |tag: &str| SessionEntryKind::Developer {
+            tag: Some(tag.into()),
+        };
+        let lines = vec![
+            line(SessionEntryKind::SystemPrompt, "saved system", None),
+            line(SessionEntryKind::User, "one", None),
+            line(SessionEntryKind::Assistant, "answer one", None),
+            line(SessionEntryKind::User, "two", None),
+            line(SessionEntryKind::Assistant, "answer two", None),
+            line(SessionEntryKind::User, "three", None),
+            // Undo "three".
+            line(
+                developer("rewind"),
+                "",
+                Some(serde_json::json!({"dropped": 1})),
+            ),
+            line(developer("acp_system_instructions"), "extra rules", None),
+            // Keep the last two lines before the summary.
+            line(
+                developer("summary"),
+                "summary of one",
+                Some(serde_json::json!({"kept": 2})),
+            ),
+            line(SessionEntryKind::User, "four", None),
+        ];
+        store.append("example", &lines, None).await.unwrap();
+
+        let loaded = load_session(&store, "example", "fresh instructions")
+            .await
+            .unwrap();
+        let text: Vec<_> = loaded
+            .conversation
+            .entries()
+            .iter()
+            .map(ConversationEntry::content)
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "fresh instructions",
+                "summary of one",
+                "two",
+                "answer two",
+                "four"
+            ]
+        );
+        assert_eq!(loaded.system_additions, ["extra rules"]);
     }
 }

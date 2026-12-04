@@ -49,7 +49,7 @@ use url::Url;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use flashmind_core::{Agent, AgentManager, Conversation};
+use flashmind_core::{Agent, AgentManager};
 use flashmind_skills::DiskSkillProvider;
 use flashmind_tools::ToolSync;
 use flashmind_tools::subagent::remove_subagent_tools;
@@ -571,7 +571,7 @@ async fn main() -> Result<()> {
         session::open_session_store().await?
     };
 
-    let mut conversation = Conversation::with_system(&system_prompt);
+    let mut conversation = session::new_conversation(&system_prompt);
     let writer = store.claim_writer(&session_key)?;
     if let Some(prompt) = cli.prompt {
         let presence =

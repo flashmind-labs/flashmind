@@ -1095,7 +1095,7 @@ impl Session {
             self.opened
                 .system_instructions
                 .append(&mut self.opened.conversation, instructions);
-            self.checkpoint().save(&self.opened.conversation).await?;
+            self.save_transcript().await?;
             "Added system instructions."
         };
         self.cx.send_notification(SessionNotification::new(
@@ -1137,9 +1137,9 @@ impl Session {
             input
         };
         let mut run = AgentRun::new(conversation, input, None);
-        if let Err(error) = self.checkpoint().save(&self.opened.conversation).await {
+        if let Err(error) = self.save_transcript().await {
             let conversation = &mut self.opened.conversation;
-            conversation.entries_mut().truncate(entries_before);
+            conversation.truncate(entries_before);
             run.finish(conversation);
             return Err(error);
         }
@@ -1375,7 +1375,7 @@ impl Session {
     /// Summarizes the conversation in place of a turn, for `/compact`.
     async fn compact(&mut self, cancel: &CancellationToken) -> Result<StopReason, Error> {
         let result = self.compact_stream(cancel).await;
-        self.checkpoint().save(&self.opened.conversation).await?;
+        self.save_transcript().await?;
         result
     }
 
@@ -1409,13 +1409,22 @@ impl Session {
         Ok(StopReason::EndTurn)
     }
 
-    fn checkpoint(&self) -> Transcript<'_> {
+    async fn save_transcript(&mut self) -> Result<(), Error> {
+        let Opened {
+            conversation,
+            key,
+            saved,
+            system_instructions,
+            ..
+        } = &mut self.opened;
         Transcript {
-            key: &self.opened.key,
-            saved: self.opened.saved.as_ref(),
-            system_instructions: &self.opened.system_instructions,
+            key,
+            saved: saved.as_ref(),
+            system_instructions,
             history: &self.history,
         }
+        .save(conversation)
+        .await
     }
 }
 
@@ -1427,7 +1436,7 @@ struct Transcript<'a> {
 }
 
 impl Transcript<'_> {
-    async fn save(&self, conversation: &Conversation) -> Result<(), Error> {
+    async fn save(&self, conversation: &mut Conversation) -> Result<(), Error> {
         if let Some(saved) = self.saved {
             self.system_instructions
                 .save(saved, self.key, conversation)
@@ -1453,7 +1462,7 @@ impl Transcript<'_> {
             conversation.add(steering::entry(&input.prompt));
         }
         if let Err(error) = self.save(conversation).await {
-            conversation.entries_mut().truncate(entries_before);
+            conversation.truncate(entries_before);
             for input in pending {
                 let _ = input.responder.respond_with_error(error.clone());
             }

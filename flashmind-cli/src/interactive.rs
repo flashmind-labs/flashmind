@@ -41,8 +41,8 @@ use crate::config::Config;
 use crate::metadata::{MetadataLoader, ModelMetadata};
 use crate::provider::{build_provider, fetch_pricing};
 use crate::session::{
-    answer_open_tool_calls, format_session_age, load_conversation_from, new_session_key,
-    record_tool, save_turn,
+    answer_open_tool_calls, append_unsaved, format_session_age, load_conversation_from,
+    new_session_key, record_tool,
 };
 use crate::session_title::{PendingTitle, TitleWriter};
 use crate::setup::{run_choice, run_choice_action};
@@ -777,7 +777,7 @@ pub async fn run_oneshot(
     let mut result: Result<String> = Ok(String::new());
     while let Some(input) = inputs.pop_front() {
         let mut run = AgentRun::new(conversation, input, None);
-        save_turn(store, key, conversation).await?;
+        append_unsaved(store, key, conversation, None).await?;
         result = async {
             loop {
                 let boundary = {
@@ -789,7 +789,9 @@ pub async fn run_oneshot(
                         .context("Agent step ended without a result")??
                 };
                 match boundary {
-                    RunBoundary::Checkpoint(_) => save_turn(store, key, conversation).await?,
+                    RunBoundary::Checkpoint(_) => {
+                        append_unsaved(store, key, conversation, None).await?
+                    }
                     RunBoundary::Tools(calls) => {
                         let mut interrupted = false;
                         for batch in agent.tool_batches(&calls) {
@@ -800,7 +802,7 @@ pub async fn run_oneshot(
                                     ToolBatchEvent::Completed { tool, .. } => {
                                         interrupted |= tool.result.is_interrupt();
                                         let events = record_tool(tool, conversation);
-                                        save_turn(store, key, conversation).await?;
+                                        append_unsaved(store, key, conversation, None).await?;
                                         for event in events {
                                             render(event)?;
                                         }
@@ -836,7 +838,7 @@ pub async fn run_oneshot(
         if result.is_err() {
             answer_open_tool_calls(conversation, "The turn ended before this tool completed.");
         }
-        save_turn(store, key, conversation).await?;
+        append_unsaved(store, key, conversation, None).await?;
         match &result {
             Ok(content) => render(AgentEvent::Done(content.clone()))?,
             Err(error) => render(AgentEvent::Error(error.to_string()))?,
@@ -1522,7 +1524,7 @@ pub async fn run_interactive(
                             Ok(mode) => {
                                 repl.set_mode(mode);
                                 conversation.set_interaction_mode(mode);
-                                save_turn(store, &session_key, conversation).await?;
+                                append_unsaved(store, &session_key, conversation, None).await?;
                                 repl.println(Line::from(format!("  {mode} mode")))?;
                             }
                             Err(_) => repl.println(Line::from("  Usage: /mode [read|act]"))?,
@@ -1772,7 +1774,7 @@ pub async fn run_interactive(
                     persist_cost_usage(store, &session_key, &usage, repl.last_usage()).await?;
                     repl.clear_transcript()?;
                     if conversation.summarizable_entry_count() > 0 {
-                        save_turn(store, &session_key, conversation).await?;
+                        append_unsaved(store, &session_key, conversation, None).await?;
                     }
                     config.session_auto_compact = None;
                     crate::autocompact::apply_settings(agent, config);
@@ -1782,7 +1784,7 @@ pub async fn run_interactive(
                         store.claim_writer(&session_key)?,
                     ));
                     presence.switch(&session_key, agent.working_dir().unwrap_or(Path::new(".")));
-                    *conversation = Conversation::with_system(&system_prompt);
+                    *conversation = crate::session::new_conversation(&system_prompt);
                     conversation.set_interaction_mode(repl.mode());
                     if !state.ephemeral {
                         display_log = Some(DisplayLog::new(display_log_path(&session_key)?));
@@ -1802,7 +1804,17 @@ pub async fn run_interactive(
                 }
                 "clear" => {
                     repl.clear_transcript()?;
-                    *conversation = Conversation::with_system(&system_prompt);
+                    // The transcript keeps what was said; a reader of it
+                    // starts again after this point.
+                    let system = usize::from(
+                        conversation
+                            .entries()
+                            .first()
+                            .is_some_and(|e| e.is_system()),
+                    );
+                    conversation.truncate(system);
+                    append_unsaved(store, &session_key, conversation, None).await?;
+                    *conversation = crate::session::new_conversation(&system_prompt);
                     conversation.set_interaction_mode(repl.mode());
                     terminal_title.set(&mut repl, title.current().unwrap_or(""));
                     turn_count = 0;
@@ -1811,7 +1823,7 @@ pub async fn run_interactive(
                         log.clear();
                         save_display_log(log, &mut repl, conversation)?;
                     }
-                    save_turn(store, &session_key, conversation).await?;
+                    append_unsaved(store, &session_key, conversation, None).await?;
                     reset_status(
                         &mut repl,
                         active.model.name(),
@@ -1864,7 +1876,7 @@ pub async fn run_interactive(
                         repl.stream_events(&cancel, tapped).await?;
                         repl.clear_activity();
                     }
-                    save_turn(store, &session_key, conversation).await?;
+                    append_unsaved(store, &session_key, conversation, None).await?;
                     if let Some(log) = display_log.as_mut() {
                         save_display_log(log, &mut repl, conversation)?;
                     }
@@ -1896,7 +1908,7 @@ pub async fn run_interactive(
                             usage.total_cost,
                             agent.working_dir(),
                         );
-                        save_turn(store, &session_key, conversation).await?;
+                        append_unsaved(store, &session_key, conversation, None).await?;
                     }
                     continue;
                 }
@@ -1906,7 +1918,7 @@ pub async fn run_interactive(
                         continue;
                     }
                     if undo_conversation(conversation, &mut display_log) {
-                        save_turn(store, &session_key, conversation).await?;
+                        append_unsaved(store, &session_key, conversation, None).await?;
                         if let Some(log) = display_log.as_mut() {
                             save_display_log(log, &mut repl, conversation)?;
                         }
@@ -1984,7 +1996,7 @@ pub async fn run_interactive(
                             usage.total_cost,
                             agent.working_dir(),
                         );
-                        save_turn(store, &session_key, conversation).await?;
+                        append_unsaved(store, &session_key, conversation, None).await?;
                     } else {
                         repl.println(Line::from(Span::styled("  Nothing to retry", S_DIM)))?;
                     }
@@ -1999,7 +2011,7 @@ pub async fn run_interactive(
                     }
                     persist_cost_usage(store, &session_key, &usage, repl.last_usage()).await?;
                     if conversation.summarizable_entry_count() > 0 {
-                        save_turn(store, &session_key, conversation).await?;
+                        append_unsaved(store, &session_key, conversation, None).await?;
                     }
                     // Load every directory's sessions so /resume can switch
                     // across working directories; tabs scope the view in-UI.
@@ -2187,7 +2199,7 @@ pub async fn run_interactive(
                     continue;
                 }
                 "fork" => {
-                    save_turn(store, &session_key, conversation).await?;
+                    append_unsaved(store, &session_key, conversation, None).await?;
                     let new_key = new_session_key();
                     let new_writer = store.claim_writer(&new_key)?;
                     let count = store.branch(&session_key, &new_key).await?;
@@ -2582,7 +2594,7 @@ pub async fn run_interactive(
         );
 
         conversation.set_interaction_mode(repl.mode());
-        save_turn(store, &session_key, conversation).await?;
+        append_unsaved(store, &session_key, conversation, None).await?;
 
         // Metadata for a session the first turn created. The title is left
         // alone: it may already be written.
@@ -2607,7 +2619,7 @@ pub async fn run_interactive(
             .any(|entry| entry.is_user() || entry.is_summary())
     {
         conversation.set_interaction_mode(repl.mode());
-        save_turn(store, &session_key, conversation).await?;
+        append_unsaved(store, &session_key, conversation, None).await?;
     }
     persist_cost_usage(store, &session_key, &usage, repl.last_usage()).await?;
 
@@ -2637,7 +2649,7 @@ fn undo_conversation(conversation: &mut Conversation, display: &mut Option<Displ
         return false;
     };
     let index = start + offset;
-    conversation.entries_mut().truncate(index);
+    conversation.truncate(index);
     conversation.mark_turn_start();
     if let Some(log) = display {
         let index = log
@@ -2703,7 +2715,7 @@ async fn run_turn_loop(
             run_checkpoint(
                 repl,
                 &cancel,
-                save_turn(accounting.store, accounting.session_key, conversation),
+                append_unsaved(accounting.store, accounting.session_key, conversation, None),
             )
             .await?;
             save_accounted_usage(repl, &cancel, &accounting).await?;
@@ -2716,7 +2728,7 @@ async fn run_turn_loop(
             run_checkpoint(
                 repl,
                 &cancel,
-                save_turn(accounting.store, accounting.session_key, conversation),
+                append_unsaved(accounting.store, accounting.session_key, conversation, None),
             )
             .await?;
             finish_cancelled_turn(repl, display_log)?;
@@ -2736,14 +2748,19 @@ async fn run_turn_loop(
                 run_checkpoint(
                     repl,
                     &cancel,
-                    save_turn(accounting.store, accounting.session_key, conversation),
+                    append_unsaved(accounting.store, accounting.session_key, conversation, None),
                 )
                 .await?;
                 while steer(repl, conversation, display_log)? {
                     run_checkpoint(
                         repl,
                         &cancel,
-                        save_turn(accounting.store, accounting.session_key, conversation),
+                        append_unsaved(
+                            accounting.store,
+                            accounting.session_key,
+                            conversation,
+                            None,
+                        ),
                     )
                     .await?;
                 }
@@ -2768,7 +2785,12 @@ async fn run_turn_loop(
                     run_checkpoint(
                         repl,
                         &cancel,
-                        save_turn(accounting.store, accounting.session_key, conversation),
+                        append_unsaved(
+                            accounting.store,
+                            accounting.session_key,
+                            conversation,
+                            None,
+                        ),
                     )
                     .await?;
                     if cancel.is_cancelled() {
@@ -2786,7 +2808,12 @@ async fn run_turn_loop(
                     run_checkpoint(
                         repl,
                         &cancel,
-                        save_turn(accounting.store, accounting.session_key, conversation),
+                        append_unsaved(
+                            accounting.store,
+                            accounting.session_key,
+                            conversation,
+                            None,
+                        ),
                     )
                     .await?;
                 }
@@ -2797,7 +2824,12 @@ async fn run_turn_loop(
                     run_checkpoint(
                         repl,
                         &cancel,
-                        save_turn(accounting.store, accounting.session_key, conversation),
+                        append_unsaved(
+                            accounting.store,
+                            accounting.session_key,
+                            conversation,
+                            None,
+                        ),
                     )
                     .await?;
                     run.continue_turn();
@@ -2807,7 +2839,7 @@ async fn run_turn_loop(
                 run_checkpoint(
                     repl,
                     &cancel,
-                    save_turn(accounting.store, accounting.session_key, conversation),
+                    append_unsaved(accounting.store, accounting.session_key, conversation, None),
                 )
                 .await?;
                 repl.finish_turn()?;
@@ -2830,7 +2862,7 @@ async fn run_turn_loop(
                 run_checkpoint(
                     repl,
                     &cancel,
-                    save_turn(accounting.store, accounting.session_key, conversation),
+                    append_unsaved(accounting.store, accounting.session_key, conversation, None),
                 )
                 .await?;
                 save_accounted_usage(repl, &cancel, &accounting).await?;
@@ -3158,7 +3190,7 @@ async fn run_tool_batch(
                     ToolBatchEvent::Completed { tool, .. } => {
                         *interrupted |= tool.result.is_interrupt();
                         let events = record_tool(tool, conversation);
-                        *saved = save_turn(store, key, conversation).await;
+                        *saved = append_unsaved(store, key, conversation, None).await;
                         if saved.is_err() {
                             return;
                         }
@@ -3732,6 +3764,7 @@ mod tests {
     async fn checkpoint_finishes_persistence_before_returning_after_cancellation() {
         let store = SessionStore::in_memory();
         let mut conversation = Conversation::new();
+        conversation.track_saves();
         conversation.add(ConversationEntry::user("Example task"));
         let mut repl = Repl::new(Default::default());
         let cancel = CancellationToken::new();
@@ -3739,7 +3772,7 @@ mod tests {
         // A headless test may return a terminal error. The write must still finish.
         let _ = run_checkpoint(&mut repl, &cancel, async {
             tokio::task::yield_now().await;
-            save_turn(&store, "example", &conversation).await
+            append_unsaved(&store, "example", &mut conversation, None).await
         })
         .await;
         let entries = store.load("example").await.unwrap();
@@ -3803,6 +3836,7 @@ mod tests {
         .working_dir(directory.path().to_path_buf())
         .build_sync();
         let mut conversation = Conversation::new();
+        conversation.track_saves();
         conversation.add(ConversationEntry::user("Example task"));
         let mut repl = Repl::new(Default::default());
         let mut total = SessionUsage::default();
@@ -3951,8 +3985,11 @@ mod tests {
             .unwrap();
         let key = "example-session";
         let mut conversation = Conversation::new();
+        conversation.track_saves();
         conversation.add(ConversationEntry::user("Example question"));
-        save_turn(&store, key, &conversation).await.unwrap();
+        append_unsaved(&store, key, &mut conversation, None)
+            .await
+            .unwrap();
 
         let request = TokenUsage {
             prompt_tokens: 1000,
@@ -4089,6 +4126,7 @@ mod tests {
             })
             .collect();
         let mut conversation = Conversation::new();
+        conversation.track_saves();
         conversation.add(ConversationEntry::assistant_with_tool_calls(
             "", calls, None,
         ));
