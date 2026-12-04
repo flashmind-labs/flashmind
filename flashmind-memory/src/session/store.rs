@@ -374,12 +374,15 @@ impl SessionStore {
     /// links continue from its last line, and each entry is one line written
     /// in one call. `writer` stays alive until the blocking write finishes,
     /// even if the future awaiting it is dropped.
+    ///
+    /// Returns where the batch starts: a byte offset for a file, a line
+    /// index in memory. [`read_back`](Self::read_back) takes it.
     pub async fn append(
         &self,
         key: &str,
         entries: &[SessionEntry],
         writer: Option<Arc<SessionWriter>>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         ensure!(
             entries.iter().all(|e| e.chat_key == key),
             "entry belongs to another session"
@@ -390,6 +393,7 @@ impl SessionStore {
             Backend::Memory(_) => {
                 self.access(true, move |data| {
                     let session = data.entry(key).or_default();
+                    let start = u64::try_from(session.entries.len())?;
                     for mut entry in entries {
                         entry.id = session
                             .entries
@@ -402,7 +406,7 @@ impl SessionStore {
                         entry.turn_index = i64::try_from(session.entries.len())?;
                         session.entries.push(entry);
                     }
-                    Ok(())
+                    Ok(start)
                 })
                 .await
             }
@@ -441,6 +445,50 @@ impl SessionStore {
                 Ok(EntryReader(ReaderSource::File(Box::new(FileReader::open(
                     &path,
                 )?))))
+            }
+        }
+    }
+
+    /// Read a transcript backward, newest line first, from the lines that
+    /// come before `before`: a position [`append`](Self::append) returned,
+    /// or `u64::MAX` for the whole transcript. Each entry comes with where
+    /// its line starts. A transcript in the first file format is read
+    /// forward and reversed.
+    pub fn read_back(&self, key: &str, before: u64) -> Result<BackReader> {
+        match &self.backend {
+            Backend::Memory(_) => {
+                let mut stack = Vec::new();
+                for (index, entry) in self.read(key)?.enumerate() {
+                    let index = index as u64;
+                    if index < before {
+                        stack.push((index, entry?));
+                    }
+                }
+                Ok(BackReader::Stack(stack))
+            }
+            Backend::Files(dir) => {
+                let path = session_path(dir, key);
+                if !path.exists() {
+                    return Ok(BackReader::Stack(Vec::new()));
+                }
+                let header = read_header(&path)?;
+                if header.legacy {
+                    let mut reader = FileReader::open(&path)?;
+                    let mut stack = Vec::new();
+                    loop {
+                        let start = reader.position;
+                        let Some(entry) = reader.next_entry()? else {
+                            break;
+                        };
+                        if start < before {
+                            stack.push((start, entry));
+                        }
+                    }
+                    return Ok(BackReader::Stack(stack));
+                }
+                Ok(BackReader::File(Box::new(FileBack::open(
+                    &path, header.len, before, BACK_BLOCK,
+                )?)))
             }
         }
     }
@@ -828,6 +876,8 @@ struct FileReader {
     meta: Metadata,
     legacy: bool,
     parent: Option<uuid::Uuid>,
+    /// Bytes read so far, which is where the next line starts.
+    position: u64,
 }
 
 impl FileReader {
@@ -842,14 +892,17 @@ impl FileReader {
             meta: header.meta,
             legacy: header.legacy,
             parent: None,
+            position: header.len,
         })
     }
 
     fn next_entry(&mut self) -> Result<Option<SessionEntry>> {
         self.line.clear();
-        if self.lines.read_line(&mut self.line)? == 0 || !self.line.ends_with('\n') {
+        let read = self.lines.read_line(&mut self.line)?;
+        if read == 0 || !self.line.ends_with('\n') {
             return Ok(None);
         }
+        self.position += read as u64;
         let entry = if self.legacy {
             let Record::Entry { entry } = serde_json::from_str(&self.line)? else {
                 anyhow::bail!("unexpected session header");
@@ -889,6 +942,119 @@ impl Iterator for EntryReader {
             ReaderSource::Memory(entries) => entries.next().map(Ok),
             ReaderSource::File(reader) => reader.next_entry().transpose(),
         }
+    }
+}
+
+/// Bytes read at a time when reading a transcript backward.
+const BACK_BLOCK: usize = 64 * 1024;
+
+/// A transcript read newest line first.
+pub enum BackReader {
+    /// Lines already read, the newest last.
+    Stack(Vec<(u64, SessionEntry)>),
+    File(Box<FileBack>),
+}
+
+impl Iterator for BackReader {
+    /// Where the line starts, and the entry.
+    type Item = Result<(u64, SessionEntry)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Stack(stack) => stack.pop().map(Ok),
+            Self::File(back) => back.next_line().transpose(),
+        }
+    }
+}
+
+/// Reads the lines of a file backward in blocks, without the checks that
+/// need the lines before them.
+pub struct FileBack {
+    file: File,
+    key: String,
+    header_len: u64,
+    block: usize,
+    /// Where the unread part of the file ends.
+    position: u64,
+    /// The start of the line that began before the last block, and its end.
+    carry: Vec<u8>,
+    /// Lines of the last block not yet returned, the newest last.
+    ready: Vec<(u64, Vec<u8>)>,
+}
+
+impl FileBack {
+    fn open(path: &Path, header_len: u64, before: u64, block: usize) -> Result<Self> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        // A position a caller got from `append` is a line boundary. The end
+        // of the file may follow a write that did not finish.
+        let position = if before >= len {
+            last_newline(&mut file, len)?.map_or(header_len, |at| at + 1)
+        } else {
+            before
+        }
+        .max(header_len);
+        let key = read_header(path)?.key;
+        Ok(Self {
+            file,
+            key,
+            header_len,
+            block,
+            position,
+            carry: Vec::new(),
+            ready: Vec::new(),
+        })
+    }
+
+    fn next_line(&mut self) -> Result<Option<(u64, SessionEntry)>> {
+        while self.ready.is_empty() {
+            if self.position <= self.header_len {
+                return Ok(None);
+            }
+            self.read_block()?;
+        }
+        let Some((start, line)) = self.ready.pop() else {
+            return Ok(None);
+        };
+        let record: MessageRecord =
+            serde_json::from_slice(&line).context("invalid session record")?;
+        let entry = record.into_entry()?;
+        ensure!(
+            entry.chat_key == self.key,
+            "entry belongs to another session"
+        );
+        Ok(Some((start, entry)))
+    }
+
+    fn read_block(&mut self) -> Result<()> {
+        let size = self
+            .position
+            .saturating_sub(self.header_len)
+            .min(self.block as u64);
+        let start = self.position - size;
+        let mut data = vec![0u8; usize::try_from(size)?];
+        self.file.seek(SeekFrom::Start(start))?;
+        self.file.read_exact(&mut data)?;
+        data.append(&mut self.carry);
+        self.position = start;
+        let mut line_start = 0;
+        let mut lines = Vec::new();
+        for (at, byte) in data.iter().enumerate() {
+            if *byte == b'\n' {
+                lines.push((start + line_start as u64, data[line_start..at].to_vec()));
+                line_start = at + 1;
+            }
+        }
+        // The text before the first newline began in an earlier block, unless
+        // this block starts the body.
+        if start > self.header_len && !lines.is_empty() {
+            let (_, partial) = lines.remove(0);
+            let mut carry = partial;
+            carry.push(b'\n');
+            self.carry = carry;
+        }
+        self.ready = lines;
+        Ok(())
     }
 }
 
@@ -1069,7 +1235,7 @@ fn append_entries(
     tails: &Mutex<HashMap<String, Tail>>,
     key: &str,
     entries: Vec<SessionEntry>,
-) -> Result<()> {
+) -> Result<u64> {
     let path = session_path(dir, key);
     if !path.exists() {
         replace_file(dir, &path, |file| {
@@ -1121,7 +1287,7 @@ fn append_entries(
         .lock()
         .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
         .insert(key.to_owned(), tail);
-    Ok(())
+    Ok(start)
 }
 
 #[cfg(test)]
@@ -1373,6 +1539,123 @@ mod tests {
         let loaded = store.load(key).await.unwrap();
         let text: Vec<_> = loaded.iter().map(|e| e.content.as_str()).collect();
         assert_eq!(text, ["saved", "good"]);
+    }
+
+    #[tokio::test]
+    async fn append_returns_where_the_batch_starts_and_reading_back_matches_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "example";
+        let path = session_path(dir.path(), key);
+        let store = SessionStore::open(dir.path()).unwrap();
+        let mut starts = Vec::new();
+        for batch in 0..6 {
+            let entries: Vec<_> = (0..5)
+                .map(|n| {
+                    entry(
+                        key,
+                        &format!("{batch}-{n} {}", "x".repeat(batch * 53 + n * 7)),
+                        0,
+                    )
+                })
+                .collect();
+            starts.push(store.append(key, &entries, None).await.unwrap());
+        }
+        assert_eq!(starts[0], read_header(&path).unwrap().len);
+        let forward: Vec<_> = store
+            .read(key)
+            .unwrap()
+            .map(|entry| entry.unwrap().content)
+            .collect();
+        assert_eq!(forward.len(), 30);
+
+        // Every block size, including ones smaller than a line.
+        for block in [1, 7, 64, 500, BACK_BLOCK] {
+            let back =
+                FileBack::open(&path, read_header(&path).unwrap().len, u64::MAX, block).unwrap();
+            let mut offsets = Vec::new();
+            let mut got = Vec::new();
+            for line in BackReader::File(Box::new(back)) {
+                let (at, entry) = line.unwrap();
+                offsets.push(at);
+                got.push(entry.content);
+            }
+            got.reverse();
+            assert_eq!(got, forward, "block {block}");
+            assert!(offsets.windows(2).all(|pair| pair[0] > pair[1]));
+        }
+
+        // Reading back from a batch start leaves out that batch.
+        let lines: Vec<_> = store
+            .read_back(key, starts[3])
+            .unwrap()
+            .map(|line| line.unwrap().1.content)
+            .collect();
+        assert_eq!(lines.len(), 15);
+        assert_eq!(lines[0], forward[14]);
+        assert_eq!(lines[14], forward[0]);
+    }
+
+    #[tokio::test]
+    async fn reading_back_ignores_a_torn_tail_and_reads_old_and_memory_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "example";
+        let path = session_path(dir.path(), key);
+        let store = SessionStore::open(dir.path()).unwrap();
+        store
+            .append(key, &[entry(key, "one", 0), entry(key, "two", 0)], None)
+            .await
+            .unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"uu");
+        fs::write(&path, &bytes).unwrap();
+        let text: Vec<_> = store
+            .read_back(key, u64::MAX)
+            .unwrap()
+            .map(|line| line.unwrap().1.content)
+            .collect();
+        assert_eq!(text, ["two", "one"]);
+
+        let old = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&Record::Header {
+                version: 1,
+                chat_key: "legacy".into(),
+                metadata: Metadata::default()
+            })
+            .unwrap(),
+            serde_json::to_string(&Record::Entry {
+                entry: entry("legacy", "saved", 0)
+            })
+            .unwrap(),
+            serde_json::to_string(&Record::Entry {
+                entry: entry("legacy", "later", 1)
+            })
+            .unwrap()
+        );
+        fs::write(session_path(dir.path(), "legacy"), old).unwrap();
+        let text: Vec<_> = store
+            .read_back("legacy", u64::MAX)
+            .unwrap()
+            .map(|line| line.unwrap().1.content)
+            .collect();
+        assert_eq!(text, ["later", "saved"]);
+
+        let memory = SessionStore::in_memory();
+        let first = memory
+            .append(key, &[entry(key, "a", 0), entry(key, "b", 0)], None)
+            .await
+            .unwrap();
+        let second = memory
+            .append(key, &[entry(key, "c", 0)], None)
+            .await
+            .unwrap();
+        assert_eq!((first, second), (0, 2));
+        let text: Vec<_> = memory
+            .read_back(key, second)
+            .unwrap()
+            .map(|line| line.unwrap().1.content)
+            .collect();
+        assert_eq!(text, ["b", "a"]);
     }
 
     #[tokio::test]
