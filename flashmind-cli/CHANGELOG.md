@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.2 - 2026-12-04
+
+### Fixed
+
+- Retries after a broken model stream now reach ACP clients such as Beep as
+  status lines that name the provider's error, for example "LLM provider
+  stream error (502): Network connection lost. Retrying in 2s (1/10)."
+  Before, the client only showed thinking until the retries ran out.
+- A retry after a broken stream opens a new connection instead of reusing a
+  pooled one.
+
 ## 0.4.1 - 2026-12-04
 
 ### Fixed
