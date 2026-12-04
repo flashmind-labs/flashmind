@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.5 - 2026-12-04
+
+### Performance
+
+- Long sessions use far less memory. `flsh acp` and the terminal keep only
+  the current context in memory and read older history from the session file
+  when needed. Resuming a session with a long history peaked at about 2.4 GB
+  before and now stays under 30 MB.
+- Saving a session appends the new lines instead of rereading and rewriting
+  every session in the folder, so turns with many tool calls run about three
+  times faster.
+
+### Changed
+
+- Scrolling up in the terminal loads older messages from the session file.
+  The separate display log is no longer written; `flsh prune` removes old ones.
+
 ## 0.4.4 - 2026-12-04
 
 ### Fixed
