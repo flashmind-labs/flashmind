@@ -1001,6 +1001,7 @@ impl Session {
                 } else {
                     args.to_owned()
                 };
+                self.save_transcript().await?;
                 let markdown = match &self.opened.saved {
                     Some(saved) => {
                         crate::session::export_transcript(&saved.store, &self.opened.key)

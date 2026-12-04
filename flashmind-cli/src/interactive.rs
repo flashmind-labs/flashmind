@@ -2184,6 +2184,7 @@ pub async fn run_interactive(
                     } else {
                         args.trim().to_string()
                     };
+                    append_unsaved(store, &session_key, conversation, None).await?;
                     let written = match crate::session::export_transcript(store, &session_key).await
                     {
                         Ok(output) => std::fs::write(cwd.join(&path), &output).map_err(Into::into),
