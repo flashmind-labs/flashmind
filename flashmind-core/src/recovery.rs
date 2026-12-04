@@ -1,6 +1,8 @@
 //! Error recovery shared by the agent loop and interactive callers.
 
-use flashmind_types::{AgentEvent, AgentStream, LlmError, LlmErrorKind, Outcome, ReasoningLevel};
+use flashmind_types::{
+    AgentEvent, AgentStream, LlmError, LlmErrorKind, Model, Outcome, ReasoningLevel,
+};
 use std::time::Duration;
 
 use crate::{Agent, CancellationToken, Conversation, ConversationEntry, handle_llm_error};
@@ -40,8 +42,11 @@ pub struct RecoveryAttempts {
     long_drops: u8,
     /// Length of the latest long drop.
     long_drop: Duration,
-    /// The reasoning level the rest of the run uses after repeated long drops.
-    pub(crate) lowered: Option<ReasoningLevel>,
+    /// Whether the latest failed model call was a long drop.
+    last_drop_long: bool,
+    /// The reasoning level the rest of the run uses for a model after
+    /// repeated long drops.
+    lowered: Option<(Model, ReasoningLevel)>,
 }
 
 impl RecoveryAttempts {
@@ -59,9 +64,18 @@ impl RecoveryAttempts {
     /// A model call failed after `elapsed`. Reasoning for a long time with
     /// nothing produced counts toward lowering the reasoning level.
     pub fn record_drop(&mut self, elapsed: Duration, produced_output: bool) {
-        if elapsed >= LONG_STREAM && !produced_output {
+        self.last_drop_long = elapsed >= LONG_STREAM && !produced_output;
+        if self.last_drop_long {
             self.long_drops = self.long_drops.saturating_add(1);
             self.long_drop = elapsed;
+        }
+    }
+
+    /// The level to request from `model` when `configured` is its setting.
+    pub(crate) fn effective(&self, model: &Model, configured: ReasoningLevel) -> ReasoningLevel {
+        match &self.lowered {
+            Some((lowered_for, level)) if lowered_for == model => (*level).min(configured),
+            _ => configured,
         }
     }
 }
@@ -155,10 +169,14 @@ impl Agent {
                     error = %error,
                     "Retrying interrupted LLM stream"
                 );
-                if attempts.long_drops >= 2 && attempts.long_drops.is_multiple_of(2) {
-                    let level = attempts.lowered.unwrap_or(self.llm().reasoning).lower();
-                    if level.is_some() {
-                        attempts.lowered = level;
+                if attempts.last_drop_long
+                    && attempts.long_drops >= 2
+                    && attempts.long_drops.is_multiple_of(2)
+                {
+                    let model = &self.llm().model;
+                    let level = attempts.effective(model, self.llm().reasoning).lower();
+                    if let Some(level) = level {
+                        attempts.lowered = Some((model.clone(), level));
                     }
                     conversation.add(ConversationEntry::system_message(SMALLER_STEPS_NOTE));
                     let with = level.map_or(String::new(), |level| format!(" with {} thinking", level.label()));
@@ -196,9 +214,10 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use flashmind_types::tool::{ToolContext, ToolResult};
     use flashmind_types::{
         AgentInput, CompletionRequest, CompletionStream, FinishReason, LlmProvider, Provider,
-        StreamEvent,
+        StreamEvent, Tool,
     };
     use futures_util::StreamExt;
 
@@ -383,10 +402,18 @@ mod tests {
         assert_eq!(attempts.stream_retries, 0);
     }
 
-    /// Replies to each request in turn: a reasoning delta, then either a
-    /// stream error after `drop_after`, or content.
+    /// How the provider answers one request. Every answer starts with a
+    /// reasoning delta.
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// A stream error after this long.
+        Drop(Duration),
+        ToolCall,
+        Reply,
+    }
+
     struct DroppingProvider {
-        drops: Vec<Option<Duration>>,
+        steps: Vec<Step>,
         requests: std::sync::Mutex<Vec<(ReasoningLevel, String)>>,
     }
 
@@ -402,35 +429,65 @@ mod tests {
 
         fn complete(&self, request: CompletionRequest) -> CompletionStream {
             let mut requests = self.requests.lock().unwrap();
-            let drop_after = self.drops.get(requests.len()).copied().flatten();
+            let step = self.steps[requests.len()];
             requests.push((
                 request.reasoning,
                 serde_json::to_string(&request.messages).unwrap(),
             ));
             Box::pin(async_stream::stream! {
                 yield Ok(StreamEvent::ReasoningDelta("thinking".into()));
-                if let Some(after) = drop_after {
-                    tokio::time::sleep(after).await;
-                    yield Err(LlmError::classify("LLM provider stream error (502): Network connection lost").into());
-                    return;
+                match step {
+                    Step::Drop(after) => {
+                        tokio::time::sleep(after).await;
+                        yield Err(LlmError::classify("LLM provider stream error (502): Network connection lost").into());
+                    }
+                    Step::ToolCall => {
+                        yield Ok(StreamEvent::ToolCallStart { index: 0, id: "call".into(), name: "noop".into() });
+                        yield Ok(StreamEvent::ToolCallDelta { index: 0, arguments: "{}".into() });
+                        yield Ok(StreamEvent::Finished(FinishReason::ToolCalls));
+                    }
+                    Step::Reply => {
+                        yield Ok(StreamEvent::ContentDelta("done".into()));
+                        yield Ok(StreamEvent::Finished(FinishReason::Stop));
+                    }
                 }
-                yield Ok(StreamEvent::ContentDelta("done".into()));
-                yield Ok(StreamEvent::Finished(FinishReason::Stop));
             })
         }
     }
 
-    /// Runs one user turn against `drops` and returns the provider, the
+    struct Noop;
+
+    #[async_trait]
+    impl Tool for Noop {
+        fn name(&self) -> &str {
+            "noop"
+        }
+
+        fn description(&self) -> &str {
+            "test tool"
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
+            Ok(ToolResult::success(ctx.tool_call_id, "ok"))
+        }
+    }
+
+    /// Runs one user turn against `steps` and returns the provider, the
     /// agent's configured level afterwards and the status notices.
-    async fn run_with_drops(
-        drops: Vec<Option<Duration>>,
+    async fn run_with_steps(
+        steps: Vec<Step>,
     ) -> (Arc<DroppingProvider>, ReasoningLevel, Vec<String>) {
         let provider = Arc::new(DroppingProvider {
-            drops,
+            steps,
             requests: Default::default(),
         });
         let mut agent = Agent::builder(provider.clone()).build_sync();
         agent.llm_mut().reasoning = ReasoningLevel::High;
+        agent.tools_mut().register(Arc::new(Noop));
         let mut conversation = Conversation::new();
         let events: Vec<AgentEvent> = agent
             .start(
@@ -455,47 +512,55 @@ mod tests {
         (provider, agent.llm().reasoning, statuses)
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn repeated_long_silent_drops_lower_reasoning_for_the_run_and_steer_smaller_steps() {
-        let long = Some(Duration::from_secs(400));
-        let (provider, configured, statuses) = run_with_drops(vec![long, long, None]).await;
+    fn levels(provider: &DroppingProvider) -> Vec<ReasoningLevel> {
         let requests = provider.requests.lock().unwrap();
-        let levels: Vec<_> = requests.iter().map(|(level, _)| *level).collect();
-        assert_eq!(
-            levels,
-            [
-                ReasoningLevel::High,
-                ReasoningLevel::High,
-                ReasoningLevel::Medium
-            ]
-        );
-        let steered: Vec<_> = requests
+        requests.iter().map(|(level, _)| *level).collect()
+    }
+
+    fn notes(provider: &DroppingProvider) -> Vec<bool> {
+        let requests = provider.requests.lock().unwrap();
+        requests
             .iter()
             .map(|(_, sent)| sent.contains("Work in smaller steps"))
-            .collect();
-        assert_eq!(steered, [false, false, true]);
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_long_silent_drops_lower_reasoning_for_the_run_and_steer_smaller_steps() {
+        use ReasoningLevel::*;
+        let long = Step::Drop(Duration::from_secs(400));
+        let (provider, configured, statuses) =
+            run_with_steps(vec![long, long, Step::ToolCall, Step::Reply]).await;
+        // The request after the tool round follows a success and stays lowered.
+        assert_eq!(levels(&provider), [High, High, Medium, Medium]);
+        assert_eq!(notes(&provider), [false, false, true, true]);
         assert!(
             statuses.iter().any(|text| text.contains("smaller steps")),
             "{statuses:?}"
         );
-        assert_eq!(configured, ReasoningLevel::High);
+        assert_eq!(configured, High);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_short_drops_do_not_lower_again() {
+        use ReasoningLevel::*;
+        let long = Step::Drop(Duration::from_secs(400));
+        let short = Step::Drop(Duration::ZERO);
+        let (provider, _, _) = run_with_steps(vec![long, long, short, short, Step::Reply]).await;
+        assert_eq!(levels(&provider), [High, High, Medium, Medium, Medium]);
+        assert_eq!(notes(&provider), [false, false, true, true, true]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn short_drops_do_not_lower_reasoning() {
-        let short = Some(Duration::ZERO);
-        let (provider, _, statuses) = run_with_drops(vec![short, short, None]).await;
-        let requests = provider.requests.lock().unwrap();
+        let short = Step::Drop(Duration::ZERO);
+        let (provider, _, statuses) = run_with_steps(vec![short, short, Step::Reply]).await;
         assert!(
-            requests
+            levels(&provider)
                 .iter()
-                .all(|(level, _)| *level == ReasoningLevel::High)
+                .all(|level| *level == ReasoningLevel::High)
         );
-        assert!(
-            requests
-                .iter()
-                .all(|(_, sent)| !sent.contains("smaller steps"))
-        );
+        assert!(notes(&provider).iter().all(|noted| !noted));
         assert!(
             statuses.iter().all(|text| !text.contains("smaller steps")),
             "{statuses:?}"

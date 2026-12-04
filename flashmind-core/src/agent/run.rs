@@ -167,8 +167,7 @@ impl AgentRun {
                         self.refresh_reminders(agent, conversation);
                         let mut partial_content = String::new();
                         let mut partial_reasoning = String::new();
-                        let configured = agent.llm().reasoning;
-                        let reasoning = self.recovery.lowered.map_or(configured, |lowered| lowered.min(configured));
+                        let reasoning = self.recovery.effective(&agent.llm().model, agent.llm().reasoning);
                         let model_started = AsyncInstant::now();
                         let result = {
                             let mut turn = agent.run_turn_at(reasoning, conversation, cancel);
