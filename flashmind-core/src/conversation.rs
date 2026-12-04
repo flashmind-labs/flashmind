@@ -1758,6 +1758,8 @@ impl Conversation {
         let mut stream = provider.complete(request);
         let mut summary = String::new();
         let mut usage = TokenUsage::default();
+        let mut finish_reason = None;
+        let mut reasoning_chars = 0usize;
         let mut deadline = tokio::time::Instant::now() + timeout;
         while let Some(result) = match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(next) => next,
@@ -1780,6 +1782,7 @@ impl Conversation {
                 }
                 Ok(StreamEvent::ReasoningDelta(delta)) => {
                     if !delta.is_empty() {
+                        reasoning_chars += delta.len();
                         deadline = tokio::time::Instant::now() + timeout;
                     }
                 }
@@ -1789,6 +1792,7 @@ impl Conversation {
                     }
                 }
                 Ok(StreamEvent::Usage(u)) => usage = u,
+                Ok(StreamEvent::Finished(reason)) => finish_reason = Some(reason),
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(model = %model, "Compaction LLM stream error: {e}");
@@ -1798,7 +1802,14 @@ impl Conversation {
         }
 
         if summary.trim().is_empty() {
-            tracing::warn!(model = %model, "Compaction LLM call returned empty summary, skipping");
+            tracing::warn!(
+                model = %model,
+                ?finish_reason,
+                reasoning_chars,
+                prompt_tokens = usage.prompt_tokens,
+                completion_tokens = usage.completion_tokens,
+                "Compaction LLM call returned empty summary, skipping"
+            );
             return Ok(None);
         }
 

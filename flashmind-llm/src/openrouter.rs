@@ -12,7 +12,7 @@ mod transcription;
 
 pub use transcription::{TimestampGranularity, TranscriptionOptions, TranscriptionResponse};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -118,6 +118,8 @@ pub struct OpenRouterProvider {
     ctx_cache: Arc<ContextWindowCache>,
     /// Cached per-model capabilities from /api/v1/models.
     model_caps: Arc<Mutex<HashMap<String, ModelCapabilities>>>,
+    /// Models whose OpenRouter endpoint rejects `reasoning: { enabled: false }`.
+    mandatory_reasoning: Arc<Mutex<HashSet<String>>>,
     /// Whether we've fetched model data yet.
     models_fetched: Arc<AtomicBool>,
     /// Request rate limiter.
@@ -300,6 +302,7 @@ impl OpenRouterProvider {
             api_key,
             ctx_cache: Arc::new(ContextWindowCache::new()),
             model_caps: Arc::new(Mutex::new(HashMap::new())),
+            mandatory_reasoning: Arc::new(Mutex::new(HashSet::new())),
             models_fetched: Arc::new(AtomicBool::new(false)),
             rate_limiter: crate::http::create_rate_limiter(rpm),
             app: AppAttribution::default(),
@@ -598,7 +601,10 @@ impl OpenRouterProvider {
 /// Sent in the `reasoning` field of the [OpenRouter API](https://openrouter.ai/docs/requests).
 #[derive(Serialize)]
 struct ApiReasoning {
-    effort: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
 }
@@ -661,9 +667,18 @@ fn model_routing_preferences(
     routing
 }
 
+#[cfg(test)]
 fn build_api_request(
     request: &CompletionRequest,
     defaults: Option<&ProviderPreferences>,
+) -> ApiRequest {
+    build_api_request_with_reasoning_off(request, defaults, true)
+}
+
+fn build_api_request_with_reasoning_off(
+    request: &CompletionRequest,
+    defaults: Option<&ProviderPreferences>,
+    disable_reasoning: bool,
 ) -> ApiRequest {
     // Kimi/Moonshot models only accept presence_penalty=0
     let model_name = request.model.capability_name();
@@ -701,14 +716,28 @@ fn build_api_request(
     }
 
     let include_reasoning = meta.reasoning_on && !meta.has_image_output;
+    let reasoning = if include_reasoning {
+        // include_reasoning implies reasoning is on, so the level names an effort.
+        Some(ApiReasoning {
+            enabled: None,
+            effort: Some(request.reasoning.to_string()),
+            max_tokens: None,
+        })
+    } else if !meta.has_image_output && disable_reasoning {
+        // Explicitly disable reasoning so models with default-on reasoning do not
+        // spend the output token budget on thinking when ReasoningLevel::Off is set.
+        Some(ApiReasoning {
+            enabled: Some(false),
+            effort: None,
+            max_tokens: None,
+        })
+    } else {
+        None
+    };
 
     ApiRequest {
         base,
-        // include_reasoning implies reasoning is on, so the level names an effort.
-        reasoning: include_reasoning.then(|| ApiReasoning {
-            effort: request.reasoning.to_string(),
-            max_tokens: None,
-        }),
+        reasoning,
         include_reasoning,
         provider: request.provider_preferences.as_ref().or(defaults).cloned(),
         session_id: request.session_id.clone(),
@@ -718,6 +747,11 @@ fn build_api_request(
             enabled: false,
         }],
     }
+}
+
+fn is_mandatory_reasoning_error(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::BAD_REQUEST
+        && body.to_ascii_lowercase().contains("reasoning is mandatory")
 }
 
 /// Puts a one-hour cache breakpoint on the last of the leading system messages.
@@ -1020,6 +1054,7 @@ impl LlmProvider for OpenRouterProvider {
         let provider_str = self.provider().to_string();
         let app = self.app.clone();
         let extra_args = self.extra_args.clone();
+        let mandatory_reasoning = Arc::clone(&self.mandatory_reasoning);
 
         Box::pin(stream! {
             let start = std::time::Instant::now();
@@ -1032,7 +1067,20 @@ impl LlmProvider for OpenRouterProvider {
                 "Sending completion request"
             );
 
-            let api_request = match serde_json::to_value(build_api_request(&request, provider_preferences.as_ref()))
+            let model_name = request.model.name().to_owned();
+            let disable_reasoning = !mandatory_reasoning
+                .lock()
+                .map(|set| set.contains(&model_name))
+                .unwrap_or(false);
+            let sent_reasoning_disabled = !request.reasoning.is_on()
+                && !request.modalities.contains(&flashmind_types::Modality::Image)
+                && disable_reasoning;
+
+            let mut api_request = match serde_json::to_value(build_api_request_with_reasoning_off(
+                &request,
+                provider_preferences.as_ref(),
+                disable_reasoning,
+            ))
                 .map_err(anyhow::Error::from)
                 .and_then(|body| crate::http::add_extra_args(body, &extra_args)) {
                 Ok(body) => body,
@@ -1043,7 +1091,7 @@ impl LlmProvider for OpenRouterProvider {
             wait_for_rate_limit(&rate_limiter).await;
 
             // Use shared retry logic for 429 handling
-            let response = match send_stream_with_retry(|| {
+            let mut response = match send_stream_with_retry(|| {
                 app.apply(
                     client
                         .post(OPENROUTER_API_URL)
@@ -1062,7 +1110,72 @@ impl LlmProvider for OpenRouterProvider {
                 }
             };
 
-            // Check for non-success status
+            // Check for non-success status; retry once without `reasoning: { enabled: false }`
+            // when an endpoint enforces mandatory reasoning.
+            if !response.status().is_success() {
+                let status = response.status();
+                let text = match tokio::time::timeout(stream_idle_timeout, response.text()).await {
+                    Ok(result) => result.unwrap_or_default(),
+                    Err(_) => {
+                        yield Err(LlmError::new(LlmErrorKind::StreamError, "LLM error response body timed out").into());
+                        return;
+                    }
+                };
+                if sent_reasoning_disabled && is_mandatory_reasoning_error(status, &text) {
+                    tracing::debug!(
+                        model = %request.model,
+                        request_id = %request_id,
+                        "Endpoint requires mandatory reasoning; retrying without reasoning disable"
+                    );
+                    if let Ok(mut set) = mandatory_reasoning.lock() {
+                        set.insert(model_name);
+                    }
+                    if let Some(obj) = api_request.as_object_mut() {
+                        obj.remove("reasoning");
+                    }
+                    wait_for_rate_limit(&rate_limiter).await;
+                    response = match send_stream_with_retry(|| {
+                        app.apply(
+                            client
+                                .post(OPENROUTER_API_URL)
+                                .header("Authorization", format!("Bearer {}", api_key))
+                                .json(&api_request),
+                        )
+                    })
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            metrics::counter!("llm.requests.errors").increment(1);
+                            metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                            yield Err(completion_request_error(&provider_str, e));
+                            return;
+                        }
+                    };
+                } else {
+                    tracing::debug!(
+                        status = status.as_u16(),
+                        request_id = %request_id,
+                        response_bytes = text.len(),
+                        messages = request.messages.len(),
+                        tools = request.tools.len(),
+                        "Completion request failed"
+                    );
+                    let reason = status.canonical_reason().unwrap_or("Unknown");
+                    let msg = format!(
+                        "{} error: API error {} {}: {}",
+                        provider_str,
+                        status.as_u16(),
+                        reason,
+                        text,
+                    );
+                    yield Err(LlmError::classify(msg).into());
+                    metrics::counter!("llm.requests.errors").increment(1);
+                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    return;
+                }
+            }
+
             if !response.status().is_success() {
                 let status = response.status();
                 let text = match tokio::time::timeout(stream_idle_timeout, response.text()).await {
@@ -2666,6 +2779,24 @@ mod tests {
         assert!(json.get("session_id").is_none());
         assert!(json.get("provider").is_none());
         assert!(json.get("include_reasoning").is_none());
+        assert_eq!(json["reasoning"], serde_json::json!({ "enabled": false }));
+
+        let mandatory_json =
+            serde_json::to_value(build_api_request_with_reasoning_off(&request, None, false))
+                .unwrap();
+        assert!(mandatory_json.get("reasoning").is_none());
+        assert!(is_mandatory_reasoning_error(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Reasoning is mandatory for this endpoint and cannot be disabled."}}"#,
+        ));
+        assert!(!is_mandatory_reasoning_error(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"invalid model"}}"#,
+        ));
+        assert!(!is_mandatory_reasoning_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Reasoning is mandatory",
+        ));
 
         let mut with_reasoning = CompletionRequest::new(
             "openrouter:meta-llama/llama-4-maverick".parse().unwrap(),
