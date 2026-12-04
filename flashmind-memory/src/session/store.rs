@@ -1079,7 +1079,9 @@ fn append_entries(
         let session = read_session(&path)?;
         write_session(dir, key, &session)?;
     }
-    let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
+    // Not opened for append: cutting a torn line off needs write access
+    // everywhere, and the directory lock makes this the only writer.
+    let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
     let len = file.metadata()?.len();
     let cached = tails
         .lock()
@@ -1090,20 +1092,30 @@ fn append_entries(
         Some(tail) => tail,
         None => read_tail(&mut file)?,
     };
-    let mut line = Vec::new();
-    for mut entry in entries {
-        tail.last_id = tail.last_id.checked_add(1).context("entry ID overflow")?;
-        tail.last_turn = tail.last_turn.checked_add(1).context("turn overflow")?;
-        entry.id = tail.last_id;
-        entry.turn_index = tail.last_turn;
-        let record = MessageRecord::from_entry(&entry, uuid::Uuid::new_v4(), tail.last_uuid)?;
-        line.clear();
-        serde_json::to_writer(&mut line, &record)?;
-        line.push(b'\n');
-        file.write_all(&line)?;
-        tail.last_uuid = Some(record.uuid);
+    let start = tail.len;
+    let written = (|| -> Result<()> {
+        file.seek(SeekFrom::End(0))?;
+        let mut line = Vec::new();
+        for mut entry in entries {
+            tail.last_id = tail.last_id.checked_add(1).context("entry ID overflow")?;
+            tail.last_turn = tail.last_turn.checked_add(1).context("turn overflow")?;
+            entry.id = tail.last_id;
+            entry.turn_index = tail.last_turn;
+            let record = MessageRecord::from_entry(&entry, uuid::Uuid::new_v4(), tail.last_uuid)?;
+            line.clear();
+            serde_json::to_writer(&mut line, &record)?;
+            line.push(b'\n');
+            file.write_all(&line)?;
+            tail.last_uuid = Some(record.uuid);
+        }
+        file.sync_data()?;
+        Ok(())
+    })();
+    if let Err(error) = written {
+        // Nothing of a failed batch stays, so the caller can retry it whole.
+        file.set_len(start)?;
+        return Err(error);
     }
-    file.sync_data()?;
     tail.len = file.metadata()?.len();
     tails
         .lock()
@@ -1336,6 +1348,31 @@ mod tests {
         assert_eq!(loaded[1].id, 2);
         let summary = store.header(key).await.unwrap().unwrap();
         assert_eq!(summary.title.as_deref(), Some("Title"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_batch_leaves_no_lines_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "example";
+        let path = session_path(dir.path(), key);
+        let store = SessionStore::open(dir.path()).unwrap();
+        store
+            .append(key, &[entry(key, "saved", 0)], None)
+            .await
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+
+        // The second entry cannot be written, after the first was.
+        let mut bad = entry(key, "bad", 0);
+        bad.created_at = i64::MAX;
+        let batch = [entry(key, "good", 0), bad];
+        assert!(store.append(key, &batch, None).await.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        store.append(key, &batch[..1], None).await.unwrap();
+        let loaded = store.load(key).await.unwrap();
+        let text: Vec<_> = loaded.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(text, ["saved", "good"]);
     }
 
     #[tokio::test]
