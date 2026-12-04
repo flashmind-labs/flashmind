@@ -55,14 +55,6 @@ impl AgentManager {
         self.retain_transcript.load(Ordering::Relaxed)
     }
 
-    /// Forget closed conversations that have finished, so their handles go.
-    pub fn remove_closed(&self) {
-        self.handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|handle| !(handle.is_closed() && handle.is_finished()));
-    }
-
     /// Give every agent this manager spawns the same compaction rule.
     pub fn with_compaction_override(mut self, rule: Option<CompactionOverride>) -> Self {
         self.compaction_override = rule;
@@ -872,10 +864,10 @@ mod tests {
 
     #[tokio::test]
     async fn transcripts_are_not_kept_unless_a_view_asks_for_them() {
-        let manager = AgentManager::new(1, 1);
+        let manager = Arc::new(AgentManager::new(1, 1));
         let provider = Arc::new(RecordingProvider::default());
         let id = manager
-            .spawn(SpawnBuilder::new("Inspect the code.", provider))
+            .spawn(SpawnBuilder::new("Inspect the code.", provider.clone()))
             .await
             .unwrap();
         manager.wait(id).await.unwrap();
@@ -884,6 +876,25 @@ mod tests {
         let completion = handle.completion_since(0).unwrap();
         assert_eq!(completion.responses, 1);
         assert!(handle.completion_since(1).is_none());
+
+        // Delivering the result does not end the conversation: a follow-up
+        // still reaches the agent with its history.
+        let mut notifications = super::super::Notifications::new(manager.clone());
+        assert!(notifications.deliver(&mut Conversation::new()));
+        manager
+            .follow_up(id, ConversationEntry::user("Explain the result."))
+            .unwrap();
+        assert_eq!(
+            manager.wait(id).await.unwrap(),
+            "Reply: Explain the result."
+        );
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            requests[1]
+                .messages
+                .iter()
+                .any(|m| m.content == "Reply: Inspect the code.")
+        );
     }
 
     #[tokio::test]

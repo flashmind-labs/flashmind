@@ -108,27 +108,6 @@ impl AgentHandle {
         })
     }
 
-    /// End the conversation if it is idle, so its agent and history are
-    /// released. Returns whether it is closed.
-    pub fn close_if_idle(&self) -> bool {
-        let closed = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.active && state.queue.is_empty() && self.status().is_finished() {
-                state.closed = true;
-            }
-            state.closed
-        };
-        if closed {
-            self.wake.notify_one();
-        }
-        closed
-    }
-
-    /// Whether the conversation has ended and takes no more messages.
-    pub fn is_closed(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed
-    }
-
     /// Model used for the current response, or the most recent model request.
     pub fn model(&self) -> Model {
         self.state
