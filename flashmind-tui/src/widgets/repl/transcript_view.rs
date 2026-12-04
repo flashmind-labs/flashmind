@@ -128,6 +128,8 @@ impl<'a> Repl<'a> {
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 self.transcript_scroll.mouse(mouse.kind);
+                self.older_wanted |=
+                    self.transcript_scroll.take_reached_top() && self.can_load_older();
             }
             MouseEventKind::Down(MouseButton::Left) if self.transcript_area.contains(position) => {
                 let row = self.transcript_scroll.top
@@ -354,14 +356,12 @@ pub(super) enum PromptJump {
     Next,
 }
 
-/// History lines that start a user prompt: the first line of an echoed input.
+/// History lines that start a user prompt: the first line of a run of
+/// echoed input.
 pub(super) fn prompt_lines(lines: &[Line<'static>]) -> impl Iterator<Item = usize> {
     lines.iter().enumerate().filter_map(|(index, line)| {
         let starts_prompt = line.style == styles::S_USER_ECHO
-            && line
-                .spans
-                .first()
-                .is_some_and(|span| !span.content.starts_with(' '));
+            && (index == 0 || lines[index - 1].style != styles::S_USER_ECHO);
         starts_prompt.then_some(index)
     })
 }

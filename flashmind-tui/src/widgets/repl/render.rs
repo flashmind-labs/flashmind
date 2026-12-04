@@ -269,6 +269,19 @@ impl<'a> Repl<'a> {
 
     /// Draw the transcript and input with the current application state.
     pub fn draw_input(&mut self) -> io::Result<()> {
+        self.trim_transcript()?;
+        loop {
+            if std::mem::take(&mut self.older_wanted) {
+                self.load_older()?;
+            }
+            self.draw_once()?;
+            if !self.older_wanted {
+                return Ok(());
+            }
+        }
+    }
+
+    fn draw_once(&mut self) -> io::Result<()> {
         if self.search_pending
             && let Some(query) = self.transcript_search.as_deref()
             && self.tui.reveal_tool_matches(query)?
@@ -427,8 +440,14 @@ impl<'a> Repl<'a> {
                         self.transcript_scroll
                             .jump_to(self.transcript_layout.entry_row(index));
                     } else {
-                        self.search_position = None;
-                        self.toast = Some(("No matches".into(), self.tick));
+                        if self.search_backwards && self.can_load_older() {
+                            // Look further back before giving up.
+                            self.search_pending = true;
+                            self.older_wanted = true;
+                        } else {
+                            self.search_position = None;
+                            self.toast = Some(("No matches".into(), self.tick));
+                        }
                     }
                 }
             }
@@ -446,6 +465,10 @@ impl<'a> Repl<'a> {
                     }
                     Some(_) => self.transcript_scroll.latest(),
                     None if jump == PromptJump::Next => self.transcript_scroll.latest(),
+                    None if self.can_load_older() => {
+                        self.pending_prompt_jump = Some(PromptJump::Previous);
+                        self.older_wanted = true;
+                    }
                     None => {}
                 }
             }

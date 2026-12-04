@@ -481,8 +481,47 @@ pub(crate) struct HistoryPage {
     pub entries: Vec<ConversationEntry>,
     /// Where the next older page ends, or `None` if this one reached the
     /// start of the transcript.
-    #[allow(dead_code)]
     pub older: Option<Before>,
+}
+
+/// The entry a transcript line shows, read backward. A rewind adds what it
+/// undid to `skip`, and the entries it undid consume it.
+fn shown(line: &SessionEntry, skip: &mut usize) -> Option<ConversationEntry> {
+    if matches!(&line.entry_kind, SessionEntryKind::SystemPrompt) {
+        return None;
+    }
+    if matches!(&line.entry_kind, SessionEntryKind::Developer { tag: Some(tag) } if tag == SYSTEM_INSTRUCTIONS_TAG)
+    {
+        return None;
+    }
+    let entry = session_to_conv(line);
+    if let Some(dropped) = entry.rewound() {
+        *skip += dropped;
+        return None;
+    }
+    if !entry.persists() || entry.is_interaction_mode() {
+        return None;
+    }
+    if *skip > 0 {
+        *skip -= 1;
+        return None;
+    }
+    Some(entry)
+}
+
+/// What a backward read still has to skip when it reaches `before`: the
+/// entries that rewinds after it undid.
+pub(crate) fn skip_at(store: &SessionStore, chat_key: &str, before: Before) -> Result<usize> {
+    let mut skip = 0;
+    for line in store.read_back(chat_key, Before::END.0)? {
+        let (start, line) = line?;
+        if start < before.0 {
+            break;
+        }
+        shown(&line, &mut skip);
+    }
+
+    Ok(skip)
 }
 
 /// Read the page of the transcript that ends at `before`, reading the file
@@ -498,25 +537,9 @@ pub(crate) fn read_page(
     let mut oldest = None;
     for line in store.read_back(chat_key, before.0)? {
         let (start, line) = line?;
-        if matches!(&line.entry_kind, SessionEntryKind::SystemPrompt) {
+        let Some(entry) = shown(&line, skip) else {
             continue;
-        }
-        if matches!(&line.entry_kind, SessionEntryKind::Developer { tag: Some(tag) } if tag == SYSTEM_INSTRUCTIONS_TAG)
-        {
-            continue;
-        }
-        let entry = session_to_conv(&line);
-        if let Some(dropped) = entry.rewound() {
-            *skip += dropped;
-            continue;
-        }
-        if !entry.persists() || entry.is_interaction_mode() {
-            continue;
-        }
-        if *skip > 0 {
-            *skip -= 1;
-            continue;
-        }
+        };
         let user = entry.is_user();
         entries.push(entry);
         if entries.len() >= PAGE_ENTRIES && user {
@@ -615,6 +638,19 @@ pub async fn append_unsaved(
     conversation: &mut Conversation,
     writer: Option<Arc<SessionWriter>>,
 ) -> Result<()> {
+    append_unsaved_offset(store, chat_key, conversation, writer)
+        .await
+        .map(drop)
+}
+
+/// Like [`append_unsaved`], returning where in the transcript the entries
+/// start, or `None` if there was nothing to save.
+pub(crate) async fn append_unsaved_offset(
+    store: &SessionStore,
+    chat_key: &str,
+    conversation: &mut Conversation,
+    writer: Option<Arc<SessionWriter>>,
+) -> Result<Option<u64>> {
     append_unsaved_after(store, chat_key, conversation, writer, Vec::new()).await
 }
 
@@ -626,22 +662,23 @@ pub(crate) async fn append_unsaved_after(
     conversation: &mut Conversation,
     writer: Option<Arc<SessionWriter>>,
     extra: Vec<ConversationEntry>,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let unsaved = conversation.take_unsaved();
     if unsaved.is_empty() && extra.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let entries: Vec<SessionEntry> = extra
         .iter()
         .chain(&unsaved)
         .map(|entry| conv_to_session(entry, chat_key, 0))
         .collect();
-    if let Err(error) = store.append(chat_key, &entries, writer).await {
-        conversation.restore_unsaved(unsaved);
-        return Err(error);
+    match store.append(chat_key, &entries, writer).await {
+        Ok(start) => Ok(Some(start)),
+        Err(error) => {
+            conversation.restore_unsaved(unsaved);
+            Err(error)
+        }
     }
-
-    Ok(())
 }
 
 pub fn format_session_age(unix_ts: i64) -> String {

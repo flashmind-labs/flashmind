@@ -318,6 +318,8 @@ pub(crate) struct TranscriptScroll {
     pub max: usize,
     pub following: bool,
     visible: usize,
+    /// A scroll up ended at the first row.
+    reached_top: bool,
 }
 
 impl Default for TranscriptScroll {
@@ -327,6 +329,7 @@ impl Default for TranscriptScroll {
             max: 0,
             following: true,
             visible: 0,
+            reached_top: false,
         }
     }
 }
@@ -358,6 +361,12 @@ impl TranscriptScroll {
             self.following = false;
         }
         self.top = self.top.saturating_sub(rows);
+        self.reached_top = self.top == 0 && self.max > 0;
+    }
+
+    /// Whether a scroll reached the first row since this was last asked.
+    pub fn take_reached_top(&mut self) -> bool {
+        std::mem::take(&mut self.reached_top)
     }
 
     fn down(&mut self, rows: usize) {

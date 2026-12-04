@@ -22,10 +22,12 @@
 //! | [`ReplEvent`] | Outcome of [`Repl::read_input`] — user text or quit signal |
 
 mod completion;
+mod history;
 mod input;
 mod render;
 mod stream_output;
 pub mod subagents;
+pub use history::{HistoryEvent, HistoryPage, HistorySource};
 mod transcript_view;
 mod turn;
 
@@ -445,6 +447,15 @@ pub struct Repl<'a> {
     screen_links: crate::hyperlinks::ScreenLinks,
     /// History length when the view left the bottom, to count new lines.
     history_len_when_scrolled: Option<usize>,
+    /// Where history older than the transcript is read from.
+    history_source: Option<Arc<dyn HistorySource>>,
+    /// Where the history older than the transcript ends, if there is any.
+    history_before: Option<u64>,
+    /// Transcript line of a prompt, and where the source has it from.
+    prompt_marks: Vec<(usize, u64)>,
+    /// Something asked for older history: the scroll reached the first row,
+    /// or a search or prompt jump found nothing above.
+    older_wanted: bool,
     selection: Option<TranscriptSelection>,
     screen_selection: ScreenSelection,
     selecting_screen: bool,
@@ -542,6 +553,10 @@ impl<'a> Repl<'a> {
             pending_footer_click: None,
             screen_links: crate::hyperlinks::ScreenLinks::new(),
             history_len_when_scrolled: None,
+            history_source: None,
+            history_before: None,
+            prompt_marks: Vec::new(),
+            older_wanted: false,
             selection: None,
             screen_selection: ScreenSelection::default(),
             selecting_screen: false,
@@ -606,6 +621,10 @@ impl<'a> Repl<'a> {
         self.dragging_scrollbar = false;
         self.latest_button = None;
         self.history_len_when_scrolled = None;
+        self.history_source = None;
+        self.history_before = None;
+        self.prompt_marks.clear();
+        self.older_wanted = false;
         Ok(())
     }
 

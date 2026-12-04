@@ -95,6 +95,8 @@ impl<'a> Repl<'a> {
                 }
                 KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
                     self.transcript_scroll.key(key);
+                    self.older_wanted |=
+                        self.transcript_scroll.take_reached_top() && self.can_load_older();
                 }
                 _ => {}
             }
@@ -112,6 +114,7 @@ impl<'a> Repl<'a> {
             }
         }
         if self.transcript_scroll.key(key) {
+            self.older_wanted |= self.transcript_scroll.take_reached_top() && self.can_load_older();
             return KeyAction::Redraw;
         }
         if key.kind != KeyEventKind::Release

@@ -40,6 +40,15 @@ struct ScreenState {
     folds: Vec<Fold>,
     tools_expanded: bool,
     tool_batch: Option<usize>,
+    /// The transcript set aside while older history is rendered.
+    stashed: Option<Stash>,
+}
+
+/// What was in the transcript before older history started to be rendered.
+struct Stash {
+    lines: Vec<Line<'static>>,
+    folds: Vec<Fold>,
+    tool_batch: Option<usize>,
 }
 
 struct Fold {
@@ -196,6 +205,65 @@ impl Tui {
     #[cfg(test)]
     pub(crate) fn transcript_lines(&self) -> Vec<Line<'static>> {
         self.lock_state().unwrap().lines.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fold_count(&self) -> usize {
+        self.lock_state().unwrap().folds.len()
+    }
+
+    /// Read the transcript lines without copying them.
+    pub(crate) fn with_lines<R>(&self, read: impl FnOnce(&[Line<'static>]) -> R) -> io::Result<R> {
+        Ok(read(&self.lock_state()?.lines))
+    }
+
+    /// Drop the first `count` lines of the transcript, and the blocks in
+    /// them. Returns how many blocks went.
+    pub(crate) fn drop_front(&self, count: usize) -> io::Result<usize> {
+        let mut state = self.lock_state()?;
+        let count = count.min(state.lines.len());
+        state.lines.drain(..count);
+        let dropped = state.folds.partition_point(|fold| fold.start < count);
+        state.folds.drain(..dropped);
+        for fold in &mut state.folds {
+            fold.start -= count;
+        }
+        state.tool_batch = state
+            .tool_batch
+            .and_then(|index| index.checked_sub(dropped));
+        Ok(dropped)
+    }
+
+    /// Set the transcript aside so older history can be rendered on its own
+    /// with the usual calls. [`Self::finish_prepend`] puts it back behind
+    /// what was rendered.
+    pub(crate) fn begin_prepend(&self) -> io::Result<()> {
+        let mut state = self.lock_state()?;
+        let stash = Stash {
+            lines: std::mem::take(&mut state.lines),
+            folds: std::mem::take(&mut state.folds),
+            tool_batch: state.tool_batch.take(),
+        };
+        state.stashed = Some(stash);
+        Ok(())
+    }
+
+    /// Put the transcript back behind the lines rendered since
+    /// [`Self::begin_prepend`]. Returns how many lines came before it.
+    pub(crate) fn finish_prepend(&self) -> io::Result<usize> {
+        let mut state = self.lock_state()?;
+        let Some(stash) = state.stashed.take() else {
+            return Ok(0);
+        };
+        let added = state.lines.len();
+        let added_folds = state.folds.len();
+        state.lines.extend(stash.lines);
+        for mut fold in stash.folds {
+            fold.start += added;
+            state.folds.push(fold);
+        }
+        state.tool_batch = stash.tool_batch.map(|index| index + added_folds);
+        Ok(added)
     }
 
     pub fn size(&self) -> io::Result<(u16, u16)> {

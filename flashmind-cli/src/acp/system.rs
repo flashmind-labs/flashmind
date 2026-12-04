@@ -77,7 +77,7 @@ impl SystemInstructions {
             let newer = std::mem::replace(&mut *unsaved, additions);
             unsaved.extend(newer);
         }
-        result
+        result.map(drop)
     }
 }
 

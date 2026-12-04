@@ -22,6 +22,7 @@ use flashmind_memory::session::{SessionStore, SessionWriter};
 use flashmind_skills::{DiskSkillProvider, SkillProvider};
 use flashmind_tools::persona::PersonaSource;
 use flashmind_tui::styles::{S_AGENT, S_DIM, S_TOOL_FAIL};
+use flashmind_tui::widgets::repl::{HistoryEvent, HistoryPage, HistorySource};
 use flashmind_tui::widgets::{
     ChoiceOption, ChoicePicker, ChoicePickerAction, PastedImage, StatusInfo,
 };
@@ -39,8 +40,8 @@ use crate::config::Config;
 use crate::metadata::{MetadataLoader, ModelMetadata};
 use crate::provider::{build_provider, fetch_pricing};
 use crate::session::{
-    Before, answer_open_tool_calls, append_unsaved, format_session_age, load_conversation_from,
-    new_session_key, read_page, record_tool,
+    Before, answer_open_tool_calls, append_unsaved, append_unsaved_offset, format_session_age,
+    load_conversation_from, new_session_key, read_page, record_tool, skip_at,
 };
 use crate::session_title::{PendingTitle, TitleWriter};
 use crate::setup::{run_choice, run_choice_action};
@@ -50,49 +51,41 @@ use flashmind_types::SessionUsage;
 
 use crate::usage::{ModelPriceSummary, UsageSummary};
 
-/// What shows a page of the transcript on the screen.
-#[derive(Debug, Clone)]
-enum DisplayEvent {
-    User { text: String },
-    Skill { name: String, body: String },
-    Agent { event: AgentEvent },
-}
-
-fn replay_display_log(repl: &mut Repl<'_>, events: &[DisplayEvent]) -> io::Result<()> {
-    for event in events {
-        match event {
-            DisplayEvent::User { text } => {
-                repl.replay_user_input(text)?;
-            }
-            DisplayEvent::Skill { name, body } => {
-                show_skill(repl, name, body)?;
-            }
-            DisplayEvent::Agent { event } => {
-                repl.replay_event(event)?;
-            }
-        }
-    }
-    repl.replay_finish_turn()
-}
-
-fn show_skill(repl: &mut Repl<'_>, name: &str, body: &str) -> io::Result<()> {
-    let mut lines = vec![
-        Line::default(),
-        Line::from(Span::styled(format!("  Skill: /{name}"), S_AGENT)),
-    ];
-    lines.extend(
-        body.lines()
-            .map(|line| Line::from(Span::styled(format!("  {line}"), S_DIM))),
-    );
-    lines.push(Line::default());
-    repl.print_lines(&lines)
-}
-
-/// Show the newest page of the saved transcript.
+/// Show the newest page of the saved transcript, and let the screen read
+/// older ones as it is scrolled back.
 fn replay_history(repl: &mut Repl<'_>, store: &SessionStore, key: &str) -> io::Result<()> {
     let mut skip = 0;
     let page = read_page(store, key, Before::END, &mut skip).map_err(io::Error::other)?;
-    replay_display_log(repl, &conversation_display_events(&page.entries))
+    repl.show_history(conversation_display_events(&page.entries))?;
+    repl.set_history_source(
+        Arc::new(TranscriptHistory {
+            store: store.clone(),
+            key: key.to_owned(),
+        }),
+        page.older.map(|before| before.0),
+    );
+    Ok(())
+}
+
+/// Older pages of a saved transcript, for the screen to read on demand.
+struct TranscriptHistory {
+    store: SessionStore,
+    key: String,
+}
+
+impl HistorySource for TranscriptHistory {
+    fn older(&self, before: u64) -> Result<HistoryPage, String> {
+        let read = || -> anyhow::Result<HistoryPage> {
+            let before = Before(before);
+            let mut skip = skip_at(&self.store, &self.key, before)?;
+            let page = read_page(&self.store, &self.key, before, &mut skip)?;
+            Ok(HistoryPage {
+                events: conversation_display_events(&page.entries),
+                older: page.older.map(|before| before.0),
+            })
+        };
+        read().map_err(|error| error.to_string())
+    }
 }
 
 fn restore_conversation_entries(conversation: &Conversation) -> &[ConversationEntry] {
@@ -104,7 +97,7 @@ fn restore_conversation_entries(conversation: &Conversation) -> &[ConversationEn
     &entries[start..]
 }
 
-fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<DisplayEvent> {
+fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<HistoryEvent> {
     let tool_names: HashMap<&str, &str> = entries
         .iter()
         .filter_map(|entry| match &entry.kind {
@@ -114,7 +107,7 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<DisplayEven
         .flatten()
         .map(|call| (call.id.as_str(), call.name.as_str()))
         .collect();
-    let agent = |event| DisplayEvent::Agent { event };
+    let agent = HistoryEvent::Agent;
     let mut events = Vec::new();
     // A skill entry comes before the message it was invoked with, and is
     // shown after it.
@@ -123,15 +116,13 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<DisplayEven
         match &entry.kind {
             EntryKind::SystemPrompt(_) => {}
             EntryKind::User { content, .. } => {
-                events.push(DisplayEvent::User {
-                    text: content.clone(),
-                });
+                events.push(HistoryEvent::User(content.clone()));
                 events.extend(skill.take());
             }
             EntryKind::Developer {
                 content, tag: None, ..
             } if skill_entry(content).is_some() => {
-                skill = skill_entry(content).map(|(name, body)| DisplayEvent::Skill { name, body });
+                skill = skill_entry(content).map(|(name, body)| HistoryEvent::Skill { name, body });
             }
             EntryKind::Assistant {
                 content, reasoning, ..
@@ -2245,7 +2236,7 @@ pub async fn run_interactive(
 
             // Add user message to conversation
             if let Some(skill) = invoked_skill {
-                show_skill(&mut repl, &skill.meta.name, &skill.body)?;
+                repl.show_skill(&skill.meta.name, &skill.body)?;
             }
             // Resolve @mentions: attach referenced file contents as a context
             // developer entry placed immediately before the user message.
@@ -2277,6 +2268,13 @@ pub async fn run_interactive(
                     )
                 };
                 conversation.add(ConversationEntry::user(&hint));
+            }
+            // The prompt is saved now, so the screen can read it back after
+            // it has dropped it.
+            if let Some(offset) =
+                append_unsaved_offset(store, &session_key, conversation, None).await?
+            {
+                repl.mark_prompt_offset(offset);
             }
         }
 
@@ -3885,8 +3883,8 @@ mod tests {
         assert!(matches!(
             &events[..],
             [
-                DisplayEvent::User { .. },
-                DisplayEvent::Skill { name, body },
+                HistoryEvent::User(_),
+                HistoryEvent::Skill { name, body },
                 ..
             ] if name == "example" && body == "Read the code."
         ));

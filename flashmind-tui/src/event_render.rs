@@ -415,6 +415,19 @@ impl EventRenderer {
         }
     }
 
+    /// A renderer with nothing in progress and the display settings of this
+    /// one, for rendering older history beside a running turn.
+    pub(crate) fn blank_copy(&self) -> Self {
+        let mut copy = Self::new();
+        copy.width = self.width;
+        copy.expand_tools = self.expand_tools;
+        copy.expand_reasoning = self.expand_reasoning;
+        copy.compact_commands = self.compact_commands;
+        copy.suppress_spawned = self.suppress_spawned;
+        copy.show_usage = self.show_usage;
+        copy
+    }
+
     /// Set the terminal width for right-aligned elapsed times.
     ///
     /// Also regenerates any separator lines in the buffer to match the new
