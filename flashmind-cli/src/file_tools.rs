@@ -4,7 +4,6 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use flashmind_core::CancellationToken;
-use flashmind_tools::file_cache::FileCache;
 use flashmind_tools::file_ops::{FileReadTool, FileWriteTool, ReadLinesTool, expand_tilde};
 use flashmind_tools::glob::GlobTool;
 use flashmind_tools::grep::GrepTool;
@@ -34,28 +33,23 @@ pub fn register_file_tools(
     ] {
         registry.remove(name);
     }
-    let cache = FileCache::new();
     registry.register(Arc::new(ReadTool {
         full: FileReadTool {
             protected: protected.clone(),
-            file_cache: cache.clone(),
         },
         lines: ReadLinesTool {
             protected: protected.clone(),
-            file_cache: cache.clone(),
         },
     }));
     registry.register(Arc::new(WriteTool {
         tool: FileWriteTool {
             protected: protected.clone(),
-            file_cache: cache.clone(),
         },
         lsp: lsp.clone(),
     }));
     registry.register(Arc::new(EditTool {
         tool: StrReplaceTool {
             protected: protected.clone(),
-            file_cache: cache,
         },
         lsp,
     }));

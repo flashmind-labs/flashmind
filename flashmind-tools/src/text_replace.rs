@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use crate::file_cache::FileCache;
+use crate::file_diff::diff_vec;
 use crate::file_ops::resolve_path;
 use crate::protected::ProtectedPaths;
 use crate::utils::truncate_utf8;
@@ -26,7 +26,6 @@ struct StrReplaceArgs {
 /// Exact string replacement in files.
 pub struct StrReplaceTool {
     pub protected: Arc<ProtectedPaths>,
-    pub file_cache: FileCache,
 }
 
 #[async_trait]
@@ -110,8 +109,6 @@ impl StrReplaceTool {
             }
         };
 
-        self.file_cache.store(&resolved_path, content.clone());
-
         if require_unique {
             if args.old_string.is_empty() {
                 return Ok(ToolResult::failure(
@@ -149,10 +146,7 @@ impl StrReplaceTool {
         match tokio::fs::write(&resolved_path, &new_content).await {
             Ok(()) => {
                 tracing::debug!(path = %resolved_path.display(), "str_replace success");
-                let diffs = self
-                    .file_cache
-                    .diff_vec(&resolved_path, &new_content, ctx.working_dir);
-                self.file_cache.store(&resolved_path, new_content);
+                let diffs = diff_vec(&resolved_path, &content, &new_content, ctx.working_dir);
                 Ok(ToolResult::success_with_diffs(
                     ctx.tool_call_id,
                     "OK",
@@ -195,7 +189,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -220,7 +213,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -245,7 +237,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -269,7 +260,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -297,7 +287,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -325,7 +314,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -353,7 +341,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -380,7 +367,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -405,7 +391,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -435,7 +420,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         // Exact indentation must match
@@ -464,7 +448,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         // Wrong indentation — should not match
@@ -491,7 +474,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -517,7 +499,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         // "aa" appears at positions 0 and 1 (overlapping)
@@ -543,7 +524,6 @@ mod tests {
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -579,7 +559,6 @@ fn other() {}
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -607,7 +586,6 @@ fn other() {}
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({
@@ -632,7 +610,6 @@ fn other() {}
 
         let tool = StrReplaceTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            file_cache: FileCache::new(),
         };
 
         let args = json!({

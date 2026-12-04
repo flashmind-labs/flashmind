@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{Instrument, info_span};
 
-use crate::file_cache::FileCache;
+use crate::file_diff::diff_vec;
 use crate::protected::ProtectedPaths;
 use flashmind_types::tool::ToolContext;
 use flashmind_types::tool::{Tool, ToolResult};
@@ -122,7 +122,6 @@ struct FileWriteArgs {
 /// File reading tool.
 pub struct FileReadTool {
     pub protected: Arc<ProtectedPaths>,
-    pub file_cache: FileCache,
 }
 
 #[async_trait]
@@ -196,7 +195,6 @@ impl Tool for FileReadTool {
                 metrics::histogram!("tools.file.read.duration_seconds")
                     .record(start.elapsed().as_secs_f64());
                 metrics::histogram!("tools.file.read.bytes").record(bytes as f64);
-                self.file_cache.store(&resolved_path, content.clone());
 
                 // Check line count and truncate if needed
                 let line_count = content.lines().count();
@@ -265,7 +263,6 @@ impl Tool for FileReadTool {
 /// File writing tool.
 pub struct FileWriteTool {
     pub protected: Arc<ProtectedPaths>,
-    pub file_cache: FileCache,
 }
 
 #[async_trait]
@@ -346,6 +343,11 @@ impl Tool for FileWriteTool {
             }
         }
 
+        // The current file is the diff base. A missing file counts as empty.
+        let existing = tokio::fs::read_to_string(&resolved_path)
+            .await
+            .unwrap_or_default();
+
         // Handle line-range replacement (like sed)
         let content_to_write = if let (Some(from), Some(to)) = (args.from_line, args.to_line) {
             if from > to {
@@ -357,11 +359,6 @@ impl Tool for FileWriteTool {
                     ),
                 ));
             }
-
-            // Read existing file content
-            let existing = tokio::fs::read_to_string(&resolved_path)
-                .await
-                .unwrap_or_default();
 
             let mut lines: Vec<&str> = existing.lines().collect();
             let num_lines = lines.len();
@@ -394,10 +391,12 @@ impl Tool for FileWriteTool {
                 metrics::histogram!("tools.file.write.duration_seconds")
                     .record(start.elapsed().as_secs_f64());
                 metrics::histogram!("tools.file.write.bytes").record(content_len as f64);
-                let diffs =
-                    self.file_cache
-                        .diff_vec(&resolved_path, &content_to_write, ctx.working_dir);
-                self.file_cache.store(&resolved_path, content_to_write);
+                let diffs = diff_vec(
+                    &resolved_path,
+                    &existing,
+                    &content_to_write,
+                    ctx.working_dir,
+                );
                 Ok(ToolResult::success_with_diffs(
                     ctx.tool_call_id,
                     "OK",
@@ -653,7 +652,6 @@ impl Tool for FileListTool {
 /// Line-range file reading tool.
 pub struct ReadLinesTool {
     pub protected: Arc<ProtectedPaths>,
-    pub file_cache: FileCache,
 }
 
 #[derive(Deserialize)]
@@ -746,7 +744,6 @@ impl Tool for ReadLinesTool {
         };
 
         // Populate cache with full file content
-        self.file_cache.store(&resolved_path, content.clone());
 
         let lines: Vec<&str> = content.lines().collect();
         let file_len = lines.len();
@@ -818,7 +815,6 @@ mod tests {
         std::fs::write(&file, "example\n".repeat(10_001)).unwrap();
         let tool = FileReadTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let result =
             crate::tests::execute_tool(&tool, "test", json!({"path":file,"show_lines":true}))
@@ -835,7 +831,6 @@ mod tests {
         std::fs::write(&file, "original").unwrap();
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         for range in [json!({"from_line":1}), json!({"to_line":1})] {
             let mut args = json!({"path":file,"content":"replacement"});
@@ -929,12 +924,8 @@ mod tests {
         let tools: [Box<dyn Tool>; 2] = [
             Box::new(FileReadTool {
                 protected: protected.clone(),
-                file_cache: FileCache::new(),
             }),
-            Box::new(ReadLinesTool {
-                protected,
-                file_cache: FileCache::new(),
-            }),
+            Box::new(ReadLinesTool { protected }),
         ];
         let cancel = CancellationToken::new();
         for tool in tools {
@@ -959,7 +950,6 @@ mod tests {
 
         let tool = FileReadTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({ "path": file_path.to_str().unwrap() });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
@@ -977,7 +967,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -999,7 +988,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": config_path.to_str().unwrap(),
@@ -1057,7 +1045,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1084,7 +1071,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1108,7 +1094,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1130,7 +1115,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1152,7 +1136,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1175,7 +1158,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1248,7 +1230,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let tool = FileReadTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({ "path": dir.path().join("nonexistent.txt").to_str().unwrap() });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
@@ -1267,7 +1248,6 @@ mod tests {
 
         let tool = FileReadTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({ "path": config_path.to_str().unwrap() });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
@@ -1286,7 +1266,6 @@ mod tests {
 
         let tool = FileReadTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({ "path": file_path.to_str().unwrap() });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
@@ -1305,7 +1284,6 @@ mod tests {
 
         let tool = FileReadTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({ "path": file_path.to_str().unwrap() });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
@@ -1325,7 +1303,6 @@ mod tests {
 
         let tool = FileReadTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({ "path": file_path.to_str().unwrap() });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
@@ -1345,7 +1322,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": nested_path.to_str().unwrap(),
@@ -1370,7 +1346,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         // Replace lines 2-3 with new content
         let args = json!({
@@ -1396,7 +1371,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         // Replace just line 2
         let args = json!({
@@ -1422,7 +1396,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1446,7 +1419,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1577,7 +1549,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1604,7 +1575,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1627,7 +1597,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": dir.path().join("nope.txt").to_str().unwrap(),
@@ -1650,7 +1619,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": config_path.to_str().unwrap(),
@@ -1673,7 +1641,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1696,7 +1663,6 @@ mod tests {
 
         let tool = ReadLinesTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1727,7 +1693,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         // Replace last line
         let args = json!({
@@ -1753,7 +1718,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         // Replace first line
         let args = json!({
@@ -1778,7 +1742,6 @@ mod tests {
 
         let tool = FileWriteTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         // Line-range on nonexistent file should use empty content as base
         let args = json!({
@@ -1805,7 +1768,6 @@ mod tests {
 
         let tool = FileReadTool {
             protected: make_protected(dir.path()),
-            file_cache: FileCache::new(),
         };
         // Use absolute path since there's no working_dir in this test helper
         let args = json!({

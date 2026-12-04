@@ -19,7 +19,7 @@
 //! | MCP client | `mcp` (feature `mcp`) |
 //! | Code navigation | `lsp` (feature `lsp`) |
 //! | Utilities | [`json_query`], [`time`], [`str_diff`] |
-//! | Infrastructure | [`file_cache`], [`protected`], [`search_cache`], [`utils`] |
+//! | Infrastructure | [`file_diff`], [`protected`], [`search_cache`], [`utils`] |
 //!
 //! # Implementing a custom tool
 //!
@@ -58,7 +58,7 @@
 pub mod utils;
 
 // Infrastructure (no binary deps)
-pub mod file_cache;
+pub mod file_diff;
 pub mod protected;
 pub mod search_cache;
 

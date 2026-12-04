@@ -35,7 +35,6 @@ use crate::background::BackgroundExecTool;
 use crate::bash::BashTool;
 #[cfg(feature = "http")]
 use crate::brave::BraveSearchTool;
-use crate::file_cache::FileCache;
 use crate::file_ops::{FileDeleteTool, FileListTool, FileReadTool, FileWriteTool, ReadLinesTool};
 #[cfg(feature = "http")]
 use crate::firecrawl::{WebCrawlTool, WebExtractTool, WebMapTool, WebScrapeTool, WebSearchTool};
@@ -104,7 +103,6 @@ pub type PendingTools = Arc<Mutex<Vec<Arc<dyn Tool>>>>;
 /// ```
 pub struct ToolBuilder {
     registry: ToolRegistry,
-    file_cache: FileCache,
     providers: ProviderRegistry,
     offline: bool,
     #[cfg(feature = "mcp")]
@@ -127,7 +125,6 @@ impl ToolBuilder {
     pub fn new() -> Self {
         Self {
             registry: ToolRegistry::new(),
-            file_cache: FileCache::new(),
             providers: Arc::new(std::collections::HashMap::new()),
             offline: false,
             #[cfg(feature = "mcp")]
@@ -169,7 +166,6 @@ impl ToolBuilder {
     pub fn core(mut self, ocr_model: Option<Model>, protected: &Arc<ProtectedPaths>) -> Self {
         self.registry.register(Arc::new(ReadLinesTool {
             protected: protected.clone(),
-            file_cache: self.file_cache.clone(),
         }));
         self.registry.register(Arc::new(GlobTool {
             protected: protected.clone(),
@@ -177,11 +173,9 @@ impl ToolBuilder {
         self.registry.register(Arc::new(GrepTool));
         self.registry.register(Arc::new(StrReplaceTool {
             protected: protected.clone(),
-            file_cache: self.file_cache.clone(),
         }));
         self.registry.register(Arc::new(StrReplaceRegexTool {
             protected: protected.clone(),
-            file_cache: self.file_cache.clone(),
         }));
         self.registry.register(Arc::new(AttachTool {
             protected: protected.clone(),
@@ -201,11 +195,9 @@ impl ToolBuilder {
         self = self.core(ocr_model, protected);
         self.registry.register(Arc::new(FileReadTool {
             protected: protected.clone(),
-            file_cache: self.file_cache.clone(),
         }));
         self.registry.register(Arc::new(FileWriteTool {
             protected: protected.clone(),
-            file_cache: self.file_cache.clone(),
         }));
         self.registry.register(Arc::new(FileDeleteTool {
             protected: protected.clone(),

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use crate::file_cache::FileCache;
+use crate::file_diff::diff_vec;
 use crate::file_ops::resolve_path;
 use crate::protected::ProtectedPaths;
 use flashmind_types::tool::ToolContext;
@@ -27,7 +27,6 @@ struct StrReplaceRegexArgs {
 /// Regex-based string replacement in files.
 pub struct StrReplaceRegexTool {
     pub protected: Arc<ProtectedPaths>,
-    pub file_cache: FileCache,
 }
 
 #[async_trait]
@@ -104,8 +103,6 @@ impl Tool for StrReplaceRegexTool {
             }
         };
 
-        self.file_cache.store(&resolved_path, content.clone());
-
         // Count total matches
         let total_matches = re.find_iter(&content).count();
 
@@ -136,10 +133,7 @@ impl Tool for StrReplaceRegexTool {
         match tokio::fs::write(&resolved_path, &new_content).await {
             Ok(()) => {
                 tracing::debug!(path = %resolved_path.display(), replacements = replacements_made, "str_replace_regex success");
-                let diffs = self
-                    .file_cache
-                    .diff_vec(&resolved_path, &new_content, ctx.working_dir);
-                self.file_cache.store(&resolved_path, new_content);
+                let diffs = diff_vec(&resolved_path, &content, &new_content, ctx.working_dir);
                 Ok(ToolResult::success_with_diffs(
                     ctx.tool_call_id,
                     format!("OK ({} replacements)", replacements_made),
@@ -214,7 +208,6 @@ mod tests {
     fn make_tool(dir: &std::path::Path) -> StrReplaceRegexTool {
         StrReplaceRegexTool {
             protected: Arc::new(ProtectedPaths::new(dir)),
-            file_cache: FileCache::new(),
         }
     }
 
