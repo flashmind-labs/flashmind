@@ -16,7 +16,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use flashmind_core::{Agent, Conversation};
+use flashmind_core::Agent;
 use flashmind_tools::attach::AttachTool;
 use flashmind_tools::background::BackgroundExecTool;
 use flashmind_tools::bash::BashTool;
