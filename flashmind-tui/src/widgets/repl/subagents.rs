@@ -33,7 +33,9 @@ pub enum ConversationEvent {
 /// Connects the REPL's conversation browser to an application's subagent runtime.
 pub trait SubagentSource: Send + Sync {
     fn list(&self) -> Vec<SubagentInfo>;
-    fn events(&self, id: Uuid, offset: usize) -> Result<Vec<ConversationEvent>, String>;
+    /// The events from `offset` on, and the offset to ask for next. A source
+    /// that dropped old events starts later than `offset`.
+    fn events(&self, id: Uuid, offset: usize) -> Result<(Vec<ConversationEvent>, usize), String>;
     fn send(&self, id: Uuid, text: &str, images: Vec<PastedImage>) -> Result<(), String>;
     fn cancel(&self, id: Uuid);
     /// Queue a change before the subagent's next model request.
@@ -255,8 +257,8 @@ fn refresh_chat(
     repl: &mut Repl<'_>,
     offset: &mut usize,
 ) -> io::Result<()> {
-    let events = source.events(id, *offset).map_err(io::Error::other)?;
-    *offset += events.len();
+    let (events, next) = source.events(id, *offset).map_err(io::Error::other)?;
+    *offset = next;
     for event in events {
         repl.apply_conversation_event(event)?;
     }
@@ -310,15 +312,21 @@ mod tests {
                 running: false,
             }]
         }
-        fn events(&self, _: Uuid, offset: usize) -> Result<Vec<ConversationEvent>, String> {
-            Ok(vec![
+        fn events(
+            &self,
+            _: Uuid,
+            offset: usize,
+        ) -> Result<(Vec<ConversationEvent>, usize), String> {
+            let events: Vec<_> = vec![
                 ConversationEvent::User("Inspect the code.".into()),
                 ConversationEvent::Agent(AgentEvent::TextDelta("Child reply.\n".into())),
                 ConversationEvent::Agent(AgentEvent::Done("Child reply.".into())),
             ]
             .into_iter()
             .skip(offset)
-            .collect())
+            .collect();
+            let next = offset + events.len();
+            Ok((events, next))
         }
         fn send(&self, _: Uuid, text: &str, _: Vec<PastedImage>) -> Result<(), String> {
             self.sent.lock().unwrap().push(text.into());

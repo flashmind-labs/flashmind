@@ -92,14 +92,23 @@ impl Repl<'_> {
         if len <= TRANSCRIPT_MAX_LINES {
             return Ok(());
         }
-        // A turn can go once its prompt is saved and a later one has begun.
+        // A turn can go once a later one has begun, and its prompt is saved
+        // so it can be read again. Without a source nothing is read again
+        // and any turn can go.
         let last = prompts.last().copied().unwrap_or(0);
-        let older: Vec<(usize, u64)> = self
-            .prompt_marks
-            .iter()
-            .copied()
-            .filter(|(line, _)| *line < last)
-            .collect();
+        let older: Vec<(usize, Option<u64>)> = if self.history_source.is_some() {
+            self.prompt_marks
+                .iter()
+                .filter(|(line, _)| *line < last)
+                .map(|&(line, offset)| (line, Some(offset)))
+                .collect()
+        } else {
+            prompts
+                .iter()
+                .filter(|&&line| line < last)
+                .map(|&line| (line, None))
+                .collect()
+        };
         let Some(&(cut, offset)) = older
             .iter()
             .find(|(start, _)| len - start <= TRANSCRIPT_KEEP_LINES)
@@ -117,7 +126,9 @@ impl Repl<'_> {
         self.transcript_layout.invalidate();
         self.shift_up(cut, rows);
         // What was dropped is read from the source again if it is scrolled to.
-        self.history_before = Some(offset);
+        if offset.is_some() {
+            self.history_before = offset;
+        }
         self.prompt_marks.retain(|(line, _)| *line >= cut);
         for (line, _) in &mut self.prompt_marks {
             *line -= cut;
@@ -364,5 +375,25 @@ mod tests {
             .collect();
         assert_eq!(order.first().map(String::as_str), Some("question 0"));
         assert_eq!(order.last().map(String::as_str), Some("question 15"));
+    }
+    #[test]
+    fn a_view_without_a_source_trims_its_oldest_turns() {
+        let mut repl = Repl::new(config());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for number in 0..3_000 {
+            turn(&mut repl, number);
+            if number % 50 == 0 {
+                draw(&mut repl, &mut terminal);
+            }
+            repl.trim_transcript().unwrap();
+        }
+        let lines = repl.tui.transcript_lines();
+        assert!(lines.len() <= TRANSCRIPT_MAX_LINES);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.to_string().contains("answer 2999"))
+        );
+        assert!(repl.history_before.is_none());
     }
 }

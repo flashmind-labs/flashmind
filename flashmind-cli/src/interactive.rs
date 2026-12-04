@@ -57,14 +57,20 @@ fn replay_history(repl: &mut Repl<'_>, store: &SessionStore, key: &str) -> io::R
     let mut skip = 0;
     let page = read_page(store, key, Before::END, &mut skip).map_err(io::Error::other)?;
     repl.show_history(conversation_display_events(&page.entries))?;
+    use_transcript(repl, store, key, page.older);
+    Ok(())
+}
+
+/// Let the screen read what is older than its transcript from the saved
+/// transcript of `key`, from `older` back.
+fn use_transcript(repl: &mut Repl<'_>, store: &SessionStore, key: &str, older: Option<Before>) {
     repl.set_history_source(
         Arc::new(TranscriptHistory {
             store: store.clone(),
             key: key.to_owned(),
         }),
-        page.older.map(|before| before.0),
+        older.map(|before| before.0),
     );
-    Ok(())
 }
 
 /// Older pages of a saved transcript, for the screen to read on demand.
@@ -1536,6 +1542,7 @@ pub async fn run_interactive(
                         store.claim_writer(&session_key)?,
                     ));
                     presence.switch(&session_key, agent.working_dir().unwrap_or(Path::new(".")));
+                    use_transcript(&mut repl, store, &session_key, None);
                     *conversation = crate::session::new_conversation(&system_prompt);
                     conversation.set_interaction_mode(repl.mode());
                     title.switch(None);
@@ -1563,6 +1570,7 @@ pub async fn run_interactive(
                     );
                     conversation.truncate(system);
                     append_unsaved(store, &session_key, conversation, None).await?;
+                    use_transcript(&mut repl, store, &session_key, None);
                     *conversation = crate::session::new_conversation(&system_prompt);
                     conversation.set_interaction_mode(repl.mode());
                     terminal_title.set(&mut repl, title.current().unwrap_or(""));

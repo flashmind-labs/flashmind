@@ -52,20 +52,22 @@ impl SubagentSource for SubagentConversations {
             .collect()
     }
 
-    fn events(&self, id: Uuid, offset: usize) -> Result<Vec<ConversationEvent>, String> {
+    fn events(&self, id: Uuid, offset: usize) -> Result<(Vec<ConversationEvent>, usize), String> {
         let handle = self.manager.conversation(id).map_err(|e| e.to_string())?;
-        Ok(handle
-            .events_since(offset)
+        let (start, events) = handle.events_from(offset);
+        let next = start + events.len();
+        let events = events
             .into_iter()
             .enumerate()
             .map(|(index, event)| match event {
-                SubagentEvent::User(_) if offset == 0 && index == 0 => {
+                SubagentEvent::User(_) if start == 0 && index == 0 => {
                     ConversationEvent::InitialTask
                 }
                 SubagentEvent::User(entry) => ConversationEvent::User(entry.content().to_string()),
                 SubagentEvent::Agent(event) => ConversationEvent::Agent(event),
             })
-            .collect())
+            .collect();
+        Ok((events, next))
     }
 
     fn send(&self, id: Uuid, text: &str, images: Vec<PastedImage>) -> Result<(), String> {
@@ -217,7 +219,7 @@ mod tests {
         gate.notify_one();
         assert_eq!(manager.wait(id).await.unwrap(), "Result");
         assert!(source.list().is_empty());
-        let events = source.events(id, 0).unwrap();
+        let (events, _) = source.events(id, 0).unwrap();
         assert!(matches!(&events[0], ConversationEvent::InitialTask));
         assert_eq!(manager.wait(id).await.unwrap(), "Result");
     }

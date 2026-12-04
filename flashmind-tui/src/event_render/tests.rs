@@ -1923,3 +1923,22 @@ fn read_preview_skips_the_truncation_notice() {
         ["\u{2713} Reading src/lib.rs (2 lines)", "first", "second"]
     );
 }
+
+#[test]
+fn a_running_tool_keeps_only_the_tail_of_its_progress() {
+    let mut renderer = EventRenderer::new();
+    renderer.render(&AgentEvent::ToolStart {
+        name: "exec".into(),
+        id: "call".into(),
+        humanized: "example".into(),
+    });
+    for number in 0..5_000 {
+        renderer.render(&AgentEvent::ToolProgress {
+            id: "call".into(),
+            line: format!("output {number}"),
+        });
+    }
+    let tool = renderer.tools.front().unwrap();
+    assert_eq!(tool.progress.len(), MAX_TOOL_PROGRESS_LINES);
+    assert_eq!(tool.progress.last().unwrap(), "output 4999");
+}

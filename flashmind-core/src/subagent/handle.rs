@@ -45,6 +45,12 @@ impl fmt::Display for AgentStatus {
     }
 }
 
+/// Events a retained transcript holds before its oldest are dropped.
+const MAX_EVENTS: usize = 2000;
+
+/// Events left after dropping.
+const KEEP_EVENTS: usize = 1500;
+
 /// An entry in a subagent's display transcript.
 #[derive(Debug, Clone)]
 pub enum SubagentEvent {
@@ -55,6 +61,8 @@ pub enum SubagentEvent {
 pub(crate) struct SessionState {
     /// The display transcript, kept only when the manager retains it.
     pub events: Vec<SubagentEvent>,
+    /// How many events were dropped from the front of `events`.
+    pub dropped: usize,
     pub retain: bool,
     /// How many responses have finished, however many events are kept.
     pub responses: usize,
@@ -90,6 +98,11 @@ impl SessionState {
     pub(crate) fn record(&mut self, event: SubagentEvent) {
         if self.retain {
             self.events.push(event);
+            if self.events.len() > MAX_EVENTS {
+                let excess = self.events.len() - KEEP_EVENTS;
+                self.events.drain(..excess);
+                self.dropped += excess;
+            }
         }
     }
 }
@@ -147,15 +160,24 @@ impl AgentHandle {
         self.status().is_finished()
     }
 
-    /// Return transcript entries after the given offset without consuming them.
+    /// Return transcript entries after the given offset without consuming
+    /// them. Offsets count every event recorded; dropped ones are skipped.
     pub fn events_since(&self, offset: usize) -> Vec<SubagentEvent> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.events_from(offset).1
+    }
+
+    /// Like [`events_since`](Self::events_since), with the offset the first
+    /// event returned has, which is later than asked if older ones were
+    /// dropped.
+    pub fn events_from(&self, offset: usize) -> (usize, Vec<SubagentEvent>) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let start = offset.max(state.dropped);
+        let events = state
             .events
-            .get(offset..)
+            .get(start - state.dropped..)
             .unwrap_or_default()
-            .to_vec()
+            .to_vec();
+        (start, events)
     }
 
     pub(crate) fn send(&self, entry: ConversationEntry) -> anyhow::Result<()> {
@@ -236,5 +258,42 @@ impl fmt::Debug for AgentHandle {
             .field("task", &self.task)
             .field("finished", &self.is_finished())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> SessionState {
+        SessionState {
+            events: Vec::new(),
+            dropped: 0,
+            retain: true,
+            responses: 0,
+            queue: VecDeque::new(),
+            active: false,
+            closed: false,
+            cancel: CancellationToken::new(),
+            model: "ollama:example".parse().unwrap(),
+            pending_model: None,
+        }
+    }
+
+    #[test]
+    fn a_long_transcript_drops_its_oldest_events_but_keeps_offsets_exact() {
+        let mut state = state();
+        for number in 0..(MAX_EVENTS * 3) {
+            state.record(SubagentEvent::Agent(AgentEvent::Status(number.to_string())));
+        }
+        assert!(state.events.len() <= MAX_EVENTS);
+        assert_eq!(state.dropped + state.events.len(), MAX_EVENTS * 3);
+        let status = |event: &SubagentEvent| match event {
+            SubagentEvent::Agent(AgentEvent::Status(text)) => text.parse::<usize>().unwrap(),
+            _ => unreachable!(),
+        };
+        // The first event kept is the one at the offset it was recorded at.
+        assert_eq!(status(&state.events[0]), state.dropped);
+        assert_eq!(status(state.events.last().unwrap()), MAX_EVENTS * 3 - 1);
     }
 }

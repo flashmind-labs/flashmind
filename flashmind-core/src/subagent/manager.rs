@@ -151,6 +151,7 @@ impl AgentManager {
         let wake = Arc::new(Notify::new());
         let state = Arc::new(Mutex::new(SessionState {
             events: Vec::new(),
+            dropped: 0,
             retain: self.retains_transcript(),
             responses: 0,
             queue: VecDeque::new(),
@@ -901,6 +902,7 @@ mod tests {
     async fn retained_transcripts_merge_deltas_and_skip_tool_progress() {
         let mut state = SessionState {
             events: Vec::new(),
+            dropped: 0,
             retain: true,
             responses: 0,
             queue: VecDeque::new(),

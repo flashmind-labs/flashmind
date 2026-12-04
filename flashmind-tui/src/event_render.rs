@@ -193,6 +193,9 @@ struct RunningTool {
     completion: Option<ToolCompletion>,
 }
 
+/// Progress lines kept for a running tool.
+const MAX_TOOL_PROGRESS_LINES: usize = 200;
+
 impl RunningTool {
     fn new(id: &str, name: &str, description: &str) -> Self {
         Self {
@@ -549,6 +552,11 @@ impl EventRenderer {
     fn tool_progress(&mut self, id: &str, line: &str) -> Vec<RenderAction> {
         if let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == id) {
             tool.progress.push(line.to_owned());
+            // A command can print without end; the tail is what is shown.
+            if tool.progress.len() > MAX_TOOL_PROGRESS_LINES {
+                let excess = tool.progress.len() - MAX_TOOL_PROGRESS_LINES;
+                tool.progress.drain(..excess);
+            }
         }
         if self.tools.front().is_some_and(|tool| tool.id == id) {
             self.render_tool_with_progress()
