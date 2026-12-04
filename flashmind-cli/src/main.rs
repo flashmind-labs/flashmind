@@ -334,6 +334,9 @@ enum LoginProvider {
 // Main
 // ---------------------------------------------------------------------------
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

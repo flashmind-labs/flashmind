@@ -51,6 +51,7 @@ jsonwebtoken = { version = "12.0", default-features = false, features = ["rust_c
 sha2 = { workspace = true }
 self-replace = { version = "1.5", optional = true }
 secrecy = "0.10"
+mimalloc = "0.1.52"
 
 clap = { workspace = true, features = ["derive"] }
 clap_complete = "4"
