@@ -643,6 +643,23 @@ impl ConversationEntry {
         matches!(self.kind, EntryKind::Developer { .. })
     }
 
+    /// Whether this entry already says what `kind` does.
+    fn kind_matches(&self, kind: &EntryKind) -> bool {
+        match (&self.kind, kind) {
+            (
+                EntryKind::Developer {
+                    content, metadata, ..
+                },
+                EntryKind::Developer {
+                    content: other,
+                    metadata: other_metadata,
+                    ..
+                },
+            ) => content == other && metadata == other_metadata,
+            _ => false,
+        }
+    }
+
     fn has_tag(&self, t: &str) -> bool {
         matches!(&self.kind, EntryKind::Developer { tag: Some(tag), .. } if tag == t)
     }
@@ -889,6 +906,9 @@ impl Conversation {
             .iter_mut()
             .find(|entry| entry.is_interaction_mode())
         {
+            if entry.kind_matches(&kind) {
+                return;
+            }
             entry.kind = kind;
         } else {
             self.add(ConversationEntry {

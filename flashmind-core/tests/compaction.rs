@@ -520,3 +520,16 @@ fn truncating_saved_entries_queues_a_rewind_for_them_only() {
     assert_eq!(queued[0].rewound(), Some(3));
     assert_eq!(conversation.entries().len(), 3);
 }
+
+#[test]
+fn setting_the_same_interaction_mode_queues_nothing() {
+    let mut conversation = Conversation::with_system("sys");
+    conversation.track_saves();
+    conversation.mark_saved();
+    conversation.set_interaction_mode(InteractionMode::Read);
+    assert_eq!(conversation.take_unsaved().len(), 1);
+    conversation.set_interaction_mode(InteractionMode::Read);
+    assert!(conversation.take_unsaved().is_empty());
+    conversation.set_interaction_mode(InteractionMode::Act);
+    assert_eq!(conversation.take_unsaved().len(), 1);
+}
