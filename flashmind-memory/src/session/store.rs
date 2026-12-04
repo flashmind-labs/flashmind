@@ -472,18 +472,7 @@ impl SessionStore {
                 if !path.exists() {
                     return Ok(BackReader::Stack(Vec::new()));
                 }
-                // Positions are counted from the end of the first line, which
-                // is rewritten as the session's totals change. A transcript
-                // in the first file format is rewritten on its first save,
-                // so it is converted before any position is given out.
-                let mut header = read_header(&path)?;
-                if header.legacy {
-                    let _lock = lock_directory(dir)?;
-                    if read_header(&path)?.legacy {
-                        write_session(dir, key, &read_session(&path)?)?;
-                    }
-                    header = read_header(&path)?;
-                }
+                let header = current_header(dir, key, &path)?;
                 Ok(BackReader::File(Box::new(FileBack::open(
                     &path,
                     header.len,
@@ -491,6 +480,42 @@ impl SessionStore {
                     BACK_BLOCK,
                 )?)))
             }
+        }
+    }
+
+    /// Read a transcript forward with where each line starts, counted as
+    /// [`read_back`](Self::read_back) counts.
+    pub fn read_positions(&self, key: &str) -> Result<PositionReader> {
+        match &self.backend {
+            Backend::Memory(_) => Ok(PositionReader(PositionSource::Memory(
+                self.read(key)?.collect::<Vec<_>>().into_iter().enumerate(),
+            ))),
+            Backend::Files(dir) => {
+                let path = session_path(dir, key);
+                if !path.exists() {
+                    return Ok(PositionReader(PositionSource::Memory(
+                        Vec::new().into_iter().enumerate(),
+                    )));
+                }
+                let header = current_header(dir, key, &path)?;
+                Ok(PositionReader(PositionSource::File(
+                    Box::new(FileReader::open(&path)?),
+                    header.len,
+                )))
+            }
+        }
+    }
+
+    /// How much of the transcript is saved, in bytes of the file or lines
+    /// in memory. It changes when something is added.
+    pub fn size(&self, key: &str) -> Result<u64> {
+        match &self.backend {
+            Backend::Memory(data) => Ok(data
+                .lock()
+                .map_err(|_| anyhow::anyhow!("session lock poisoned"))?
+                .get(key)
+                .map_or(0, |session| session.entries.len() as u64)),
+            Backend::Files(dir) => Ok(fs::metadata(session_path(dir, key)).map_or(0, |m| m.len())),
         }
     }
 
@@ -942,6 +967,49 @@ impl Iterator for EntryReader {
         match &mut self.0 {
             ReaderSource::Memory(entries) => entries.next().map(Ok),
             ReaderSource::File(reader) => reader.next_entry().transpose(),
+        }
+    }
+}
+
+/// The first line of a transcript. Positions are counted from its end, since
+/// it is rewritten as the session's totals change. A transcript in the first
+/// file format is rewritten on its first save, so it is converted before any
+/// position is given out.
+fn current_header(dir: &Path, key: &str, path: &Path) -> Result<Header> {
+    let header = read_header(path)?;
+    if !header.legacy {
+        return Ok(header);
+    }
+    let _lock = lock_directory(dir)?;
+    if read_header(path)?.legacy {
+        write_session(dir, key, &read_session(path)?)?;
+    }
+    read_header(path)
+}
+
+/// A transcript read forward, with where each line starts.
+pub struct PositionReader(PositionSource);
+
+enum PositionSource {
+    Memory(std::iter::Enumerate<std::vec::IntoIter<Result<SessionEntry>>>),
+    File(Box<FileReader>, u64),
+}
+
+impl Iterator for PositionReader {
+    type Item = Result<(u64, SessionEntry)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            PositionSource::Memory(lines) => lines
+                .next()
+                .map(|(at, line)| line.map(|entry| (at as u64, entry))),
+            PositionSource::File(reader, header_len) => {
+                let start = reader.position - *header_len;
+                reader
+                    .next_entry()
+                    .map(|entry| entry.map(|entry| (start, entry)))
+                    .transpose()
+            }
         }
     }
 }

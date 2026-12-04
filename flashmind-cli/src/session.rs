@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
@@ -323,11 +324,22 @@ impl Line {
 /// lines. The numbers are positions in the transcript.
 pub(crate) fn undone_lines(
     lines: impl Iterator<Item = Result<SessionEntry>>,
-) -> Result<std::collections::HashSet<usize>> {
+) -> Result<HashSet<usize>> {
+    undone_by(
+        lines
+            .enumerate()
+            .map(|(number, line)| line.map(|line| (number, line))),
+    )
+}
+
+/// Which of the lines, each with a name of its own, a rewind undid.
+fn undone_by<K: Copy + Eq + std::hash::Hash>(
+    lines: impl Iterator<Item = Result<(K, SessionEntry)>>,
+) -> Result<HashSet<K>> {
     let mut window = Vec::new();
-    let mut undone = std::collections::HashSet::new();
-    for (number, line) in lines.enumerate() {
-        let line = line?;
+    let mut undone = HashSet::new();
+    for line in lines {
+        let (name, line) = line?;
         let counted = match &line.entry_kind {
             SessionEntryKind::SystemPrompt => false,
             SessionEntryKind::Developer { tag: Some(tag) } => tag != SYSTEM_INSTRUCTIONS_TAG,
@@ -340,7 +352,7 @@ pub(crate) fn undone_lines(
         if !entry.persists() || entry.is_interaction_mode() {
             continue;
         }
-        undone.extend(Line::of(&entry).apply(&mut window, number));
+        undone.extend(Line::of(&entry).apply(&mut window, name));
     }
     Ok(undone)
 }
@@ -484,9 +496,8 @@ pub(crate) struct HistoryPage {
     pub older: Option<Before>,
 }
 
-/// The entry a transcript line shows, read backward. A rewind adds what it
-/// undid to `skip`, and the entries it undid consume it.
-fn shown(line: &SessionEntry, skip: &mut usize) -> Option<ConversationEntry> {
+/// The entry a transcript line shows, if it is one that counts.
+fn shown(line: &SessionEntry) -> Option<ConversationEntry> {
     if matches!(&line.entry_kind, SessionEntryKind::SystemPrompt) {
         return None;
     }
@@ -495,33 +506,35 @@ fn shown(line: &SessionEntry, skip: &mut usize) -> Option<ConversationEntry> {
         return None;
     }
     let entry = session_to_conv(line);
-    if let Some(dropped) = entry.rewound() {
-        *skip += dropped;
-        return None;
-    }
-    if !entry.persists() || entry.is_interaction_mode() {
-        return None;
-    }
-    if *skip > 0 {
-        *skip -= 1;
-        return None;
-    }
-    Some(entry)
+    (entry.persists() && entry.rewound().is_none() && !entry.is_interaction_mode()).then_some(entry)
 }
 
-/// What a backward read still has to skip when it reaches `before`: the
-/// entries that rewinds after it undid.
-pub(crate) fn skip_at(store: &SessionStore, chat_key: &str, before: Before) -> Result<usize> {
-    let mut skip = 0;
-    for line in store.read_back(chat_key, Before::END.0)? {
-        let (start, line) = line?;
-        if start < before.0 {
-            break;
-        }
-        shown(&line, &mut skip);
-    }
+/// Which lines of a transcript a rewind undid, by where they start. They are
+/// found going forward, as a resumed session keeps its window, since a
+/// compaction puts its summary before the entries it kept. Found once per
+/// size of the transcript.
+#[derive(Default)]
+pub(crate) struct Undone {
+    found: Mutex<Option<(u64, Arc<HashSet<u64>>)>>,
+}
 
-    Ok(skip)
+impl Undone {
+    pub(crate) fn get(&self, store: &SessionStore, chat_key: &str) -> Result<Arc<HashSet<u64>>> {
+        let size = store.size(chat_key)?;
+        let mut found = self
+            .found
+            .lock()
+            .map_err(|_| anyhow::anyhow!("undone lines lock poisoned"))?;
+        if let Some((known, undone)) = found.as_ref()
+            && *known == size
+        {
+            return Ok(undone.clone());
+        }
+        let undone = Arc::new(undone_by(store.read_positions(chat_key)?)?);
+        *found = Some((size, undone.clone()));
+
+        Ok(undone)
+    }
 }
 
 /// Entries of a span read for a gap row before it is cut at a prompt.
@@ -529,29 +542,28 @@ const SPAN_SCAN: usize = 120;
 
 /// The start of the transcript between `start` and `end`, which a gap row
 /// stands for: about a page, ending before a user entry, and where the rest
-/// begins. Lines are read backward from the end, since what a rewind undid
-/// is only known that way.
+/// begins.
 pub(crate) fn read_span(
     store: &SessionStore,
     chat_key: &str,
     start: Before,
     end: Before,
+    undone: &HashSet<u64>,
 ) -> Result<(Vec<ConversationEntry>, Option<Before>)> {
-    let mut skip = 0;
     // The oldest entries found come last, so those are the ones kept.
     let mut found = std::collections::VecDeque::new();
     let mut newer = None;
-    for line in store.read_back(chat_key, Before::END.0)? {
+    for line in store.read_back(chat_key, end.0)? {
         let (at, line) = line?;
         if at < start.0 {
             break;
         }
-        let Some(entry) = shown(&line, &mut skip) else {
-            continue;
-        };
-        if at >= end.0 {
+        if undone.contains(&at) {
             continue;
         }
+        let Some(entry) = shown(&line) else {
+            continue;
+        };
         found.push_back((at, entry));
         if found.len() > SPAN_SCAN
             && let Some((dropped, _)) = found.pop_front()
@@ -582,19 +594,21 @@ pub(crate) fn read_span(
 }
 
 /// Read the page of the transcript that ends at `before`, reading the file
-/// backward. A rewind adds what it undid to `skip`, and the entries it undid
-/// consume it, so they are not shown. `skip` carries to the next page.
+/// backward and leaving out what rewinds undid.
 pub(crate) fn read_page(
     store: &SessionStore,
     chat_key: &str,
     before: Before,
-    skip: &mut usize,
+    undone: &HashSet<u64>,
 ) -> Result<HistoryPage> {
     let mut entries = Vec::new();
     let mut oldest = None;
     for line in store.read_back(chat_key, before.0)? {
         let (start, line) = line?;
-        let Some(entry) = shown(&line, skip) else {
+        if undone.contains(&start) {
+            continue;
+        }
+        let Some(entry) = shown(&line) else {
             continue;
         };
         let user = entry.is_user();
@@ -1357,6 +1371,11 @@ mod tests {
             .collect();
         assert_eq!(text, ["sys", "one", "answer one"]);
     }
+    fn page_before(store: &SessionStore, before: Before) -> HistoryPage {
+        let undone = Undone::default().get(store, "example").unwrap();
+        read_page(store, "example", before, &undone).unwrap()
+    }
+
     fn transcript_line(
         kind: SessionEntryKind,
         content: &str,
@@ -1522,8 +1541,7 @@ mod tests {
             transcript_line(SessionEntryKind::User, "last", None),
         ];
         store.append("example", &lines, None).await.unwrap();
-        let mut skip = 0;
-        let page = read_page(&store, "example", Before::END, &mut skip).unwrap();
+        let page = page_before(&store, Before::END);
         let text: Vec<_> = page
             .entries
             .iter()
@@ -1579,11 +1597,10 @@ mod tests {
             .collect();
         assert_eq!(expected, live);
 
-        let mut skip = 0;
         let mut before = Before::END;
         let mut pages = Vec::new();
         loop {
-            let page = read_page(&store, "example", before, &mut skip).unwrap();
+            let page = page_before(&store, before);
             pages.push(
                 page.entries
                     .iter()
@@ -1639,7 +1656,14 @@ mod tests {
         let mut got = Vec::new();
         let mut chunks = 0;
         loop {
-            let (entries, rest) = read_span(&store, "example", start, Before::END).unwrap();
+            let (entries, rest) = read_span(
+                &store,
+                "example",
+                start,
+                Before::END,
+                &Undone::default().get(&store, "example").unwrap(),
+            )
+            .unwrap();
             assert!(!entries.is_empty());
             got.extend(entries.iter().map(|entry| entry.content().to_owned()));
             chunks += 1;
@@ -1673,8 +1697,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let mut skip = 0;
-        let page = read_page(&store, "example", Before(starts[50]), &mut skip).unwrap();
+        let page = page_before(&store, Before(starts[50]));
         let text: Vec<_> = page
             .entries
             .iter()
@@ -1687,7 +1710,7 @@ mod tests {
         let mut all = Vec::new();
         let mut before = Before(starts[50]);
         loop {
-            let page = read_page(&store, "example", before, &mut skip).unwrap();
+            let page = page_before(&store, before);
             all.splice(
                 0..0,
                 page.entries.iter().map(|entry| entry.content().to_owned()),
@@ -1698,5 +1721,46 @@ mod tests {
             }
         }
         assert_eq!(all, expected);
+    }
+    #[tokio::test]
+    async fn history_hides_what_a_rewind_after_a_compaction_undid_as_a_resume_does() {
+        let store = open_ephemeral_store().await.unwrap();
+        let developer = |tag: &str| SessionEntryKind::Developer {
+            tag: Some(tag.into()),
+        };
+        let lines = vec![
+            transcript_line(SessionEntryKind::User, "u1", None),
+            transcript_line(SessionEntryKind::Assistant, "a1", None),
+            transcript_line(SessionEntryKind::User, "u2", None),
+            transcript_line(SessionEntryKind::Assistant, "a2", None),
+            transcript_line(
+                developer("summary"),
+                "summary",
+                Some(serde_json::json!({"kept": 2})),
+            ),
+            transcript_line(SessionEntryKind::User, "x", None),
+            transcript_line(
+                developer("rewind"),
+                "",
+                Some(serde_json::json!({"dropped": 3})),
+            ),
+        ];
+        store.append("example", &lines, None).await.unwrap();
+
+        let loaded = load_session(&store, "example", "sys").await.unwrap();
+        let resumed: Vec<_> = loaded
+            .conversation
+            .entries()
+            .iter()
+            .map(ConversationEntry::content)
+            .collect();
+        assert_eq!(resumed, ["sys", "summary"]);
+        let page = page_before(&store, Before::END);
+        let shown: Vec<_> = page
+            .entries
+            .iter()
+            .map(ConversationEntry::content)
+            .collect();
+        assert_eq!(shown, ["u1", "a1", "summary"]);
     }
 }

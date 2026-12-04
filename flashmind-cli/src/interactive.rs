@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,8 +40,8 @@ use crate::config::Config;
 use crate::metadata::{MetadataLoader, ModelMetadata};
 use crate::provider::{build_provider, fetch_pricing};
 use crate::session::{
-    Before, answer_open_tool_calls, append_unsaved, append_unsaved_offset, format_session_age,
-    load_conversation_from, new_session_key, read_page, read_span, record_tool, skip_at,
+    Before, Undone, answer_open_tool_calls, append_unsaved, append_unsaved_offset,
+    format_session_age, load_conversation_from, new_session_key, read_page, read_span, record_tool,
 };
 use crate::session_title::{PendingTitle, TitleWriter};
 use crate::setup::{run_choice, run_choice_action};
@@ -54,10 +54,13 @@ use crate::usage::{ModelPriceSummary, UsageSummary};
 /// Show the newest page of the saved transcript, and let the screen read
 /// older ones as it is scrolled back.
 fn replay_history(repl: &mut Repl<'_>, store: &SessionStore, key: &str) -> io::Result<()> {
-    let mut skip = 0;
-    let page = read_page(store, key, Before::END, &mut skip).map_err(io::Error::other)?;
+    let source = TranscriptHistory::new(store, key);
+    let page = source
+        .undone()
+        .and_then(|undone| read_page(store, key, Before::END, &undone))
+        .map_err(io::Error::other)?;
     repl.show_history(conversation_display_events(&page.entries))?;
-    use_transcript(repl, store, key, page.older);
+    repl.set_history_source(Arc::new(source), page.older.map(|before| before.0));
     Ok(())
 }
 
@@ -65,10 +68,7 @@ fn replay_history(repl: &mut Repl<'_>, store: &SessionStore, key: &str) -> io::R
 /// transcript of `key`, from `older` back.
 fn use_transcript(repl: &mut Repl<'_>, store: &SessionStore, key: &str, older: Option<Before>) {
     repl.set_history_source(
-        Arc::new(TranscriptHistory {
-            store: store.clone(),
-            key: key.to_owned(),
-        }),
+        Arc::new(TranscriptHistory::new(store, key)),
         older.map(|before| before.0),
     );
 }
@@ -77,14 +77,28 @@ fn use_transcript(repl: &mut Repl<'_>, store: &SessionStore, key: &str, older: O
 struct TranscriptHistory {
     store: SessionStore,
     key: String,
+    undone: Undone,
+}
+
+impl TranscriptHistory {
+    fn new(store: &SessionStore, key: &str) -> Self {
+        Self {
+            store: store.clone(),
+            key: key.to_owned(),
+            undone: Undone::default(),
+        }
+    }
+
+    fn undone(&self) -> anyhow::Result<Arc<HashSet<u64>>> {
+        self.undone.get(&self.store, &self.key)
+    }
 }
 
 impl HistorySource for TranscriptHistory {
     fn older(&self, before: u64) -> Result<HistoryPage, String> {
         let read = || -> anyhow::Result<HistoryPage> {
             let before = Before(before);
-            let mut skip = skip_at(&self.store, &self.key, before)?;
-            let page = read_page(&self.store, &self.key, before, &mut skip)?;
+            let page = read_page(&self.store, &self.key, before, &*self.undone()?)?;
             Ok(HistoryPage {
                 events: conversation_display_events(&page.entries),
                 older: page.older.map(|before| before.0),
@@ -94,8 +108,10 @@ impl HistorySource for TranscriptHistory {
     }
 
     fn span(&self, start: u64, end: u64) -> Result<GapPage, String> {
-        let (entries, rest) = read_span(&self.store, &self.key, Before(start), Before(end))
-            .map_err(|error| error.to_string())?;
+        let undone = self.undone().map_err(|error| error.to_string())?;
+        let (entries, rest) =
+            read_span(&self.store, &self.key, Before(start), Before(end), &undone)
+                .map_err(|error| error.to_string())?;
         Ok(GapPage {
             events: conversation_display_events(&entries),
             rest: rest.map(|before| before.0),

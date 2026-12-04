@@ -14,5 +14,5 @@ pub mod types;
 #[cfg(feature = "session-sqlite")]
 pub use sqlite::SqliteSessionStore;
 #[cfg(feature = "session")]
-pub use store::{BackReader, SessionStore, SessionWriter};
+pub use store::{BackReader, PositionReader, SessionStore, SessionWriter};
 pub use types::{SessionEntry, SessionEntryKind, SessionSummary};
