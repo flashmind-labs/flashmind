@@ -23,7 +23,7 @@ def check(package, features, forbidden, *, defaults=False):
 
 
 SQLITE = {"rusqlite", "libsqlite3-sys", "sqlite-vec", "tokio-rusqlite"}
-HTTP = {"reqwest", "hyper", "rustls", "ring", "webpki-roots"}
+HTTP = {"reqwest", "hyper", "rustls", "ring", "aws-lc-rs", "aws-lc-sys", "webpki-roots"}
 TRANSPORT = {"h2", "async-compression", "flate2", "yawc"}
 UI = {"arboard", "image", "ratatui", "comfy-table", "ansi-to-tui"}
 

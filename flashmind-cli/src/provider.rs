@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn chatgpt_auth_does_not_fall_back_to_api_key() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config: Config = toml::from_str(
             "[providers.openai]\napi_key = 'example-key'\n[providers.openai.chat_auth]\n",
         )

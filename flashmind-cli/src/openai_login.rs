@@ -551,7 +551,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_request_uses_refresh_grant_and_receives_rotated_token() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let url = format!("http://{}/token", listener.local_addr().unwrap());
         let server = async {

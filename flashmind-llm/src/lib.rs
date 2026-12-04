@@ -229,7 +229,7 @@ impl ContextWindowCache {
 // touches no other statics or runtime state.
 #[ctor::ctor(unsafe)]
 fn init_crypto_for_tests() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 #[cfg(test)]

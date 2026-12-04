@@ -22,7 +22,7 @@ fn tls_config() -> rustls::ClientConfig {
 
 /// Create a pre-configured reqwest client builder for embedding provider HTTP requests.
 pub fn http_client_builder() -> reqwest::ClientBuilder {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     reqwest::Client::builder()
         .use_preconfigured_tls(tls_config())
         .user_agent("Flash/1.0 (Flashmind Labs)")

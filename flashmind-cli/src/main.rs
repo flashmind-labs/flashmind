@@ -336,7 +336,7 @@ enum LoginProvider {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let log_dir = crate::paths::state_dir()
         .unwrap_or_else(|_| std::env::temp_dir().join("flashmind"))
@@ -1368,7 +1368,7 @@ mod cli_tests {
 
     #[tokio::test]
     async fn standalone_startup_connects_configured_mcp_servers() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("server.py");
         std::fs::write(

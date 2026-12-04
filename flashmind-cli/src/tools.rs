@@ -461,7 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_commands_run_without_permission_prompts() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         for source in ["", "command_allowlist = []"] {
             let config: Config = toml::from_str(source).unwrap();
             let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
@@ -487,7 +487,7 @@ mod tests {
 
     #[tokio::test]
     async fn coding_toolkit_contains_files_shell_skills_and_subagents() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
         let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
         let skills = Arc::new(RwLock::new(
@@ -537,7 +537,7 @@ mod tests {
                 .await
                 .unwrap(),
         ));
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
         let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
         let CodingTools { registry, .. } =
@@ -642,7 +642,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_prompt_has_rules_for_every_coding_tool() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
         let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
         let skills = Arc::new(RwLock::new(

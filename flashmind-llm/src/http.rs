@@ -51,7 +51,7 @@ pub(crate) fn websocket_tls_config() -> Arc<rustls::ClientConfig> {
 
 fn install_crypto_provider() {
     // Fails only when a provider is already installed, which is the goal.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
