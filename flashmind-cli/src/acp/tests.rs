@@ -3872,7 +3872,7 @@ async fn chatty_commands_send_a_few_output_updates_not_one_per_line() {
 fn child(id: &str, event: AgentEvent) -> AgentEvent {
     AgentEvent::SpawnedEvent {
         id: id.to_owned(),
-        task: "Look around.".to_owned(),
+        task: "Look around.".into(),
         model: None,
         event: Box::new(event),
     }
