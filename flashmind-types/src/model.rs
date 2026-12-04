@@ -88,6 +88,19 @@ impl ReasoningLevel {
         }
     }
 
+    /// The next level down, or `None` at `Minimal` and `Off`. Never lowers to
+    /// `Off`, which would turn reasoning off instead of shrinking it.
+    pub const fn lower(self) -> Option<Self> {
+        match self {
+            Self::Max => Some(Self::XHigh),
+            Self::XHigh => Some(Self::High),
+            Self::High => Some(Self::Medium),
+            Self::Medium => Some(Self::Low),
+            Self::Low => Some(Self::Minimal),
+            Self::Minimal | Self::Off => None,
+        }
+    }
+
     /// The supported level nearest to this one, preferring the lower level on
     /// a tie. Returns `None` when `supported` is empty.
     pub fn nearest(self, supported: impl IntoIterator<Item = Self>) -> Option<Self> {
@@ -1053,6 +1066,16 @@ mod tests {
             assert_eq!(json, format!("\"{level}\""));
             assert_eq!(level.to_string().parse::<ReasoningLevel>().unwrap(), *level);
         }
+    }
+
+    #[test]
+    fn reasoning_level_lower_steps_down_and_never_reaches_off() {
+        use ReasoningLevel::*;
+        assert_eq!(Max.lower(), Some(XHigh));
+        assert_eq!(Medium.lower(), Some(Low));
+        assert_eq!(Low.lower(), Some(Minimal));
+        assert_eq!(Minimal.lower(), None);
+        assert_eq!(Off.lower(), None);
     }
 
     #[test]

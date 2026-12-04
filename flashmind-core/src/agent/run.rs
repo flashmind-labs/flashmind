@@ -167,8 +167,11 @@ impl AgentRun {
                         self.refresh_reminders(agent, conversation);
                         let mut partial_content = String::new();
                         let mut partial_reasoning = String::new();
+                        let configured = agent.llm().reasoning;
+                        let reasoning = self.recovery.lowered.map_or(configured, |lowered| lowered.min(configured));
+                        let model_started = AsyncInstant::now();
                         let result = {
-                            let mut turn = agent.run_turn(conversation, cancel);
+                            let mut turn = agent.run_turn_at(reasoning, conversation, cancel);
                             while let Some(event) = turn.next().await {
                                 match &event {
                                     AgentEvent::TextDelta(text) => {
@@ -186,7 +189,10 @@ impl AgentRun {
                         };
                         if result.is_ok() {
                             self.recovery.record_success();
-                        } else if cancel.is_cancelled() && (!partial_content.is_empty() || !partial_reasoning.is_empty()) {
+                        } else if !cancel.is_cancelled() {
+                            self.recovery.record_drop(model_started.elapsed(), !partial_content.is_empty());
+                        }
+                        if result.is_err() && cancel.is_cancelled() && (!partial_content.is_empty() || !partial_reasoning.is_empty()) {
                             conversation.add(ConversationEntry::assistant_with_reasoning(
                                 partial_content,
                                 (!partial_reasoning.is_empty()).then_some(partial_reasoning),

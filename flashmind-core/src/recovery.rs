@@ -1,12 +1,15 @@
 //! Error recovery shared by the agent loop and interactive callers.
 
-use flashmind_types::{AgentEvent, AgentStream, LlmError, LlmErrorKind, Outcome};
+use flashmind_types::{AgentEvent, AgentStream, LlmError, LlmErrorKind, Outcome, ReasoningLevel};
 use std::time::Duration;
 
-use crate::{Agent, CancellationToken, Conversation, handle_llm_error};
+use crate::{Agent, CancellationToken, Conversation, ConversationEntry, handle_llm_error};
 
 const MAX_STREAM_RETRIES: u8 = 10;
 const MAX_STREAM_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// A dropped model call this long with no content is a long drop.
+const LONG_STREAM: Duration = Duration::from_secs(60);
+const SMALLER_STEPS_NOTE: &str = "Your last two responses were cut off by the provider after several minutes of reasoning without any output. Work in smaller steps: reason briefly, then emit a tool call or a short answer, and continue from the result.";
 /// How much of a provider's error message is logged.
 const MAX_LOGGED_ERROR: usize = 500;
 /// How much of it a retry notice shows.
@@ -33,6 +36,12 @@ fn shown(reason: &str) -> String {
 pub struct RecoveryAttempts {
     compactions: u8,
     stream_retries: u8,
+    /// Long drops since the last success. A short drop does not reset it.
+    long_drops: u8,
+    /// Length of the latest long drop.
+    long_drop: Duration,
+    /// The reasoning level the rest of the run uses after repeated long drops.
+    pub(crate) lowered: Option<ReasoningLevel>,
 }
 
 impl RecoveryAttempts {
@@ -44,6 +53,16 @@ impl RecoveryAttempts {
         }
         self.compactions = 0;
         self.stream_retries = 0;
+        self.long_drops = 0;
+    }
+
+    /// A model call failed after `elapsed`. Reasoning for a long time with
+    /// nothing produced counts toward lowering the reasoning level.
+    pub fn record_drop(&mut self, elapsed: Duration, produced_output: bool) {
+        if elapsed >= LONG_STREAM && !produced_output {
+            self.long_drops = self.long_drops.saturating_add(1);
+            self.long_drop = elapsed;
+        }
     }
 }
 
@@ -136,10 +155,26 @@ impl Agent {
                     error = %error,
                     "Retrying interrupted LLM stream"
                 );
-                yield Outcome::Item(AgentEvent::Status(format!(
-                    "{} Retrying in {}s ({}/{MAX_STREAM_RETRIES}).",
-                    shown(&reason), delay.as_secs(), attempts.stream_retries,
-                )));
+                if attempts.long_drops >= 2 && attempts.long_drops.is_multiple_of(2) {
+                    let level = attempts.lowered.unwrap_or(self.llm().reasoning).lower();
+                    if level.is_some() {
+                        attempts.lowered = level;
+                    }
+                    conversation.add(ConversationEntry::system_message(SMALLER_STEPS_NOTE));
+                    let with = level.map_or(String::new(), |level| format!(" with {} thinking", level.label()));
+                    yield Outcome::Item(AgentEvent::Status(format!(
+                        "{} Stream dropped twice after {} min without output; retrying in {}s{with} and smaller steps ({}/{MAX_STREAM_RETRIES}).",
+                        shown(&reason),
+                        attempts.long_drop.as_secs() / 60,
+                        delay.as_secs(),
+                        attempts.stream_retries,
+                    )));
+                } else {
+                    yield Outcome::Item(AgentEvent::Status(format!(
+                        "{} Retrying in {}s ({}/{MAX_STREAM_RETRIES}).",
+                        shown(&reason), delay.as_secs(), attempts.stream_retries,
+                    )));
+                }
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -161,16 +196,20 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use flashmind_types::{CompletionRequest, CompletionStream, LlmProvider, Provider};
+    use flashmind_types::{
+        AgentInput, CompletionRequest, CompletionStream, FinishReason, LlmProvider, Provider,
+        StreamEvent,
+    };
+    use futures_util::StreamExt;
 
     use super::*;
-    use crate::ConversationEntry;
 
     #[test]
     fn a_completed_response_restores_the_compaction_budget() {
         let mut attempts = RecoveryAttempts {
             compactions: 2,
             stream_retries: 3,
+            ..RecoveryAttempts::default()
         };
         attempts.record_success();
         assert_eq!(attempts.compactions, 0);
@@ -342,5 +381,124 @@ mod tests {
             assert_eq!(recovery.take_result(), Some(false));
         }
         assert_eq!(attempts.stream_retries, 0);
+    }
+
+    /// Replies to each request in turn: a reasoning delta, then either a
+    /// stream error after `drop_after`, or content.
+    struct DroppingProvider {
+        drops: Vec<Option<Duration>>,
+        requests: std::sync::Mutex<Vec<(ReasoningLevel, String)>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for DroppingProvider {
+        fn name(&self) -> &str {
+            "dropping"
+        }
+
+        fn provider(&self) -> Provider {
+            Provider::Ollama
+        }
+
+        fn complete(&self, request: CompletionRequest) -> CompletionStream {
+            let mut requests = self.requests.lock().unwrap();
+            let drop_after = self.drops.get(requests.len()).copied().flatten();
+            requests.push((
+                request.reasoning,
+                serde_json::to_string(&request.messages).unwrap(),
+            ));
+            Box::pin(async_stream::stream! {
+                yield Ok(StreamEvent::ReasoningDelta("thinking".into()));
+                if let Some(after) = drop_after {
+                    tokio::time::sleep(after).await;
+                    yield Err(LlmError::classify("LLM provider stream error (502): Network connection lost").into());
+                    return;
+                }
+                yield Ok(StreamEvent::ContentDelta("done".into()));
+                yield Ok(StreamEvent::Finished(FinishReason::Stop));
+            })
+        }
+    }
+
+    /// Runs one user turn against `drops` and returns the provider, the
+    /// agent's configured level afterwards and the status notices.
+    async fn run_with_drops(
+        drops: Vec<Option<Duration>>,
+    ) -> (Arc<DroppingProvider>, ReasoningLevel, Vec<String>) {
+        let provider = Arc::new(DroppingProvider {
+            drops,
+            requests: Default::default(),
+        });
+        let mut agent = Agent::builder(provider.clone()).build_sync();
+        agent.llm_mut().reasoning = ReasoningLevel::High;
+        let mut conversation = Conversation::new();
+        let events: Vec<AgentEvent> = agent
+            .start(
+                &mut conversation,
+                CancellationToken::new(),
+                AgentInput::User {
+                    content: "go".into(),
+                    context: None,
+                    parts: None,
+                },
+                None,
+            )
+            .collect()
+            .await;
+        let statuses = events
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::Status(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        (provider, agent.llm().reasoning, statuses)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_long_silent_drops_lower_reasoning_for_the_run_and_steer_smaller_steps() {
+        let long = Some(Duration::from_secs(400));
+        let (provider, configured, statuses) = run_with_drops(vec![long, long, None]).await;
+        let requests = provider.requests.lock().unwrap();
+        let levels: Vec<_> = requests.iter().map(|(level, _)| *level).collect();
+        assert_eq!(
+            levels,
+            [
+                ReasoningLevel::High,
+                ReasoningLevel::High,
+                ReasoningLevel::Medium
+            ]
+        );
+        let steered: Vec<_> = requests
+            .iter()
+            .map(|(_, sent)| sent.contains("Work in smaller steps"))
+            .collect();
+        assert_eq!(steered, [false, false, true]);
+        assert!(
+            statuses.iter().any(|text| text.contains("smaller steps")),
+            "{statuses:?}"
+        );
+        assert_eq!(configured, ReasoningLevel::High);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_drops_do_not_lower_reasoning() {
+        let short = Some(Duration::ZERO);
+        let (provider, _, statuses) = run_with_drops(vec![short, short, None]).await;
+        let requests = provider.requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|(level, _)| *level == ReasoningLevel::High)
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(_, sent)| !sent.contains("smaller steps"))
+        );
+        assert!(
+            statuses.iter().all(|text| !text.contains("smaller steps")),
+            "{statuses:?}"
+        );
     }
 }

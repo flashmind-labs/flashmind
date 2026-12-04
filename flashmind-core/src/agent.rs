@@ -791,19 +791,32 @@ impl Agent {
         conversation: &'a mut Conversation,
         cancel_token: &'a CancellationToken,
     ) -> AgentStream<'a, AgentEvent, TurnResult> {
+        let reasoning = self.llm.reasoning;
+        self.run_turn_at(reasoning, conversation, cancel_token)
+    }
+
+    /// [`run_turn`](Self::run_turn) with this request's reasoning level,
+    /// leaving the configured level untouched.
+    pub(crate) fn run_turn_at<'a>(
+        &'a mut self,
+        reasoning: ReasoningLevel,
+        conversation: &'a mut Conversation,
+        cancel_token: &'a CancellationToken,
+    ) -> AgentStream<'a, AgentEvent, TurnResult> {
         AgentStream::new(async_stream::stream! {
             let tool_definitions = self.tools.definitions();
+            let request_llm = AgentLlmConfig { reasoning, ..self.llm.clone() };
 
             tracing::info!(
                 model = %self.llm.model,
                 sampling = %self.llm.sampling,
-                reasoning = ?self.llm.reasoning,
+                reasoning = ?reasoning,
                 "Running turn"
             );
 
             let mut llm = stream_llm_response(
                 &*self.provider,
-                &self.llm,
+                &request_llm,
                 cancel_token,
                 conversation,
                 &tool_definitions,
