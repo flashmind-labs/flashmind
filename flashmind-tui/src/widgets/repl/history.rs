@@ -1,7 +1,7 @@
 //! Older history read on demand, so the transcript holds only a tail.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use flashmind_types::AgentEvent;
 use ratatui::text::{Line, Span};
@@ -59,6 +59,30 @@ pub(super) struct Mark {
     pub gap_end: Option<u64>,
 }
 
+/// A read of history that runs beside the screen, so drawing never waits for
+/// the file.
+pub(super) struct HistoryJob {
+    kind: JobKind,
+    result: mpsc::Receiver<Loaded>,
+}
+
+enum JobKind {
+    Older { before: u64 },
+    Gap { start: u64, end: u64 },
+}
+
+enum Loaded {
+    Older(Result<HistoryPage, String>),
+    Gap(Result<GapPage, String>),
+}
+
+fn gap_row() -> Line<'static> {
+    Line::from(Span::styled(
+        "  ... earlier turns are not loaded, scroll down to load them ...",
+        S_DIM,
+    ))
+}
+
 /// Screens of rows around the viewport that stay loaded.
 const NEAR_SCREENS: usize = 2;
 
@@ -67,6 +91,7 @@ impl Repl<'_> {
     /// where `older` is, or at the start of the history if that is `None`.
     pub fn set_history_source(&mut self, source: Arc<dyn HistorySource>, older: Option<u64>) {
         self.history_source = Some(source);
+        self.history_job = None;
         self.history_before = older;
         self.older_wanted = false;
         self.prompt_marks.clear();
@@ -195,14 +220,22 @@ impl Repl<'_> {
         if last - first.line < 2 {
             return Ok(());
         }
-        let row = Line::from(Span::styled(
-            "  ... earlier turns are not loaded, scroll down to load them ...",
-            S_DIM,
-        ));
-        self.tui.collapse(first.line, last, row)?;
+        self.tui.collapse(first.line, last, gap_row())?;
         let removed = last - first.line - 1;
         self.transcript_layout.invalidate();
-        self.search_match = self.search_match.filter(|&index| index < first.line);
+        // A match below the gap moves up with the lines; one in it is gone.
+        self.search_match = self.search_match.and_then(|index| {
+            if index < first.line {
+                Some(index)
+            } else if index >= last {
+                Some(index - removed)
+            } else {
+                None
+            }
+        });
+        self.history_len_when_scrolled = self
+            .history_len_when_scrolled
+            .map(|len| len.saturating_sub(removed));
         self.selection = None;
         self.copy_pending = false;
         self.prompt_marks
@@ -227,67 +260,102 @@ impl Repl<'_> {
         Ok(())
     }
 
-    /// Load the part of a gap row the screen is about to reach.
-    pub(super) fn fill_near_gaps(&mut self) -> io::Result<()> {
+    /// Start reading the part of a gap row the screen is about to reach.
+    pub(super) fn request_near_gap(&mut self) {
         let Some(source) = self.history_source.clone() else {
-            return Ok(());
+            return;
         };
-        if self.transcript_layout.rows() == 0 {
-            return Ok(());
+        if self.history_job.is_some() || self.transcript_layout.rows() == 0 {
+            return;
         }
         let visible = usize::from(self.transcript_area.height);
         let limit = self.transcript_scroll.top + (NEAR_SCREENS + 1) * visible;
-        if let Some(index) = self.prompt_marks.iter().position(|mark| {
+        let Some(gap) = self.prompt_marks.iter().find(|mark| {
             mark.gap_end.is_some() && self.transcript_layout.entry_row(mark.line) < limit
-        }) {
-            let gap = self.prompt_marks[index];
-            let end = gap.gap_end.unwrap_or(gap.offset);
-            let page = match source.span(gap.offset, end) {
-                Ok(page) => page,
-                Err(error) => {
-                    self.prompt_marks.remove(index);
-                    self.toast = Some((format!("Could not read history: {error}"), self.tick));
-                    return Ok(());
-                }
-            };
-            let rest = page.rest.map(|offset| Mark {
-                line: 0,
-                offset,
-                gap_end: Some(end),
-            });
-            let trailing = rest.map(|_| {
-                Line::from(Span::styled(
-                    "  ... earlier turns are not loaded, scroll down to load them ...",
-                    S_DIM,
-                ))
-            });
-            let added = self.render_at(page.events, gap.line, 1, trailing.clone())?;
-            // The gap row is replaced; what follows moves by the difference.
-            let shown = added - usize::from(trailing.is_some());
-            self.prompt_marks.remove(index);
-            for mark in &mut self.prompt_marks[index..] {
-                mark.line = mark.line + added - 1;
-            }
-            let mut put = vec![Mark {
-                line: gap.line,
-                offset: gap.offset,
-                gap_end: None,
-            }];
-            if let Some(mut rest) = rest {
-                rest.line = gap.line + shown;
-                put.push(rest);
-            }
-            for (n, mark) in put.into_iter().enumerate() {
-                self.prompt_marks.insert(index + n, mark);
-            }
-            self.transcript_layout.invalidate();
-            self.search_match = self
-                .search_match
-                .map(|at| if at > gap.line { at + added - 1 } else { at });
-            self.selection = None;
-            self.copy_pending = false;
-            // Rows above the gap did not change, so the view stays.
+        }) else {
+            return;
+        };
+        let (start, end) = (gap.offset, gap.gap_end.unwrap_or(gap.offset));
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(Loaded::Gap(source.span(start, end)));
+        });
+        self.history_job = Some(HistoryJob {
+            kind: JobKind::Gap { start, end },
+            result: receiver,
+        });
+    }
+
+    /// Put the part of a gap row that was read in its place.
+    fn insert_gap(&mut self, start: u64, end: u64, page: GapPage) -> io::Result<()> {
+        let Some(index) = self
+            .prompt_marks
+            .iter()
+            .position(|mark| mark.offset == start && mark.gap_end == Some(end))
+        else {
+            // The gap went while it was read.
+            return Ok(());
+        };
+        let gap = self.prompt_marks[index];
+        let rest = page.rest.map(|offset| Mark {
+            line: 0,
+            offset,
+            gap_end: Some(end),
+        });
+        let trailing = rest.map(|_| gap_row());
+        let row = self.transcript_layout.entry_row(gap.line);
+        let old_rows = self
+            .transcript_layout
+            .entry_row(gap.line + 1)
+            .saturating_sub(row);
+        let measured = self.transcript_layout.rows() > 0;
+        let added = self.render_at(page.events, gap.line, 1, trailing.clone())?;
+        // The gap row is replaced; what follows moves by the difference.
+        let shown = added - usize::from(trailing.is_some());
+        self.prompt_marks.remove(index);
+        for mark in &mut self.prompt_marks[index..] {
+            mark.line = mark.line + added - 1;
         }
+        let mut put = vec![Mark {
+            line: gap.line,
+            offset: gap.offset,
+            gap_end: None,
+        }];
+        if let Some(mut rest) = rest {
+            rest.line = gap.line + shown;
+            put.push(rest);
+        }
+        for (n, mark) in put.into_iter().enumerate() {
+            self.prompt_marks.insert(index + n, mark);
+        }
+        self.search_match = self
+            .search_match
+            .map(|at| if at > gap.line { at + added - 1 } else { at });
+        self.history_len_when_scrolled = self.history_len_when_scrolled.map(|len| len + added - 1);
+        self.selection = None;
+        self.copy_pending = false;
+        // A gap above the screen grows what is above the view, which moves
+        // down with it.
+        if measured && row + old_rows <= self.transcript_scroll.top {
+            let width = self.transcript_layout.width().max(1);
+            let rows = self.tui.with_lines(|lines| {
+                let mut layout = TranscriptLayout::default();
+                layout.measure(&lines[gap.line..gap.line + added], width);
+                layout.rows()
+            })?;
+            if rows >= old_rows {
+                let grown = rows - old_rows;
+                self.transcript_scroll.top += grown;
+                self.pending_scroll_top = self.pending_scroll_top.map(|top| top + grown);
+            } else {
+                let shrunk = old_rows - rows;
+                self.transcript_scroll.top = self.transcript_scroll.top.saturating_sub(shrunk);
+                self.pending_scroll_top = self
+                    .pending_scroll_top
+                    .map(|top| top.saturating_sub(shrunk));
+            }
+        }
+        self.transcript_layout.invalidate();
 
         Ok(())
     }
@@ -337,22 +405,103 @@ impl Repl<'_> {
         self.copy_pending = false;
     }
 
-    /// Read the next older page and put it in front of the transcript.
+    #[cfg(test)]
     pub(super) fn load_older(&mut self) -> io::Result<()> {
+        self.request_older();
+        self.collect_history(true).map(drop)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fill_near_gaps(&mut self) -> io::Result<()> {
+        self.request_near_gap();
+        self.collect_history(true).map(drop)
+    }
+
+    /// Start reading the next older page.
+    pub(super) fn request_older(&mut self) {
         let Some(source) = self.history_source.clone() else {
-            return Ok(());
+            return;
         };
         let Some(before) = self.history_before else {
-            return Ok(());
+            return;
         };
-        let page = match source.older(before) {
-            Ok(page) => page,
-            Err(error) => {
-                self.history_before = None;
-                self.toast = Some((format!("Could not read older history: {error}"), self.tick));
-                return Ok(());
+        if self.history_job.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(Loaded::Older(source.older(before)));
+        });
+        self.history_job = Some(HistoryJob {
+            kind: JobKind::Older { before },
+            result: receiver,
+        });
+    }
+
+    /// Take in what the reading thread has sent, if it has. With `wait` the
+    /// thread is waited for. Returns whether the transcript changed.
+    pub(super) fn collect_history(&mut self, wait: bool) -> io::Result<bool> {
+        let Some(job) = self.history_job.take() else {
+            return Ok(false);
+        };
+        let loaded = if wait {
+            job.result
+                .recv()
+                .map_err(|_| mpsc::TryRecvError::Disconnected)
+        } else {
+            job.result.try_recv()
+        };
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(mpsc::TryRecvError::Empty) => {
+                self.history_job = Some(job);
+                return Ok(false);
             }
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
         };
+        match (job.kind, loaded) {
+            (JobKind::Older { before }, Loaded::Older(page)) => {
+                // The transcript may have dropped its front meanwhile.
+                if self.history_before != Some(before) {
+                    return Ok(false);
+                }
+                match page {
+                    Ok(page) => self.insert_older(page)?,
+                    Err(error) => {
+                        self.history_before = None;
+                        self.toast =
+                            Some((format!("Could not read older history: {error}"), self.tick));
+                    }
+                }
+            }
+            (JobKind::Gap { start, end }, Loaded::Gap(page)) => match page {
+                Ok(page) => self.insert_gap(start, end, page)?,
+                Err(error) => {
+                    self.prompt_marks
+                        .retain(|mark| !(mark.offset == start && mark.gap_end == Some(end)));
+                    self.toast = Some((format!("Could not read history: {error}"), self.tick));
+                }
+            },
+            _ => return Ok(false),
+        }
+
+        Ok(true)
+    }
+
+    /// Whether the transcript changed because a page arrived, for the tick
+    /// that redraws. A failure shows as a toast.
+    pub(super) fn poll_history(&mut self) -> bool {
+        match self.collect_history(false) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.toast = Some((format!("History failed: {error}"), self.tick));
+                true
+            }
+        }
+    }
+
+    /// Put a page that was read in front of the transcript.
+    fn insert_older(&mut self, page: HistoryPage) -> io::Result<()> {
         self.history_before = page.older;
         let added = self.render_at(page.events, 0, 0, None)?;
         let width = self.transcript_layout.width().max(1);
@@ -684,5 +833,114 @@ mod tests {
         assert_eq!(questions.last(), Some(&total));
         assert!(questions.windows(2).all(|pair| pair[1] == pair[0] + 1));
         assert_eq!(answers, questions);
+    }
+    /// Waits for a signal before it answers.
+    struct Gated {
+        gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl HistorySource for Gated {
+        fn older(&self, _: u64) -> Result<HistoryPage, String> {
+            self.gate.lock().unwrap().recv().unwrap();
+            Ok(HistoryPage {
+                events: Turns::events(0, 2),
+                older: None,
+            })
+        }
+
+        fn span(&self, _: u64, _: u64) -> Result<GapPage, String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_page_is_read_beside_the_screen_and_taken_in_when_it_arrives() {
+        let mut repl = Repl::new(config());
+        let (open, gate) = std::sync::mpsc::channel();
+        repl.set_history_source(
+            Arc::new(Gated {
+                gate: Mutex::new(gate),
+            }),
+            Some(10),
+        );
+        turn(&mut repl, 5);
+        let before = repl.tui.transcript_lines().len();
+
+        repl.request_older();
+        // The source is still reading: nothing waits for it.
+        assert!(!repl.collect_history(false).unwrap());
+        assert_eq!(repl.tui.transcript_lines().len(), before);
+        // A second request while one runs is ignored.
+        repl.request_older();
+
+        open.send(()).unwrap();
+        assert!(repl.collect_history(true).unwrap());
+        assert!(repl.tui.transcript_lines().len() > before);
+        assert!(!repl.can_load_older());
+    }
+
+    #[test]
+    fn filling_a_gap_above_the_screen_keeps_the_view_in_place() {
+        let mut repl = Repl::new(config());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        repl.set_history_source(Arc::new(Turns { total: 100 }), None);
+        let mut lines: Vec<Line<'static>> =
+            (0..60).map(|n| Line::from(format!("above {n}"))).collect();
+        lines.push(gap_row());
+        lines.extend((0..200).map(|n| Line::from(format!("below {n}"))));
+        repl.tui.append_lines(&lines).unwrap();
+        repl.prompt_marks.push(Mark {
+            line: 60,
+            offset: 10,
+            gap_end: Some(40),
+        });
+        draw(&mut repl, &mut terminal);
+        repl.transcript_scroll.jump_to(150);
+        draw(&mut repl, &mut terminal);
+        let top_line = |repl: &Repl<'_>| {
+            let window = repl.transcript_layout.window(repl.transcript_scroll.top, 1);
+            repl.tui.transcript_lines()[window.entries.start].to_string()
+        };
+        let before = top_line(&repl);
+        assert!(before.starts_with("below"));
+
+        // The gap is far above, but a read of it is due when asked for.
+        let gap = repl.prompt_marks[0];
+        repl.insert_gap(10, 40, Turns { total: 100 }.span(gap.offset, 40).unwrap())
+            .unwrap();
+        draw(&mut repl, &mut terminal);
+
+        assert!(repl.tui.transcript_lines().len() > 261);
+        assert_eq!(top_line(&repl), before);
+    }
+
+    #[test]
+    fn collapsing_turns_keeps_a_search_match_below_them_and_the_new_line_count() {
+        let mut repl = Repl::new(config());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        repl.set_history_source(Arc::new(Turns { total: 1000 }), Some(1000 - Turns::PAGE));
+        repl.show_history(Turns::events(1000 - Turns::PAGE, 1000))
+            .unwrap();
+        for number in 1000..1600 {
+            turn(&mut repl, number);
+            repl.mark_prompt_offset(number as u64);
+        }
+        draw(&mut repl, &mut terminal);
+        assert!(repl.tui.transcript_lines().len() > TRANSCRIPT_MAX_LINES);
+        // Reading the top, a match sits in the newest turn.
+        repl.transcript_scroll.jump_to(0);
+        let lines = repl.tui.transcript_lines();
+        let target = lines.len() - 2;
+        let text = lines[target].to_string();
+        repl.search_match = Some(target);
+        repl.history_len_when_scrolled = Some(lines.len());
+
+        repl.trim_transcript().unwrap();
+
+        let now = repl.tui.transcript_lines();
+        assert!(repl.prompt_marks.iter().any(|mark| mark.gap_end.is_some()));
+        let found = repl.search_match.expect("the match survives");
+        assert_eq!(now[found].to_string(), text);
+        assert_eq!(repl.history_len_when_scrolled, Some(now.len()));
     }
 }

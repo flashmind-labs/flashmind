@@ -453,6 +453,8 @@ pub struct Repl<'a> {
     history_before: Option<u64>,
     /// Transcript line of a prompt, and where the source has it from.
     prompt_marks: Vec<history::Mark>,
+    /// The read of history in flight, if any.
+    history_job: Option<history::HistoryJob>,
     /// Something asked for older history: the scroll reached the first row,
     /// or a search or prompt jump found nothing above.
     older_wanted: bool,
@@ -556,6 +558,7 @@ impl<'a> Repl<'a> {
             history_source: None,
             history_before: None,
             prompt_marks: Vec::new(),
+            history_job: None,
             older_wanted: false,
             selection: None,
             screen_selection: ScreenSelection::default(),
@@ -624,6 +627,7 @@ impl<'a> Repl<'a> {
         self.history_source = None;
         self.history_before = None;
         self.prompt_marks.clear();
+        self.history_job = None;
         self.older_wanted = false;
         Ok(())
     }
@@ -801,6 +805,7 @@ impl<'a> Repl<'a> {
     /// whether the input bar needs redrawing because of it.
     fn tick_animations(&mut self) -> bool {
         self.tick = self.tick.saturating_add(1);
+        let paged = self.poll_history();
         self.spinner.advance();
         if let Some(pet) = self.pet.as_mut() {
             pet.tick();
@@ -816,7 +821,11 @@ impl<'a> Repl<'a> {
         };
         // Redraw if the pet is animating, a toast is still shown, or a toast
         // just expired (so it gets cleared from the bar).
-        self.subagent_view.is_some() || self.pet.is_some() || self.toast.is_some() || toast_expired
+        paged
+            || self.subagent_view.is_some()
+            || self.pet.is_some()
+            || self.toast.is_some()
+            || toast_expired
     }
 }
 

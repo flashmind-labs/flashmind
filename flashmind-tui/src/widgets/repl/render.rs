@@ -269,17 +269,20 @@ impl<'a> Repl<'a> {
 
     /// Draw the transcript and input with the current application state.
     pub fn draw_input(&mut self) -> io::Result<()> {
+        self.collect_history(false)?;
         self.trim_transcript()?;
-        self.fill_near_gaps()?;
-        loop {
-            if std::mem::take(&mut self.older_wanted) {
-                self.load_older()?;
-            }
-            self.draw_once()?;
-            if !self.older_wanted {
-                return Ok(());
-            }
+        self.request_near_gap();
+        if std::mem::take(&mut self.older_wanted) {
+            self.request_older();
         }
+        self.draw_once()?;
+        // A search or a jump that found nothing above asks for more; the page
+        // is drawn when it arrives.
+        if std::mem::take(&mut self.older_wanted) {
+            self.request_older();
+        }
+
+        Ok(())
     }
 
     fn draw_once(&mut self) -> io::Result<()> {
