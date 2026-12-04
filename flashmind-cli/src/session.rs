@@ -383,10 +383,24 @@ impl Restore {
         let line = Line::of(&entry);
         let compacts = matches!(line, Line::Checkpoint { kept: Some(_), .. })
             || matches!(line, Line::Checkpoint { summary: true, .. });
+        let before = self.active.len();
+        let kept = match line {
+            Line::Checkpoint {
+                kept: Some(kept), ..
+            } => kept.min(before),
+            _ => 0,
+        };
         line.apply(&mut self.active, entry);
         if compacts {
-            // A compaction moves the mode ahead of the summary.
-            self.mode_at = self.mode.as_ref().map(|_| 0);
+            // A compaction moves a mode from before the kept lines ahead of
+            // the summary; one among them stays with them, behind it.
+            self.mode_at = self.mode_at.map(|at| {
+                if at > before - kept {
+                    1 + at - (before - kept)
+                } else {
+                    0
+                }
+            });
         }
         self.mode_at = self.mode_at.map(|at| at.min(self.active.len()));
     }
@@ -1243,6 +1257,29 @@ mod tests {
         store.append("example", &lines, None).await.unwrap();
         let loaded = load_session(&store, "example", "sys").await.unwrap();
         assert_eq!(text(&loaded), ["sys", "second mode", "summary", "two"]);
+
+        // A mode among the kept lines stays with them.
+        let store = open_ephemeral_store().await.unwrap();
+        let lines = vec![
+            transcript_line(SessionEntryKind::User, "one", None),
+            transcript_line(SessionEntryKind::Assistant, "answer one", None),
+            transcript_line(SessionEntryKind::User, "two", None),
+            mode("mode"),
+            transcript_line(SessionEntryKind::Assistant, "answer two", None),
+            transcript_line(
+                SessionEntryKind::Developer {
+                    tag: Some("summary".into()),
+                },
+                "summary",
+                Some(serde_json::json!({"kept": 2})),
+            ),
+        ];
+        store.append("example", &lines, None).await.unwrap();
+        let loaded = load_session(&store, "example", "sys").await.unwrap();
+        assert_eq!(
+            text(&loaded),
+            ["sys", "summary", "two", "mode", "answer two"]
+        );
     }
 
     #[tokio::test]
