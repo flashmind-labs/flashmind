@@ -451,7 +451,8 @@ impl SessionStore {
 
     /// Read a transcript backward, newest line first, from the lines that
     /// come before `before`: a position [`append`](Self::append) returned,
-    /// or `u64::MAX` for the whole transcript. Each entry comes with where
+    /// or `u64::MAX` for the whole transcript. A position counts bytes from
+    /// the end of the first line, which a session rewrites as it goes. Each entry comes with where
     /// its line starts. A transcript in the first file format is read
     /// forward and reversed.
     pub fn read_back(&self, key: &str, before: u64) -> Result<BackReader> {
@@ -471,23 +472,23 @@ impl SessionStore {
                 if !path.exists() {
                     return Ok(BackReader::Stack(Vec::new()));
                 }
-                let header = read_header(&path)?;
+                // Positions are counted from the end of the first line, which
+                // is rewritten as the session's totals change. A transcript
+                // in the first file format is rewritten on its first save,
+                // so it is converted before any position is given out.
+                let mut header = read_header(&path)?;
                 if header.legacy {
-                    let mut reader = FileReader::open(&path)?;
-                    let mut stack = Vec::new();
-                    loop {
-                        let start = reader.position;
-                        let Some(entry) = reader.next_entry()? else {
-                            break;
-                        };
-                        if start < before {
-                            stack.push((start, entry));
-                        }
+                    let _lock = lock_directory(dir)?;
+                    if read_header(&path)?.legacy {
+                        write_session(dir, key, &read_session(&path)?)?;
                     }
-                    return Ok(BackReader::Stack(stack));
+                    header = read_header(&path)?;
                 }
                 Ok(BackReader::File(Box::new(FileBack::open(
-                    &path, header.len, before, BACK_BLOCK,
+                    &path,
+                    header.len,
+                    before.saturating_add(header.len),
+                    BACK_BLOCK,
                 )?)))
             }
         }
@@ -1016,6 +1017,7 @@ impl FileBack {
         let Some((start, line)) = self.ready.pop() else {
             return Ok(None);
         };
+        let start = start - self.header_len;
         let record: MessageRecord =
             serde_json::from_slice(&line).context("invalid session record")?;
         let entry = record.into_entry()?;
@@ -1247,6 +1249,7 @@ fn append_entries(
     }
     // Not opened for append: cutting a torn line off needs write access
     // everywhere, and the directory lock makes this the only writer.
+    let header_len = read_header(&path)?.len;
     let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
     let len = file.metadata()?.len();
     let cached = tails
@@ -1287,7 +1290,8 @@ fn append_entries(
         .lock()
         .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
         .insert(key.to_owned(), tail);
-    Ok(start)
+    // Counted from the end of the first line, which changes size.
+    Ok(start.saturating_sub(header_len))
 }
 
 #[cfg(test)]
@@ -1560,7 +1564,7 @@ mod tests {
                 .collect();
             starts.push(store.append(key, &entries, None).await.unwrap());
         }
-        assert_eq!(starts[0], read_header(&path).unwrap().len);
+        assert_eq!(starts[0], 0);
         let forward: Vec<_> = store
             .read(key)
             .unwrap()
@@ -1584,6 +1588,11 @@ mod tests {
             assert!(offsets.windows(2).all(|pair| pair[0] > pair[1]));
         }
 
+        // The first line is rewritten as totals change; positions hold.
+        store
+            .update_title(key, &"a longer title ".repeat(40))
+            .await
+            .unwrap();
         // Reading back from a batch start leaves out that batch.
         let lines: Vec<_> = store
             .read_back(key, starts[3])
@@ -1656,6 +1665,54 @@ mod tests {
             .map(|line| line.unwrap().1.content)
             .collect();
         assert_eq!(text, ["b", "a"]);
+    }
+
+    #[tokio::test]
+    async fn positions_from_an_old_format_transcript_survive_its_first_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "legacy";
+        let old = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&Record::Header {
+                version: 1,
+                chat_key: key.into(),
+                metadata: Metadata::default()
+            })
+            .unwrap(),
+            serde_json::to_string(&Record::Entry {
+                entry: entry(key, "saved", 0)
+            })
+            .unwrap(),
+            serde_json::to_string(&Record::Entry {
+                entry: entry(key, "later", 1)
+            })
+            .unwrap()
+        );
+        fs::write(session_path(dir.path(), key), old).unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let positions: Vec<_> = store
+            .read_back(key, u64::MAX)
+            .unwrap()
+            .map(|line| line.unwrap().0)
+            .collect();
+        // The first save rewrites the file and the first line.
+        let start = store
+            .append(key, &[entry(key, "new", 0)], None)
+            .await
+            .unwrap();
+        store.update_title(key, "Title").await.unwrap();
+        let text: Vec<_> = store
+            .read_back(key, positions[0])
+            .unwrap()
+            .map(|line| line.unwrap().1.content)
+            .collect();
+        assert_eq!(text, ["saved"]);
+        let text: Vec<_> = store
+            .read_back(key, start)
+            .unwrap()
+            .map(|line| line.unwrap().1.content)
+            .collect();
+        assert_eq!(text, ["later", "saved"]);
     }
 
     #[tokio::test]

@@ -1654,4 +1654,49 @@ mod tests {
         assert!(chunks > 1);
         assert_eq!(got, live);
     }
+    #[tokio::test]
+    async fn paging_back_is_exact_while_the_first_line_grows_every_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open_session_directory(directory.path().join("sessions"))
+            .await
+            .unwrap();
+        let mut starts = Vec::new();
+        for turn in 0..60 {
+            let lines = vec![
+                transcript_line(SessionEntryKind::User, &format!("q{turn}"), None),
+                transcript_line(SessionEntryKind::Assistant, &format!("a{turn}"), None),
+            ];
+            starts.push(store.append("example", &lines, None).await.unwrap());
+            // The totals of a session change after every turn.
+            store
+                .update_title("example", &"title ".repeat(turn * 3 + 1))
+                .await
+                .unwrap();
+        }
+        let mut skip = 0;
+        let page = read_page(&store, "example", Before(starts[50]), &mut skip).unwrap();
+        let text: Vec<_> = page
+            .entries
+            .iter()
+            .map(ConversationEntry::content)
+            .collect();
+        assert_eq!(text.last(), Some(&"a49"));
+        let expected: Vec<String> = (0..50)
+            .flat_map(|turn| [format!("q{turn}"), format!("a{turn}")])
+            .collect();
+        let mut all = Vec::new();
+        let mut before = Before(starts[50]);
+        loop {
+            let page = read_page(&store, "example", before, &mut skip).unwrap();
+            all.splice(
+                0..0,
+                page.entries.iter().map(|entry| entry.content().to_owned()),
+            );
+            match page.older {
+                Some(older) => before = older,
+                None => break,
+            }
+        }
+        assert_eq!(all, expected);
+    }
 }
