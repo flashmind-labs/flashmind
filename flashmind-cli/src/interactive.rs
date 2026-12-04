@@ -1,7 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
@@ -12,7 +11,6 @@ use futures_util::{Stream, StreamExt};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
 
 use flashmind_core::subagent::Notifications;
 use flashmind_core::{
@@ -52,229 +50,12 @@ use flashmind_types::SessionUsage;
 
 use crate::usage::{ModelPriceSummary, UsageSummary};
 
-// ---------------------------------------------------------------------------
-// Display log — stores raw events for session restore
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// What shows a page of the transcript on the screen.
+#[derive(Debug, Clone)]
 enum DisplayEvent {
     User { text: String },
     Skill { name: String, body: String },
     Agent { event: AgentEvent },
-    Clear,
-    Checkpoint { transcript: u64 },
-}
-
-struct DisplayLog {
-    path: PathBuf,
-    events: Vec<DisplayEvent>,
-    saved_len: usize,
-    rewrite_required: bool,
-}
-
-impl DisplayLog {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            events: Vec::new(),
-            saved_len: 0,
-            rewrite_required: false,
-        }
-    }
-
-    /// Open the log at `path`, keeping any events already saved there.
-    fn open(path: PathBuf) -> Self {
-        let mut events = Self::load(&path);
-        let start = Self::restore_start(&events);
-        events.drain(..start);
-        let saved_len = if start == 0 { events.len() } else { 0 };
-        Self {
-            events,
-            path,
-            saved_len,
-            rewrite_required: start != 0,
-        }
-    }
-
-    /// The conversation is authoritative if a newer checkpoint reached disk
-    /// before the display log, or if another frontend continued the session.
-    fn open_for_resume(path: PathBuf, conversation: &Conversation) -> Self {
-        let mut log = Self::open(path);
-        let entries = restore_conversation_entries(conversation);
-        let checkpoint =
-            log.events
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(index, event)| match event {
-                    DisplayEvent::Checkpoint { transcript } => Some((index, *transcript)),
-                    _ => None,
-                });
-        let stale = if let Some((index, transcript)) = checkpoint {
-            if transcript == display_checkpoint(conversation) {
-                if index + 1 < log.events.len() {
-                    log.truncate(index + 1);
-                }
-                false
-            } else {
-                true
-            }
-        } else {
-            // Older display logs lack a checkpoint. Look for a saved user
-            // message beyond the last display update.
-            let logged_users = log
-                .events
-                .iter()
-                .filter(|event| matches!(event, DisplayEvent::User { .. }))
-                .count();
-            let saved_users = entries.iter().filter(|entry| entry.is_user()).count();
-            logged_users < saved_users
-        };
-        if stale {
-            log.events = conversation_display_events(entries);
-            log.saved_len = 0;
-            log.rewrite_required = true;
-        }
-        log
-    }
-
-    fn log_user(&mut self, text: &str) {
-        self.events.push(DisplayEvent::User {
-            text: text.to_string(),
-        });
-    }
-
-    fn log_skill(&mut self, name: &str, body: &str) {
-        self.events.push(DisplayEvent::Skill {
-            name: name.to_string(),
-            body: body.to_string(),
-        });
-    }
-
-    fn log_event(&mut self, event: &AgentEvent) {
-        // Their bytes are for clients that show media; the terminal shows
-        // none of them, and the tool's text result is logged anyway.
-        if matches!(
-            event,
-            AgentEvent::ToolMedia { .. } | AgentEvent::Attachment { .. }
-        ) {
-            return;
-        }
-        if matches!(event, AgentEvent::Compacted(_)) {
-            self.events.clear();
-            self.saved_len = 0;
-            self.rewrite_required = true;
-        }
-        self.events.push(DisplayEvent::Agent {
-            event: event.clone(),
-        });
-    }
-
-    fn restore_events(&self) -> &[DisplayEvent] {
-        &self.events[Self::restore_start(&self.events)..]
-    }
-
-    fn restore_start(events: &[DisplayEvent]) -> usize {
-        events
-            .iter()
-            .rposition(|event| {
-                matches!(
-                    event,
-                    DisplayEvent::Clear
-                        | DisplayEvent::Agent {
-                            event: AgentEvent::Compacted(_)
-                        }
-                )
-            })
-            .unwrap_or(0)
-    }
-
-    fn truncate(&mut self, index: usize) {
-        self.events.truncate(index);
-        self.rewrite_required = true;
-    }
-
-    fn clear(&mut self) {
-        self.events.clear();
-        self.events.push(DisplayEvent::Clear);
-        self.rewrite_required = true;
-    }
-
-    fn save(&mut self) -> io::Result<()> {
-        let rewrite = self.rewrite_required || !self.path.exists();
-        if rewrite {
-            let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-            {
-                let mut writer = io::BufWriter::new(&mut temporary);
-                for event in &self.events {
-                    serde_json::to_writer(&mut writer, event).map_err(io::Error::other)?;
-                    writeln!(writer)?;
-                }
-                writer.flush()?;
-            }
-            temporary.persist(&self.path).map_err(|error| error.error)?;
-            self.saved_len = self.events.len();
-            self.rewrite_required = false;
-            return Ok(());
-        }
-        let file = std::fs::OpenOptions::new().append(true).open(&self.path)?;
-        let mut writer = io::BufWriter::new(file);
-        let result = (|| {
-            for event in &self.events[self.saved_len..] {
-                serde_json::to_writer(&mut writer, event).map_err(io::Error::other)?;
-                writeln!(writer)?;
-            }
-            writer.flush()
-        })();
-        if result.is_ok() {
-            self.saved_len = self.events.len();
-            self.rewrite_required = false;
-        } else {
-            self.rewrite_required = true;
-        }
-        result
-    }
-
-    fn load(path: &Path) -> Vec<DisplayEvent> {
-        let Ok(file) = std::fs::File::open(path) else {
-            return Vec::new();
-        };
-        io::BufReader::new(file)
-            .lines()
-            .map_while(Result::ok)
-            .filter_map(|l| serde_json::from_str(&l).ok())
-            .collect()
-    }
-}
-
-fn display_checkpoint(conversation: &Conversation) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for entry in restore_conversation_entries(conversation) {
-        if entry.is_user() || entry.is_assistant() || entry.is_tool() || entry.is_summary() {
-            std::mem::discriminant(&entry.kind).hash(&mut hasher);
-            entry.content().hash(&mut hasher);
-            entry.timestamp.timestamp().hash(&mut hasher);
-        }
-    }
-    hasher.finish()
-}
-
-fn save_display_log(
-    log: &mut DisplayLog,
-    repl: &mut Repl<'_>,
-    conversation: &Conversation,
-) -> io::Result<()> {
-    log.events.push(DisplayEvent::Checkpoint {
-        transcript: display_checkpoint(conversation),
-    });
-    if let Err(error) = log.save() {
-        repl.emit_event(&AgentEvent::Error(format!(
-            "Could not save session display log: {error}"
-        )))?;
-    }
-    Ok(())
 }
 
 fn replay_display_log(repl: &mut Repl<'_>, events: &[DisplayEvent]) -> io::Result<()> {
@@ -289,8 +70,6 @@ fn replay_display_log(repl: &mut Repl<'_>, events: &[DisplayEvent]) -> io::Resul
             DisplayEvent::Agent { event } => {
                 repl.replay_event(event)?;
             }
-            DisplayEvent::Clear => repl.clear_transcript()?,
-            DisplayEvent::Checkpoint { .. } => {}
         }
     }
     repl.replay_finish_turn()
@@ -325,7 +104,6 @@ fn restore_conversation_entries(conversation: &Conversation) -> &[ConversationEn
     &entries[start..]
 }
 
-/// What shows a page of the transcript on the screen.
 fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<DisplayEvent> {
     let tool_names: HashMap<&str, &str> = entries
         .iter()
@@ -424,12 +202,6 @@ fn save_pasted_images(images: &[PastedImage]) -> Vec<PathBuf> {
         }
     }
     paths
-}
-
-pub fn display_log_path(session_key: &str) -> Result<PathBuf> {
-    let dir = crate::paths::display_logs_dir()?;
-    crate::paths::migrate_display_logs(&dir)?;
-    Ok(dir.join(format!("display-{session_key}.jsonl")))
 }
 
 // ---------------------------------------------------------------------------
@@ -970,7 +742,6 @@ pub async fn run_resume(
             context_window,
             system_prompt,
             skip_banner: false,
-            display_log_path: Some(display_log_path(&chat_key)?),
             ephemeral: false,
             skill_provider: Some(skill_provider),
             usage,
@@ -1256,7 +1027,6 @@ pub struct SessionState {
     pub context_window: Option<u32>,
     pub system_prompt: String,
     pub skip_banner: bool,
-    pub display_log_path: Option<PathBuf>,
     pub ephemeral: bool,
     pub skill_provider: Option<Arc<RwLock<DiskSkillProvider>>>,
     /// Cumulative usage restored on resume.
@@ -1407,9 +1177,6 @@ pub async fn run_interactive(
     repl.set_mode(conversation.interaction_mode());
     conversation.set_interaction_mode(repl.mode());
 
-    let mut display_log = state
-        .display_log_path
-        .map(|path| DisplayLog::open_for_resume(path, conversation));
     if !state.skip_banner {
         tui.append_lines(&banner_lines(
             agent.tools().list().len(),
@@ -1470,7 +1237,7 @@ pub async fn run_interactive(
                         event_pricing(&event, &active.model, &active.pricing, &model_completion);
                     accrue_cost(repl, &mut usage, &pricing, request_usage.clone());
                 }
-                emit_logged(repl, &mut display_log, &event)?;
+                repl.emit_event(&event)?;
             }
             if let Some(new) = title.poll() {
                 terminal_title.set(repl, new);
@@ -1780,9 +1547,6 @@ pub async fn run_interactive(
                     presence.switch(&session_key, agent.working_dir().unwrap_or(Path::new(".")));
                     *conversation = crate::session::new_conversation(&system_prompt);
                     conversation.set_interaction_mode(repl.mode());
-                    if !state.ephemeral {
-                        display_log = Some(DisplayLog::new(display_log_path(&session_key)?));
-                    }
                     title.switch(None);
                     terminal_title.set(&mut repl, "");
                     turn_count = 0;
@@ -1813,10 +1577,6 @@ pub async fn run_interactive(
                     terminal_title.set(&mut repl, title.current().unwrap_or(""));
                     turn_count = 0;
                     usage = SessionUsage::default();
-                    if let Some(ref mut log) = display_log {
-                        log.clear();
-                        save_display_log(log, &mut repl, conversation)?;
-                    }
                     append_unsaved(store, &session_key, conversation, None).await?;
                     reset_status(
                         &mut repl,
@@ -1864,18 +1624,15 @@ pub async fn run_interactive(
                             &agent.llm().model,
                             &cancel,
                         );
-                        let tapped = log_stream(stream, &mut display_log);
+                        let tapped = stream;
                         tokio::pin!(tapped);
                         repl.set_activity("compacting");
                         repl.stream_events(&cancel, tapped).await?;
                         repl.clear_activity();
                     }
                     append_unsaved(store, &session_key, conversation, None).await?;
-                    if let Some(log) = display_log.as_mut() {
-                        save_display_log(log, &mut repl, conversation)?;
-                    }
 
-                    if steer(&mut repl, conversation, &mut display_log)? {
+                    if steer(&mut repl, conversation)? {
                         conversation.mark_turn_start();
                         run_turn_loop(
                             agent,
@@ -1890,7 +1647,6 @@ pub async fn run_interactive(
                                 session_key: &session_key,
                                 presence: &presence_updates,
                             },
-                            &mut display_log,
                             &mut notifications,
                         )
                         .await?;
@@ -1911,11 +1667,8 @@ pub async fn run_interactive(
                         repl.println(Line::from("  Wait for subagents to finish before undo."))?;
                         continue;
                     }
-                    if undo_conversation(conversation, &mut display_log) {
+                    if undo_conversation(conversation) {
                         append_unsaved(store, &session_key, conversation, None).await?;
-                        if let Some(log) = display_log.as_mut() {
-                            save_display_log(log, &mut repl, conversation)?;
-                        }
                         turn_count = conversation
                             .entries()
                             .iter()
@@ -1951,16 +1704,13 @@ pub async fn run_interactive(
                         continue;
                     }
                     if let Some(original) = last_user_msg {
-                        undo_conversation(conversation, &mut display_log);
+                        undo_conversation(conversation);
 
                         let retry_msg = if extra.is_empty() {
                             original
                         } else {
                             format!("{original}\n\n{extra}")
                         };
-                        if let Some(log) = display_log.as_mut() {
-                            log.log_user(&retry_msg);
-                        }
                         append_unsaved(store, &session_key, conversation, None).await?;
                         repl.clear_transcript()?;
                         replay_history(&mut repl, store, &session_key)?;
@@ -1979,7 +1729,6 @@ pub async fn run_interactive(
                                 session_key: &session_key,
                                 presence: &presence_updates,
                             },
-                            &mut display_log,
                             &mut notifications,
                         )
                         .await?;
@@ -2113,10 +1862,6 @@ pub async fn run_interactive(
                                 usage.total_cost,
                                 agent.working_dir(),
                             );
-                            display_log = Some(DisplayLog::open_for_resume(
-                                display_log_path(&session_key)?,
-                                conversation,
-                            ));
                             repl.clear_transcript()?;
                             replay_history(&mut repl, store, &session_key)?;
                             let title = chosen
@@ -2227,11 +1972,6 @@ pub async fn run_interactive(
                     crate::autocompact::apply_settings(agent, config);
                     session_key = new_key;
                     drop(std::mem::replace(&mut writer, new_writer));
-                    if let Some(log) = display_log.as_mut() {
-                        log.path = display_log_path(&session_key)?;
-                        log.rewrite_required = true;
-                        save_display_log(log, &mut repl, conversation)?;
-                    }
                     presence.switch(&session_key, agent.working_dir().unwrap_or(Path::new(".")));
                     title.switch(Some(fork_title.clone()));
                     presence_updates.title(&session_key, &fork_title);
@@ -2504,14 +2244,8 @@ pub async fn run_interactive(
             );
 
             // Add user message to conversation
-            if let Some(ref mut log) = display_log {
-                log.log_user(&text);
-            }
             if let Some(skill) = invoked_skill {
                 show_skill(&mut repl, &skill.meta.name, &skill.body)?;
-                if let Some(ref mut log) = display_log {
-                    log.log_skill(&skill.meta.name, &skill.body);
-                }
             }
             // Resolve @mentions: attach referenced file contents as a context
             // developer entry placed immediately before the user message.
@@ -2551,7 +2285,7 @@ pub async fn run_interactive(
         // surfacing each queued message as its own sequential follow-up turn.
         // Each is echoed (it was only shown dimmed while queued) and appended
         // as its own user entry, preserving message boundaries.
-        steer(&mut repl, conversation, &mut display_log)?;
+        steer(&mut repl, conversation)?;
 
         conversation.mark_turn_start();
 
@@ -2568,7 +2302,6 @@ pub async fn run_interactive(
                 session_key: &session_key,
                 presence: &presence_updates,
             },
-            &mut display_log,
             &mut notifications,
         )
         .await?;
@@ -2580,10 +2313,6 @@ pub async fn run_interactive(
             build_available_commands(&state.skill_provider, &agent_store).await,
         );
         turn_count += 1;
-
-        if let Some(ref mut log) = display_log {
-            save_display_log(log, &mut repl, conversation)?;
-        }
 
         refresh_status(
             &mut repl,
@@ -2639,7 +2368,7 @@ pub async fn run_interactive(
 // Turn-based agent loop
 // ---------------------------------------------------------------------------
 
-fn undo_conversation(conversation: &mut Conversation, display: &mut Option<DisplayLog>) -> bool {
+fn undo_conversation(conversation: &mut Conversation) -> bool {
     let entries = conversation.entries();
     let start = entries
         .iter()
@@ -2651,14 +2380,6 @@ fn undo_conversation(conversation: &mut Conversation, display: &mut Option<Displ
     let index = start + offset;
     conversation.truncate(index);
     conversation.mark_turn_start();
-    if let Some(log) = display {
-        let index = log
-            .events
-            .iter()
-            .rposition(|event| matches!(event, DisplayEvent::User { .. }))
-            .unwrap_or(0);
-        log.truncate(index);
-    }
     true
 }
 
@@ -2668,7 +2389,6 @@ async fn run_turn_loop(
     conversation: &mut Conversation,
     repl: &mut Repl<'_>,
     mut accounting: UsageAccounting<'_>,
-    display_log: &mut Option<DisplayLog>,
     notifications: &mut Notifications,
 ) -> Result<()> {
     let mut cancel = CancellationToken::new();
@@ -2689,7 +2409,7 @@ async fn run_turn_loop(
         let (rendered, boundary) = {
             let mut step = run.advance(agent, conversation, &cancel);
             let mut rendered = {
-                let tapped = log_stream(&mut step, display_log);
+                let tapped = &mut step;
                 tokio::pin!(tapped);
                 stream_accounted_events(repl, &cancel, tapped, &mut accounting).await
             };
@@ -2699,7 +2419,7 @@ async fn run_turn_loop(
             }
             while let Some(event) = step.next().await {
                 if rendered.is_ok()
-                    && let Err(error) = emit_logged(repl, display_log, &event)
+                    && let Err(error) = repl.emit_event(&event)
                 {
                     rendered = Err(error);
                     cancel.cancel();
@@ -2731,8 +2451,8 @@ async fn run_turn_loop(
                 append_unsaved(accounting.store, accounting.session_key, conversation, None),
             )
             .await?;
-            finish_cancelled_turn(repl, display_log)?;
-            if resume_queued_turn(repl, conversation, display_log, &mut cancel)? {
+            finish_cancelled_turn(repl)?;
+            if resume_queued_turn(repl, conversation, &mut cancel)? {
                 run = AgentRun::new(conversation, AgentInput::Resume, None);
                 continue;
             }
@@ -2744,14 +2464,14 @@ async fn run_turn_loop(
                 conversation.set_interaction_mode(repl.mode());
                 sync_workspace_context(agent, conversation);
                 notifications.deliver(conversation);
-                steer(repl, conversation, display_log)?;
+                steer(repl, conversation)?;
                 run_checkpoint(
                     repl,
                     &cancel,
                     append_unsaved(accounting.store, accounting.session_key, conversation, None),
                 )
                 .await?;
-                while steer(repl, conversation, display_log)? {
+                while steer(repl, conversation)? {
                     run_checkpoint(
                         repl,
                         &cancel,
@@ -2773,7 +2493,6 @@ async fn run_turn_loop(
                     repl,
                     &tool_calls,
                     &cancel,
-                    display_log,
                     &mut accounting,
                 )
                 .await?;
@@ -2794,8 +2513,8 @@ async fn run_turn_loop(
                     )
                     .await?;
                     if cancel.is_cancelled() {
-                        finish_cancelled_turn(repl, display_log)?;
-                        if resume_queued_turn(repl, conversation, display_log, &mut cancel)? {
+                        finish_cancelled_turn(repl)?;
+                        if resume_queued_turn(repl, conversation, &mut cancel)? {
                             run = AgentRun::new(conversation, AgentInput::Resume, None);
                             continue;
                         }
@@ -2804,7 +2523,7 @@ async fn run_turn_loop(
                     }
                     break;
                 }
-                if steer(repl, conversation, display_log)? {
+                if steer(repl, conversation)? {
                     run_checkpoint(
                         repl,
                         &cancel,
@@ -2820,7 +2539,7 @@ async fn run_turn_loop(
             }
             Ok(RunBoundary::Settling) => {
                 let delivered = notifications.deliver(conversation);
-                if steer(repl, conversation, display_log)? || delivered {
+                if steer(repl, conversation)? || delivered {
                     run_checkpoint(
                         repl,
                         &cancel,
@@ -2852,7 +2571,7 @@ async fn run_turn_loop(
                             .then_some(accounting.total.total_cost),
                     }
                     .to_string();
-                    emit_logged(repl, display_log, &AgentEvent::Status(summary))?;
+                    repl.emit_event(&AgentEvent::Status(summary))?;
                 }
                 break;
             }
@@ -2866,7 +2585,7 @@ async fn run_turn_loop(
                 )
                 .await?;
                 save_accounted_usage(repl, &cancel, &accounting).await?;
-                emit_logged(repl, display_log, &AgentEvent::Error(error.to_string()))?;
+                repl.emit_event(&AgentEvent::Error(error.to_string()))?;
                 repl.finish_turn()?;
                 break;
             }
@@ -3060,17 +2779,10 @@ async fn persist_cost_usage(
 /// model reads them on its next request instead of after the turn ends.
 /// Commands remain queued for the main input loop. Returns whether messages
 /// were added, so commands alone do not start another model request.
-fn steer(
-    repl: &mut Repl<'_>,
-    conversation: &mut Conversation,
-    display_log: &mut Option<DisplayLog>,
-) -> Result<bool> {
+fn steer(repl: &mut Repl<'_>, conversation: &mut Conversation) -> Result<bool> {
     let mut added = false;
     while let Some((text, images)) = repl.take_pending_message() {
         repl.replay_user_input(&text)?;
-        if let Some(log) = display_log {
-            log.log_user(&text);
-        }
         conversation.add(user_entry(&text, images));
         added = true;
     }
@@ -3083,18 +2795,14 @@ fn mark_cancelled_turn(conversation: &mut Conversation) {
     ));
 }
 
-fn finish_cancelled_turn(
-    repl: &mut Repl<'_>,
-    display_log: &mut Option<DisplayLog>,
-) -> io::Result<()> {
-    emit_logged(repl, display_log, &AgentEvent::Cancelled)?;
+fn finish_cancelled_turn(repl: &mut Repl<'_>) -> io::Result<()> {
+    repl.emit_event(&AgentEvent::Cancelled)?;
     repl.finish_turn()
 }
 
 fn resume_queued_turn(
     repl: &mut Repl<'_>,
     conversation: &mut Conversation,
-    display_log: &mut Option<DisplayLog>,
     cancel: &mut CancellationToken,
 ) -> Result<bool> {
     if !repl.has_pending_input() {
@@ -3102,7 +2810,7 @@ fn resume_queued_turn(
     }
     conversation.strip_agent_progress();
     conversation.strip_memories();
-    if !steer(repl, conversation, display_log)? {
+    if !steer(repl, conversation)? {
         return Ok(false);
     }
     conversation.mark_turn_start();
@@ -3118,21 +2826,12 @@ async fn execute_tools(
     repl: &mut Repl<'_>,
     tool_calls: &[flashmind_types::ToolCall],
     cancel: &CancellationToken,
-    display_log: &mut Option<DisplayLog>,
     accounting: &mut UsageAccounting<'_>,
 ) -> Result<bool, io::Error> {
     for batch in agent.tool_batches(tool_calls) {
         let before = agent.working_dir().map(Path::to_path_buf);
-        let interrupted = run_tool_batch(
-            agent,
-            &batch,
-            conversation,
-            repl,
-            cancel,
-            display_log,
-            accounting,
-        )
-        .await?;
+        let interrupted =
+            run_tool_batch(agent, &batch, conversation, repl, cancel, accounting).await?;
         if let Some(path) = agent.working_dir()
             && before.as_deref() != Some(path)
         {
@@ -3172,7 +2871,6 @@ async fn run_tool_batch(
     conversation: &mut Conversation,
     repl: &mut Repl<'_>,
     cancel: &CancellationToken,
-    display_log: &mut Option<DisplayLog>,
     accounting: &mut UsageAccounting<'_>,
 ) -> io::Result<bool> {
     let mut interrupted = false;
@@ -3201,7 +2899,7 @@ async fn run_tool_batch(
                 }
             }
         };
-        let tapped = log_stream(stream, display_log);
+        let tapped = stream;
         tokio::pin!(tapped);
         let rendered = stream_accounted_events(repl, cancel, &mut tapped, accounting).await;
         if rendered.is_err() {
@@ -3215,31 +2913,6 @@ async fn run_tool_batch(
         .await
         .map_err(io::Error::other)?;
     Ok(interrupted)
-}
-
-/// Show an event and record it in the display log.
-fn emit_logged(
-    repl: &mut Repl<'_>,
-    display_log: &mut Option<DisplayLog>,
-    event: &AgentEvent,
-) -> io::Result<()> {
-    if let Some(log) = display_log.as_mut() {
-        log.log_event(event);
-    }
-    repl.emit_event(event)
-}
-
-/// Record each event of `stream` in the display log as it passes through.
-fn log_stream<'a>(
-    stream: impl Stream<Item = AgentEvent> + 'a,
-    display_log: &'a mut Option<DisplayLog>,
-) -> impl Stream<Item = AgentEvent> + 'a {
-    stream.map(move |event| {
-        if let Some(log) = display_log.as_mut() {
-            log.log_event(&event);
-        }
-        event
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3787,102 +3460,6 @@ mod tests {
         assert_eq!(entries[0].content, "Example task");
     }
 
-    #[tokio::test]
-    async fn a_new_turn_saves_its_directory_before_streaming() {
-        struct CheckedProvider {
-            file: PathBuf,
-            cwd: PathBuf,
-            requested: Arc<tokio::sync::Notify>,
-        }
-
-        #[async_trait::async_trait]
-        impl LlmProvider for CheckedProvider {
-            fn name(&self) -> &str {
-                "checked"
-            }
-            fn provider(&self) -> Provider {
-                Provider::Ollama
-            }
-            fn complete(&self, _: CompletionRequest) -> flashmind_types::CompletionStream {
-                let text = std::fs::read_to_string(&self.file).unwrap();
-                let header: serde_json::Value =
-                    serde_json::from_str(text.lines().next().unwrap()).unwrap();
-                assert_eq!(
-                    header["metadata"]["working_dir"],
-                    self.cwd.to_str().unwrap()
-                );
-                self.requested.notify_one();
-                Box::pin(futures_util::stream::pending())
-            }
-        }
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("sessions");
-        let store = crate::session::open_session_directory(path.clone())
-            .await
-            .unwrap();
-        let key = "example-session";
-        let presence = crate::presence::Presence::with_locator(
-            key,
-            directory.path(),
-            Some(directory.path().join("absent-presence.json")),
-        );
-        let presence_updates = presence.updates();
-        use sha2::{Digest, Sha256};
-        let name: String = Sha256::digest(key)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let file = path.join(format!("{name}.jsonl"));
-        let requested = Arc::new(tokio::sync::Notify::new());
-        let mut agent = Agent::builder(Arc::new(CheckedProvider {
-            file: file.clone(),
-            cwd: directory.path().to_path_buf(),
-            requested: requested.clone(),
-        }))
-        .working_dir(directory.path().to_path_buf())
-        .build_sync();
-        let mut conversation = Conversation::new();
-        conversation.track_saves();
-        conversation.add(ConversationEntry::user("Example task"));
-        let mut repl = Repl::new(Default::default());
-        let mut total = SessionUsage::default();
-        let pricing = ModelPricing::default();
-        let model = agent.llm().model.clone();
-        let catalog = crate::model_completion::ModelCompletion::default();
-        let mut display = None;
-        let mut notifications =
-            Notifications::new(Arc::new(flashmind_core::subagent::AgentManager::new(1, 1)));
-        let turn = run_turn_loop(
-            &mut agent,
-            &mut conversation,
-            &mut repl,
-            UsageAccounting {
-                total: &mut total,
-                pricing: &pricing,
-                model: &model,
-                catalog: &catalog,
-                store: &store,
-                session_key: key,
-                presence: &presence_updates,
-            },
-            &mut display,
-            &mut notifications,
-        );
-        tokio::pin!(turn);
-        tokio::select! {
-            // Without a terminal the renderer may fail before polling the model.
-            result = &mut turn => assert!(result.is_err()),
-            () = requested.notified() => {}
-        }
-        let text = std::fs::read_to_string(file).unwrap();
-        let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-        assert_eq!(
-            header["metadata"]["working_dir"],
-            directory.path().to_str().unwrap()
-        );
-    }
-
     #[test]
     fn parent_and_subagent_usage_include_cache_discounts_in_session_cost() {
         let pricing = ModelPricing {
@@ -4048,81 +3625,6 @@ mod tests {
     }
 
     #[test]
-    fn display_log_reports_failed_saves() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut log = DisplayLog::new(directory.path().to_path_buf());
-        assert!(log.save().is_err());
-    }
-
-    #[test]
-    fn resuming_a_stale_display_log_replays_the_committed_transcript_once() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("display.jsonl");
-        let mut conversation = Conversation::new();
-        conversation.add(ConversationEntry::user("Question."));
-        let mut log = DisplayLog::new(path.clone());
-        log.log_user("Question.");
-        log.events.push(DisplayEvent::Checkpoint {
-            transcript: display_checkpoint(&conversation),
-        });
-        log.save().unwrap();
-        assert!(!DisplayLog::open_for_resume(path.clone(), &conversation).rewrite_required);
-
-        conversation.add(ConversationEntry::assistant("Committed answer."));
-        let restored = DisplayLog::open_for_resume(path, &conversation);
-        assert!(restored.rewrite_required);
-        assert!(matches!(
-            &restored.events[..],
-            [
-                DisplayEvent::User { text },
-                DisplayEvent::Agent { event: AgentEvent::TextDelta(answer) },
-                DisplayEvent::Agent { event: AgentEvent::Done(_) },
-            ] if text == "Question." && answer == "Committed answer."
-        ));
-    }
-
-    #[test]
-    fn display_log_preserves_invoked_skill_text() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("display.jsonl");
-        let mut log = DisplayLog::new(path.clone());
-        log.log_user("Run the /example skill.");
-        log.log_skill("example", "# Instructions\n\nRead the code.\nCheck it.");
-        log.save().unwrap();
-
-        let events = DisplayLog::load(&path);
-        assert_eq!(events.len(), 2);
-        assert!(matches!(
-            &events[1],
-            DisplayEvent::Skill { name, body }
-                if name == "example" && body == "# Instructions\n\nRead the code.\nCheck it."
-        ));
-    }
-
-    #[test]
-    fn display_log_appends_new_events_and_rewrites_after_undo() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("display.jsonl");
-        let mut log = DisplayLog::new(path.clone());
-        log.log_user("first");
-        log.save().unwrap();
-
-        let mut log = DisplayLog::open(path.clone());
-        log.log_event(&AgentEvent::TextDelta("one".into()));
-        let before = log.events.clone();
-        log.log_user("second");
-        log.save().unwrap();
-        assert_eq!(DisplayLog::load(&path).len(), 3);
-
-        log.truncate(before.len());
-        log.save().unwrap();
-        assert_eq!(DisplayLog::load(&path).len(), 2);
-        log.log_event(&AgentEvent::TextDelta("more".into()));
-        log.save().unwrap();
-        assert_eq!(DisplayLog::load(&path).len(), 3);
-    }
-
-    #[test]
     fn cancelled_tools_do_not_duplicate_completed_results() {
         let calls: Vec<_> = ["first", "second", "third"]
             .into_iter()
@@ -4166,157 +3668,6 @@ mod tests {
     }
 
     #[test]
-    fn display_log_restore_drops_last_prompt_and_reply() {
-        let mut log = DisplayLog::new(PathBuf::from("unused"));
-        log.log_user("first");
-        log.log_event(&AgentEvent::TextDelta("one".into()));
-        let before = log.events.clone();
-        log.log_user("second");
-        log.log_skill("example", "Read the code.");
-        log.log_event(&AgentEvent::TextDelta("two".into()));
-        log.truncate(before.len());
-        assert_eq!(log.events.len(), 2);
-        assert!(matches!(&log.events[0], DisplayEvent::User { text } if text == "first"));
-    }
-
-    #[test]
-    fn conversation_undo_works_after_resume_without_snapshot_history() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("example.txt");
-        std::fs::write(&file, "keep edits").unwrap();
-        let mut conversation = Conversation::with_system("instructions");
-        conversation.add(ConversationEntry::user("first"));
-        conversation.add(ConversationEntry::assistant("one"));
-        conversation.add(ConversationEntry::user("second"));
-        conversation.add(ConversationEntry::tool("call", "output"));
-        conversation.add(ConversationEntry::assistant("two"));
-        let saved = serde_json::to_vec(&conversation).unwrap();
-        let mut conversation = serde_json::from_slice(&saved).unwrap();
-        let path = directory.path().join("display.jsonl");
-        let mut log = DisplayLog::new(path.clone());
-        log.log_user("first");
-        log.log_event(&AgentEvent::TextDelta("one".into()));
-        log.log_user("second");
-        log.log_skill("example", "instructions");
-        log.log_event(&AgentEvent::TextDelta("two".into()));
-        log.save().unwrap();
-        let mut display = Some(DisplayLog::open(path.clone()));
-
-        assert!(undo_conversation(&mut conversation, &mut display));
-        assert_eq!(conversation.entries().len(), 3);
-        assert_eq!(conversation.last_assistant_content(), Some("one"));
-        display.as_mut().unwrap().save().unwrap();
-        assert_eq!(DisplayLog::load(&path).len(), 2);
-        assert_eq!(std::fs::read_to_string(file).unwrap(), "keep edits");
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
-
-        assert!(undo_conversation(&mut conversation, &mut display));
-        assert_eq!(conversation.entries().len(), 1);
-        assert_eq!(conversation.entries()[0].content(), "instructions");
-        assert!(display.as_ref().unwrap().events.is_empty());
-        assert!(!undo_conversation(&mut conversation, &mut display));
-    }
-
-    #[test]
-    fn conversation_undo_handles_partial_turns_and_compaction() {
-        let mut conversation = Conversation::with_system("instructions");
-        conversation.add(ConversationEntry::user("before compaction"));
-        conversation.add(ConversationEntry::assistant("old reply"));
-        conversation.add(ConversationEntry::summary("earlier conversation"));
-        let mut display = None;
-        assert!(!undo_conversation(&mut conversation, &mut display));
-        conversation.add(ConversationEntry::user("unfinished"));
-        conversation.mark_turn_start();
-        conversation.add(ConversationEntry::assistant("partial reply"));
-        assert!(undo_conversation(&mut conversation, &mut display));
-        assert_eq!(conversation.entries().len(), 4);
-        assert_eq!(conversation.entries()[1].content(), "before compaction");
-        assert!(conversation.entries()[3].is_summary());
-        assert!(conversation.last_turn().is_empty());
-        assert!(!undo_conversation(&mut conversation, &mut display));
-    }
-
-    #[test]
-    fn compaction_keeps_only_the_latest_summary_and_following_events() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("display.jsonl");
-        let mut log = DisplayLog::new(path.clone());
-        log.log_user("Old question.");
-        log.log_event(&AgentEvent::TextDelta("Old answer.".into()));
-        log.log_event(&AgentEvent::Compacted("Old summary.".into()));
-        log.log_user("Another question.");
-        log.log_event(&AgentEvent::TextDelta("Another answer.".into()));
-        log.save().unwrap();
-        log.log_event(&AgentEvent::Compacted("Latest summary.".into()));
-        log.log_user("Latest question.");
-        log.log_skill("example", "Instructions.");
-        log.log_event(&AgentEvent::ToolStart {
-            id: "example".into(),
-            name: "exec".into(),
-            humanized: "Example command".into(),
-        });
-        log.log_event(&AgentEvent::TextDelta("First reply.".into()));
-        log.log_user("Follow-up question.");
-        log.log_event(&AgentEvent::TextDelta("Latest reply.".into()));
-        log.save().unwrap();
-        let restored = DisplayLog::open(path);
-        assert_eq!(restored.events.len(), 7);
-        assert!(matches!(restored.restore_events(), [
-            DisplayEvent::Agent { event: AgentEvent::Compacted(summary) },
-            DisplayEvent::User { text: question },
-            DisplayEvent::Skill { .. },
-            DisplayEvent::Agent { event: AgentEvent::ToolStart { .. } },
-            DisplayEvent::Agent { event: AgentEvent::TextDelta(first_reply) },
-            DisplayEvent::User { text: follow_up },
-            DisplayEvent::Agent { event: AgentEvent::TextDelta(last_reply) },
-        ] if summary == "Latest summary."
-            && question == "Latest question."
-            && first_reply == "First reply."
-            && follow_up == "Follow-up question."
-            && last_reply == "Latest reply."));
-    }
-
-    #[test]
-    fn opening_an_old_log_prunes_it_on_save() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("display.jsonl");
-        let events = [
-            DisplayEvent::User { text: "old".into() },
-            DisplayEvent::Agent {
-                event: AgentEvent::Compacted("summary".into()),
-            },
-            DisplayEvent::User { text: "new".into() },
-        ];
-        let contents = events
-            .iter()
-            .map(|event| serde_json::to_string(event).unwrap() + "\n")
-            .collect::<String>();
-        std::fs::write(&path, contents).unwrap();
-        let mut log = DisplayLog::open(path.clone());
-        assert_eq!(log.events.len(), 2);
-        log.save().unwrap();
-        let saved = DisplayLog::load(&path);
-        assert!(
-            matches!(&saved[..], [DisplayEvent::Agent { event: AgentEvent::Compacted(_) }, DisplayEvent::User { text }] if text == "new")
-        );
-    }
-
-    #[test]
-    fn restore_without_compaction_replays_the_whole_log() {
-        let mut log = DisplayLog::new(PathBuf::from("unused"));
-        assert!(log.restore_events().is_empty());
-        log.log_user("First question.");
-        log.log_event(&AgentEvent::TextDelta("First answer.".into()));
-        log.log_user("Latest question.");
-        log.log_event(&AgentEvent::TextDelta("Latest answer.".into()));
-        assert_eq!(log.restore_events().len(), 4);
-        assert!(matches!(
-            &log.restore_events()[0],
-            DisplayEvent::User { text } if text == "First question."
-        ));
-    }
-
-    #[test]
     fn restore_without_a_log_replays_the_latest_summary_and_subsequent_entries() {
         let mut conversation = Conversation::new();
         assert!(restore_conversation_entries(&conversation).is_empty());
@@ -4346,23 +3697,6 @@ mod tests {
                 "Latest reply."
             ]
         );
-    }
-
-    #[test]
-    fn failed_compaction_preserves_saved_history() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("display.jsonl");
-        let mut log = DisplayLog::new(path.clone());
-        log.log_user("Original question.");
-        log.log_event(&AgentEvent::TextDelta("Original answer.".into()));
-        log.save().unwrap();
-        let before = std::fs::read(&path).unwrap();
-        log.log_event(&AgentEvent::Error(
-            "Compaction failed. Conversation unchanged.".into(),
-        ));
-        log.save().unwrap();
-        assert!(std::fs::read(&path).unwrap().starts_with(&before));
-        assert_eq!(DisplayLog::load(&path).len(), 3);
     }
 
     #[test]
@@ -4402,5 +3736,159 @@ mod tests {
             !name.contains(&s.chat_key),
             "must not leak chat_key: {name:?}"
         );
+    }
+    #[tokio::test]
+    async fn a_new_turn_saves_its_directory_before_streaming() {
+        struct CheckedProvider {
+            file: PathBuf,
+            cwd: PathBuf,
+            requested: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for CheckedProvider {
+            fn name(&self) -> &str {
+                "checked"
+            }
+            fn provider(&self) -> Provider {
+                Provider::Ollama
+            }
+            fn complete(&self, _: CompletionRequest) -> flashmind_types::CompletionStream {
+                let text = std::fs::read_to_string(&self.file).unwrap();
+                let header: serde_json::Value =
+                    serde_json::from_str(text.lines().next().unwrap()).unwrap();
+                assert_eq!(
+                    header["metadata"]["working_dir"],
+                    self.cwd.to_str().unwrap()
+                );
+                self.requested.notify_one();
+                Box::pin(futures_util::stream::pending())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions");
+        let store = crate::session::open_session_directory(path.clone())
+            .await
+            .unwrap();
+        let key = "example-session";
+        let presence = crate::presence::Presence::with_locator(
+            key,
+            directory.path(),
+            Some(directory.path().join("absent-presence.json")),
+        );
+        let presence_updates = presence.updates();
+        use sha2::{Digest, Sha256};
+        let name: String = Sha256::digest(key)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let file = path.join(format!("{name}.jsonl"));
+        let requested = Arc::new(tokio::sync::Notify::new());
+        let mut agent = Agent::builder(Arc::new(CheckedProvider {
+            file: file.clone(),
+            cwd: directory.path().to_path_buf(),
+            requested: requested.clone(),
+        }))
+        .working_dir(directory.path().to_path_buf())
+        .build_sync();
+        let mut conversation = Conversation::new();
+        conversation.track_saves();
+        conversation.add(ConversationEntry::user("Example task"));
+        let mut repl = Repl::new(Default::default());
+        let mut total = SessionUsage::default();
+        let pricing = ModelPricing::default();
+        let model = agent.llm().model.clone();
+        let catalog = crate::model_completion::ModelCompletion::default();
+        let mut notifications =
+            Notifications::new(Arc::new(flashmind_core::subagent::AgentManager::new(1, 1)));
+        let turn = run_turn_loop(
+            &mut agent,
+            &mut conversation,
+            &mut repl,
+            UsageAccounting {
+                total: &mut total,
+                pricing: &pricing,
+                model: &model,
+                catalog: &catalog,
+                store: &store,
+                session_key: key,
+                presence: &presence_updates,
+            },
+            &mut notifications,
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            // Without a terminal the renderer may fail before polling the model.
+            result = &mut turn => assert!(result.is_err()),
+            () = requested.notified() => {}
+        }
+        let text = std::fs::read_to_string(file).unwrap();
+        let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            header["metadata"]["working_dir"],
+            directory.path().to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn conversation_undo_handles_partial_turns_and_compaction() {
+        let mut conversation = Conversation::with_system("instructions");
+        conversation.add(ConversationEntry::user("before compaction"));
+        conversation.add(ConversationEntry::assistant("old reply"));
+        conversation.add(ConversationEntry::summary("earlier conversation"));
+        assert!(!undo_conversation(&mut conversation));
+        conversation.add(ConversationEntry::user("unfinished"));
+        conversation.mark_turn_start();
+        conversation.add(ConversationEntry::assistant("partial reply"));
+        assert!(undo_conversation(&mut conversation));
+        assert_eq!(conversation.entries().len(), 4);
+        assert_eq!(conversation.entries()[1].content(), "before compaction");
+        assert!(conversation.entries()[3].is_summary());
+        assert!(conversation.last_turn().is_empty());
+        assert!(!undo_conversation(&mut conversation));
+    }
+
+    #[test]
+    fn conversation_undo_works_after_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("example.txt");
+        std::fs::write(&file, "keep edits").unwrap();
+        let mut conversation = Conversation::with_system("instructions");
+        conversation.add(ConversationEntry::user("first"));
+        conversation.add(ConversationEntry::assistant("one"));
+        conversation.add(ConversationEntry::user("second"));
+        conversation.add(ConversationEntry::tool("call", "output"));
+        conversation.add(ConversationEntry::assistant("two"));
+        let saved = serde_json::to_vec(&conversation).unwrap();
+        let mut conversation: Conversation = serde_json::from_slice(&saved).unwrap();
+
+        assert!(undo_conversation(&mut conversation));
+        assert_eq!(conversation.entries().len(), 3);
+        assert_eq!(conversation.last_assistant_content(), Some("one"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "keep edits");
+
+        assert!(undo_conversation(&mut conversation));
+        assert_eq!(conversation.entries().len(), 1);
+        assert_eq!(conversation.entries()[0].content(), "instructions");
+        assert!(!undo_conversation(&mut conversation));
+    }
+
+    #[test]
+    fn a_skill_entry_is_shown_after_the_message_it_ran_with() {
+        let entries = [
+            ConversationEntry::system_message("<skill name=\"example\">\nRead the code.\n</skill>"),
+            ConversationEntry::user("Run the /example skill."),
+            ConversationEntry::assistant("Done."),
+        ];
+        let events = conversation_display_events(&entries);
+        assert!(matches!(
+            &events[..],
+            [
+                DisplayEvent::User { .. },
+                DisplayEvent::Skill { name, body },
+                ..
+            ] if name == "example" && body == "Read the code."
+        ));
     }
 }

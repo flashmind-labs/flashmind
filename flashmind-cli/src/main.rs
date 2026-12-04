@@ -641,11 +641,6 @@ async fn main() -> Result<()> {
             SessionState {
                 subagents,
                 writer,
-                display_log_path: if cli.ephemeral {
-                    None
-                } else {
-                    Some(crate::interactive::display_log_path(&session_key)?)
-                },
                 ephemeral: cli.ephemeral,
                 session_key,
                 model,

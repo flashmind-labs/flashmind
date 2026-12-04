@@ -481,6 +481,7 @@ pub(crate) struct HistoryPage {
     pub entries: Vec<ConversationEntry>,
     /// Where the next older page ends, or `None` if this one reached the
     /// start of the transcript.
+    #[allow(dead_code)]
     pub older: Option<Before>,
 }
 
