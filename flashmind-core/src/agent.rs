@@ -2291,7 +2291,7 @@ mod tests {
             .collect();
         assert_eq!(statuses.len(), 4);
         for (status, delay) in statuses.iter().zip([2, 4, 8, 16]) {
-            assert!(status.contains(&format!("retrying in {delay}s")));
+            assert!(status.contains(&format!("Retrying in {delay}s")));
         }
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 6);

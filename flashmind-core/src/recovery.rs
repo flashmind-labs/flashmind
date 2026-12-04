@@ -9,6 +9,20 @@ const MAX_STREAM_RETRIES: u8 = 10;
 const MAX_STREAM_RETRY_DELAY: Duration = Duration::from_secs(60);
 /// How much of a provider's error message is logged.
 const MAX_LOGGED_ERROR: usize = 500;
+/// How much of it a retry notice shows.
+const MAX_SHOWN_ERROR: usize = 200;
+
+/// The provider's error as a retry notice shows it: one sentence, clipped.
+fn shown(reason: &str) -> String {
+    let line = reason.lines().next().unwrap_or_default().trim();
+    let mut shown: String = line.chars().take(MAX_SHOWN_ERROR).collect();
+    if shown.len() < line.len() {
+        shown.push_str("...");
+    } else if !shown.ends_with(['.', '!', '?']) {
+        shown.push('.');
+    }
+    shown
+}
 
 /// Compaction attempts and stream retries since the last completed response.
 #[derive(Default)]
@@ -101,7 +115,8 @@ impl Agent {
                 if attempts.stream_retries >= MAX_STREAM_RETRIES {
                     tracing::warn!(model = %self.llm().model, attempts = attempts.stream_retries, "LLM stream retry limit reached");
                     yield Outcome::Item(AgentEvent::Status(format!(
-                        "LLM stream retry limit reached after {MAX_STREAM_RETRIES} retries."
+                        "Gave up after {MAX_STREAM_RETRIES} retries. Last error: {}",
+                        shown(&reason),
                     )));
                     yield Outcome::Done(false);
                     return;
@@ -118,8 +133,8 @@ impl Agent {
                     "Retrying interrupted LLM stream"
                 );
                 yield Outcome::Item(AgentEvent::Status(format!(
-                    "LLM stream interrupted, retrying in {}s ({}/{MAX_STREAM_RETRIES})...",
-                    delay.as_secs(), attempts.stream_retries,
+                    "{} Retrying in {}s ({}/{MAX_STREAM_RETRIES}).",
+                    shown(&reason), delay.as_secs(), attempts.stream_retries,
                 )));
                 tokio::select! {
                     biased;

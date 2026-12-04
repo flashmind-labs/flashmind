@@ -530,6 +530,7 @@ pub(crate) fn process_sse_events(
                         timeout_secs = watchdog.current_timeout().as_secs_f64(),
                         "LLM stream timed out"
                     );
+                    crate::http::renew_streaming_connections();
                     yield Err(error.into());
                     return;
                 }
@@ -550,6 +551,7 @@ pub(crate) fn process_sse_events(
                     );
                     // A transport error means the connection is dead.
                     if let EventStreamError::Transport(error) = e {
+                        crate::http::renew_streaming_connections();
                         transport_error = Some(anyhow::Error::new(error));
                         break;
                     }
@@ -613,6 +615,7 @@ pub(crate) fn process_sse_events(
                     elapsed_ms = started.elapsed().as_millis(),
                     "Provider returned an SSE error"
                 );
+                crate::http::renew_streaming_connections();
                 yield Err(error.into());
                 return;
             }

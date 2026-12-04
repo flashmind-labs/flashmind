@@ -14,6 +14,9 @@ use tokio::time::Instant;
 
 use super::media::{ToolMedia, reply_image};
 
+/// The `_meta` key that marks a thought chunk as a flsh status notice.
+const NOTICE: &str = "flsh/notice";
+
 /// The most output of a running tool kept for its live view, in bytes.
 const MAX_PROGRESS: usize = 8 * 1024;
 
@@ -169,6 +172,9 @@ impl Updates {
             AgentEvent::ReasoningDelta(text) if !text.is_empty() => {
                 vec![SessionUpdate::AgentThoughtChunk(chunk(text))]
             }
+            AgentEvent::Status(text) if !text.is_empty() => {
+                vec![SessionUpdate::AgentThoughtChunk(notice(text))]
+            }
             AgentEvent::ToolStart {
                 name,
                 id,
@@ -245,6 +251,18 @@ impl Updates {
 
 fn chunk(text: &str) -> ContentChunk {
     ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+}
+
+/// A status line, such as a retry after the model's stream broke. It goes
+/// out as a thought marked with [`NOTICE`], so a client that knows the mark
+/// shows it as its own line and any other client shows it as thinking.
+fn notice(text: &str) -> ContentChunk {
+    let mut chunk = chunk(text);
+    chunk
+        .meta
+        .get_or_insert_with(Default::default)
+        .insert(NOTICE.into(), json!(true));
+    chunk
 }
 
 fn text_content(text: &str) -> ToolCallContent {
@@ -341,6 +359,20 @@ mod tests {
             panic!("expected completion")
         };
         assert_eq!(card.fields.status, Some(ToolCallStatus::Completed));
+    }
+
+    #[test]
+    fn a_status_goes_out_as_a_marked_thought() {
+        let mut updates = Updates::default();
+        let sent = updates.updates(&AgentEvent::Status("Retrying".into()));
+        let [SessionUpdate::AgentThoughtChunk(chunk)] = sent.as_slice() else {
+            panic!("expected a thought chunk")
+        };
+        assert_eq!(chunk.meta.as_ref().unwrap()[NOTICE], true);
+        let ContentBlock::Text(text) = &chunk.content else {
+            panic!("expected text")
+        };
+        assert_eq!(text.text, "Retrying");
     }
 
     #[test]

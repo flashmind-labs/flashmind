@@ -4,7 +4,7 @@
 //! backoff (2s between retries, 120s total budget). All provider modules use this instead of
 //! raw `reqwest` calls to ensure consistent error handling and metrics.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -60,15 +60,34 @@ static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .expect("failed to build HTTP client")
 });
 
-static STREAMING_HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    streaming_client_builder()
-        .build()
-        .expect("the streaming HTTP client must initialize before requests can run")
+static STREAMING_HTTP_CLIENT: LazyLock<RwLock<Client>> = LazyLock::new(|| {
+    RwLock::new(
+        streaming_client_builder()
+            .build()
+            .expect("the streaming HTTP client must initialize before requests can run"),
+    )
 });
 
 /// Client without a total or read timeout. The stream reader owns its idle deadline.
 pub(crate) fn streaming_http_client() -> Client {
-    STREAMING_HTTP_CLIENT.clone()
+    STREAMING_HTTP_CLIENT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Replaces the streaming client after a stream broke, so the retry opens a
+/// new connection instead of reusing one from the pool. Streams still
+/// running keep the old client until they end.
+pub(crate) fn renew_streaming_connections() {
+    match streaming_client_builder().build() {
+        Ok(client) => {
+            *STREAMING_HTTP_CLIENT
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = client;
+        }
+        Err(error) => tracing::warn!(%error, "Could not renew the streaming HTTP client"),
+    }
 }
 
 /// Builder for a streaming HTTP client without a total or read timeout.
