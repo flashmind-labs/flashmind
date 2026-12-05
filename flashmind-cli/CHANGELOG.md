@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.4.10 - 2026-12-05
+
+### Added
+
+- `read` takes a `ranges` list to read several ranges or files in one call,
+  and accepts `file_path`, `offset` and `limit`.
+- `edit` takes an `edits` list applied all or nothing, and `replace_all`.
+- `find` has a `dir` mode, honors `max_results` in files mode, and its
+  content search takes context lines, `include` globs, `output` = `files` or
+  `count`, and `include_ignored`.
+- `worktree` has a `remove` action, and `create` checks out an existing
+  branch.
+- `exec` asks for `confirmed: true` before force pushes, `pkill`/`killall`,
+  repository and cloud deletes, `terraform destroy` and recursive deletes
+  outside the working directory.
+- `agent_status` shows tool calls, the last tool and idle time.
+- Each session `usage_log` entry lists its requests with the upstream
+  provider, billed model, prompt tokens and cached tokens.
+
+### Changed
+
+- Prompt caching is chosen per model family on OpenRouter: Anthropic also
+  caches the start of the latest turn, Gemini 2.5 and 3 get a system prompt
+  breakpoint, OpenAI and the Responses API get `prompt_cache_key`. Later
+  system notes go to Gemini as user text so they do not break its cache.
+- A timed out command returns what it printed before it was killed.
+- When `exec` leaves lines out, it says how many and saves the full output to
+  a file. `process` status and wait return only new output.
+- MCP tool results are capped at 32 KiB; the rest is saved to a file.
+- `delegate` warns when the subagent model costs over 3x the parent's.
+- One language server runs at a time and stops after two idle minutes.
+- `skill_load` also finds Beep's skills and lists names when one is missing.
+- `bash` and `command` are accepted as names for `exec`.
+
+### Fixed
+
+- `read` with a line range and `show_lines` no longer fails.
+- `exec` and `worktree` recover when the working directory was removed.
+- ACP resume restores the session's working directory and reports subagents
+  that were lost.
+- `lsp` finds a symbol by name when the given line is off.
+
 ## 0.4.9 - 2026-12-05
 
 ### Added
