@@ -31,7 +31,6 @@ pub const SUBAGENT_TOOL_NAMES: &[&str] = &[
     "delegate",
     "agent_status",
     "agent_model",
-    "agent_wait",
     "communicate",
     "agent_terminate",
 ];
@@ -97,8 +96,8 @@ impl Tool for DelegateTool {
 
     fn description(&self) -> &str {
         "Delegate a task to an agent that runs independently in the background. \
-         Returns the agent ID immediately — use `agent_status` to check progress \
-         or `agent_wait` to block until completion."
+         Returns the agent ID immediately. Its final response arrives as a message \
+         when it finishes; use `agent_status` to check progress."
     }
 
     fn parameters(&self) -> Value {
@@ -114,7 +113,7 @@ impl Tool for DelegateTool {
                     "type": "string",
                     "description": "Optional human-readable name for the agent (e.g. 'Researcher'). \
                                     Allows addressing the agent by name in communicate, agent_status, \
-                                    agent_wait, and agent_terminate. Must be unique among active agents."
+                                    and agent_terminate. Must be unique among active agents."
                 },
                 "system_prompt": {
                     "type": "string",
@@ -511,96 +510,6 @@ impl Tool for CommunicateTool {
 }
 
 // ---------------------------------------------------------------------------
-// AgentWaitTool
-// ---------------------------------------------------------------------------
-
-/// Wait for an agent to complete and return its result.
-pub struct AgentWaitTool {
-    manager: Arc<AgentManager>,
-}
-
-impl AgentWaitTool {
-    /// Create a new wait tool.
-    pub fn new(manager: Arc<AgentManager>) -> Self {
-        Self { manager }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WaitArgs {
-    agent: String,
-    timeout_secs: u64,
-}
-
-#[async_trait]
-impl Tool for AgentWaitTool {
-    fn name(&self) -> &str {
-        "agent_wait"
-    }
-
-    fn description(&self) -> &str {
-        "Wait for an agent to complete and return its final response. \
-         Accepts the agent's name or ID. Requires a timeout in seconds."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "agent": {
-                    "type": "string",
-                    "description": "The agent name or ID to wait for."
-                },
-                "timeout_secs": {
-                    "type": "integer",
-                    "description": "Maximum seconds to wait before giving up."
-                }
-            },
-            "required": ["agent", "timeout_secs"]
-        })
-    }
-
-    fn timeout_secs(&self) -> Option<u64> {
-        Some(1800)
-    }
-
-    async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        let args: WaitArgs = ctx.parse_args("agent_wait")?;
-        let timeout = std::time::Duration::from_secs(args.timeout_secs.min(1800));
-
-        let id = self.manager.resolve(&args.agent).await?;
-
-        tokio::select! {
-            result = self.manager.wait(id) => {
-                match result {
-                    Ok(result) => Ok(ToolResult::success(
-                        ctx.tool_call_id,
-                        format!("Agent {} completed:\n\n{result}", args.agent),
-                    )),
-                    Err(e) => Ok(ToolResult::failure(
-                        ctx.tool_call_id,
-                        format!("Agent {} failed: {e}", args.agent),
-                    )),
-                }
-            }
-            _ = tokio::time::sleep(timeout) => {
-                Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    format!("Timed out waiting for agent {} after {}s", args.agent, args.timeout_secs),
-                ))
-            }
-        }
-    }
-
-    fn humanize(&self, args: &Value) -> String {
-        let agent = args.get("agent").and_then(|v| v.as_str()).unwrap_or("?");
-        format!("Waiting for agent {agent}")
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -669,18 +578,6 @@ mod tests {
             serde_json::from_value::<CommunicateArgs>(json!({"unexpected_parameter": true}))
                 .err()
                 .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown field `unexpected_parameter`")
-        );
-    }
-
-    #[test]
-    fn wait_args_rejects_unknown_fields() {
-        let error = serde_json::from_value::<WaitArgs>(json!({"unexpected_parameter": true}))
-            .err()
-            .unwrap();
         assert!(
             error
                 .to_string()
@@ -1076,14 +973,6 @@ mod tests {
         let manager = Arc::new(AgentManager::new(10, 3));
         let tool = AgentTerminateTool::new(manager);
         assert_eq!(tool.name(), "agent_terminate");
-    }
-
-    #[test]
-    fn test_wait_tool_metadata() {
-        let manager = Arc::new(AgentManager::new(10, 3));
-        let tool = AgentWaitTool::new(manager);
-        assert_eq!(tool.name(), "agent_wait");
-        assert_eq!(tool.timeout_secs(), Some(1800));
     }
 
     #[tokio::test]

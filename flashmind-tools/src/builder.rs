@@ -25,8 +25,7 @@ use tokio::sync::RwLock;
 
 #[cfg(feature = "subagent")]
 use crate::subagent::{
-    AgentModelTool, AgentStatusTool, AgentTerminateTool, AgentWaitTool, CommunicateTool,
-    DelegateTool,
+    AgentModelTool, AgentStatusTool, AgentTerminateTool, CommunicateTool, DelegateTool,
 };
 
 use crate::attach::AttachTool;
@@ -470,7 +469,7 @@ impl ToolBuilder {
     }
 
     /// Register subagent management tools: `delegate`, `agent_status`,
-    /// `agent_wait`, `communicate`, `agent_terminate`, `agent_model`.
+    /// `communicate`, `agent_terminate`, `agent_model`.
     #[cfg(feature = "subagent")]
     pub fn subagents(
         self,
@@ -502,8 +501,6 @@ impl ToolBuilder {
             .register(Arc::new(AgentModelTool::new(manager.clone())));
         self.registry
             .register(Arc::new(AgentStatusTool::new(manager.clone())));
-        self.registry
-            .register(Arc::new(AgentWaitTool::new(manager.clone())));
         self.registry
             .register(Arc::new(CommunicateTool::new(manager.clone())));
         self.registry

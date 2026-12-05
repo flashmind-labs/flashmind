@@ -367,7 +367,10 @@ mod tests {
             DiskSkillProvider::discover(vec![]).await.unwrap(),
         ));
         let CodingTools {
-            registry, events, ..
+            subagents,
+            registry,
+            events,
+            ..
         } = build_coding_tools(&Config::default(), provider.clone(), llm.clone(), skills).await;
         let mut agent = Agent::builder(provider.clone())
             .llm(llm)
@@ -395,41 +398,40 @@ mod tests {
             }
             let mut usage_events = Vec::<TokenUsage>::new();
             let mut finished = false;
-            for call in [
-                ToolCall {
-                    id: "spawn".into(),
-                    name: "delegate".into(),
-                    arguments: json!({"task": task, "name": "worker"}),
-                },
-                ToolCall {
-                    id: "wait".into(),
-                    name: "agent_wait".into(),
-                    arguments: json!({"agent": "worker", "timeout_secs": 5}),
-                },
-            ] {
-                let expected_model = agent.llm().model.clone();
-                for batch in agent.tool_batches(&[call]) {
-                    let mut execution = agent.execute_tool_batch(&batch, &cancel);
-                    while let Some(event) = execution.next().await {
-                        if let AgentEvent::SpawnedEvent { model, event, .. } = event {
-                            assert_eq!(model.as_ref(), Some(&expected_model));
-                            match *event {
-                                AgentEvent::Usage(usage) => usage_events.push(usage),
-                                AgentEvent::Done(_) => finished = true,
-                                _ => {}
-                            }
-                        }
-                    }
-                    for done in execution.take_result().unwrap() {
-                        assert!(done.result.is_success(), "{}", done.result.output());
+            let expected_model = agent.llm().model.clone();
+            let mut record = |event: AgentEvent| {
+                if let AgentEvent::SpawnedEvent { model, event, .. } = event {
+                    assert_eq!(model.as_ref(), Some(&expected_model));
+                    match *event {
+                        AgentEvent::Usage(usage) => usage_events.push(usage),
+                        AgentEvent::Done(_) => finished = true,
+                        _ => {}
                     }
                 }
+            };
+            let call = ToolCall {
+                id: "spawn".into(),
+                name: "delegate".into(),
+                arguments: json!({"task": task, "name": "worker"}),
+            };
+            for batch in agent.tool_batches(&[call]) {
+                let mut execution = agent.execute_tool_batch(&batch, &cancel);
+                while let Some(event) = execution.next().await {
+                    record(event);
+                }
+                for done in execution.take_result().unwrap() {
+                    assert!(done.result.is_success(), "{}", done.result.output());
+                }
+            }
+            let worker = subagents.resolve("worker").await.unwrap();
+            subagents.wait(worker).await.unwrap();
+            for event in agent.drain_background_events() {
+                record(event);
             }
             assert!(finished);
             assert_eq!(usage_events.len(), 1);
             assert_eq!(usage_events[0].cache_read_tokens, 800);
             assert_eq!(usage_events[0].cache_creation_tokens, 100);
-            assert!(agent.drain_background_events().is_empty());
         }
         let requests = provider.requests.lock().unwrap();
         assert_eq!(requests.len(), 4);
@@ -507,7 +509,6 @@ mod tests {
                 "agent_model",
                 "agent_status",
                 "agent_terminate",
-                "agent_wait",
                 "attach",
                 "communicate",
                 "delegate",

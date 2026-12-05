@@ -67,8 +67,8 @@ impl SpawnBuilder {
 
     /// Set a human-readable name for the agent (e.g. "Pacifist").
     ///
-    /// Named agents can be addressed by name in `communicate`, `agent_status`,
-    /// `agent_wait`, and `agent_terminate`. Names must be unique among active agents.
+    /// Named agents can be addressed by name in `communicate`, `agent_status`
+    /// and `agent_terminate`. Names must be unique among active agents.
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
