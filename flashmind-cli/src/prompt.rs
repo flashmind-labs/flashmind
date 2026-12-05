@@ -126,7 +126,7 @@ const TOOL_RULES: &[(&str, &str)] = &[
     ),
     (
         "worktree",
-        "`worktree`: list worktrees and changes, create a worktree under .worktrees, or switch the session to one. Switching pins this session's working directory, persists across resume, and is inherited by newly delegated agents. Use list paths when switching; create only when the user asks for a worktree or branch.",
+        "`worktree`: list worktrees and changes, create a worktree under .worktrees (an existing branch is checked out), switch the session to one, or remove one (the session moves to the main checkout if it was inside). Switching pins this session's working directory, persists across resume, and is inherited by newly delegated agents. Use list paths when switching; create only when the user asks for a worktree or branch.",
     ),
     (
         "delegate",
