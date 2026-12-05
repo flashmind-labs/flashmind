@@ -864,11 +864,12 @@ fn files_touched_block(entries: &[&ConversationEntry]) -> Option<String> {
 /// Shared by [`Conversation::summarizable_entry_count`] and the compaction
 /// body so the size gate counts exactly what would be summarized.
 fn is_summarizable(e: &ConversationEntry) -> bool {
-    !e.is_memory()
-        && !e.is_reminder()
-        && !e.is_interaction_mode()
-        && !(e.has_tag(NATIVE_COMPACTION_TAG) && e.kept().is_none())
-        && !matches!(e.kind, EntryKind::SystemPrompt(_))
+    let excluded = e.is_memory()
+        || e.is_reminder()
+        || e.is_interaction_mode()
+        || (e.has_tag(NATIVE_COMPACTION_TAG) && e.kept().is_none())
+        || matches!(e.kind, EntryKind::SystemPrompt(_));
+    !excluded
         && (!e.content().is_empty()
             || matches!(&e.kind, EntryKind::Assistant { tool_calls: Some(calls), .. } if !calls.is_empty()))
 }
