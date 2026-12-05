@@ -76,6 +76,59 @@ pub fn expand_tilde(path: &str) -> Cow<'_, str> {
     Cow::Borrowed(path)
 }
 
+/// Read a text file the way the file tools do: expand `~`, resolve against
+/// `working_dir` and refuse read-protected paths. Errors name the path.
+pub async fn read_text_file(
+    protected: &ProtectedPaths,
+    path: &str,
+    working_dir: Option<&PathBuf>,
+) -> Result<String, String> {
+    let resolved = resolve_path(&expand_tilde(path), working_dir);
+    if protected.is_read_protected(&resolved) {
+        tracing::warn!(path = %resolved.display(), "read blocked: protected path");
+        return Err(format!("Cannot read protected file: {path}"));
+    }
+    tokio::fs::read_to_string(&resolved)
+        .await
+        .map_err(|e| format!("Error reading {}: {e}", resolved.display()))
+}
+
+/// The lines `from..=to` of `content`, 1-indexed, with `to` clamped to the
+/// last line and `None` meaning the end of the file.
+///
+/// Fails when `from` is 0, comes after `to`, or is past the end of the file.
+pub fn select_lines(content: &str, from: usize, to: Option<usize>) -> Result<Vec<&str>, String> {
+    if from == 0 || to == Some(0) {
+        return Err("Invalid line range: line numbers must be >= 1".into());
+    }
+    if let Some(to) = to
+        && from > to
+    {
+        return Err(format!(
+            "Invalid line range: from_line ({from}) > to_line ({to})"
+        ));
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    if from > lines.len() {
+        return Err(format!(
+            "from_line ({from}) exceeds file length ({} lines)",
+            lines.len()
+        ));
+    }
+    let to = to.map_or(lines.len(), |to| to.min(lines.len()));
+    Ok(lines[from - 1..to].to_vec())
+}
+
+/// Prefix each line with its number, counting from `first`.
+pub fn number_lines(first: usize, lines: &[&str]) -> String {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{:>6} | {line}", first + i))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 // === Typed Args ===
 
 #[derive(Deserialize)]
@@ -696,87 +749,26 @@ impl Tool for ReadLinesTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: ReadLinesArgs = ctx.parse_args(self.name())?;
-
-        let path_str = expand_tilde(&args.path);
-        let resolved_path = resolve_path(&path_str, ctx.working_dir);
-
         tracing::debug!(
-            path = %resolved_path.display(),
+            path = %args.path,
             from_line = args.from_line,
             to_line = args.to_line,
             "read_lines requested"
         );
 
-        // Validate line range
-        if args.from_line == 0 || args.to_line == 0 {
-            return Ok(ToolResult::failure(
-                ctx.tool_call_id,
-                "Invalid line range: line numbers must be >= 1",
-            ));
-        }
-        if args.from_line > args.to_line {
-            return Ok(ToolResult::failure(
-                ctx.tool_call_id,
-                format!(
-                    "Invalid line range: from_line ({}) > to_line ({})",
-                    args.from_line, args.to_line
-                ),
-            ));
-        }
-
-        if self.protected.is_read_protected(&resolved_path) {
-            tracing::warn!(path = %resolved_path.display(), "read_lines blocked: protected path");
-            return Ok(ToolResult::failure(
-                ctx.tool_call_id,
-                format!("Error: Cannot read protected file: {}", args.path),
-            ));
-        }
-
-        let content = match tokio::fs::read_to_string(&resolved_path).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(path = %resolved_path.display(), error = %e, "read_lines failed");
-                return Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    format!("Error reading file: {}", e),
-                ));
-            }
+        let from = args.from_line as usize;
+        let to = Some(args.to_line as usize);
+        let content = match read_text_file(&self.protected, &args.path, ctx.working_dir).await {
+            Ok(content) => content,
+            Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
         };
-
-        // Populate cache with full file content
-
-        let lines: Vec<&str> = content.lines().collect();
-        let file_len = lines.len();
-
-        if args.from_line as usize > file_len {
-            return Ok(ToolResult::failure(
+        match select_lines(&content, from, to) {
+            Ok(lines) => Ok(ToolResult::success(
                 ctx.tool_call_id,
-                format!(
-                    "from_line ({}) exceeds file length ({} lines)",
-                    args.from_line, file_len
-                ),
-            ));
+                number_lines(from, &lines),
+            )),
+            Err(error) => Ok(ToolResult::failure(ctx.tool_call_id, error)),
         }
-
-        // Clamp to_line to file length
-        let to_line = (args.to_line as usize).min(file_len);
-        let from_idx = (args.from_line as usize) - 1;
-
-        let output: String = lines[from_idx..to_line]
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{:>6} | {}", from_idx + 1 + i, line))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        tracing::debug!(
-            path = %resolved_path.display(),
-            from_line = args.from_line,
-            to_line = to_line,
-            "read_lines success"
-        );
-
-        Ok(ToolResult::success(ctx.tool_call_id, output))
     }
 
     fn humanize(&self, args: &serde_json::Value) -> String {
@@ -797,6 +789,18 @@ impl Tool for ReadLinesTool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn select_lines_clamps_the_end_and_rejects_bad_starts() {
+        let content = "a\nb\nc\n";
+        assert_eq!(select_lines(content, 2, None).unwrap(), ["b", "c"]);
+        assert_eq!(select_lines(content, 1, Some(9)).unwrap(), ["a", "b", "c"]);
+        assert_eq!(select_lines(content, 3, Some(3)).unwrap(), ["c"]);
+        assert!(select_lines(content, 0, None).is_err());
+        assert!(select_lines(content, 3, Some(2)).is_err());
+        assert!(select_lines(content, 4, None).is_err());
+        assert_eq!(number_lines(9, &["x", "y"]), "     9 | x\n    10 | y");
+    }
+
     #[tokio::test]
     async fn invalid_sort_order_is_rejected() {
         let result = crate::tests::execute_tool(
@@ -1608,7 +1612,8 @@ mod tests {
             .unwrap();
 
         assert!(!result.is_success());
-        assert!(result.output().contains("Error reading file"));
+        assert!(result.output().contains("Error reading "));
+        assert!(result.output().contains("nope.txt"));
     }
 
     #[tokio::test]

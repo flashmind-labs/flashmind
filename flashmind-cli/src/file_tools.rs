@@ -4,7 +4,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use flashmind_core::CancellationToken;
-use flashmind_tools::file_ops::{FileReadTool, FileWriteTool, ReadLinesTool, expand_tilde};
+use flashmind_tools::file_ops::{
+    FileWriteTool, expand_tilde, number_lines, read_text_file, select_lines,
+};
 use flashmind_tools::glob::GlobTool;
 use flashmind_tools::grep::GrepTool;
 use flashmind_tools::lsp::LspManager;
@@ -34,12 +36,7 @@ pub fn register_file_tools(
         registry.remove(name);
     }
     registry.register(Arc::new(ReadTool {
-        full: FileReadTool {
-            protected: protected.clone(),
-        },
-        lines: ReadLinesTool {
-            protected: protected.clone(),
-        },
+        protected: protected.clone(),
     }));
     registry.register(Arc::new(WriteTool {
         tool: FileWriteTool {
@@ -97,8 +94,178 @@ async fn append_diagnostics(
 }
 
 struct ReadTool {
-    full: FileReadTool,
-    lines: ReadLinesTool,
+    protected: Arc<ProtectedPaths>,
+}
+
+/// Most lines one `read` call returns, across all of its ranges.
+const READ_MAX_LINES: usize = 10_000;
+/// Most entries in one `read` call's `ranges`.
+const READ_MAX_RANGES: usize = 20;
+
+/// Arguments for `read`. `file_path`, `offset` and `limit` are accepted
+/// because models carry them over from other harnesses.
+///
+/// The range fields are spelled out rather than flattened so that serde's
+/// unknown-field error lists them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    #[serde(alias = "file_path")]
+    path: Option<String>,
+    from_line: Option<usize>,
+    to_line: Option<usize>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    show_lines: Option<bool>,
+    ranges: Option<Vec<RangeArgs>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RangeArgs {
+    #[serde(alias = "file_path")]
+    path: Option<String>,
+    from_line: Option<usize>,
+    to_line: Option<usize>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+struct Span {
+    from_line: Option<usize>,
+    to_line: Option<usize>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+impl Span {
+    fn is_empty(&self) -> bool {
+        self.from_line.is_none()
+            && self.to_line.is_none()
+            && self.offset.is_none()
+            && self.limit.is_none()
+    }
+
+    /// The 1-indexed inclusive range, `None` for the whole file.
+    fn lines(&self) -> Result<Option<(usize, Option<usize>)>, String> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        if (self.from_line.is_some() || self.to_line.is_some())
+            && (self.offset.is_some() || self.limit.is_some())
+        {
+            return Err("Use either from_line/to_line or offset/limit, not both.".into());
+        }
+        if self.limit == Some(0) {
+            return Err("limit must be at least 1.".into());
+        }
+        let from = match (self.from_line, self.offset) {
+            (Some(from), _) => from,
+            // offset is a start line; some harnesses count from 0.
+            (None, Some(offset)) => offset.max(1),
+            (None, None) => 1,
+        };
+        let to = self
+            .to_line
+            .or_else(|| self.limit.map(|limit| from.saturating_add(limit - 1)));
+        Ok(Some((from, to)))
+    }
+}
+
+/// One file or range for `read` to return.
+struct ReadTarget {
+    path: String,
+    lines: Option<(usize, Option<usize>)>,
+}
+
+impl ReadArgs {
+    fn targets(self) -> Result<Vec<ReadTarget>, String> {
+        let span = Span {
+            from_line: self.from_line,
+            to_line: self.to_line,
+            offset: self.offset,
+            limit: self.limit,
+        };
+        let Some(ranges) = self.ranges else {
+            let path = self.path.ok_or("read needs a path.")?;
+            return Ok(vec![ReadTarget {
+                path,
+                lines: span.lines()?,
+            }]);
+        };
+        if !span.is_empty() {
+            return Err(
+                "With ranges, put from_line/to_line (or offset/limit) inside each entry.".into(),
+            );
+        }
+        if ranges.is_empty() {
+            return Err("ranges is empty.".into());
+        }
+        if ranges.len() > READ_MAX_RANGES {
+            return Err(format!(
+                "read takes at most {READ_MAX_RANGES} ranges per call."
+            ));
+        }
+        ranges
+            .into_iter()
+            .map(|range| {
+                let path = range
+                    .path
+                    .or_else(|| self.path.clone())
+                    .ok_or("Each ranges entry needs a path when read has no path.")?;
+                let span = Span {
+                    from_line: range.from_line,
+                    to_line: range.to_line,
+                    offset: range.offset,
+                    limit: range.limit,
+                };
+                Ok(ReadTarget {
+                    path,
+                    lines: span.lines()?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Lines of `content` for `target`, at most `budget` of them.
+fn render_target(
+    content: &str,
+    target: &ReadTarget,
+    show_lines: Option<bool>,
+    budget: usize,
+) -> Result<(String, usize), String> {
+    let (from, to) = target.lines.unwrap_or((1, None));
+    if content.is_empty() && target.lines.is_none() {
+        return Ok((String::new(), 0));
+    }
+    let lines = select_lines(content, from, to)?;
+    let numbered = show_lines.unwrap_or(target.lines.is_some());
+    let shown = &lines[..lines.len().min(budget)];
+    let mut out = if numbered {
+        number_lines(from, shown)
+    } else if shown.len() == lines.len() && target.lines.is_none() {
+        content.to_owned()
+    } else {
+        shown.join("\n")
+    };
+    if shown.len() < lines.len() {
+        let next = from + shown.len();
+        out = format!(
+            "[Output limit reached after line {}. Read from from_line {next} to see more.]\n\n{out}",
+            next - 1
+        );
+    }
+    Ok((out, shown.len()))
+}
+
+fn target_header(target: &ReadTarget, shown: usize) -> String {
+    match target.lines {
+        Some((from, _)) if shown > 0 => {
+            format!("==> {}:{from}-{} <==", target.path, from + shown - 1)
+        }
+        _ => format!("==> {} <==", target.path),
+    }
 }
 
 #[async_trait]
@@ -108,39 +275,116 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a text file. Use optional from_line/to_line for an inclusive line range, with line numbers."
+        "Read text files. from_line/to_line read an inclusive line range with line numbers. ranges reads several ranges or files in one call. Accepts ~ and absolute paths."
     }
 
     fn parameters(&self) -> Value {
-        let mut schema = self.full.parameters();
-        let range = self.lines.parameters();
-        schema["properties"]["from_line"] = range["properties"]["from_line"].clone();
-        schema["properties"]["to_line"] = range["properties"]["to_line"].clone();
-        schema
+        let range = json!({
+            "from_line": {"type": "integer", "minimum": 1, "description": "First line, 1-indexed. Defaults to 1."},
+            "to_line": {"type": "integer", "minimum": 1, "description": "Last line, inclusive. Defaults to the end of the file."},
+        });
+        let mut entry = range.clone();
+        entry["path"] = json!({"type": "string", "description": "File to read. Defaults to the top-level path."});
+        let mut properties = range;
+        properties["path"] = json!({"type": "string", "description": "File to read."});
+        properties["show_lines"] = json!({
+            "type": "boolean",
+            "description": "Prefix lines with their numbers. Defaults to true for line ranges and false for whole files."
+        });
+        properties["ranges"] = json!({
+            "type": "array",
+            "maxItems": READ_MAX_RANGES,
+            "description": "Several reads in one call, each shown under a ==> path:from-to <== header. Use instead of path's from_line/to_line.",
+            "items": {"type": "object", "additionalProperties": false, "properties": entry}
+        });
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": properties,
+        })
     }
 
-    async fn execute(&self, mut ctx: ToolContext<'_>) -> Result<ToolResult> {
-        if ctx.args.get("from_line").is_some() || ctx.args.get("to_line").is_some() {
-            if ctx.args.get("from_line").is_none() {
-                ctx.args["from_line"] = json!(1);
-            }
-            if ctx.args.get("to_line").is_none() {
-                ctx.args["to_line"] = json!(u32::MAX);
-            }
-            self.lines.execute(ctx).await
-        } else {
-            self.full.execute(ctx).await
+    async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
+        let args: ReadArgs = ctx.parse_args(self.name())?;
+        let show_lines = args.show_lines;
+        let targets = match args.targets() {
+            Ok(targets) => targets,
+            Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
+        };
+        if let [target] = targets.as_slice() {
+            let rendered =
+                match read_text_file(&self.protected, &target.path, ctx.working_dir).await {
+                    Ok(content) => render_target(&content, target, show_lines, READ_MAX_LINES),
+                    Err(error) => Err(error),
+                };
+            return Ok(match rendered {
+                Ok((out, _)) => ToolResult::success(ctx.tool_call_id, out),
+                Err(error) => ToolResult::failure(ctx.tool_call_id, error),
+            });
         }
+        let mut budget = READ_MAX_LINES;
+        let mut sections = Vec::with_capacity(targets.len());
+        let mut failures = 0;
+        for target in &targets {
+            if budget == 0 {
+                sections.push(format!(
+                    "{}\n[Skipped: output limit reached. Read it in another call.]",
+                    target_header(target, 0)
+                ));
+                continue;
+            }
+            let rendered =
+                match read_text_file(&self.protected, &target.path, ctx.working_dir).await {
+                    Ok(content) => render_target(&content, target, show_lines, budget),
+                    Err(error) => Err(error),
+                };
+            sections.push(match rendered {
+                Ok((out, shown)) => {
+                    budget -= shown;
+                    format!("{}\n{out}", target_header(target, shown))
+                }
+                Err(error) => {
+                    failures += 1;
+                    format!("{}\nError: {error}", target_header(target, 0))
+                }
+            });
+        }
+        let output = sections.join("\n\n");
+        Ok(if failures == targets.len() {
+            ToolResult::failure(ctx.tool_call_id, output)
+        } else {
+            ToolResult::success(ctx.tool_call_id, output)
+        })
     }
 
     fn humanize(&self, args: &Value) -> String {
-        self.full.humanize(args)
+        if let Some(ranges) = args.get("ranges").and_then(Value::as_array) {
+            return format!("Reading {} ranges", ranges.len());
+        }
+        let path = args
+            .get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let from = args.get("from_line").or_else(|| args.get("offset"));
+        match (
+            from.and_then(Value::as_u64),
+            args.get("to_line").and_then(Value::as_u64),
+        ) {
+            (Some(from), Some(to)) => format!("Reading {path}:{from}-{to}"),
+            (Some(from), None) => format!("Reading {path} from line {from}"),
+            (None, Some(to)) => format!("Reading {path}:1-{to}"),
+            (None, None) => format!("Reading {path}"),
+        }
     }
+
     fn max_output_bytes(&self) -> usize {
-        self.full.max_output_bytes()
+        512 * 1024
     }
+
     fn max_output_lines(&self) -> usize {
-        self.full.max_output_lines()
+        // Headers and notes on top of READ_MAX_LINES lines of file content.
+        READ_MAX_LINES + 4 * READ_MAX_RANGES
     }
 }
 
@@ -490,6 +734,193 @@ mod tests {
         let empty = fixture.run("read", json!({"path": "empty.txt"})).await;
         assert!(empty.is_success());
         assert!(empty.output().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ranged_reads_accept_show_lines() {
+        let fixture = Fixture::new();
+        fs::write(fixture.dir.path().join("sample.txt"), "one\ntwo\nthree\n").unwrap();
+        let numbered = fixture
+            .run(
+                "read",
+                json!({"path": "sample.txt", "from_line": 2, "to_line": 3, "show_lines": true}),
+            )
+            .await;
+        assert!(numbered.is_success(), "{}", numbered.output());
+        assert_eq!(numbered.output(), "     2 | two\n     3 | three");
+        let plain = fixture
+            .run(
+                "read",
+                json!({"path": "sample.txt", "from_line": 2, "to_line": 3, "show_lines": false}),
+            )
+            .await;
+        assert_eq!(plain.output(), "two\nthree");
+        let whole = fixture
+            .run("read", json!({"path": "sample.txt", "show_lines": true}))
+            .await;
+        assert_eq!(whole.output(), "     1 | one\n     2 | two\n     3 | three");
+    }
+
+    #[tokio::test]
+    async fn read_accepts_every_advertised_argument() {
+        let fixture = Fixture::new();
+        fs::write(fixture.dir.path().join("sample.txt"), "one\ntwo\nthree\n").unwrap();
+        let schema = fixture.registry.get("read").unwrap().parameters();
+        let mut args = json!({});
+        for name in schema["properties"].as_object().unwrap().keys() {
+            if name != "ranges" {
+                args[name] = match name.as_str() {
+                    "path" => json!("sample.txt"),
+                    "show_lines" => json!(true),
+                    _ => json!(1),
+                };
+            }
+        }
+        let result = fixture.run("read", args).await;
+        assert!(result.is_success(), "{}", result.output());
+        let mut entry = json!({});
+        for name in schema["properties"]["ranges"]["items"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+        {
+            entry[name] = if name == "path" {
+                json!("sample.txt")
+            } else {
+                json!(1)
+            };
+        }
+        let result = fixture
+            .run("read", json!({"ranges": [entry], "show_lines": true}))
+            .await;
+        assert!(result.is_success(), "{}", result.output());
+    }
+
+    #[tokio::test]
+    async fn read_accepts_other_harness_argument_names() {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.dir.path().join("sample.txt"),
+            "one\ntwo\nthree\nfour\n",
+        )
+        .unwrap();
+        let window = fixture
+            .run(
+                "read",
+                json!({"file_path": "sample.txt", "offset": 2, "limit": 2}),
+            )
+            .await;
+        assert!(window.is_success(), "{}", window.output());
+        assert_eq!(window.output(), "     2 | two\n     3 | three");
+        let head = fixture
+            .run("read", json!({"path": "sample.txt", "limit": 1}))
+            .await;
+        assert_eq!(head.output(), "     1 | one");
+        let tail = fixture
+            .run("read", json!({"path": "sample.txt", "offset": 4}))
+            .await;
+        assert_eq!(tail.output(), "     4 | four");
+        let mixed = fixture
+            .run(
+                "read",
+                json!({"path": "sample.txt", "from_line": 1, "limit": 2}),
+            )
+            .await;
+        assert!(!mixed.is_success());
+    }
+
+    #[tokio::test]
+    async fn read_errors_name_the_read_tool() {
+        let fixture = Fixture::new();
+        fs::write(fixture.dir.path().join("sample.txt"), "one\n").unwrap();
+        for args in [
+            json!({"path": "sample.txt", "head": 3}),
+            json!({"path": "sample.txt", "from_line": 1, "to_line": 2, "head": 3}),
+        ] {
+            let result = fixture.run("read", args).await;
+            assert!(!result.is_success());
+            assert!(result.output().contains("'read'"), "{}", result.output());
+            assert!(result.output().contains("from_line"), "{}", result.output());
+            assert!(
+                !result.output().contains("read_lines"),
+                "{}",
+                result.output()
+            );
+            assert!(
+                !result.output().contains("file_read"),
+                "{}",
+                result.output()
+            );
+        }
+        let missing = fixture.run("read", json!({"path": "missing.txt"})).await;
+        assert!(!missing.is_success());
+        assert!(
+            missing.output().contains("missing.txt"),
+            "{}",
+            missing.output()
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_several_ranges_and_files_in_one_call() {
+        let fixture = Fixture::new();
+        let numbers: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+        fs::write(fixture.dir.path().join("a.txt"), &numbers).unwrap();
+        fs::write(fixture.dir.path().join("b.txt"), "beta\n").unwrap();
+        let result = fixture
+            .run(
+                "read",
+                json!({"path": "a.txt", "ranges": [
+                    {"from_line": 2, "to_line": 3},
+                    {"from_line": 29, "to_line": 99},
+                    {"path": "b.txt"},
+                    {"path": "missing.txt"},
+                ]}),
+            )
+            .await;
+        assert!(result.is_success(), "{}", result.output());
+        let output = result.output();
+        assert!(output.contains("==> a.txt:2-3 <==\n     2 | line 2\n     3 | line 3"));
+        assert!(output.contains("==> a.txt:29-30 <==\n    29 | line 29\n    30 | line 30"));
+        assert!(output.contains("==> b.txt <==\nbeta\n"));
+        assert!(output.contains("==> missing.txt <==\nError: "));
+        assert!(!output.contains("line 4\n"));
+
+        let all_missing = fixture
+            .run(
+                "read",
+                json!({"ranges": [{"path": "x.txt"}, {"path": "y.txt"}]}),
+            )
+            .await;
+        assert!(!all_missing.is_success());
+        let no_path = fixture
+            .run("read", json!({"ranges": [{"from_line": 1}]}))
+            .await;
+        assert!(!no_path.is_success());
+        let both = fixture
+            .run(
+                "read",
+                json!({"path": "a.txt", "from_line": 1, "ranges": [{"to_line": 2}]}),
+            )
+            .await;
+        assert!(!both.is_success());
+    }
+
+    #[tokio::test]
+    async fn multi_range_reads_share_one_line_budget() {
+        let fixture = Fixture::new();
+        fs::write(fixture.dir.path().join("big.txt"), "x\n".repeat(6_000)).unwrap();
+        let result = fixture
+            .run(
+                "read",
+                json!({"ranges": [{"path": "big.txt"}, {"path": "big.txt"}, {"path": "big.txt"}]}),
+            )
+            .await;
+        assert!(result.is_success());
+        let output = result.output();
+        assert!(output.contains("Output limit reached after line 4000"));
+        assert!(output.contains("[Skipped: output limit reached"));
+        assert!(output.lines().filter(|line| *line == "x").count() <= READ_MAX_LINES);
     }
 
     #[tokio::test]
