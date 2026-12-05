@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.7 - 2026-12-05
+
+### Changed
+
+- Subagents no longer hold up a turn. The `agent_wait` tool is gone: the
+  main agent ends its turn and is woken with each subagent's result, so your
+  messages and steers go through while subagents run.
+
+### Fixed
+
+- `flsh -p` waits for the subagents it started and answers with their
+  results, instead of exiting while they still run.
+
 ## 0.4.6 - 2026-12-04
 
 ### Fixed
