@@ -3038,6 +3038,7 @@ async fn oneshot_model_failure_keeps_the_input_and_completed_tool_result() {
             json: false,
             final_check: None,
             jobs: None,
+            subagents: None,
         },
         &ModelPricing::default(),
         &store,
@@ -4015,6 +4016,76 @@ impl LlmProvider for GatedModel {
             })),
         )
     }
+}
+
+#[tokio::test]
+async fn a_oneshot_run_waits_for_its_subagents_and_answers_with_their_results() {
+    use flashmind_memory::session::SessionStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(dir.path().join("sessions")).unwrap();
+    let parent = Arc::new(tokio::sync::Notify::new());
+    let script = Script::new([
+        Reply::Paused {
+            release: parent.clone(),
+        },
+        Reply::Text("Verdict."),
+    ]);
+    let Opened {
+        key,
+        mut agent,
+        mut conversation,
+        ..
+    } = Scripted {
+        script: script.clone(),
+        pricing: ModelPricing::default(),
+    }
+    .open(dir.path(), None, false)
+    .await
+    .unwrap();
+    let manager = Arc::new(flashmind_core::AgentManager::new(1, 1));
+    let child = Arc::new(tokio::sync::Notify::new());
+    manager
+        .spawn(
+            flashmind_core::SpawnBuilder::new("Review it.", Arc::new(GatedModel(child.clone())))
+                .name("reviewer"),
+        )
+        .await
+        .expect("the subagent starts");
+
+    let pricing = ModelPricing::default();
+    let run = crate::interactive::run_oneshot(
+        &mut agent,
+        &mut conversation,
+        crate::interactive::OneShot {
+            prompt: "One-shot prompt.".into(),
+            json: false,
+            final_check: None,
+            jobs: None,
+            subagents: Some(manager),
+        },
+        &pricing,
+        &store,
+        &key,
+    );
+    // The subagent is released only once the parent's first answer is under
+    // way, so the run must wait for it to answer.
+    let release = async {
+        script.called.notified().await;
+        parent.notify_one();
+        child.notify_one();
+    };
+    let (result, ()) = tokio::join!(run, release);
+    result.unwrap();
+
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("Subagent reviewer"))
+    );
 }
 
 #[tokio::test]

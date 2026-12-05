@@ -60,14 +60,10 @@ async fn main() -> anyhow::Result<()> {
         "Both sides have answered. Give the verdict.",
     ];
     for (turn, input) in inputs.into_iter().enumerate() {
-        // Before the verdict, wait until both debaters have answered.
-        let mut answered = 0;
-        while turn > 0 && answered < 2 {
+        // Before the verdict, wait until every debater has answered.
+        while turn > 0 && (notifications.active_count().await > 0 || notifications.has_finished()) {
             notifications.finished().await;
-            for entry in notifications.take_completed() {
-                conversation.add(entry);
-                answered += 1;
-            }
+            notifications.deliver(&mut conversation);
         }
 
         let cancel = CancellationToken::new();

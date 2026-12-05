@@ -605,6 +605,7 @@ async fn main() -> Result<()> {
                     .unwrap_or(false)
                     .then_some(prompt::FINAL_CHECK),
                 jobs: Some(jobs.clone()),
+                subagents: Some(subagents.clone()),
             },
             &pricing,
             &store,

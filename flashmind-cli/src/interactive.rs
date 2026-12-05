@@ -518,6 +518,9 @@ pub struct OneShot<'a> {
     pub final_check: Option<&'a str>,
     /// The run's background jobs, reported to the model as they end.
     pub jobs: Option<flashmind_tools::background::Jobs>,
+    /// The run's subagents. Their results start another turn, and the run
+    /// ends once none is left running.
+    pub subagents: Option<Arc<AgentManager>>,
 }
 
 pub async fn run_oneshot(
@@ -528,6 +531,7 @@ pub async fn run_oneshot(
         json,
         final_check,
         jobs,
+        subagents,
     }: OneShot<'_>,
     pricing: &ModelPricing,
     store: &SessionStore,
@@ -552,6 +556,7 @@ pub async fn run_oneshot(
     let cancel = CancellationToken::new();
     let cwd = agent.working_dir().unwrap_or(Path::new(".")).to_path_buf();
     let mut watch = jobs.map(crate::oneshot_jobs::JobWatch::new);
+    let mut notifications = subagents.map(Notifications::new);
     // A final check is a second user turn, sent once the first one has ended.
     let mut inputs = std::collections::VecDeque::from([prompt_input(&cwd, prompt)]);
     inputs.extend(final_check.map(|check| prompt_input(&cwd, check.to_owned())));
@@ -609,8 +614,18 @@ pub async fn run_oneshot(
                         if let Some(note) = watch.as_mut().and_then(|watch| watch.ended_note()) {
                             conversation.add(ConversationEntry::system_message(note));
                         }
+                        if let Some(notifications) = &mut notifications {
+                            notifications.deliver(conversation);
+                        }
                     }
-                    RunBoundary::Settling => {}
+                    RunBoundary::Settling => {
+                        if notifications
+                            .as_mut()
+                            .is_some_and(|notifications| notifications.deliver(conversation))
+                        {
+                            run.continue_turn();
+                        }
+                    }
                 }
             }
         }
@@ -632,6 +647,13 @@ pub async fn run_oneshot(
             .and_then(|watch| watch.still_running_prompt())
         {
             inputs.push_front(prompt_input(&cwd, prompt));
+        } else if let Some(notifications) = &mut notifications
+            && (notifications.has_finished() || notifications.active_count().await > 0)
+        {
+            // The answer waits for every subagent the turn started.
+            notifications.finished().await;
+            notifications.deliver(conversation);
+            inputs.push_front(AgentInput::Resume);
         }
     }
     store.update_session_usage(key, &usage, None).await?;

@@ -14,7 +14,7 @@ On Linux, the `plot` feature needs Fontconfig and FreeType development packages
 | Web | `http_request`, `brave_search`, `web_scrape`, `web_crawl` |
 | Database | `sqlite_query`, `postgres_query`, `mysql_query`, `redis_query` |
 | Audio/Visual | `tts`, `transcribe`, `image_gen`, `video_gen` |
-| Multi-agent | `delegate`, `communicate`, `agent_status`, `agent_wait` |
+| Multi-agent | `delegate`, `communicate`, `agent_status` |
 | MCP | `mcp_add`, `mcp_list`, `mcp_remove` |
 
 ## Usage
