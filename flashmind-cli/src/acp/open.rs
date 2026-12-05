@@ -18,7 +18,9 @@ use super::usage::Meter;
 
 use crate::config::Config;
 use crate::provider::fetch_pricing;
-use crate::session::{load_session, new_conversation, new_session_key, open_session_store_for};
+use crate::session::{
+    ChildSaver, load_session, new_conversation, new_session_key, open_session_store_for,
+};
 use crate::session_title::TitleWriter;
 use crate::{Cli, Startup, start_session};
 
@@ -135,6 +137,7 @@ impl Opener for FlshOpener {
             jobs,
             ..
         } = start_session(&self.cli, &self.config, &model, cwd, subagents).await?;
+        manager.set_child_transcripts(Arc::new(ChildSaver::new(store.clone(), &key)));
         let provider = agent.provider_arc().clone();
         let pricing = async {
             tokio::time::timeout(PRICING_TIMEOUT, fetch_pricing(&provider, &model))

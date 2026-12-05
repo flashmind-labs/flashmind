@@ -175,17 +175,7 @@ pub async fn run_clean(days: u64, dry_run: bool) -> Result<()> {
             inspected += 1;
             match open_session_directory(db.clone()).await {
                 Ok(store) => match if dry_run {
-                    let cutoff = chrono::Utc::now().timestamp()
-                        - i64::try_from(days)?
-                            .checked_mul(86400)
-                            .context("retention overflow")?;
-                    store.list_sessions().await.map(|sessions| {
-                        sessions
-                            .iter()
-                            .filter(|s| s.last_updated < cutoff)
-                            .map(|s| s.entry_count as u64)
-                            .sum()
-                    })
+                    store.prunable(u32::try_from(days)?).await
                 } else {
                     store.prune(u32::try_from(days)?).await
                 } {

@@ -573,6 +573,10 @@ async fn main() -> Result<()> {
     let mut conversation = session::new_conversation(&system_prompt);
     let writer = store.claim_writer(&session_key)?;
     if let Some(prompt) = cli.prompt {
+        subagents.set_child_transcripts(Arc::new(session::ChildSaver::new(
+            store.clone(),
+            &session_key,
+        )));
         let presence =
             presence::Presence::open(&session_key, agent.working_dir().unwrap_or(Path::new(".")));
         // The title is written while the turn runs. An ephemeral session is

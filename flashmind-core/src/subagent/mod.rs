@@ -20,5 +20,5 @@ pub mod notifications;
 
 pub use builder::SpawnBuilder;
 pub use handle::{AgentHandle, AgentStatus, SubagentEvent};
-pub use manager::AgentManager;
+pub use manager::{AgentManager, ChildInfo, ChildTranscripts};
 pub use notifications::{Notification, Notifications};

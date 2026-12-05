@@ -1,15 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
-use flashmind_core::{CompletedToolCall, Conversation, ConversationEntry, EntryKind};
+use async_trait::async_trait;
+use flashmind_core::{
+    ChildInfo, ChildTranscripts, CompletedToolCall, Conversation, ConversationEntry, EntryKind,
+};
 use flashmind_memory::session::{
     SessionEntry, SessionEntryKind, SessionStore, SessionSummary, SessionWriter,
 };
-use flashmind_types::{AgentEvent, SessionId};
+use flashmind_types::{AgentEvent, Model, SessionId};
 
 use crate::paths::data_dir;
 
@@ -69,6 +72,111 @@ pub async fn list_all_sessions() -> Result<Vec<(SessionStore, Vec<SessionSummary
 
 pub fn new_session_key() -> String {
     format!("session_{}", uuid::Uuid::new_v4().as_simple())
+}
+
+/// Saves each delegated agent as its own session beside its parent, under
+/// the key `agent_<id>`. The header names the parent, so the agent is not
+/// listed.
+pub(crate) struct ChildSaver {
+    /// The open session and where it is saved.
+    current: Mutex<(SessionStore, String)>,
+    /// Each opened agent's store and write claim, which stay put when the
+    /// session changes. The claim keeps another session from opening the
+    /// agent while it runs.
+    homes: Mutex<HashMap<uuid::Uuid, Home>>,
+}
+
+struct Home {
+    store: SessionStore,
+    writer: Option<Arc<SessionWriter>>,
+}
+
+impl ChildSaver {
+    pub(crate) fn new(store: SessionStore, parent: &str) -> Self {
+        Self {
+            current: Mutex::new((store, parent.to_owned())),
+            homes: Mutex::default(),
+        }
+    }
+
+    /// Agents spawned from now on belong to `parent`, saved in `store`.
+    pub(crate) fn follow(&self, store: &SessionStore, parent: &str) {
+        *self.current.lock().unwrap_or_else(|e| e.into_inner()) =
+            (store.clone(), parent.to_owned());
+    }
+
+    fn key(id: uuid::Uuid) -> String {
+        format!("agent_{}", id.as_simple())
+    }
+
+    fn home(&self, id: uuid::Uuid) -> Result<(SessionStore, Option<Arc<SessionWriter>>)> {
+        let homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        let home = homes.get(&id).context("the agent was not opened")?;
+        Ok((home.store.clone(), home.writer.clone()))
+    }
+}
+
+#[async_trait]
+impl ChildTranscripts for ChildSaver {
+    async fn opened(&self, child: &ChildInfo<'_>) -> Result<()> {
+        let key = Self::key(child.id);
+        let (store, parent) = self
+            .current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let title: String = child.name.map_or_else(
+            || {
+                child
+                    .task
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect()
+            },
+            str::to_owned,
+        );
+        let writer = store.claim_writer(&key)?.map(Arc::new);
+        store
+            .save_child(
+                &key,
+                &parent,
+                Some(&title),
+                Some(&child.model.to_string()),
+                child.working_dir.and_then(Path::to_str),
+            )
+            .await?;
+        self.homes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(child.id, Home { store, writer });
+
+        Ok(())
+    }
+
+    async fn model_changed(&self, id: uuid::Uuid, model: &Model) -> Result<()> {
+        let (store, _) = self.home(id)?;
+        store.update_model(&Self::key(id), model).await
+    }
+
+    fn closed(&self, id: uuid::Uuid) {
+        self.homes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+
+    async fn append(&self, id: uuid::Uuid, entries: &[ConversationEntry]) -> Result<()> {
+        let key = Self::key(id);
+        let (store, writer) = self.home(id)?;
+        let entries: Vec<SessionEntry> = entries
+            .iter()
+            .map(|entry| conv_to_session(entry, &key, 0))
+            .collect();
+        store.append(&key, &entries, writer).await.map(drop)
+    }
 }
 
 /// Provider cache routing shared by every session and subagent in `dir`.
@@ -825,6 +933,70 @@ fn format_session_age_at(unix_ts: i64, now: chrono::DateTime<chrono::Utc>) -> St
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
+
+    #[tokio::test]
+    async fn a_delegated_agent_is_saved_beside_its_parent_and_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let mut parent = new_conversation("system");
+        parent.add(ConversationEntry::user("delegate this"));
+        append_unsaved(&store, "session_parent", &mut parent, None)
+            .await
+            .unwrap();
+        let saver = ChildSaver::new(store.clone(), "session_parent");
+        let id = uuid::Uuid::new_v4();
+        let model: flashmind_types::Model = "ollama:example".parse().unwrap();
+        let info = ChildInfo {
+            id,
+            name: None,
+            task: "Inspect the code.\nThen report.",
+            model: &model,
+            working_dir: Some(Path::new("/path/to/work")),
+        };
+        saver.opened(&info).await.unwrap();
+        let key = format!("agent_{}", id.as_simple());
+        // While the agent runs, no other session can open it for writing.
+        assert!(store.claim_writer(&key).is_err());
+        saver
+            .append(
+                id,
+                &[
+                    ConversationEntry::user("Inspect the code."),
+                    ConversationEntry::assistant("Done."),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let loaded = store.load(&key).await.unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].content, "Done.");
+        let header = store.header(&key).await.unwrap().unwrap();
+        saver
+            .model_changed(id, &"ollama:other".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.header(&key).await.unwrap().unwrap().model.as_deref(),
+            Some("ollama:other")
+        );
+        assert_eq!(header.title.as_deref(), Some("Inspect the code."));
+        assert_eq!(header.model.as_deref(), Some("ollama:example"));
+        assert_eq!(header.working_dir.as_deref(), Some("/path/to/work"));
+        let listed = store.list_sessions().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].chat_key, "session_parent");
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+            .find(|text| text.contains(&key) && text.contains("\"parent\":\"session_parent\""));
+        assert!(file.is_some(), "the child header names its parent");
+        saver.closed(id);
+        assert!(
+            store.claim_writer(&key).is_ok(),
+            "the claim ends with the agent"
+        );
+    }
 
     #[tokio::test]
     async fn ephemeral_sessions_are_not_available_to_a_new_store() {

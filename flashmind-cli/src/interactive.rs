@@ -1195,6 +1195,8 @@ pub async fn run_interactive(
         repl.set_renderer_width(w.saturating_sub(1) as usize);
     }
     let mut session_key = state.session_key;
+    let children = Arc::new(crate::session::ChildSaver::new(store.clone(), &session_key));
+    state.subagents.set_child_transcripts(children.clone());
     let mut active = ModelChoice {
         model: state.model,
         pricing: state.pricing,
@@ -1577,6 +1579,7 @@ pub async fn run_interactive(
                     config.session_auto_compact = None;
                     crate::autocompact::apply_settings(agent, config);
                     session_key = new_session_key();
+                    children.follow(store, &session_key);
                     drop(std::mem::replace(
                         &mut writer,
                         store.claim_writer(&session_key)?,
@@ -1866,6 +1869,7 @@ pub async fn run_interactive(
                             *store = new_store.clone();
                             drop(std::mem::replace(&mut writer, new_writer));
                             session_key = chosen.summary.chat_key.clone();
+                            children.follow(store, &session_key);
                             if let Some(dir) = agent.working_dir() {
                                 agent.llm_mut().session_id = Some(crate::session::cache_key(dir)?);
                             }
@@ -2010,6 +2014,7 @@ pub async fn run_interactive(
                     config.session_auto_compact = None;
                     crate::autocompact::apply_settings(agent, config);
                     session_key = new_key;
+                    children.follow(store, &session_key);
                     drop(std::mem::replace(&mut writer, new_writer));
                     presence.switch(&session_key, agent.working_dir().unwrap_or(Path::new(".")));
                     title.switch(Some(fork_title.clone()));

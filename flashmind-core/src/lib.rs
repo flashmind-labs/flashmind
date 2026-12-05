@@ -66,6 +66,8 @@ pub use agent::{
 pub use conversation::{CompactionResult, Conversation, ConversationEntry, EntryKind};
 pub use recovery::RecoveryAttempts;
 #[cfg(feature = "subagent")]
-pub use subagent::{AgentHandle, AgentManager, AgentStatus, SpawnBuilder};
+pub use subagent::{
+    AgentHandle, AgentManager, AgentStatus, ChildInfo, ChildTranscripts, SpawnBuilder,
+};
 pub use tokio_util::sync::CancellationToken;
 pub use tool_execution::{CompletedToolCall, ToolBatch, ToolBatchEvent};

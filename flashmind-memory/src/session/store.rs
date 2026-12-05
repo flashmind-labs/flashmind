@@ -22,6 +22,10 @@ struct Metadata {
     last_usage: Option<String>,
     total_usage: Option<SessionUsage>,
     reasoning: Option<ReasoningLevel>,
+    /// The key of the session that started this one, for the conversation of
+    /// a delegated agent. Such a session is not listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<String>,
     /// What each turn spent, oldest first, so readers can tell when the
     /// session's cost was spent. Kept apart from the entries, which a
     /// compaction rewrites.
@@ -282,6 +286,7 @@ impl SessionStore {
                         last_usage: summary.last_usage,
                         total_usage: summary.total_usage,
                         reasoning,
+                        parent: None,
                         usage_log: Vec::new(),
                     },
                 },
@@ -605,22 +610,32 @@ impl SessionStore {
         })
         .await
     }
+    /// Clear sessions whose last entry is older than `days`, and the agents
+    /// they delegated to, whatever those agents' age. An agent whose parent
+    /// is missing is cleared when it is old itself. Returns how many entries were cleared.
     pub async fn prune(&self, days: u32) -> Result<u64> {
         let cutoff = chrono::Utc::now().timestamp() - i64::from(days) * 86400;
         self.access(true, move |data| {
             let mut count = 0;
-            for s in data.values_mut() {
-                if s.entries
-                    .iter()
-                    .map(|e| e.created_at)
-                    .max()
-                    .is_some_and(|ts| ts < cutoff)
-                {
-                    count += s.entries.len() as u64;
-                    s.entries.clear();
+            for key in expired(data, cutoff) {
+                if let Some(session) = data.get_mut(&key) {
+                    count += session.entries.len() as u64;
+                    session.entries.clear();
                 }
             }
             Ok(count)
+        })
+        .await
+    }
+    /// How many entries [`prune`](Self::prune) would clear.
+    pub async fn prunable(&self, days: u32) -> Result<u64> {
+        let cutoff = chrono::Utc::now().timestamp() - i64::from(days) * 86400;
+        self.access(false, move |data| {
+            Ok(expired(data, cutoff)
+                .iter()
+                .filter_map(|key| data.get(key))
+                .map(|session| session.entries.len() as u64)
+                .sum())
         })
         .await
     }
@@ -628,7 +643,7 @@ impl SessionStore {
         self.access(false, |data| {
             let mut result = Vec::new();
             for (key, s) in data.iter() {
-                if s.entries.is_empty() {
+                if s.entries.is_empty() || s.meta.parent.is_some() {
                     continue;
                 }
                 let mut entries = s.entries.iter().collect::<Vec<_>>();
@@ -706,6 +721,33 @@ impl SessionStore {
             working_dir.map(str::to_owned),
         );
         self.meta(key, move |m| {
+            m.title = title;
+            m.model = model;
+            m.working_dir = working_dir;
+        })
+        .await
+    }
+    /// Create the session of an agent that `parent` delegated to, with its
+    /// settings, in one write. It is left out of
+    /// [`list_sessions`](Self::list_sessions), cleared by
+    /// [`prune`](Self::prune) with its parent, and still opens by its own
+    /// key. Call it before the first entry, so the header never lacks them.
+    pub async fn save_child(
+        &self,
+        key: &str,
+        parent: &str,
+        title: Option<&str>,
+        model: Option<&str>,
+        working_dir: Option<&str>,
+    ) -> Result<()> {
+        let parent = parent.to_owned();
+        let (title, model, working_dir) = (
+            title.map(str::to_owned),
+            model.map(str::to_owned),
+            working_dir.map(str::to_owned),
+        );
+        self.meta(key, move |m| {
+            m.parent = Some(parent);
             m.title = title;
             m.model = model;
             m.working_dir = working_dir;
@@ -802,6 +844,30 @@ impl SessionStore {
     pub async fn delete_meta(&self, key: &str) -> Result<()> {
         self.meta(key, |m| *m = Metadata::default()).await
     }
+}
+/// The sessions to clear: those last written before `cutoff`, and agents
+/// whose parent is cleared, empty or expired. An agent whose parent has no
+/// file yet goes by its own age.
+fn expired(data: &BTreeMap<String, Session>, cutoff: i64) -> Vec<String> {
+    let old = |session: &Session| {
+        session
+            .entries
+            .iter()
+            .map(|e| e.created_at)
+            .max()
+            .is_some_and(|ts| ts < cutoff)
+    };
+    data.iter()
+        .filter(|(_, session)| match &session.meta.parent {
+            None => old(session),
+            Some(parent) => match data.get(parent) {
+                // Its parent may not be saved yet.
+                None => old(session),
+                Some(parent) => parent.entries.is_empty() || old(parent),
+            },
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
 }
 fn session_path(dir: &Path, key: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
@@ -2027,6 +2093,79 @@ mod tests {
                 .len(),
             2
         );
+    }
+    #[tokio::test]
+    async fn a_child_session_has_its_parent_in_the_header_and_is_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        store
+            .append("parent", &[entry("parent", "question", 0)], None)
+            .await
+            .unwrap();
+        store
+            .save_child(
+                "agent_1",
+                "parent",
+                Some("Scout"),
+                Some("p:m"),
+                Some("/path/to/work"),
+            )
+            .await
+            .unwrap();
+        store
+            .append("agent_1", &[entry("agent_1", "task", 0)], None)
+            .await
+            .unwrap();
+
+        let header = fs::read_to_string(session_path(dir.path(), "agent_1")).unwrap();
+        let header: serde_json::Value =
+            serde_json::from_str(header.lines().next().unwrap()).unwrap();
+        assert_eq!(header["metadata"]["parent"], "parent");
+        assert_eq!(header["metadata"]["working_dir"], "/path/to/work");
+        assert_eq!(store.load("agent_1").await.unwrap()[0].content, "task");
+        let listed = store.list_sessions().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].chat_key, "parent");
+        let parent = fs::read_to_string(session_path(dir.path(), "parent")).unwrap();
+        let parent: serde_json::Value =
+            serde_json::from_str(parent.lines().next().unwrap()).unwrap();
+        assert!(parent["metadata"].get("parent").is_none());
+    }
+    #[tokio::test]
+    async fn agents_are_pruned_with_their_parent_and_counted_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let write = |key: &'static str, parent: Option<&'static str>, at: i64| {
+            let store = store.clone();
+            async move {
+                if let Some(parent) = parent {
+                    store
+                        .save_child(key, parent, None, None, None)
+                        .await
+                        .unwrap();
+                }
+                let mut line = entry(key, "text", 0);
+                line.created_at = at;
+                store.append(key, &[line], None).await.unwrap();
+            }
+        };
+        write("old_parent", None, 100).await;
+        write("agent_of_old", Some("old_parent"), now).await;
+        write("new_parent", None, now).await;
+        write("agent_of_new", Some("new_parent"), 100).await;
+        write("agent_orphan", Some("missing"), now).await;
+        write("agent_old_orphan", Some("missing"), 100).await;
+
+        assert_eq!(store.prunable(30).await.unwrap(), 3);
+        assert_eq!(store.prune(30).await.unwrap(), 3);
+        assert!(store.load("old_parent").await.unwrap().is_empty());
+        assert!(store.load("agent_of_old").await.unwrap().is_empty());
+        assert!(store.load("agent_old_orphan").await.unwrap().is_empty());
+        assert_eq!(store.load("agent_orphan").await.unwrap().len(), 1);
+        assert_eq!(store.load("new_parent").await.unwrap().len(), 1);
+        assert_eq!(store.load("agent_of_new").await.unwrap().len(), 1);
+        assert_eq!(store.prunable(30).await.unwrap(), 0);
     }
     #[tokio::test]
     async fn malformed_record_is_not_overwritten() {

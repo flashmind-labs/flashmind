@@ -1,9 +1,11 @@
 //! Spawning, retained conversations, and control of child agents.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use async_trait::async_trait;
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -17,6 +19,36 @@ use crate::conversation::{Conversation, ConversationEntry};
 use super::builder::SpawnBuilder;
 use super::handle::{AgentHandle, AgentStatus, SessionState, SubagentEvent};
 
+/// What a [`ChildTranscripts`] is told about an agent when its first
+/// entries are ready.
+pub struct ChildInfo<'a> {
+    pub id: Uuid,
+    pub name: Option<&'a str>,
+    pub task: &'a str,
+    pub model: &'a Model,
+    pub working_dir: Option<&'a Path>,
+}
+
+/// Saves the conversation of every agent a manager spawns, so it can be
+/// opened after the agent is gone.
+#[async_trait]
+pub trait ChildTranscripts: Send + Sync {
+    /// Called once, before any entry of the agent is appended. When it
+    /// fails, it is called again after the next turn.
+    async fn opened(&self, child: &ChildInfo<'_>) -> anyhow::Result<()>;
+
+    /// The agent now runs on `model`. When it fails, it is offered again
+    /// at the next save point.
+    async fn model_changed(&self, id: Uuid, model: &Model) -> anyhow::Result<()>;
+
+    /// The agent ended, so whatever was held to write it can be released.
+    fn closed(&self, id: Uuid);
+
+    /// Add the entries a turn wrote, oldest first. When it fails, they are
+    /// offered again after the next turn.
+    async fn append(&self, id: Uuid, entries: &[ConversationEntry]) -> anyhow::Result<()>;
+}
+
 /// Orchestrates spawned agents with concurrency and depth limits.
 pub struct AgentManager {
     handles: Mutex<Vec<Arc<AgentHandle>>>,
@@ -27,6 +59,7 @@ pub struct AgentManager {
     gate: Option<Arc<dyn ToolGate>>,
     compaction_override: Option<CompactionOverride>,
     retain_transcript: AtomicBool,
+    child_transcripts: OnceLock<Arc<dyn ChildTranscripts>>,
     /// Fires after any agent's status changes, so waiters re-check it.
     changed: Arc<Notify>,
 }
@@ -42,6 +75,7 @@ impl AgentManager {
             gate: None,
             compaction_override: None,
             retain_transcript: AtomicBool::new(false),
+            child_transcripts: OnceLock::new(),
             changed: Arc::new(Notify::new()),
         }
     }
@@ -56,6 +90,12 @@ impl AgentManager {
     /// Whether a view can open a subagent's conversation.
     pub fn retains_transcript(&self) -> bool {
         self.retain_transcript.load(Ordering::Relaxed)
+    }
+
+    /// Save the conversation of each agent spawned afterwards, after every
+    /// turn it takes. Set once; a later call changes nothing.
+    pub fn set_child_transcripts(&self, saver: Arc<dyn ChildTranscripts>) {
+        let _ = self.child_transcripts.set(saver);
     }
 
     /// Fires after the status of any agent changes. Register with
@@ -155,6 +195,10 @@ impl AgentManager {
             system.push_str(&format!("\n\nWorking directory: {}", path.display()));
         }
         conversation.set_system(&system);
+        let saver = self.child_transcripts.get().cloned();
+        if saver.is_some() {
+            conversation.track_saves();
+        }
 
         let id = Uuid::new_v4();
         let wake = Arc::new(Notify::new());
@@ -204,10 +248,21 @@ impl AgentManager {
             handles.push(handle.clone());
         }
 
+        let save = Arc::new(ChildSave {
+            saver,
+            id,
+            name: handle.name.clone(),
+            task: handle.task.clone(),
+            working_dir: agent.working_dir().map(Path::to_path_buf),
+            state: state.clone(),
+            written: Mutex::new(None),
+        });
+
         let state_on_panic = state.clone();
         let ctx = SpawnContext {
             id,
             task: handle.task.as_str().into(),
+            save,
             event_sender: self.event_sender.clone(),
             agent,
             conversation,
@@ -346,6 +401,7 @@ impl AgentManager {
 struct SpawnContext {
     id: Uuid,
     task: Arc<str>,
+    save: Arc<ChildSave>,
     event_sender: Option<mpsc::UnboundedSender<AgentEvent>>,
     agent: Agent,
     conversation: Conversation,
@@ -376,6 +432,8 @@ async fn next_message(ctx: &SpawnContext) -> Option<(ConversationEntry, Cancella
 }
 
 async fn run_agent(mut ctx: SpawnContext) {
+    // Before the first request, so the saved conversation exists while it runs.
+    ctx.save.open().await;
     while let Some((entry, cancel)) = next_message(&ctx).await {
         ctx.state
             .lock()
@@ -389,6 +447,7 @@ async fn run_agent(mut ctx: SpawnContext) {
         let mut turn_count = 0;
         let mut text = RunOfText::default();
         {
+            let save = ctx.save.clone();
             let stream = ctx.agent.start_with_model_changes(
                 &mut ctx.conversation,
                 cancel.clone(),
@@ -399,6 +458,10 @@ async fn run_agent(mut ctx: SpawnContext) {
                     let model = state.pending_model.take()?;
                     state.model = model.clone();
                     Some(model)
+                },
+                move |conversation| {
+                    let save = save.clone();
+                    Box::pin(async move { save.flush(conversation).await })
                 },
             );
             tokio::pin!(stream);
@@ -447,6 +510,7 @@ async fn run_agent(mut ctx: SpawnContext) {
                 }
             }
         }
+        ctx.save.flush(&mut ctx.conversation).await;
         let emit_cancelled = {
             let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             text.flush(&mut state);
@@ -482,6 +546,101 @@ async fn run_agent(mut ctx: SpawnContext) {
             });
         }
         ctx.changed.notify_waiters();
+    }
+}
+
+/// Where one agent's conversation is saved, and whether its header exists.
+struct ChildSave {
+    saver: Option<Arc<dyn ChildTranscripts>>,
+    id: Uuid,
+    name: Option<String>,
+    task: String,
+    working_dir: Option<PathBuf>,
+    state: Arc<Mutex<SessionState>>,
+    /// The model the saved header names, once the header exists.
+    written: Mutex<Option<Model>>,
+}
+
+impl ChildSave {
+    fn model(&self) -> Model {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .model
+            .clone()
+    }
+
+    fn written(&self) -> Option<Model> {
+        self.written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_written(&self, model: Model) {
+        *self.written.lock().unwrap_or_else(|e| e.into_inner()) = Some(model);
+    }
+
+    /// Create the saved conversation, unless it exists. A failure is logged
+    /// and tried again by the next [`flush`](Self::flush).
+    async fn open(&self) {
+        let Some(saver) = self.saver.clone() else {
+            return;
+        };
+        if self.written().is_some() {
+            return;
+        }
+        let model = self.model();
+        let info = ChildInfo {
+            id: self.id,
+            name: self.name.as_deref(),
+            task: &self.task,
+            model: &model,
+            working_dir: self.working_dir.as_deref(),
+        };
+        match saver.opened(&info).await {
+            Ok(()) => self.set_written(model),
+            Err(error) => {
+                tracing::warn!(id = %self.id, %error, "could not open the agent's saved conversation");
+            }
+        }
+    }
+
+    /// Write what the conversation has not saved yet. A failure is logged
+    /// and never ends the agent; the entries wait for the next flush.
+    async fn flush(&self, conversation: &mut Conversation) {
+        let Some(saver) = self.saver.clone() else {
+            return;
+        };
+        self.open().await;
+        let Some(written) = self.written() else {
+            return;
+        };
+        let model = self.model();
+        if model != written {
+            match saver.model_changed(self.id, &model).await {
+                Ok(()) => self.set_written(model),
+                Err(error) => {
+                    tracing::warn!(id = %self.id, %error, "could not save the agent's model");
+                }
+            }
+        }
+        let entries = conversation.take_unsaved();
+        if entries.is_empty() {
+            return;
+        }
+        if let Err(error) = saver.append(self.id, &entries).await {
+            tracing::warn!(id = %self.id, %error, "could not save the agent's conversation");
+            conversation.restore_unsaved(entries);
+        }
+    }
+}
+
+impl Drop for ChildSave {
+    fn drop(&mut self) {
+        if let Some(saver) = &self.saver {
+            saver.closed(self.id);
+        }
     }
 }
 
@@ -752,6 +911,73 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_running_agent_is_opened_at_spawn_and_saved_at_each_checkpoint() {
+        use flashmind_types::ToolRegistry;
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(GatedTool {
+            started: started.clone(),
+            release: release.clone(),
+        }));
+        let provider = Arc::new(RecordingProvider {
+            call_first: true,
+            ..Default::default()
+        });
+        let manager = AgentManager::new(1, 1);
+        let saved = Arc::new(Saved::default());
+        manager.set_child_transcripts(saved.clone());
+        let id = manager
+            .spawn(
+                SpawnBuilder::new("Inspect the code.", provider.clone())
+                    .system_prompt("Review carefully.")
+                    .model("ollama:original".parse().unwrap())
+                    .tools(tools),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        // The header was written before the model was asked.
+        assert_eq!(saved.opened.lock().unwrap().len(), 1);
+        // The tool is still running, and the model's reply is already saved.
+        assert!(!manager.conversation(id).unwrap().is_finished());
+        assert_eq!(
+            *saved.lines.lock().unwrap(),
+            ["Review carefully.", "Inspect the code.", ""]
+        );
+
+        manager
+            .set_model(id, "ollama:replacement".parse().unwrap())
+            .unwrap();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), manager.wait(id))
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let lines = saved.lines.lock().unwrap();
+            assert_eq!(lines[3], "Work finished.");
+            assert_eq!(lines.last().unwrap(), "Reply: Inspect the code.");
+        }
+        assert_eq!(*saved.models.lock().unwrap(), ["ollama:replacement"]);
+
+        // Ending the agent tells the saver, so it can release its claim.
+        assert!(saved.closed.lock().unwrap().is_empty());
+        drop(manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while saved.closed.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*saved.closed.lock().unwrap(), [id]);
+    }
+
     /// Refuses every call with its name.
     struct Refuse(&'static str);
 
@@ -943,6 +1169,85 @@ mod tests {
             &state.events[1],
             SubagentEvent::Agent(AgentEvent::Done(_))
         ));
+    }
+
+    #[derive(Default)]
+    struct Saved {
+        opened: Mutex<Vec<(Uuid, Option<String>, String)>>,
+        lines: Mutex<Vec<String>>,
+        fail_open: AtomicBool,
+        models: Mutex<Vec<String>>,
+        closed: Mutex<Vec<Uuid>>,
+    }
+
+    #[async_trait]
+    impl ChildTranscripts for Saved {
+        async fn opened(&self, child: &ChildInfo<'_>) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail_open.swap(false, Ordering::Relaxed), "no disk");
+            self.opened.lock().unwrap().push((
+                child.id,
+                child.name.map(str::to_owned),
+                child.task.to_owned(),
+            ));
+            Ok(())
+        }
+
+        async fn model_changed(&self, _id: Uuid, model: &Model) -> anyhow::Result<()> {
+            self.models.lock().unwrap().push(model.to_string());
+            Ok(())
+        }
+
+        fn closed(&self, id: Uuid) {
+            self.closed.lock().unwrap().push(id);
+        }
+
+        async fn append(&self, _id: Uuid, entries: &[ConversationEntry]) -> anyhow::Result<()> {
+            let mut lines = self.lines.lock().unwrap();
+            lines.extend(entries.iter().map(|e| e.content().to_owned()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_open_is_retried_at_the_next_save_point_and_follow_ups_are_saved() {
+        let manager = AgentManager::new(1, 1);
+        let saved = Arc::new(Saved::default());
+        saved.fail_open.store(true, Ordering::Relaxed);
+        manager.set_child_transcripts(saved.clone());
+        let provider = Arc::new(RecordingProvider::default());
+        let id = manager
+            .spawn(
+                SpawnBuilder::new("Inspect the code.", provider)
+                    .name("worker")
+                    .system_prompt("Review carefully.")
+                    .llm(AgentLlmConfig::new("ollama:example".parse().unwrap())),
+            )
+            .await
+            .unwrap();
+        manager.wait(id).await.unwrap();
+        // The open at spawn failed, so it was retried before anything was appended.
+        assert_eq!(saved.opened.lock().unwrap().len(), 1);
+        assert_eq!(saved.lines.lock().unwrap().len(), 3);
+
+        manager
+            .follow_up(id, ConversationEntry::user("Explain the result."))
+            .unwrap();
+        manager.wait(id).await.unwrap();
+
+        assert_eq!(
+            *saved.opened.lock().unwrap(),
+            [(id, Some("worker".into()), "Inspect the code.".into())]
+        );
+        assert_eq!(
+            *saved.lines.lock().unwrap(),
+            [
+                "Review carefully.",
+                "Inspect the code.",
+                "Reply: Inspect the code.",
+                "Explain the result.",
+                "Reply: Explain the result.",
+            ]
+        );
     }
 
     #[tokio::test]
