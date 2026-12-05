@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.9 - 2026-12-05
+
+### Added
+
+- `[openrouter.model_quantizations]` in `config.toml` now accepts OpenRouter
+  vendor wildcards such as `"openai/*" = ["unknown"]` (matching `~vendor/...`
+  aliases too). Exact model entries still take precedence over wildcards.
+- Each delegated subagent writes its own session file next to its parent so
+  running and completed subagent conversations can be opened directly.
+
 ## 0.4.8 - 2026-12-05
 
 ### Changed
