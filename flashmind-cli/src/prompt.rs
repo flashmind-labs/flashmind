@@ -102,11 +102,11 @@ const BASE: &str = r#"You are an agent running in the user's terminal. Use the t
 const TOOL_RULES: &[(&str, &str)] = &[
     (
         "read",
-        "`read`: read files instead of using `cat`, `head` or `sed` in the shell. Read the relevant range of a large file rather than the whole file.",
+        "`read`: use instead of `cat`, `head`, `tail` or `sed -n` in the shell. `from_line`/`to_line` read a numbered range; read the relevant range of a large file rather than the whole file. `ranges` reads several ranges or files in one call. `~` and absolute paths work.",
     ),
     (
         "find",
-        "`find`: search file names and contents instead of using `find`, `grep` or `rg` in the shell.",
+        "`find`: use instead of `ls`, `find`, `grep` or `rg` in the shell. `mode: \"dir\"` lists a directory (`max_depth` for more levels). `mode: \"content\"` searches contents like `grep -rn`, with `context`/`before`/`after`, `include` globs, and `output: \"files\"` or `\"count\"`. Default mode matches file paths by glob.",
     ),
     (
         "lsp",
@@ -114,7 +114,7 @@ const TOOL_RULES: &[(&str, &str)] = &[
     ),
     (
         "edit",
-        "`edit`: read a file before editing it. Keep `old_string` as short as possible while still matching exactly once.",
+        "`edit`: read a file before editing it. Keep `old_string` as short as possible while still matching exactly once. Use `edits` for several changes to one file and `replace_all` for renames, instead of `sed -i` or a script that reads, replaces and writes the file.",
     ),
     (
         "write",
