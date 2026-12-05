@@ -439,15 +439,13 @@ impl<'a> Repl<'a> {
                             Some(transcript_match_position(history, query, index));
                         self.transcript_scroll
                             .jump_to(self.transcript_layout.entry_row(index));
+                    } else if self.search_backwards && self.can_load_older() {
+                        // Look further back before giving up.
+                        self.search_pending = true;
+                        self.older_wanted = true;
                     } else {
-                        if self.search_backwards && self.can_load_older() {
-                            // Look further back before giving up.
-                            self.search_pending = true;
-                            self.older_wanted = true;
-                        } else {
-                            self.search_position = None;
-                            self.toast = Some(("No matches".into(), self.tick));
-                        }
+                        self.search_position = None;
+                        self.toast = Some(("No matches".into(), self.tick));
                     }
                 }
             }
