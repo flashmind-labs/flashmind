@@ -41,7 +41,7 @@ pub(super) async fn restore(opened: &mut Opened, cwd: &Path) -> Result<PathBuf> 
     let lost = lost_agents(opened.conversation.entries());
     if !lost.is_empty() {
         notes.push(format!(
-            "The session was resumed in a new process. These subagents were still working and are gone, with any work they had not reported: {}. Delegate again if their work is still needed.",
+            "The session was resumed in a new process. {LOST} {}. Delegate again if their work is still needed.",
             lost.join(", ")
         ));
     }
@@ -53,6 +53,11 @@ pub(super) async fn restore(opened: &mut Opened, cwd: &Path) -> Result<PathBuf> 
     Ok(dir)
 }
 
+/// Marks the note about lost subagents, so a later resume does not report
+/// them again.
+const LOST: &str =
+    "These subagents were still working and are gone, with any work they had not reported:";
+
 /// Subagents the conversation started and never heard back from, by the
 /// label `delegate` gave them.
 fn lost_agents(entries: &[ConversationEntry]) -> Vec<String> {
@@ -60,7 +65,10 @@ fn lost_agents(entries: &[ConversationEntry]) -> Vec<String> {
     let mut running: Vec<(String, String)> = Vec::new();
     for entry in entries {
         let content = entry.content();
-        if let Some(label) = content.strip_prefix("Agent spawned: ") {
+        if content.contains(LOST) {
+            // Every agent before an earlier resume was already reported.
+            running.clear();
+        } else if let Some(label) = content.strip_prefix("Agent spawned: ") {
             let label = label.lines().next().unwrap_or_default().trim();
             let short = label
                 .rsplit_once('(')
@@ -91,5 +99,14 @@ mod tests {
             ),
         ];
         assert_eq!(lost_agents(&entries), ["4e5f6a7b", "writer (8c9d0e1f)"]);
+
+        let later = [
+            ConversationEntry::tool("one", "Agent spawned: indexer (0a1b2c3d)"),
+            ConversationEntry::system_message(format!(
+                "The session was resumed in a new process. {LOST} indexer (0a1b2c3d)."
+            )),
+            ConversationEntry::tool("two", "Agent spawned: writer (8c9d0e1f)"),
+        ];
+        assert_eq!(lost_agents(&later), ["writer (8c9d0e1f)"]);
     }
 }
