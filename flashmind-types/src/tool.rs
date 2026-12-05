@@ -246,11 +246,15 @@ pub enum ToolResult {
         working_dir: Option<PathBuf>,
         /// Local files the result shows, such as an image it read or made.
         files: Vec<PathBuf>,
+        /// The complete output this result's text was cut from.
+        full_output: Option<Arc<str>>,
     },
     /// Tool execution failed.
     Failure {
         tool_call_id: String,
         content: Vec<ContentPart>,
+        /// The complete output this result's text was cut from.
+        full_output: Option<Arc<str>>,
     },
     /// The agent loop should stop and return this result to the caller for
     /// interactive handling. The typed payload is downcast by the caller to
@@ -306,6 +310,7 @@ impl ToolResult {
             diffs: Vec::new(),
             working_dir: None,
             files: Vec::new(),
+            full_output: None,
         }
     }
 
@@ -355,6 +360,7 @@ impl ToolResult {
         Self::Failure {
             tool_call_id: tool_call_id.into(),
             content,
+            full_output: None,
         }
     }
 
@@ -374,6 +380,7 @@ impl ToolResult {
             diffs,
             working_dir: None,
             files: Vec::new(),
+            full_output: None,
         }
     }
 
@@ -423,6 +430,26 @@ impl ToolResult {
             files.extend(paths);
         }
         self
+    }
+
+    /// Keep `output` as the complete output this result's text was cut
+    /// from. The registry saves it to a file and ends the result with that
+    /// file's path, as it does for output over the tool's limits.
+    pub fn with_full_output(mut self, output: String) -> Self {
+        if let Self::Success { full_output, .. } | Self::Failure { full_output, .. } = &mut self {
+            *full_output = Some(output.into());
+        }
+        self
+    }
+
+    /// Remove and return the complete output kept by [`Self::with_full_output`].
+    fn take_full_output(&mut self) -> Option<Arc<str>> {
+        match self {
+            Self::Success { full_output, .. } | Self::Failure { full_output, .. } => {
+                full_output.take()
+            }
+            Self::Interrupt { .. } => None,
+        }
     }
 
     /// The local files a successful result shows.
@@ -1168,6 +1195,10 @@ impl ToolRegistry {
     /// so the agent can read or search it. If that file cannot be written, a
     /// successful result becomes a failure asking for narrower arguments. A
     /// failure keeps its start (such as an exit code) either way.
+    ///
+    /// A result that kept its complete output with
+    /// [`ToolResult::with_full_output`] has that output saved the same way,
+    /// even when its own text is within the limits.
     async fn enforce_output_limits(
         &self,
         tool_call_id: &str,
@@ -1178,24 +1209,29 @@ impl ToolRegistry {
         if result.is_interrupt() {
             return result;
         }
+        let full = result.take_full_output();
         let output = result.output();
-        let bytes = output.len();
-        let lines = output.lines().count();
-        let over_bytes = bytes > max_bytes;
-        let over_lines = lines > max_lines;
-
-        if !over_bytes && !over_lines {
-            return result;
-        }
+        let over_bytes = output.len() > max_bytes;
+        let over_lines = output.lines().count() > max_lines;
 
         if self.truncate_on_overflow {
-            result.truncate_output(max_bytes, max_lines);
+            if over_bytes || over_lines {
+                result.truncate_output(max_bytes, max_lines);
+            }
             return result;
         }
+        if !over_bytes && !over_lines && full.is_none() {
+            return result;
+        }
+        let output = full.as_deref().unwrap_or(&output);
+        let bytes = output.len();
+        let lines = output.lines().count();
 
-        match self.save_full_output(&output).await {
+        match self.save_full_output(output).await {
             Ok(path) => {
-                result.truncate_output(max_bytes, max_lines);
+                if over_bytes || over_lines {
+                    result.truncate_output(max_bytes, max_lines);
+                }
                 result.append_text(&format!(
                     "\n[full output ({bytes} bytes, {lines} lines) saved to {}]",
                     path.display()
@@ -1204,6 +1240,9 @@ impl ToolRegistry {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "could not save oversized tool output");
+                if !over_bytes && !over_lines {
+                    return result;
+                }
                 if !result.is_success() {
                     result.truncate_output(max_bytes, max_lines);
                     return result;
@@ -1396,6 +1435,42 @@ mod tests {
             .enforce_output_limits("call", ToolResult::success("call", "ok"), 10, 10)
             .await;
         assert_eq!(result.output(), "ok");
+    }
+
+    #[tokio::test]
+    async fn kept_full_output_is_saved_even_within_limits() {
+        let registry = ToolRegistry::new();
+        let full = "one\ntwo\nthree\n".to_owned();
+        let result = registry
+            .enforce_output_limits(
+                "call",
+                ToolResult::failure("call", "one\n[1 line omitted]\nthree")
+                    .with_full_output(full.clone()),
+                1000,
+                1000,
+            )
+            .await;
+        assert!(!result.is_success());
+        let output = result.output();
+        assert!(
+            output.starts_with(
+                "one\n[1 line omitted]\nthree\n[full output (14 bytes, 3 lines) saved to "
+            ),
+            "{output}"
+        );
+        assert_eq!(std::fs::read_to_string(saved_path(&output)).unwrap(), full);
+
+        let mut registry = ToolRegistry::new();
+        registry.set_truncate_on_overflow(true);
+        let result = registry
+            .enforce_output_limits(
+                "call",
+                ToolResult::success("call", "short").with_full_output(full),
+                1000,
+                1000,
+            )
+            .await;
+        assert_eq!(result.output(), "short");
     }
 
     struct DummyTool(&'static str);

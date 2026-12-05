@@ -252,14 +252,15 @@ fn record_exec(start: Instant) {
 /// Observe a redacted output line and decide whether the foreground result retains it.
 pub(crate) type OutputHandler = dyn Fn(&str) -> bool + Send + Sync;
 
+/// Read one stream of a command into `output` until it closes.
 async fn capture_output<R: AsyncRead + Unpin>(
     pipe: Option<R>,
+    stream: Stream,
     ctx: &ToolContext<'_>,
     secrets: &[String],
-    preview: Option<&Mutex<OutputPreview>>,
+    output: &Mutex<Output>,
     handler: Option<&OutputHandler>,
-) -> io::Result<String> {
-    let mut capture = Capture::default();
+) -> io::Result<()> {
     // Read past the cut by the longest secret so one that starts before the
     // cut is still whole when it is redacted.
     let read_limit = MAX_LINE_BYTES + secrets.iter().map(String::len).max().unwrap_or(0);
@@ -274,20 +275,15 @@ async fn capture_output<R: AsyncRead + Unpin>(
             }
             let visible = crate::utils::strip_ansi(&line);
             let retain = handler.is_none_or(|handler| handler(&visible));
-            if !retain {
-                capture = Capture::default();
-            } else if let Some(preview) = preview {
-                preview
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(visible.clone());
-            } else {
-                capture.push(line);
-            }
+            lock(output).push(stream, retain, line, &visible);
             ctx.progress(&visible);
         }
     }
-    Ok(capture.finish())
+    Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 /// The most bytes of one output line kept; the rest of the line is dropped.
@@ -296,6 +292,91 @@ const MAX_LINE_BYTES: usize = 16 * 1024;
 const CAPTURE_BYTES: usize = 48 * 1024;
 /// The most lines kept from the start, and from the end, of one stream.
 const CAPTURE_LINES: usize = 2_000;
+/// The most bytes of a command's complete output kept for the file that
+/// holds it when its result leaves lines out.
+const FULL_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// The marker that stands for lines left out of a result.
+fn omitted_marker(lines: usize) -> String {
+    let unit = if lines == 1 { "line" } else { "lines" };
+    format!("[{lines} {unit} omitted]")
+}
+
+#[derive(Clone, Copy)]
+enum Stream {
+    Stdout,
+    Stderr,
+}
+
+/// What a command has printed so far. Both streams write into one value so
+/// the result can be built at any time, including when the command is
+/// killed at its timeout.
+#[derive(Default)]
+struct Output {
+    stdout: Capture,
+    stderr: Capture,
+    /// Set when the caller limited the result with head or tail.
+    preview: Option<OutputPreview>,
+    /// Every visible line in the order it arrived, for the output file.
+    full: String,
+    full_cut: bool,
+}
+
+impl Output {
+    fn push(&mut self, stream: Stream, retain: bool, line: String, visible: &str) {
+        if !retain {
+            *self.capture(stream) = Capture::default();
+            self.full.clear();
+            self.full_cut = false;
+            return;
+        }
+        if self.full.len() + visible.len() < FULL_OUTPUT_BYTES {
+            self.full.push_str(visible);
+            self.full.push('\n');
+        } else {
+            self.full_cut = true;
+        }
+        match &mut self.preview {
+            Some(preview) => preview.push(visible.to_owned()),
+            None => self.capture(stream).push(line),
+        }
+    }
+
+    fn capture(&mut self, stream: Stream) -> &mut Capture {
+        match stream {
+            Stream::Stdout => &mut self.stdout,
+            Stream::Stderr => &mut self.stderr,
+        }
+    }
+
+    /// The text for the result, and the complete output when the text
+    /// leaves lines out.
+    fn take(&mut self) -> (String, Option<String>) {
+        let (text, omitted) = match self.preview.take() {
+            Some(preview) => {
+                let omitted = preview.omitted > 0;
+                (preview.finish(), omitted)
+            }
+            None => {
+                let stdout = std::mem::take(&mut self.stdout);
+                let stderr = std::mem::take(&mut self.stderr);
+                let omitted = stdout.omitted > 0 || stderr.omitted > 0;
+                let (stdout, stderr) = (stdout.finish(), stderr.finish());
+                let text = if stderr.is_empty() {
+                    stdout
+                } else {
+                    format!("{stdout}\n[stderr]\n{stderr}")
+                };
+                (text, omitted)
+            }
+        };
+        let mut full = std::mem::take(&mut self.full);
+        if std::mem::take(&mut self.full_cut) {
+            full.push_str("[output past 8 MiB was not kept]\n");
+        }
+        (text, omitted.then_some(full))
+    }
+}
 
 /// Reads the next line of `reader` without its line ending, keeping at
 /// most `limit` bytes of it, so output without newlines cannot grow without
@@ -374,10 +455,8 @@ impl Capture {
     fn finish(self) -> String {
         let mut output = self.head;
         if self.omitted > 0 {
-            output.push_str(&format!(
-                "[{} lines omitted; redirect the output to a file to keep all of it]\n",
-                self.omitted
-            ));
+            output.push_str(&omitted_marker(self.omitted));
+            output.push('\n');
         }
         for line in self.tail {
             output.push_str(&line);
@@ -392,7 +471,7 @@ struct OutputPreview {
     tail_limit: usize,
     head: Vec<String>,
     tail: VecDeque<String>,
-    omitted: bool,
+    omitted: usize,
 }
 
 impl OutputPreview {
@@ -402,18 +481,18 @@ impl OutputPreview {
         } else if self.tail_limit > 0 {
             if self.tail.len() == self.tail_limit {
                 self.tail.pop_front();
-                self.omitted = true;
+                self.omitted += 1;
             }
             self.tail.push_back(line);
         } else {
-            self.omitted = true;
+            self.omitted += 1;
         }
     }
 
     fn finish(self) -> String {
         let mut lines = self.head;
-        if self.omitted {
-            lines.push("[output lines omitted]".to_string());
+        if self.omitted > 0 {
+            lines.push(omitted_marker(self.omitted));
         }
         lines.extend(self.tail);
         lines.join("\n")
@@ -707,6 +786,27 @@ impl Tool for BashTool {
 }
 
 impl BashTool {
+    /// A finished command's result: `text` redacted and without ANSI codes,
+    /// keeping `full` as the complete output when the text leaves lines out.
+    fn command_result(
+        &self,
+        call_id: &str,
+        text: String,
+        full: Option<String>,
+        success: bool,
+    ) -> ToolResult {
+        let text = crate::utils::strip_ansi(&redact_secrets(&text, &self.secrets));
+        let result = if success {
+            ToolResult::success(call_id, text)
+        } else {
+            ToolResult::failure(call_id, text)
+        };
+        match full {
+            Some(full) => result.with_full_output(full),
+            None => result,
+        }
+    }
+
     pub(crate) async fn execute_with_output(
         &self,
         ctx: ToolContext<'_>,
@@ -750,14 +850,15 @@ impl BashTool {
         }
         let head = args.head.unwrap_or(0);
         let tail = args.tail.unwrap_or(0);
-        let preview = (args.head.is_some() || args.tail.is_some()).then(|| {
-            Mutex::new(OutputPreview {
+        let output = Mutex::new(Output {
+            preview: (args.head.is_some() || args.tail.is_some()).then(|| OutputPreview {
                 head_limit: head,
                 tail_limit: tail,
                 head: Vec::new(),
                 tail: VecDeque::new(),
-                omitted: false,
-            })
+                omitted: 0,
+            }),
+            ..Output::default()
         });
 
         if let Some(result) = self.check_command(ctx.tool_call_id, &args.command) {
@@ -811,9 +912,23 @@ impl BashTool {
         let child_stderr = child.stderr.take();
 
         let execution = async {
-            let (stdout, stderr) = tokio::try_join!(
-                capture_output(child_stdout, &ctx, &self.secrets, preview.as_ref(), handler),
-                capture_output(child_stderr, &ctx, &self.secrets, preview.as_ref(), handler),
+            tokio::try_join!(
+                capture_output(
+                    child_stdout,
+                    Stream::Stdout,
+                    &ctx,
+                    &self.secrets,
+                    &output,
+                    handler
+                ),
+                capture_output(
+                    child_stderr,
+                    Stream::Stderr,
+                    &ctx,
+                    &self.secrets,
+                    &output,
+                    handler
+                ),
             )
             .context("failed to read command output")?;
             let exit_code = match child.wait().await {
@@ -829,27 +944,14 @@ impl BashTool {
             };
             guard.completed();
 
-            let combined = if let Some(preview) = preview {
-                preview
-                    .into_inner()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .finish()
-            } else if stderr.is_empty() {
-                stdout
-            } else {
-                format!("{}\n[stderr]\n{}", stdout, stderr)
-            };
-
-            let output_text = crate::utils::strip_ansi(&redact_secrets(
-                &format!("[exit code: {}]\n{}", exit_code, combined.trim()),
-                &self.secrets,
-            ));
+            let (combined, full) = lock(&output).take();
             record_exec(start);
-            if exit_code == 0 {
-                Ok(ToolResult::success(ctx.tool_call_id, output_text))
-            } else {
-                Ok(ToolResult::failure(ctx.tool_call_id, output_text))
-            }
+            Ok(self.command_result(
+                ctx.tool_call_id,
+                format!("[exit code: {}]\n{}", exit_code, combined.trim()),
+                full,
+                exit_code == 0,
+            ))
         };
         let timeout = async {
             match args.timeout_secs {
@@ -1133,7 +1235,7 @@ mod tests {
             let actual: Vec<_> = output
                 .lines()
                 .skip(1)
-                .filter(|line| *line != "[output lines omitted]")
+                .filter(|line| !line.ends_with(" omitted]"))
                 .collect();
             assert_eq!(actual, expected, "{command}");
         }
@@ -1150,10 +1252,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!result.is_success());
-        assert_eq!(
-            result.output(),
-            "[exit code: 7]\nline-1\n[output lines omitted]"
-        );
+        assert_eq!(result.output(), "[exit code: 7]\nline-1\n[2 lines omitted]");
     }
 
     #[test]
@@ -1349,9 +1448,15 @@ mod tests {
                     .collect::<Vec<_>>(),
                 expected
             );
+            let marker = match 5 - expected.len() {
+                0 => None,
+                1 => Some("[1 line omitted]".to_owned()),
+                lines => Some(format!("[{lines} lines omitted]")),
+            };
             assert_eq!(
-                output.contains("[output lines omitted]"),
-                expected.len() < 5
+                output.lines().find(|line| line.ends_with(" omitted]")),
+                marker.as_deref(),
+                "{output}"
             );
             let mut progress = Vec::new();
             while let Some(line) = receiver.recv().await {
@@ -1627,6 +1732,59 @@ read -r line <&3"#,
             .unwrap();
         assert!(result.is_success());
         assert_eq!(result.output(), "[exit code: 0]\nfile[1]*?");
+    }
+
+    #[tokio::test]
+    async fn clipped_output_counts_its_omitted_lines_and_keeps_the_full_output() {
+        let mut registry = flashmind_types::tool::ToolRegistry::new();
+        registry.register(Arc::new(make_tool()));
+        let cancel = CancellationToken::new();
+        for (args, marker) in [
+            (
+                json!({"command": "seq 1 10", "head": 2, "tail": 3}),
+                "[5 lines omitted]",
+            ),
+            (
+                json!({"command": "seq 1 10 | head -n 4"}),
+                "[6 lines omitted]",
+            ),
+            // 1000-byte lines fill the byte limit before the line limit.
+            (
+                json!({"command": "seq -f '%01000.0f' 1 200"}),
+                "[102 lines omitted]",
+            ),
+        ] {
+            let call = flashmind_types::ToolCall {
+                id: "call".into(),
+                name: "exec".into(),
+                arguments: args,
+            };
+            let result = registry.execute(&call, None, &cancel).await;
+            let output = result.output();
+            assert!(result.is_success(), "{output}");
+            assert!(output.contains(&format!("\n{marker}\n")), "{output}");
+            let note = output.lines().last().unwrap();
+            let path = note
+                .strip_prefix("[full output (")
+                .and_then(|rest| rest.split_once(") saved to "))
+                .map(|(_, path)| path.trim_end_matches(']'))
+                .unwrap_or_else(|| panic!("no saved file: {note}"));
+            let saved = std::fs::read_to_string(path).unwrap();
+            let expected: String = if marker.contains("102") {
+                (1..=200).map(|n| format!("{n:01000}\n")).collect()
+            } else {
+                (1..=10).map(|n| format!("{n}\n")).collect()
+            };
+            assert_eq!(saved, expected);
+        }
+
+        let call = flashmind_types::ToolCall {
+            id: "call".into(),
+            name: "exec".into(),
+            arguments: json!({"command": "seq 1 3", "head": 5}),
+        };
+        let output = registry.execute(&call, None, &cancel).await.output();
+        assert_eq!(output, "[exit code: 0]\n1\n2\n3");
     }
 
     fn make_tool() -> BashTool {
