@@ -8,6 +8,7 @@ mod background;
 mod history;
 mod media;
 mod open;
+mod resume;
 mod server;
 mod settings;
 mod steering;

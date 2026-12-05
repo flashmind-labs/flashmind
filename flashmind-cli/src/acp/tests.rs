@@ -2545,6 +2545,78 @@ async fn switching_providers_routes_the_next_prompt_and_keeps_the_conversation()
 }
 
 #[tokio::test]
+async fn loading_a_session_restores_its_saved_working_directory() {
+    use agent_client_protocol::v1::schema::LoadSessionRequest;
+    use flashmind_memory::session::SessionStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("sessions");
+    let cwd = dir.path().to_path_buf();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    let mut saved_id = None;
+    connect_opener(
+        PersistentScript {
+            database: database.clone(),
+            script: Script::new([Reply::Text("First answer.")]),
+        },
+        async |cx, _updates| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let id = cx
+                .send_request(NewSessionRequest::new(cwd.clone()))
+                .block_task()
+                .await?
+                .session_id;
+            cx.send_request(PromptRequest::new(id.clone(), text("First question")))
+                .block_task()
+                .await?;
+            saved_id = Some(id);
+            Ok(())
+        },
+    )
+    .await;
+    let id = saved_id.unwrap();
+    // The previous process had switched the session into a worktree.
+    let store = SessionStore::open(&database).unwrap();
+    store
+        .update_working_dir(&id.to_string(), &worktree)
+        .await
+        .unwrap();
+
+    let resumed = Script::new([Reply::Text("Second answer.")]);
+    connect_opener(
+        PersistentScript {
+            database: database.clone(),
+            script: resumed.clone(),
+        },
+        async |cx, _updates| {
+            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            cx.send_request(LoadSessionRequest::new(id.clone(), cwd.clone()))
+                .block_task()
+                .await?;
+            cx.send_request(PromptRequest::new(id.clone(), text("Second question")))
+                .block_task()
+                .await?;
+            Ok(())
+        },
+    )
+    .await;
+    let note = format!("The working directory is now {}", worktree.display());
+    assert!(
+        resumed.requests.lock().unwrap()[0]
+            .messages
+            .iter()
+            .any(|message| message.content.contains(&note))
+    );
+    let header = store.header(&id.to_string()).await.unwrap().unwrap();
+    assert_eq!(header.working_dir.as_deref(), worktree.to_str());
+}
+
+#[tokio::test]
 async fn switching_models_during_a_turn_preserves_history_and_survives_reopening() {
     use agent_client_protocol::v1::schema::{LoadSessionRequest, SetSessionConfigOptionRequest};
 

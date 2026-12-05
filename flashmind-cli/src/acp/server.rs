@@ -390,10 +390,16 @@ impl Server {
         if let Some(sync) = &opened.tool_sync {
             sync.sync(opened.agent.tools_mut()).await;
         }
+        let working_dir = match resume {
+            Some(_) => super::resume::restore(&mut opened, cwd)
+                .await
+                .map_err(|error| failed("could not restore the session directory", &error))?,
+            None => cwd.to_path_buf(),
+        };
         if let Some(saved) = &opened.saved {
             saved
                 .store
-                .update_working_dir(&opened.key, cwd)
+                .update_working_dir(&opened.key, &working_dir)
                 .await
                 .map_err(|error| failed("could not save the session directory", &error))?;
         }
@@ -1237,6 +1243,7 @@ impl Session {
             saved: saved.as_ref(),
             system_instructions,
         };
+        let working_dir_before = agent.working_dir().map(Path::to_path_buf);
         if let Some(sync) = tool_sync
             && !cancel.is_cancelled()
         {
@@ -1377,6 +1384,17 @@ impl Session {
             notifications.deliver(conversation);
         }
         checkpoint.save(conversation).await?;
+        if let Some(saved) = saved
+            && let Some(dir) = agent.working_dir()
+            && working_dir_before.as_deref() != Some(dir)
+        {
+            // A worktree switch lasts across a resume.
+            saved
+                .store
+                .update_working_dir(key, dir)
+                .await
+                .map_err(|error| failed("could not save the session directory", &error))?;
+        }
         if let Some(saved) = saved {
             saved
                 .store
