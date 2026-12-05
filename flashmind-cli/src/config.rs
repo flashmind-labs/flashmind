@@ -336,6 +336,7 @@ const DEFAULT_CONFIG: &str = r#"# model = "ollama:llama3.2"
 # [settings."openrouter:example/model".routing]
 # zdr = false  # use account ZDR settings for this model
 # sort = "latency"
+# only = ["google-vertex/global"]  # whitelist upstream providers (see `flsh models --providers <model>`)
 # quantizations = []
 "#;
 
@@ -632,6 +633,7 @@ mod tests {
             [settings."openrouter:example/model".routing]
             zdr = false
             sort = "latency"
+            only = ["google-vertex/global"]
             quantizations = []
         "#,
         )
@@ -642,6 +644,7 @@ mod tests {
         let routing = restored.settings[&model].routing.as_ref().unwrap();
         assert_eq!(routing.zdr, Some(false));
         assert_eq!(routing.sort, Some(flashmind_types::ProviderSort::Latency));
+        assert_eq!(routing.only, Some(vec!["google-vertex/global".to_owned()]));
         assert_eq!(routing.quantizations, Some(vec![]));
         assert!(routing.order.is_none());
     }

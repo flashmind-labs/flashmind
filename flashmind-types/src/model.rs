@@ -522,6 +522,9 @@ pub struct ProviderPreferences {
     /// Preferred provider ordering (e.g. `["DeepInfra", "Together"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
+    /// Allowed provider whitelist (e.g. `["google-vertex/global"]`). Empty means any provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
     /// Allowed quantization levels. Empty means no filter.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quantizations: Vec<Quantization>,

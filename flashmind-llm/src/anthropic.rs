@@ -111,8 +111,10 @@ struct AnthropicRequest {
     /// Message history.
     messages: Vec<AnthropicMessage>,
     stream: bool,
-    /// Automatically cache the growing prompt with the default five-minute TTL.
-    cache_control: ApiCacheControl,
+    /// Fallback automatic cache breakpoint when no message block can carry
+    /// an explicit rolling breakpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<ApiCacheControl>,
     /// Tool definitions (Anthropic format).
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<AnthropicTool>>,
@@ -264,28 +266,38 @@ enum AnthropicContent {
 #[allow(dead_code)] // Variants used for serialization completeness
 enum AnthropicBlock {
     #[serde(rename = "text")]
-    Text { text: String },
-    /// Text that ends a cached prefix.
-    #[serde(rename = "text")]
-    CachedText {
+    Text {
         text: String,
-        cache_control: ApiCacheControl,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<ApiCacheControl>,
     },
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
         name: String,
         input: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<ApiCacheControl>,
     },
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
         content: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<ApiCacheControl>,
     },
     #[serde(rename = "image")]
-    Image { source: AnthropicImageSource },
+    Image {
+        source: AnthropicImageSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<ApiCacheControl>,
+    },
     #[serde(rename = "document")]
-    Document { source: AnthropicDocumentSource },
+    Document {
+        source: AnthropicDocumentSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<ApiCacheControl>,
+    },
 }
 
 #[derive(Serialize)]
@@ -406,12 +418,14 @@ fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<AnthropicMessa
                     if !msg.content.is_empty() {
                         blocks.push(AnthropicBlock::Text {
                             text: msg.content.clone(),
+                            cache_control: None,
                         });
                     }
                     blocks.extend(tool_calls.iter().map(|tc| AnthropicBlock::ToolUse {
                         id: tc.id.clone(),
                         name: tc.name.clone(),
                         input: tc.arguments.clone(),
+                        cache_control: None,
                     }));
                     AnthropicContent::Blocks(blocks)
                 } else {
@@ -429,6 +443,7 @@ fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<AnthropicMessa
                     content: AnthropicContent::Blocks(vec![AnthropicBlock::ToolResult {
                         tool_use_id: msg.tool_call_id.clone().unwrap_or_default(),
                         content: msg.content.clone(),
+                        cache_control: None,
                     }]),
                 });
             }
@@ -445,10 +460,14 @@ fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<AnthropicMessa
                     if !msg.content.is_empty() {
                         blocks.push(AnthropicBlock::Text {
                             text: msg.content.clone(),
+                            cache_control: None,
                         });
                     }
                     blocks.extend(parts.iter().map(|p| match p {
-                        ContentPart::Text { text } => AnthropicBlock::Text { text: text.clone() },
+                        ContentPart::Text { text } => AnthropicBlock::Text {
+                            text: text.clone(),
+                            cache_control: None,
+                        },
                         ContentPart::Image { media_type, data } => AnthropicBlock::Image {
                             source: AnthropicImageSource {
                                 source_type: "base64".into(),
@@ -456,6 +475,7 @@ fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<AnthropicMessa
                                 data: Some(data.clone()),
                                 url: None,
                             },
+                            cache_control: None,
                         },
                         ContentPart::ImageUrl { url } => AnthropicBlock::Image {
                             source: AnthropicImageSource {
@@ -464,6 +484,7 @@ fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<AnthropicMessa
                                 data: None,
                                 url: Some(url.clone()),
                             },
+                            cache_control: None,
                         },
                         ContentPart::Document {
                             media_type, data, ..
@@ -473,6 +494,7 @@ fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<AnthropicMessa
                                 media_type: media_type.clone(),
                                 data: data.clone(),
                             },
+                            cache_control: None,
                         },
                         ContentPart::Video {
                             media_type,
@@ -480,9 +502,11 @@ fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<AnthropicMessa
                             ..
                         } => AnthropicBlock::Text {
                             text: format!("[Video: {} ({})]", filename, media_type),
+                            cache_control: None,
                         },
                         ContentPart::VideoUrl { url } => AnthropicBlock::Text {
                             text: format!("[Video: {}]", url),
+                            cache_control: None,
                         },
                         ContentPart::Audio {
                             media_type,
@@ -490,6 +514,7 @@ fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<AnthropicMessa
                             ..
                         } => AnthropicBlock::Text {
                             text: format!("[Audio: {} ({})]", filename, media_type),
+                            cache_control: None,
                         },
                     }));
                     AnthropicContent::Blocks(blocks)
@@ -523,11 +548,42 @@ fn convert_tools(tools: &[flashmind_types::ToolDefinition]) -> Option<Vec<Anthro
     )
 }
 
+/// Ends a cached prefix at the last cacheable block of `message`.
+fn mark_message(message: &mut AnthropicMessage, control: ApiCacheControl) -> bool {
+    match &mut message.content {
+        AnthropicContent::Text(text) if text.is_empty() => false,
+        AnthropicContent::Text(text) => {
+            let text = std::mem::take(text);
+            message.content = AnthropicContent::Blocks(vec![AnthropicBlock::Text {
+                text,
+                cache_control: Some(control),
+            }]);
+            true
+        }
+        AnthropicContent::Blocks(blocks) => {
+            for block in blocks.iter_mut().rev() {
+                match block {
+                    AnthropicBlock::Text { text, .. } if text.is_empty() => continue,
+                    AnthropicBlock::Text { cache_control, .. }
+                    | AnthropicBlock::ToolUse { cache_control, .. }
+                    | AnthropicBlock::ToolResult { cache_control, .. }
+                    | AnthropicBlock::Image { cache_control, .. }
+                    | AnthropicBlock::Document { cache_control, .. } => {
+                        *cache_control = Some(control);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        AnthropicContent::NativeBlocks(_) => false,
+    }
+}
+
 /// Puts a five-minute breakpoint on the last user message before the newest
 /// message. The previous request ended at or after it, so a turn whose tool
-/// results outrun the automatic breakpoint's 20-block lookback still reads
-/// everything up to the turn's start. With the system prompt and the
-/// automatic breakpoint this makes three of the four Anthropic allows.
+/// results outrun the rolling breakpoint's 20-block lookback still reads
+/// everything up to the turn's start.
 fn mark_turn_start(source: &[Message], messages: &mut [AnthropicMessage]) {
     let roles: Vec<Role> = source
         .iter()
@@ -540,35 +596,26 @@ fn mark_turn_start(source: &[Message], messages: &mut [AnthropicMessage]) {
     let Some(index) = roles[..last].iter().rposition(|role| *role == Role::User) else {
         return;
     };
-    let Some(message) = messages.get_mut(index) else {
-        return;
-    };
-    let cache_control = ApiCacheControl::EPHEMERAL;
-    match &mut message.content {
-        AnthropicContent::Text(text) if !text.is_empty() => {
-            let text = std::mem::take(text);
-            message.content = AnthropicContent::Blocks(vec![AnthropicBlock::CachedText {
-                text,
-                cache_control,
-            }]);
-        }
-        AnthropicContent::Blocks(blocks) => {
-            if let Some(block) = blocks.last_mut()
-                && let AnthropicBlock::Text { text } = block
-            {
-                *block = AnthropicBlock::CachedText {
-                    text: std::mem::take(text),
-                    cache_control,
-                };
-            }
-        }
-        _ => {}
+    if let Some(message) = messages.get_mut(index) {
+        mark_message(message, ApiCacheControl::EPHEMERAL);
     }
+}
+
+/// Puts an explicit rolling five-minute breakpoint on the last cacheable
+/// message. OpenRouter's Amazon Bedrock adapter ignores top-level
+/// `cache_control` whenever any explicit breakpoint (such as the one-hour
+/// system block) is present, so the rolling tail must be explicit too.
+fn mark_tail(messages: &mut [AnthropicMessage]) -> bool {
+    messages
+        .iter_mut()
+        .rev()
+        .any(|message| mark_message(message, ApiCacheControl::EPHEMERAL))
 }
 
 fn build_api_request(request: &CompletionRequest) -> AnthropicRequest {
     let (system, mut messages) = convert_messages(&request.messages);
     mark_turn_start(&request.messages, &mut messages);
+    let marked_tail = mark_tail(&mut messages);
     let tools = convert_tools(&request.tools);
 
     let generation = ClaudeGeneration::of(request.model.capability_name());
@@ -597,19 +644,21 @@ fn build_api_request(request: &CompletionRequest) -> AnthropicRequest {
         .map(|effort| AnthropicOutputConfig { effort });
 
     let default_max_tokens = if thinking.is_some() { 16000 } else { 4096 };
+    let system = system.filter(|text| !text.is_empty()).map(|text| {
+        [AnthropicSystemBlock {
+            text,
+            cache_control: ApiCacheControl::ONE_HOUR,
+        }]
+    });
+    let cache_control = (!marked_tail && system.is_none()).then_some(ApiCacheControl::EPHEMERAL);
 
     AnthropicRequest {
         model: request.model.name().to_string(),
         max_tokens: request.max_tokens.unwrap_or(default_max_tokens),
-        system: system.filter(|text| !text.is_empty()).map(|text| {
-            [AnthropicSystemBlock {
-                text,
-                cache_control: ApiCacheControl::ONE_HOUR,
-            }]
-        }),
+        system,
         messages,
         stream: true,
-        cache_control: ApiCacheControl::EPHEMERAL,
+        cache_control,
         tools,
         thinking,
         output_config,
@@ -1791,10 +1840,7 @@ mod tests {
             parameters: serde_json::json!({"type": "object"}),
         }];
         let first = serde_json::to_value(build_api_request(&request)).unwrap();
-        assert_eq!(
-            first["cache_control"],
-            serde_json::json!({"type": "ephemeral"})
-        );
+        assert!(first.get("cache_control").is_none());
         assert_eq!(
             first["system"],
             serde_json::json!([{
@@ -1803,7 +1849,14 @@ mod tests {
                 "cache_control": {"type": "ephemeral", "ttl": "1h"},
             }])
         );
-        assert_eq!(first["messages"][0]["content"], "Read the file");
+        assert_eq!(
+            first["messages"][0]["content"],
+            serde_json::json!([{
+                "type": "text",
+                "text": "Read the file",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
         assert_eq!(first["tools"][0]["name"], "file_read");
 
         request.messages.push(Message::assistant_with_tool_calls(
@@ -1818,21 +1871,21 @@ mod tests {
             .messages
             .push(Message::tool_result("call-1", "File contents"));
         let next = serde_json::to_value(build_api_request(&request)).unwrap();
-        assert_eq!(next["cache_control"], first["cache_control"]);
+        assert!(next.get("cache_control").is_none());
         assert_eq!(next["system"], first["system"]);
         assert_eq!(next["tools"], first["tools"]);
-        // The turn's start becomes a breakpoint once a request follows it.
+        // The turn's start keeps its breakpoint, and the newest tool result gets the rolling tail.
         assert_eq!(
             next["messages"][0]["content"],
-            serde_json::json!([{
-                "type": "text",
-                "text": "Read the file",
-                "cache_control": {"type": "ephemeral"},
-            }])
+            first["messages"][0]["content"]
         );
         assert!(next["messages"][1].get("cache_control").is_none());
         assert_eq!(next["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(next["messages"][2]["content"][0]["tool_use_id"], "call-1");
+        assert_eq!(
+            next["messages"][2]["content"][0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
     }
 
     #[test]
@@ -1873,7 +1926,9 @@ mod tests {
         assert_eq!(
             body["messages"][3]["content"][1],
             serde_json::json!({
-                "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "aW1hZ2U=" }
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/png", "data": "aW1hZ2U=" },
+                "cache_control": { "type": "ephemeral" }
             })
         );
     }

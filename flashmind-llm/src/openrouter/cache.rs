@@ -13,9 +13,6 @@ use crate::wire_types::{ApiCacheControl, ApiContent, ApiContentPart, ApiMessage}
 /// What a model family needs to cache a conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) struct CacheScheme {
-    /// Top-level `cache_control`: OpenRouter puts it on the last cacheable
-    /// block, so it rolls forward with the conversation.
-    pub automatic: Option<ApiCacheControl>,
     /// Breakpoint at the end of the leading system messages.
     pub system: Option<ApiCacheControl>,
     /// Leading system text shorter than this gets no system breakpoint.
@@ -24,6 +21,11 @@ pub(super) struct CacheScheme {
     /// ended after, so a turn with many tool results still reads the turn's
     /// start when the rolling breakpoint can no longer look back that far.
     pub turn_start: Option<ApiCacheControl>,
+    /// Rolling breakpoint on the last cacheable message after the system
+    /// prompt. Placed explicitly rather than via top-level `cache_control`
+    /// because OpenRouter's Amazon Bedrock adapter ignores top-level
+    /// `cache_control` whenever any message has an explicit breakpoint.
+    pub tail: Option<ApiCacheControl>,
     /// Send the session id as `prompt_cache_key`, which OpenAI uses to route
     /// requests with the same prefix to the same cache.
     pub cache_key: bool,
@@ -36,12 +38,13 @@ pub(super) struct CacheScheme {
 /// Anthropic caches tools, then system, then messages. The one-hour
 /// breakpoint covers the tool definitions and the system prompt, which later
 /// sessions in the same directory share. Longer lifetimes must come first, and
-/// Anthropic allows four breakpoints; this uses three.
+/// Anthropic allows four breakpoints; this uses at most three (system, turn
+/// start, and tail).
 const ANTHROPIC: CacheScheme = CacheScheme {
-    automatic: Some(ApiCacheControl::EPHEMERAL),
     system: Some(ApiCacheControl::ONE_HOUR),
     min_system_chars: 0,
     turn_start: Some(ApiCacheControl::EPHEMERAL),
+    tail: Some(ApiCacheControl::EPHEMERAL),
     cache_key: false,
     notes_as_user: false,
 };
@@ -61,10 +64,10 @@ const GEMINI_EXPLICIT: CacheScheme = CacheScheme {
 
 /// Gemini 4 caches implicitly only, from the first token that differs.
 const GEMINI: CacheScheme = CacheScheme {
-    automatic: None,
     system: None,
     min_system_chars: 0,
     turn_start: None,
+    tail: None,
     cache_key: false,
     notes_as_user: true,
 };
@@ -72,10 +75,10 @@ const GEMINI: CacheScheme = CacheScheme {
 /// Alibaba's Qwen models cache only with Anthropic-style breakpoints that
 /// last five minutes.
 const QWEN: CacheScheme = CacheScheme {
-    automatic: None,
     system: Some(ApiCacheControl::EPHEMERAL),
     min_system_chars: 4_096,
     turn_start: None,
+    tail: None,
     cache_key: false,
     notes_as_user: false,
 };
@@ -83,10 +86,10 @@ const QWEN: CacheScheme = CacheScheme {
 /// OpenAI caches automatically. A `cache_control` block would become an
 /// explicit breakpoint, which turns off its automatic ones and bills writes.
 const OPENAI: CacheScheme = CacheScheme {
-    automatic: None,
     system: None,
     min_system_chars: 0,
     turn_start: None,
+    tail: None,
     cache_key: true,
     notes_as_user: false,
 };
@@ -113,8 +116,10 @@ impl CacheScheme {
             .unwrap_or_default()
     }
 
-    /// Puts this scheme's breakpoints on `messages`.
-    pub(super) fn mark(&self, messages: &mut [ApiMessage]) {
+    /// Puts this scheme's breakpoints on `messages`. Returns a top-level
+    /// `cache_control` fallback only when `tail` is configured, no message
+    /// could take a text breakpoint, and no explicit breakpoint was placed.
+    pub(super) fn mark(&self, messages: &mut [ApiMessage]) -> Option<ApiCacheControl> {
         let leading = messages
             .iter()
             .take_while(|message| message.role == "system")
@@ -124,17 +129,31 @@ impl CacheScheme {
                 note_as_user(message);
             }
         }
+        let mut marked_explicit = false;
         if let Some(control) = self.system
             && let Some(last) = leading.checked_sub(1)
             && system_chars(&messages[..leading]) >= self.min_system_chars
         {
-            mark_message(&mut messages[last], control);
+            marked_explicit |= mark_message(&mut messages[last], control);
         }
         if let Some(control) = self.turn_start
             && let Some(index) = turn_start(messages, leading)
         {
-            mark_message(&mut messages[index], control);
+            marked_explicit |= mark_message(&mut messages[index], control);
         }
+        let mut marked_tail = false;
+        if let Some(control) = self.tail {
+            for message in messages[leading..].iter_mut().rev() {
+                if message.role == "system" {
+                    continue;
+                }
+                if mark_message(message, control) {
+                    marked_tail = true;
+                    break;
+                }
+            }
+        }
+        self.tail.filter(|_| !marked_tail && !marked_explicit)
     }
 }
 
@@ -175,22 +194,30 @@ fn note_as_user(message: &mut ApiMessage) {
     }
 }
 
-/// Ends a cached prefix at the last text of `message`.
-fn mark_message(message: &mut ApiMessage, control: ApiCacheControl) {
+/// Ends a cached prefix at the last non-empty text of `message`.
+fn mark_message(message: &mut ApiMessage, control: ApiCacheControl) -> bool {
     match &mut message.content {
-        ApiContent::Text(text) if text.is_empty() => {}
+        ApiContent::Text(text) if text.is_empty() => false,
         ApiContent::Text(text) => {
             let text = mem::take(text);
             message.content = ApiContent::Parts(vec![ApiContentPart::Text {
                 text,
                 cache_control: Some(control),
             }]);
+            true
         }
         ApiContent::Parts(parts) => {
-            if let Some(ApiContentPart::Text { cache_control, .. }) = parts.last_mut() {
+            if let Some(ApiContentPart::Text { cache_control, .. }) = parts
+                .iter_mut()
+                .rev()
+                .find(|part| matches!(part, ApiContentPart::Text { text, .. } if !text.is_empty()))
+            {
                 *cache_control = Some(control);
+                true
+            } else {
+                false
             }
         }
-        ApiContent::NativeParts(_) => {}
+        ApiContent::NativeParts(_) => false,
     }
 }

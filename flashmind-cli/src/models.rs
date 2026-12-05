@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use flashmind_llm::openrouter::{ModelEndpoint, OpenRouterProvider, fetch_model_endpoints};
 use flashmind_tools::{ToolBuilder, list_models::list_models};
 use flashmind_types::{ApiKey, ModelCategory, Provider, ProviderRegistry};
 
@@ -25,6 +26,83 @@ pub(crate) async fn run(
         println!("{}", model.id);
     }
     Ok(())
+}
+
+pub(crate) async fn run_providers(model: &str, json: bool, config: &Config) -> Result<()> {
+    let endpoints = match config.api_key_for(&Provider::OpenRouter) {
+        Some(key) => {
+            OpenRouterProvider::new(key.to_owned())
+                .model_endpoints(model)
+                .await?
+        }
+        None => fetch_model_endpoints(model).await?,
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&endpoints)?);
+        return Ok(());
+    }
+    for line in format_endpoints(&endpoints) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn format_endpoints(endpoints: &[ModelEndpoint]) -> Vec<String> {
+    if endpoints.is_empty() {
+        return Vec::new();
+    }
+    let tag_w = endpoints
+        .iter()
+        .map(|e| e.tag.len())
+        .max()
+        .unwrap_or(0)
+        .max(3);
+    let prov_w = endpoints
+        .iter()
+        .map(|e| e.provider_name.len())
+        .max()
+        .unwrap_or(0)
+        .max(8);
+    let quant_w = endpoints
+        .iter()
+        .map(|e| e.quantization.as_deref().unwrap_or("-").len())
+        .max()
+        .unwrap_or(0)
+        .max(5);
+    let mut lines = Vec::with_capacity(endpoints.len() + 1);
+    lines.push(format!(
+        "{:<tag_w$}  {:<prov_w$}  {:<quant_w$}  IN/OUT ($/M)",
+        "TAG", "PROVIDER", "QUANT"
+    ));
+    for e in endpoints {
+        let quant = e.quantization.as_deref().unwrap_or("-");
+        let price =
+            format_in_out_price(e.pricing.prompt.as_deref(), e.pricing.completion.as_deref());
+        lines.push(format!(
+            "{:<tag_w$}  {:<prov_w$}  {:<quant_w$}  {price}",
+            e.tag, e.provider_name, quant
+        ));
+    }
+    lines
+}
+
+fn format_in_out_price(prompt: Option<&str>, completion: Option<&str>) -> String {
+    match (per_million(prompt), per_million(completion)) {
+        (Some(p), Some(c)) => format!("${p} / ${c}"),
+        _ => "-".to_owned(),
+    }
+}
+
+fn per_million(per_token: Option<&str>) -> Option<String> {
+    let raw: f64 = per_token?.parse().ok()?;
+    let per_m = raw * 1_000_000.0;
+    let formatted = format!("{per_m:.4}");
+    Some(
+        formatted
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned(),
+    )
 }
 
 fn catalogs(filter: Option<&Provider>, config: &Config) -> Result<ProviderRegistry> {
@@ -90,5 +168,24 @@ mod tests {
                     .all(|model| model.id.starts_with(&format!("{provider}:")))
             );
         }
+    }
+
+    #[test]
+    fn format_endpoints_prints_aligned_tags_and_per_million_prices() {
+        let lines = format_endpoints(&[ModelEndpoint {
+            tag: "google-vertex/global".into(),
+            provider_name: "Google".into(),
+            quantization: Some("unknown".into()),
+            pricing: flashmind_llm::openrouter::ModelEndpointPricing {
+                prompt: Some("0.000004".into()),
+                completion: Some("0.00002".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }]);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("TAG") && lines[0].contains("IN/OUT ($/M)"));
+        assert!(lines[1].contains("google-vertex/global"));
+        assert!(lines[1].contains("$4 / $20"));
     }
 }

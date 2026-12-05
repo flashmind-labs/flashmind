@@ -268,6 +268,17 @@ enum Command {
         /// Filter by model feature
         #[arg(short = 'f', long = "feature")]
         feature: Option<flashmind_types::ModelCategory>,
+        /// List upstream OpenRouter providers serving a model (e.g. `openrouter:anthropic/claude-opus-5.5`)
+        #[arg(
+            long = "providers",
+            alias = "endpoints",
+            value_name = "MODEL",
+            conflicts_with_all = ["provider", "provider_filter", "feature"]
+        )]
+        providers_for: Option<String>,
+        /// Print JSON output (with `--providers`)
+        #[arg(long, requires = "providers_for")]
+        json: bool,
     },
     /// List voices available from a provider
     Voices {
@@ -445,14 +456,20 @@ async fn main() -> Result<()> {
             ref provider,
             ref provider_filter,
             ref feature,
+            ref providers_for,
+            json,
         }) => {
+            let config = cli.apply_provider_overrides(load_config()?);
+            if let Some(model) = providers_for {
+                return models::run_providers(model, json, &config).await;
+            }
             return models::run(
                 provider_filter.as_ref().or(provider.as_ref()),
                 match feature {
                     Some(feature) => Some(*feature),
                     None => cli.model.as_deref().map(str::parse).transpose()?,
                 },
-                &cli.apply_provider_overrides(load_config()?),
+                &config,
             )
             .await;
         }
@@ -1262,6 +1279,22 @@ mod cli_tests {
                 matches!(cli.command, Some(Command::Models { provider_filter: Some(flashmind_types::Provider::OpenRouter), feature: Some(ref feature), .. }) if *feature == flashmind_types::ModelCategory::ImageToVideo)
             );
         }
+        let cli = Cli::try_parse_from([
+            "flsh",
+            "models",
+            "--providers",
+            "openrouter:anthropic/claude-opus-5.5",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Models {
+                providers_for: Some(ref model),
+                json: true,
+                ..
+            }) if model == "openrouter:anthropic/claude-opus-5.5"
+        ));
     }
 
     #[tokio::test]

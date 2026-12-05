@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use async_stream::stream;
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -153,6 +154,9 @@ pub struct RoutingOverride {
     /// Preferred provider ordering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<Vec<String>>,
+    /// Allowed provider whitelist; an empty list removes the filter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
     /// Allowed quantization levels; an empty list removes the filter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantizations: Option<Vec<Quantization>>,
@@ -180,6 +184,9 @@ impl RoutingOverride {
     fn apply_to(&self, routing: &mut ProviderPreferences) {
         if let Some(order) = &self.order {
             routing.order = order.clone();
+        }
+        if let Some(only) = &self.only {
+            routing.only = only.clone();
         }
         if let Some(quantizations) = &self.quantizations {
             routing.quantizations = quantizations.clone();
@@ -494,7 +501,157 @@ struct TopProvider {
     max_completion_tokens: Option<u32>,
 }
 
+/// Pricing fields returned for one OpenRouter model endpoint (USD per token).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEndpointPricing {
+    /// Input price per token in USD.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Output price per token in USD.
+    #[serde(default)]
+    pub completion: Option<String>,
+    /// Cache read price per token in USD.
+    #[serde(default)]
+    pub input_cache_read: Option<String>,
+    /// Cache write price per token in USD.
+    #[serde(default)]
+    pub input_cache_write: Option<String>,
+}
+
+/// One upstream provider endpoint serving an OpenRouter model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEndpoint {
+    /// Provider tag accepted by `provider.only`, `provider.order` and `provider.ignore`
+    /// (for example `"google-vertex/global"` or `"amazon-bedrock"`).
+    pub tag: String,
+    /// Human-readable provider name (for example `"Google"` or `"Amazon Bedrock"`).
+    #[serde(default)]
+    pub provider_name: String,
+    /// Display name combining provider and model.
+    #[serde(default)]
+    pub name: String,
+    /// Context window in tokens.
+    #[serde(default)]
+    pub context_length: Option<u32>,
+    /// Weight precision reported by OpenRouter (for example `"fp8"` or `"unknown"`).
+    #[serde(default)]
+    pub quantization: Option<String>,
+    /// Maximum completion tokens, if reported.
+    #[serde(default)]
+    pub max_completion_tokens: Option<u32>,
+    /// Per-token USD pricing.
+    #[serde(default)]
+    pub pricing: ModelEndpointPricing,
+    /// OpenRouter endpoint status (`0` is active).
+    #[serde(default)]
+    pub status: Option<i32>,
+    /// Whether the upstream caches prefixes implicitly without breakpoints.
+    #[serde(default)]
+    pub supports_implicit_caching: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ModelEndpointsResponse {
+    data: ModelEndpointsData,
+}
+
+#[derive(Deserialize)]
+struct ModelEndpointsData {
+    #[serde(default)]
+    endpoints: Vec<ModelEndpoint>,
+}
+
+/// Splits an OpenRouter model identifier into `(author, slug)` for the
+/// `/models/{author}/{slug}/endpoints` API.
+fn parse_openrouter_model_slug(model: &str) -> anyhow::Result<(&str, &str)> {
+    let trimmed = model.trim();
+    let without_provider = trimmed
+        .strip_prefix("openrouter:")
+        .or_else(|| {
+            trimmed
+                .get(..11)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("openrouter:"))
+                .map(|_| &trimmed[11..])
+        })
+        .unwrap_or(trimmed);
+    let without_tilde = without_provider.trim_start_matches('~');
+    let canonical = without_tilde
+        .split_once(':')
+        .map_or(without_tilde, |(base, _)| base);
+    let Some((author, slug)) = canonical.split_once('/') else {
+        anyhow::bail!(
+            "expected an OpenRouter model id like `anthropic/claude-opus-5.5`, got `{model}`"
+        );
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !part.contains('/')
+            && !part.contains('*')
+            && !part.contains('?')
+            && !part.contains('#')
+            && !part.chars().any(char::is_whitespace)
+            && part != "."
+            && part != ".."
+    };
+    if !valid_part(author) || !valid_part(slug) {
+        anyhow::bail!("invalid OpenRouter model id `{model}`");
+    }
+    Ok((author, slug))
+}
+
+/// Fetches the upstream provider endpoints serving an OpenRouter model.
+///
+/// `model` may be spelled as `openrouter:author/slug` or `author/slug`.
+pub async fn fetch_model_endpoints(model: &str) -> anyhow::Result<Vec<ModelEndpoint>> {
+    let client = reqwest::Client::new();
+    fetch_model_endpoints_from(&client, native::OPENROUTER_BASE_URL, None, model).await
+}
+
+async fn fetch_model_endpoints_from(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+) -> anyhow::Result<Vec<ModelEndpoint>> {
+    let (author, slug) = parse_openrouter_model_slug(model)?;
+    let url = format!(
+        "{}/models/{author}/{slug}/endpoints",
+        base_url.trim_end_matches('/')
+    );
+    let mut req = client.get(&url).timeout(CATALOG_REQUEST_TIMEOUT);
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch OpenRouter endpoints for {author}/{slug}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "OpenRouter endpoints API returned {status} for {author}/{slug}: {}",
+            flashmind_types::utils::truncate_utf8(&body, 300)
+        );
+    }
+    let parsed: ModelEndpointsResponse = resp.json().await.with_context(|| {
+        format!("failed to parse OpenRouter endpoints response for {author}/{slug}")
+    })?;
+    Ok(parsed.data.endpoints)
+}
+
 impl OpenRouterProvider {
+    /// Fetch upstream provider endpoints serving `model`.
+    pub async fn model_endpoints(&self, model: &str) -> anyhow::Result<Vec<ModelEndpoint>> {
+        fetch_model_endpoints_from(
+            &self.client,
+            &self.native_base_url,
+            Some(&self.api_key),
+            model,
+        )
+        .await
+    }
+
     /// Fetch all model entries from the OpenRouter models API.
     async fn fetch_model_entries(&self) -> Option<Vec<ModelEntry>> {
         let resp = match self
@@ -683,6 +840,28 @@ fn lookup_model_quantizations<'a>(
         .map(|(_, quantizations)| quantizations)
 }
 
+fn lookup_vendor_routing_override<'a>(
+    model_overrides: &'a HashMap<Model, RoutingOverride>,
+    model: &Model,
+) -> Option<&'a RoutingOverride> {
+    let slug = model.capability_name().trim_start_matches('~');
+    let (vendor, _) = slug.split_once('/')?;
+    if vendor.is_empty() {
+        return None;
+    }
+    model_overrides
+        .iter()
+        .find(|(key, _)| {
+            key.provider == model.provider
+                && key
+                    .capability_name()
+                    .trim_start_matches('~')
+                    .strip_suffix("/*")
+                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(vendor))
+        })
+        .map(|(_, routing)| routing)
+}
+
 fn model_routing_preferences(
     defaults: Option<&ProviderPreferences>,
     overrides: &BTreeMap<String, Vec<Quantization>>,
@@ -694,6 +873,9 @@ fn model_routing_preferences(
         routing
             .get_or_insert_with(ProviderPreferences::default)
             .quantizations = quantizations.clone();
+    }
+    if let Some(vendor_override) = lookup_vendor_routing_override(model_overrides, model) {
+        vendor_override.apply_to(routing.get_or_insert_with(ProviderPreferences::default));
     }
     if let Some(overrides) = model_overrides.get(model) {
         overrides.apply_to(routing.get_or_insert_with(ProviderPreferences::default));
@@ -745,7 +927,7 @@ fn build_api_request_with_reasoning_off(
         }
     }
     let cache = CacheScheme::for_model(model_name);
-    cache.mark(&mut base.messages);
+    let cache_control = cache.mark(&mut base.messages);
 
     let include_reasoning = meta.reasoning_on && !meta.has_image_output;
     let reasoning = if include_reasoning {
@@ -778,7 +960,7 @@ fn build_api_request_with_reasoning_off(
             .filter(|_| cache.cache_key)
             .cloned(),
         session_id: request.session_id.clone(),
-        cache_control: cache.automatic,
+        cache_control,
         plugins: vec![ApiContextCompression {
             id: "context-compression",
             enabled: false,
@@ -2686,6 +2868,7 @@ mod tests {
             zdr: Some(true),
             quantizations: vec![Quantization::Fp8],
             order: vec!["preferred".into()],
+            only: vec!["google-vertex/global".into()],
             ignore: vec!["excluded".into()],
             allow_fallbacks: Some(false),
             data_collection: Some("deny".into()),
@@ -2700,6 +2883,7 @@ mod tests {
                 sort: Some(ProviderSort::Latency),
                 quantizations: Some(vec![]),
                 order: Some(vec![]),
+                only: Some(vec![]),
                 ignore: Some(vec![]),
                 ..Default::default()
             },
@@ -2711,7 +2895,7 @@ mod tests {
         assert_eq!(json["sort"], "latency");
         assert_eq!(json["allow_fallbacks"], false);
         assert_eq!(json["data_collection"], "deny");
-        for field in ["quantizations", "order", "ignore"] {
+        for field in ["quantizations", "order", "only", "ignore"] {
             assert!(json.get(field).is_none());
         }
         for other in ["openrouter:example/other", "openai:example/model"] {
@@ -2721,6 +2905,7 @@ mod tests {
                     .unwrap();
             assert_eq!(routing.zdr, Some(true));
             assert_eq!(routing.quantizations, [Quantization::Fp8]);
+            assert_eq!(routing.only, ["google-vertex/global"]);
             assert!(
                 model_routing_preferences(None, &BTreeMap::new(), &overrides, &other).is_none()
             );
@@ -2728,6 +2913,123 @@ mod tests {
         let routing =
             model_routing_preferences(None, &BTreeMap::new(), &overrides, &model).unwrap();
         assert_eq!(routing.zdr, Some(false));
+    }
+
+    #[test]
+    fn vendor_routing_override_applies_only_and_exact_model_wins() {
+        let vendor: Model = "openrouter:anthropic/*".parse().unwrap();
+        let sonnet: Model = "openrouter:anthropic/claude-sonnet-5.5".parse().unwrap();
+        let opus: Model = "openrouter:anthropic/claude-opus-5.5".parse().unwrap();
+        let overrides = HashMap::from([
+            (
+                vendor,
+                RoutingOverride {
+                    only: Some(vec!["google-vertex/global".into()]),
+                    ..Default::default()
+                },
+            ),
+            (
+                opus.clone(),
+                RoutingOverride {
+                    only: Some(vec!["anthropic".into()]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        let routing =
+            model_routing_preferences(None, &BTreeMap::new(), &overrides, &sonnet).unwrap();
+        assert_eq!(routing.only, ["google-vertex/global"]);
+
+        let routing = model_routing_preferences(None, &BTreeMap::new(), &overrides, &opus).unwrap();
+        assert_eq!(routing.only, ["anthropic"]);
+    }
+
+    #[test]
+    fn parse_openrouter_model_slug_normalizes_and_rejects_bad_inputs() {
+        assert_eq!(
+            parse_openrouter_model_slug("openrouter:anthropic/claude-opus-5.5").unwrap(),
+            ("anthropic", "claude-opus-5.5")
+        );
+        assert_eq!(
+            parse_openrouter_model_slug("~anthropic/claude-opus-5.5:nitro").unwrap(),
+            ("anthropic", "claude-opus-5.5")
+        );
+        for bad in [
+            "anthropic/*",
+            "openrouter:anthropic/*",
+            "no-slash",
+            "a/b/c",
+            "../etc/passwd",
+            "anthropic/model?x=1",
+        ] {
+            assert!(parse_openrouter_model_slug(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_model_endpoints_parses_openrouter_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = serde_json::json!({
+                "data": {
+                    "id": "anthropic/claude-opus-5.5",
+                    "endpoints": [
+                        {
+                            "tag": "google-vertex/global",
+                            "provider_name": "Google",
+                            "name": "Google | anthropic/claude-opus-5.5",
+                            "context_length": 1000000,
+                            "quantization": "unknown",
+                            "max_completion_tokens": 128000,
+                            "pricing": {
+                                "prompt": "0.000004",
+                                "completion": "0.00002",
+                                "input_cache_read": "0.0000002",
+                                "input_cache_write": "0.000005"
+                            },
+                            "status": 0,
+                            "supports_implicit_caching": false
+                        }
+                    ]
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            req
+        });
+
+        let client = reqwest::Client::new();
+        let endpoints = fetch_model_endpoints_from(
+            &client,
+            &base_url,
+            None,
+            "openrouter:anthropic/claude-opus-5.5",
+        )
+        .await
+        .unwrap();
+        let req = server.await.unwrap();
+        assert!(
+            req.starts_with("GET /models/anthropic/claude-opus-5.5/endpoints HTTP/1.1"),
+            "{req}"
+        );
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].tag, "google-vertex/global");
+        assert_eq!(endpoints[0].provider_name, "Google");
+        assert_eq!(endpoints[0].quantization.as_deref(), Some("unknown"));
+        assert_eq!(endpoints[0].pricing.prompt.as_deref(), Some("0.000004"));
     }
 
     #[test]
@@ -2886,17 +3188,18 @@ mod tests {
     }
 
     #[test]
-    fn only_anthropic_models_ask_for_automatic_caching() {
+    fn only_anthropic_models_mark_the_conversation_tail() {
         use flashmind_types::Message;
 
-        let cache_control = |model: &str| {
+        let tail_breakpoint = |model: &str| {
             let request =
                 CompletionRequest::new(model.parse().unwrap(), vec![Message::user("hello")]);
-            serde_json::to_value(build_api_request(&request, None)).unwrap()["cache_control"]
-                .clone()
+            let body = serde_json::to_value(build_api_request(&request, None)).unwrap();
+            assert!(body.get("cache_control").is_none(), "{model}");
+            body["messages"][0]["content"][0]["cache_control"].clone()
         };
         assert_eq!(
-            cache_control("openrouter:anthropic/claude-haiku-5.5"),
+            tail_breakpoint("openrouter:anthropic/claude-haiku-5.5"),
             serde_json::json!({ "type": "ephemeral" })
         );
         for model in [
@@ -2906,7 +3209,7 @@ mod tests {
             "openrouter:qwen/qwen3-max",
             "openrouter:deepseek/deepseek-v4.1-flash",
         ] {
-            assert!(cache_control(model).is_null(), "{model}");
+            assert!(tail_breakpoint(model).is_null(), "{model}");
         }
     }
 
@@ -2948,17 +3251,62 @@ mod tests {
     fn anthropic_caches_the_system_prompt_the_turn_start_and_the_tail() {
         let body = cached_body("openrouter:anthropic/claude-haiku-5.5", 10);
         let five_minutes = serde_json::json!({ "type": "ephemeral" });
-        assert_eq!(body["cache_control"], five_minutes);
+        assert!(body.get("cache_control").is_none());
         assert_eq!(
             breakpoints(&body),
             [
                 serde_json::json!({ "type": "ephemeral", "ttl": "1h" }),
+                five_minutes.clone(),
+                Value::Null,
+                five_minutes,
+            ]
+        );
+        assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn anthropic_tail_rolls_to_the_last_non_empty_tool_result() {
+        use flashmind_types::{Message, ToolCall};
+
+        let request = CompletionRequest::new(
+            "openrouter:anthropic/claude-opus-5.5".parse().unwrap(),
+            vec![
+                Message::system("Rules."),
+                Message::user("task"),
+                Message::assistant_with_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+                Message::tool_result("call_1", "first output"),
+                Message::assistant_with_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "call_2".into(),
+                        name: "exec".into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+                Message::tool_result("call_2", ""),
+            ],
+        );
+        let body = serde_json::to_value(build_api_request(&request, None)).unwrap();
+        let five_minutes = serde_json::json!({ "type": "ephemeral" });
+        assert!(body.get("cache_control").is_none());
+        assert_eq!(
+            breakpoints(&body),
+            [
+                serde_json::json!({ "type": "ephemeral", "ttl": "1h" }),
+                five_minutes.clone(),
+                Value::Null,
                 five_minutes,
                 Value::Null,
                 Value::Null,
             ]
         );
-        assert!(body.get("prompt_cache_key").is_none());
     }
 
     #[test]
@@ -3085,10 +3433,7 @@ mod tests {
         }];
         let json = serde_json::to_value(build_api_request(&request, None)).unwrap();
 
-        assert_eq!(
-            json["cache_control"],
-            serde_json::json!({ "type": "ephemeral" })
-        );
+        assert!(json.get("cache_control").is_none());
         assert_eq!(
             json["messages"][0],
             serde_json::json!({
@@ -3101,7 +3446,17 @@ mod tests {
             })
         );
         assert_eq!(json["messages"][1]["content"], "Time: Monday 09:00");
-        assert_eq!(json["messages"][2]["content"], "hello");
+        assert_eq!(
+            json["messages"][2],
+            serde_json::json!({
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "hello",
+                    "cache_control": { "type": "ephemeral" },
+                }],
+            })
+        );
         assert!(json["tools"][0].get("cache_control").is_none());
     }
 
@@ -3150,10 +3505,17 @@ mod tests {
             "openrouter:anthropic/claude-haiku-5.5",
             vec![Message::user("hello")],
         );
-        assert_eq!(promptless["messages"][0]["content"], "hello");
+        assert!(promptless.get("cache_control").is_none());
         assert_eq!(
-            promptless["cache_control"],
-            serde_json::json!({ "type": "ephemeral" })
+            promptless["messages"][0],
+            serde_json::json!({
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "hello",
+                    "cache_control": { "type": "ephemeral" },
+                }],
+            })
         );
     }
 
