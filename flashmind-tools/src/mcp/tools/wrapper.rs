@@ -79,9 +79,8 @@ impl InterruptPayload for McpToolApproval {
 ///
 /// # Output limits
 ///
-/// Text beyond [`MCP_MAX_OUTPUT_BYTES`](super::MCP_MAX_OUTPUT_BYTES) is saved
-/// to a file and replaced by a preview that ends with its path. Files and
-/// images are not counted.
+/// Text beyond 32 KiB is saved to a file and replaced by a preview that ends
+/// with its path. Files and images are not counted.
 pub struct McpToolWrapper {
     /// Handle to the MCP registry that manages server connections.
     pub mcp: McpRegistry,
