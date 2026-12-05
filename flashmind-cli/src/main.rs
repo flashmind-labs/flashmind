@@ -65,7 +65,9 @@ use crate::ops::{run_clean, run_logs};
 use crate::paths::skill_flag_dirs;
 use crate::provider::{build_provider, fetch_pricing, resolve_model};
 use crate::setup::run_setup;
-use crate::tools::{AlwaysOnSkills, ToolSetup, always_on_skills, build_tools, skill_instructions};
+use crate::tools::{
+    AlwaysOnSkills, ToolSetup, always_on_skills, build_tools, skill_index, skill_instructions,
+};
 use flashmind_tools::background::Jobs;
 
 // ---------------------------------------------------------------------------
@@ -720,7 +722,6 @@ pub(crate) async fn start_session(
         registry: mut tools,
         events,
         sync: tool_sync,
-        skill_index,
         skill_provider,
         jobs,
     } = build_tools(config, provider.clone(), llm_config.clone(), None).await;
@@ -794,18 +795,20 @@ pub(crate) async fn start_session(
         global_level(),
         is_claude_model(model),
     ));
-    system_prompt.push_str(&skill_instructions(
-        &skill_index,
-        tools.contains("skill_load"),
-    ));
-    if tools.contains("delegate") {
-        system_prompt.push_str(&crate::agents::AgentStore::open()?.instructions(true));
-    }
+    let skills = skill_provider.read().await;
     let always_skills = always_on_skills(
-        &*skill_provider.read().await,
+        &*skills,
         config.always_skills.as_deref().unwrap_or_default(),
         &skill_flag_dirs()?,
     );
+    system_prompt.push_str(&skill_instructions(
+        &skill_index(&*skills, config, &always_skills.loaded),
+        tools.contains("skill_load"),
+    ));
+    drop(skills);
+    if tools.contains("delegate") {
+        system_prompt.push_str(&crate::agents::AgentStore::open()?.instructions(true));
+    }
     system_prompt.push_str(&always_skills.prompt);
     // Last, so the date and branch do not split the prefix sessions share.
     if with_environment {

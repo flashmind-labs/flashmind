@@ -129,7 +129,10 @@ impl Tool for SkillLoadTool {
         let provider = self.provider.read().await;
 
         match provider.get(&args.name) {
-            Some(skill) => Ok(ToolResult::success(ctx.tool_call_id, &skill.body)),
+            Some(skill) => Ok(ToolResult::success(
+                ctx.tool_call_id,
+                format!("Skill folder: `{}`\n\n{}", skill.dir.display(), skill.body),
+            )),
             None => Ok(ToolResult::failure(
                 ctx.tool_call_id,
                 format!("Skill not found: {}", args.name),

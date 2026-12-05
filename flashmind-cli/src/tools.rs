@@ -21,22 +21,19 @@ use crate::file_tools::register_file_tools;
 use crate::paths::{claude_config_dir, config_dir};
 use flashmind_tools::lsp::{LspManager, LspTool};
 
+/// `path` with a leading `~/` replaced by the home directory.
+fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
 fn compute_skill_dirs(config: &Config) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
     if let Some(ref skill_dirs) = config.skill_dirs {
-        for d in skill_dirs {
-            let expanded = if let Some(rest) = d.strip_prefix("~/") {
-                if let Some(home) = dirs::home_dir() {
-                    home.join(rest)
-                } else {
-                    PathBuf::from(d)
-                }
-            } else {
-                PathBuf::from(d)
-            };
-            dirs.push(expanded);
-        }
+        dirs.extend(skill_dirs.iter().map(|dir| expand_home(dir)));
     }
 
     if let Ok(cd) = config_dir() {
@@ -87,7 +84,6 @@ pub struct ToolSetup {
     pub registry: ToolRegistry,
     pub events: UnboundedReceiver<AgentEvent>,
     pub sync: ToolSync,
-    pub skill_index: String,
     pub skill_provider: Arc<RwLock<DiskSkillProvider>>,
     /// The background jobs `exec` starts.
     pub jobs: Jobs,
@@ -98,7 +94,7 @@ pub fn skill_instructions(index: &str, can_load: bool) -> String {
         return String::new();
     }
     format!(
-        "\n\n## Skills\n\nUse a listed skill when its description matches the task. Load its full instructions by name with `skill_load` before using it. Follow its instructions, use `read` for supporting files and `exec` for scripts, setting the working directory to the skill's directory when required. The user can activate a skill with `/{{skill}}`.\n{index}"
+        "\n\n## Skills\n\nUse a listed skill when its description matches the task. Load its full instructions by name with `skill_load` before using it. Follow its instructions, use `read` for supporting files and `exec` for scripts, setting the working directory to the skill folder `skill_load` names when required. The user can activate a skill with `/{{skill}}`.\n{index}"
     )
 }
 
@@ -116,7 +112,10 @@ async fn build_coding_tools(
     llm: AgentLlmConfig,
     skill_provider: Arc<RwLock<DiskSkillProvider>>,
 ) -> CodingTools {
-    let instructions = skill_instructions(&skill_index(&*skill_provider.read().await), true);
+    let instructions = skill_instructions(
+        &skill_index(&*skill_provider.read().await, config, &[]),
+        true,
+    );
     let protected = Arc::new(ProtectedPaths::new(Path::new("/")));
     let vision_model: Option<Model> = config.vision_model.as_deref().and_then(|s| s.parse().ok());
     let (sender, events) = mpsc::unbounded_channel();
@@ -195,7 +194,6 @@ pub async fn build_tools(
                 .expect("Skill discovery with no directories cannot fail.")
         }
     };
-    let skill_index = skill_index(&skill_provider);
     let skill_provider = Arc::new(RwLock::new(skill_provider));
     let CodingTools {
         subagents,
@@ -220,30 +218,72 @@ pub async fn build_tools(
         registry,
         events,
         sync,
-        skill_index,
         skill_provider,
         jobs,
     }
 }
 
-pub fn skill_index(provider: &impl SkillProvider) -> String {
-    provider
-        .list()
-        .iter()
-        .map(|skill| {
-            format!(
-                "- /{}: {} (source: `{}`)",
-                skill.meta.name,
-                skill
-                    .meta
-                    .description
-                    .as_deref()
-                    .unwrap_or("no description"),
-                skill.source_path.display(),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// The most characters of one skill's description in the index.
+const SKILL_DESCRIPTION_CHARS: usize = 200;
+/// The most characters of described entries in the index. Skills past it are
+/// listed by name only.
+const SKILL_INDEX_BUDGET: usize = 8_000;
+
+/// One line per skill for the system prompt, with a short description, until
+/// [`SKILL_INDEX_BUDGET`]; then the rest by name. Leaves out the skills
+/// `config.hidden_skills` names and `always_on`, whose full text is in the
+/// prompt already.
+pub fn skill_index(provider: &impl SkillProvider, config: &Config, always_on: &[String]) -> String {
+    let hidden = config.hidden_skills.as_deref().unwrap_or_default();
+    let mut lines = Vec::new();
+    let mut used = 0;
+    let mut by_name = Vec::new();
+    for skill in provider.list() {
+        let name = skill.meta.name.as_str();
+        if always_on.iter().any(|on| on == name) || is_hidden(skill, hidden) {
+            continue;
+        }
+
+        let line = match skill.meta.description.as_deref() {
+            Some(description) => format!("- /{name}: {}", short_description(description)),
+            None => format!("- /{name}"),
+        };
+        if used + line.len() > SKILL_INDEX_BUDGET {
+            by_name.push(format!("/{name}"));
+            continue;
+        }
+        used += line.len() + 1;
+        lines.push(line);
+    }
+
+    if !by_name.is_empty() {
+        lines.push(format!("- More, load by name: {}", by_name.join(", ")));
+    }
+    lines.join("\n")
+}
+
+/// Whether an entry of `hidden_skills` names `skill`: an entry with a `/` is
+/// a folder the skill is in, any other its name.
+fn is_hidden(skill: &flashmind_skills::Skill, hidden: &[String]) -> bool {
+    hidden.iter().any(|entry| match entry.contains('/') {
+        true => skill.dir.starts_with(expand_home(entry)),
+        false => *entry == skill.meta.name,
+    })
+}
+
+/// `description` on one line, cut at a word to [`SKILL_DESCRIPTION_CHARS`].
+fn short_description(description: &str) -> String {
+    let text = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() <= SKILL_DESCRIPTION_CHARS {
+        return text;
+    }
+
+    let end = text
+        .char_indices()
+        .nth(SKILL_DESCRIPTION_CHARS)
+        .map_or(text.len(), |(at, _)| at);
+    let cut = text[..end].rfind(' ').unwrap_or(end);
+    format!("{}...", text[..cut].trim_end_matches([',', ';', ':', '.']))
 }
 
 /// Instructions injected into the system prompt and their load status.
@@ -551,18 +591,71 @@ mod tests {
         let cancel = CancellationToken::new();
         let result = registry.execute(&call, None, &cancel).await;
         assert!(result.is_success());
-        assert_eq!(result.output(), "Read the code.");
+        assert!(result.output().ends_with("\n\nRead the code."));
+        assert!(result.output().starts_with("Skill folder: `"));
 
         std::fs::write(&source, "---\nname: example\n---\nCheck the code.").unwrap();
         skills.write().await.refresh().await.unwrap();
         let result = registry.execute(&call, None, &cancel).await;
         assert!(result.is_success());
-        assert_eq!(result.output(), "Check the code.");
+        assert!(result.output().ends_with("\n\nCheck the code."));
 
         call.arguments = json!({"name": "missing"});
         let result = registry.execute(&call, None, &cancel).await;
         assert!(!result.is_success());
         assert_eq!(result.output(), "Skill not found: missing");
+    }
+
+    #[tokio::test]
+    async fn skill_index_is_short_and_leaves_out_hidden_and_always_on_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |folder: &str, name: &str, description: &str| {
+            let skill_dir = dir.path().join(folder).join(name);
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n---\nBody.\n"),
+            )
+            .unwrap();
+        };
+        write("own", "long", &"word ".repeat(100));
+        write("own", "terse", "Short answers");
+        write("own", "named", "Hidden by name");
+        write("synced", "office", "Hidden by folder");
+        for n in 0..60 {
+            write("many", &format!("z{n:02}"), &"filler ".repeat(30));
+        }
+        let provider = DiskSkillProvider::discover(
+            ["own", "synced", "many"]
+                .map(|folder| dir.path().join(folder))
+                .to_vec(),
+        )
+        .await
+        .unwrap();
+        let config = Config {
+            hidden_skills: Some(vec![
+                "named".into(),
+                dir.path().join("synced").display().to_string(),
+            ]),
+            ..Config::default()
+        };
+
+        let index = skill_index(&provider, &config, &["terse".into()]);
+
+        assert!(!index.contains("source"));
+        assert!(!index.contains("/terse"));
+        assert!(!index.contains("/named"));
+        assert!(!index.contains("/office"));
+        let long = index
+            .lines()
+            .find(|line| line.starts_with("- /long:"))
+            .unwrap();
+        assert!(long.ends_with("word..."));
+        assert!(long.len() <= "- /long: ".len() + SKILL_DESCRIPTION_CHARS + 3);
+        let (described, by_name) = index.rsplit_once('\n').unwrap();
+        assert!(described.len() <= SKILL_INDEX_BUDGET);
+        assert!(by_name.starts_with("- More, load by name: "));
+        assert!(by_name.ends_with("/z59"));
     }
 
     #[tokio::test]

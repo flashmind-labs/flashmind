@@ -150,6 +150,10 @@ pub struct Config {
     /// only their name in the skill index.
     pub always_skills: Option<Vec<String>>,
 
+    /// Skills left out of the skill index: a name, or a folder (an entry with
+    /// a `/`) whose skills are all left out. They can still be loaded by name.
+    pub hidden_skills: Option<Vec<String>>,
+
     /// Pet companion: a pet name (e.g. `"cat"`), `"random"` for a random pet
     /// per session, or `"off"`/`"none"` to disable. `None` leaves the pet off.
     pub pet: Option<String>,
@@ -288,6 +292,7 @@ const DEFAULT_CONFIG: &str = r#"# model = "ollama:llama3.2"
 # skill_dirs = ["~/my-skills"]  # in addition to the skills/ dir next to this file
 # always_skills = ["i-have-adhd"]  # skills loaded into every session's system prompt
 # Or create .<skill-name>-always next to this file or in Claude's config directory.
+# hidden_skills = ["pptx", "~/.claude/skills/synced"]  # left out of the skill index, still loadable by name
 
 # max_agents = 16  # subagents running at once; 0 for no limit
 
