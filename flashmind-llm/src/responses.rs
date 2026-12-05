@@ -580,6 +580,10 @@ pub fn build_request(request: &CompletionRequest) -> Result<Value> {
     if request.reasoning.is_on() {
         body["reasoning"] = json!({"effort":request.reasoning.to_string(), "summary":"auto"});
     }
+    // Routes requests that share a prefix to the same cache.
+    if let Some(session) = &request.session_id {
+        body["prompt_cache_key"] = json!(session.as_str());
+    }
     Ok(body)
 }
 
@@ -1000,6 +1004,29 @@ mod tests {
         };
         let events = provider.generate_image(image).collect::<Vec<_>>().await;
         assert!(matches!(&events[0], Ok(StreamEvent::ContentDelta(content)) if content == "image"));
+    }
+
+    #[test]
+    fn session_id_becomes_prompt_cache_key() {
+        let request = CompletionRequest::new(
+            "openai:example-model".parse().unwrap(),
+            vec![Message::user("hello")],
+        );
+        assert!(
+            build_request(&request)
+                .unwrap()
+                .get("prompt_cache_key")
+                .is_none()
+        );
+        let request = request.with_session_id(
+            "example-session"
+                .parse::<flashmind_types::SessionId>()
+                .unwrap(),
+        );
+        assert_eq!(
+            build_request(&request).unwrap()["prompt_cache_key"],
+            "example-session"
+        );
     }
 
     #[tokio::test]

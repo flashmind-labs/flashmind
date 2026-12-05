@@ -265,6 +265,12 @@ enum AnthropicContent {
 enum AnthropicBlock {
     #[serde(rename = "text")]
     Text { text: String },
+    /// Text that ends a cached prefix.
+    #[serde(rename = "text")]
+    CachedText {
+        text: String,
+        cache_control: ApiCacheControl,
+    },
     #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
@@ -517,8 +523,52 @@ fn convert_tools(tools: &[flashmind_types::ToolDefinition]) -> Option<Vec<Anthro
     )
 }
 
+/// Puts a five-minute breakpoint on the last user message before the newest
+/// message. The previous request ended at or after it, so a turn whose tool
+/// results outrun the automatic breakpoint's 20-block lookback still reads
+/// everything up to the turn's start. With the system prompt and the
+/// automatic breakpoint this makes three of the four Anthropic allows.
+fn mark_turn_start(source: &[Message], messages: &mut [AnthropicMessage]) {
+    let roles: Vec<Role> = source
+        .iter()
+        .map(|message| message.role)
+        .filter(|role| *role != Role::System)
+        .collect();
+    let Some(last) = roles.len().checked_sub(1) else {
+        return;
+    };
+    let Some(index) = roles[..last].iter().rposition(|role| *role == Role::User) else {
+        return;
+    };
+    let Some(message) = messages.get_mut(index) else {
+        return;
+    };
+    let cache_control = ApiCacheControl::EPHEMERAL;
+    match &mut message.content {
+        AnthropicContent::Text(text) if !text.is_empty() => {
+            let text = std::mem::take(text);
+            message.content = AnthropicContent::Blocks(vec![AnthropicBlock::CachedText {
+                text,
+                cache_control,
+            }]);
+        }
+        AnthropicContent::Blocks(blocks) => {
+            if let Some(block) = blocks.last_mut()
+                && let AnthropicBlock::Text { text } = block
+            {
+                *block = AnthropicBlock::CachedText {
+                    text: std::mem::take(text),
+                    cache_control,
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
 fn build_api_request(request: &CompletionRequest) -> AnthropicRequest {
-    let (system, messages) = convert_messages(&request.messages);
+    let (system, mut messages) = convert_messages(&request.messages);
+    mark_turn_start(&request.messages, &mut messages);
     let tools = convert_tools(&request.tools);
 
     let generation = ClaudeGeneration::of(request.model.capability_name());
@@ -1770,7 +1820,16 @@ mod tests {
         assert_eq!(next["cache_control"], first["cache_control"]);
         assert_eq!(next["system"], first["system"]);
         assert_eq!(next["tools"], first["tools"]);
-        assert_eq!(next["messages"][0], first["messages"][0]);
+        // The turn's start becomes a breakpoint once a request follows it.
+        assert_eq!(
+            next["messages"][0]["content"],
+            serde_json::json!([{
+                "type": "text",
+                "text": "Read the file",
+                "cache_control": {"type": "ephemeral"},
+            }])
+        );
+        assert!(next["messages"][1].get("cache_control").is_none());
         assert_eq!(next["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(next["messages"][2]["content"][0]["tool_use_id"], "call-1");
     }
