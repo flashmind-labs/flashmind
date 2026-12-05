@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.8 - 2026-12-05
+
+### Changed
+
+- The skill list in the system prompt is about half the size. Each skill
+  gets a short description and no file path, skills past a size budget are
+  listed by name only, and always-on skills are no longer listed twice.
+  `skill_load` now says the skill's folder.
+
+### Added
+
+- `hidden_skills` in `config.toml` leaves skills out of that list, by name or
+  by folder. They can still be loaded by name.
+
 ## 0.4.7 - 2026-12-05
 
 ### Changed
