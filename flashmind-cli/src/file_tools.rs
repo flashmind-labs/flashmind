@@ -5,7 +5,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use flashmind_core::CancellationToken;
 use flashmind_tools::file_ops::{
-    FileWriteTool, expand_tilde, number_lines, read_text_file, select_lines,
+    DirListing, FileWriteTool, expand_tilde, list_dir, number_lines, read_text_file, select_lines,
 };
 use flashmind_tools::glob::GlobTool;
 use flashmind_tools::grep::GrepTool;
@@ -13,7 +13,7 @@ use flashmind_tools::lsp::LspManager;
 use flashmind_tools::protected::ProtectedPaths;
 use flashmind_tools::text_replace::{StrReplaceTool, TextEdit};
 use flashmind_types::tool::{Tool, ToolContext, ToolRegistry, ToolResult};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub fn register_file_tools(
@@ -566,20 +566,85 @@ impl Tool for EditTool {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum FindMode {
     #[default]
     Files,
     Content,
+    Dir,
 }
 
+impl FindMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Content => "content",
+            Self::Dir => "dir",
+        }
+    }
+}
+
+/// Paths `find` lists by default in files and dir modes.
+const FIND_DEFAULT_PATHS: usize = 100;
+/// Matching lines `find` returns by default in content mode.
+const FIND_DEFAULT_MATCHES: usize = 1000;
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FindArgs {
     #[serde(default)]
     mode: FindMode,
-    pattern: String,
+    pattern: Option<String>,
     path: Option<String>,
+    max_results: Option<usize>,
+    insensitive: Option<bool>,
+    whole_word: Option<bool>,
+    context: Option<usize>,
+    before: Option<usize>,
+    after: Option<usize>,
+    include: Option<String>,
+    output: Option<FindOutput>,
+    include_ignored: Option<bool>,
+    max_depth: Option<usize>,
+}
+
+/// Content mode output, parsed here so a bad value is reported by `find`.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FindOutput {
+    Matches,
+    Files,
+    Count,
+}
+
+impl FindArgs {
+    /// Names of the given arguments that `mode` does not use.
+    fn unused(&self) -> Vec<&'static str> {
+        let content_only = [
+            ("insensitive", self.insensitive.is_some()),
+            ("whole_word", self.whole_word.is_some()),
+            ("context", self.context.is_some()),
+            ("before", self.before.is_some()),
+            ("after", self.after.is_some()),
+            ("include", self.include.is_some()),
+            ("output", self.output.is_some()),
+        ];
+        let mut unused: Vec<&'static str> = Vec::new();
+        if self.mode != FindMode::Content {
+            unused.extend(content_only.iter().filter(|(_, set)| *set).map(|(n, _)| *n));
+        }
+        if self.mode != FindMode::Dir && self.max_depth.is_some() {
+            unused.push("max_depth");
+        }
+        if self.mode == FindMode::Files && self.include_ignored.is_some() {
+            unused.push("include_ignored");
+        }
+        if self.mode == FindMode::Dir && self.pattern.is_some() {
+            unused.push("pattern");
+        }
+        unused
+    }
 }
 
 struct FindTool {
@@ -594,48 +659,150 @@ impl Tool for FindTool {
     }
 
     fn description(&self) -> &str {
-        "Find files by glob pattern (mode=files, default) or search their contents by regex (mode=content). path defaults to the working directory."
+        "Find files by glob (mode=files, default), search contents by regex (mode=content), or list a directory (mode=dir). path defaults to the working directory. Content results are path:line: text, with context lines as path-line- text."
     }
 
     fn parameters(&self) -> Value {
         let mut schema = self.contents.parameters();
-        schema["properties"]["mode"] = json!({
-            "type": "string", "enum": ["files", "content"], "default": "files",
-            "description": "Search filenames with a glob, or file contents with a regex."
+        let properties = &mut schema["properties"];
+        properties["mode"] = json!({
+            "type": "string", "enum": ["files", "content", "dir"], "default": "files",
+            "description": "files: match file paths with a glob, like find -name. content: search file contents with a regex, like grep -rn. dir: list a directory's entries, directories ending in /, like ls."
         });
-        schema["properties"]["pattern"]["description"] =
-            json!("Glob for files (e.g. **/*.rs), or regex for content.");
-        schema["properties"]["path"]["description"] =
-            json!("Search root or file path. Defaults to the working directory.");
-        schema["properties"]["max_results"]["description"] = json!(
-            "Maximum content matches (default: 1000). Filename searches preview up to 20 paths."
+        properties["pattern"]["description"] = json!(
+            "Glob for files mode (e.g. **/*.rs), or regex for content mode. Not used in dir mode."
         );
-        schema["required"] = json!(["pattern"]);
+        properties["path"]["description"] = json!(
+            "Directory to search or list, a file, or a glob of files for content mode. Defaults to the working directory."
+        );
+        properties["max_results"]["description"] = json!(format!(
+            "Most results: paths in files and dir modes (default {FIND_DEFAULT_PATHS}), matching lines or files in content mode (default {FIND_DEFAULT_MATCHES})."
+        ));
+        properties["include_ignored"]["description"] = json!(
+            "Content and dir modes: also include hidden and gitignored files (default false)."
+        );
+        properties["max_depth"] = json!({
+            "type": "integer", "minimum": 1,
+            "description": "Dir mode: how many levels to list, 1 for direct entries only (default 1)."
+        });
+        for name in [
+            "insensitive",
+            "whole_word",
+            "context",
+            "before",
+            "after",
+            "include",
+            "output",
+        ] {
+            let description = properties[name]["description"].as_str().unwrap_or_default();
+            properties[name]["description"] = json!(format!("Content mode: {description}"));
+        }
+        schema["required"] = json!([]);
         schema
     }
 
     async fn execute(&self, mut ctx: ToolContext<'_>) -> Result<ToolResult> {
         let args: FindArgs = ctx.parse_args(self.name())?;
+        let unused = args.unused();
+        if !unused.is_empty() {
+            return Ok(ToolResult::failure(
+                ctx.tool_call_id,
+                format!(
+                    "find mode={} does not use {}.",
+                    args.mode.as_str(),
+                    unused.join(", ")
+                ),
+            ));
+        }
         let path = expand_tilde(args.path.as_deref().unwrap_or(".")).into_owned();
+        let pattern = match (args.mode, args.pattern) {
+            (FindMode::Dir, _) => String::new(),
+            (_, Some(pattern)) => pattern,
+            (mode, None) => {
+                return Ok(ToolResult::failure(
+                    ctx.tool_call_id,
+                    format!("find mode={} needs a pattern.", mode.as_str()),
+                ));
+            }
+        };
         match args.mode {
             FindMode::Files => {
-                let pattern = Path::new(&path).join(&args.pattern);
-                ctx.args = json!({ "pattern": pattern.to_string_lossy() });
+                let pattern = Path::new(&path).join(&pattern);
+                ctx.args = json!({
+                    "pattern": pattern.to_string_lossy(),
+                    "max_results": args.max_results.unwrap_or(FIND_DEFAULT_PATHS),
+                });
                 self.files.execute(ctx).await
             }
             FindMode::Content => {
-                if let Some(args) = ctx.args.as_object_mut() {
-                    args.remove("mode");
+                let mut grep = json!({
+                    "pattern": pattern,
+                    "path": path,
+                    "max_results": args.max_results.unwrap_or(FIND_DEFAULT_MATCHES),
+                });
+                for (name, value) in [
+                    ("insensitive", json!(args.insensitive)),
+                    ("whole_word", json!(args.whole_word)),
+                    ("context", json!(args.context)),
+                    ("before", json!(args.before)),
+                    ("after", json!(args.after)),
+                    ("include", json!(args.include)),
+                    ("output", json!(args.output)),
+                    ("include_ignored", json!(args.include_ignored)),
+                ] {
+                    if !value.is_null() {
+                        grep[name] = value;
+                    }
                 }
-                ctx.args["path"] = json!(path);
+                ctx.args = grep;
                 self.contents.execute(ctx).await
+            }
+            FindMode::Dir => {
+                let dir = absolute_path(&path, ctx.working_dir);
+                let depth = args.max_depth.unwrap_or(1);
+                let include_ignored = args.include_ignored.unwrap_or(false);
+                let limit = args.max_results.unwrap_or(FIND_DEFAULT_PATHS).max(1);
+                let listing = tokio::task::spawn_blocking(move || {
+                    list_dir(&dir, depth, include_ignored, limit)
+                })
+                .await?;
+                Ok(match listing {
+                    Ok(listing) => ToolResult::success(ctx.tool_call_id, format_listing(&listing)),
+                    Err(error) => ToolResult::failure(ctx.tool_call_id, error),
+                })
             }
         }
     }
 
     fn humanize(&self, args: &Value) -> String {
+        if args.get("mode").and_then(Value::as_str) == Some("dir") {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            return format!("Listing {path}");
+        }
         self.contents.humanize(args)
     }
+}
+
+fn format_listing(listing: &DirListing) -> String {
+    if listing.entries.is_empty() {
+        return "No entries (hidden and gitignored entries are skipped unless include_ignored)."
+            .into();
+    }
+    let mut out = listing.entries.join("\n");
+    if listing.incomplete {
+        out.push_str(&format!(
+            "\n\n[Showing {} of more than {} entries. List a subdirectory or lower max_depth.]",
+            listing.entries.len(),
+            listing.total
+        ));
+    } else if listing.total > listing.entries.len() {
+        out.push_str(&format!(
+            "\n\n[Showing {} of {} entries. Pass a larger max_results to see more.]",
+            listing.entries.len(),
+            listing.total
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1187,6 +1354,144 @@ mod tests {
             .run("find", json!({"mode": "invalid", "pattern": "*"}))
             .await;
         assert!(!invalid.is_success());
+    }
+
+    #[tokio::test]
+    async fn find_files_honors_max_results() {
+        let fixture = Fixture::new();
+        for i in 0..130 {
+            fs::write(fixture.dir.path().join(format!("f{i:03}.rs")), "").unwrap();
+        }
+        let default = fixture.run("find", json!({"pattern": "*.rs"})).await;
+        assert!(default.output().contains("f099.rs"));
+        assert!(!default.output().contains("f100.rs"));
+        assert!(
+            default
+                .output()
+                .contains("...and 30 more. Pass a larger max_results"),
+            "{}",
+            default.output()
+        );
+        let all = fixture
+            .run("find", json!({"pattern": "*.rs", "max_results": 200}))
+            .await;
+        assert!(all.output().contains("f129.rs"));
+        assert!(!all.output().contains("more"));
+    }
+
+    #[tokio::test]
+    async fn find_lists_directories() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.dir.path().join("src/nested")).unwrap();
+        fs::write(fixture.dir.path().join("src/nested/deep.rs"), "").unwrap();
+        fs::write(fixture.dir.path().join("src/main.rs"), "").unwrap();
+        fs::write(fixture.dir.path().join("README.md"), "").unwrap();
+        let top = fixture.run("find", json!({"mode": "dir"})).await;
+        assert!(top.is_success(), "{}", top.output());
+        assert_eq!(top.output(), "README.md\nsrc/");
+        let deep = fixture
+            .run(
+                "find",
+                json!({"mode": "dir", "path": "src", "max_depth": 2}),
+            )
+            .await;
+        assert_eq!(deep.output(), "main.rs\nnested/\nnested/deep.rs");
+        let capped = fixture
+            .run(
+                "find",
+                json!({"mode": "dir", "max_depth": 3, "max_results": 2}),
+            )
+            .await;
+        assert!(
+            capped
+                .output()
+                .ends_with("[Showing 2 of 5 entries. Pass a larger max_results to see more.]"),
+            "{}",
+            capped.output()
+        );
+        let file = fixture
+            .run("find", json!({"mode": "dir", "path": "README.md"}))
+            .await;
+        assert!(!file.is_success());
+    }
+
+    #[tokio::test]
+    async fn find_content_supports_grep_options() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.dir.path().join("src")).unwrap();
+        fs::write(
+            fixture.dir.path().join("src/lib.rs"),
+            "struct Params {\n    a: u8,\n    b: u8,\n}\n",
+        )
+        .unwrap();
+        fs::write(fixture.dir.path().join("notes.md"), "Params\n").unwrap();
+        let context = fixture
+            .run(
+                "find",
+                json!({"mode": "content", "pattern": "struct Params", "after": 2, "include": "*.rs"}),
+            )
+            .await;
+        assert!(context.is_success(), "{}", context.output());
+        assert!(context.output().starts_with(
+            "src/lib.rs:1: struct Params {\nsrc/lib.rs-2-     a: u8,\nsrc/lib.rs-3-     b: u8,"
+        ));
+        let files = fixture
+            .run(
+                "find",
+                json!({"mode": "content", "pattern": "Params", "output": "files"}),
+            )
+            .await;
+        assert!(
+            files.output().starts_with("notes.md\nsrc/lib.rs\n"),
+            "{}",
+            files.output()
+        );
+        let count = fixture
+            .run(
+                "find",
+                json!({"mode": "content", "pattern": "u8", "output": "count"}),
+            )
+            .await;
+        assert!(
+            count.output().starts_with("src/lib.rs: 2"),
+            "{}",
+            count.output()
+        );
+    }
+
+    #[tokio::test]
+    async fn find_rejects_arguments_its_mode_does_not_use() {
+        let fixture = Fixture::new();
+        for (args, expected) in [
+            (
+                json!({"pattern": "*.rs", "context": 2}),
+                "mode=files does not use context",
+            ),
+            (
+                json!({"mode": "dir", "pattern": "*.rs"}),
+                "mode=dir does not use pattern",
+            ),
+            (
+                json!({"mode": "content", "pattern": "x", "max_depth": 2}),
+                "does not use max_depth",
+            ),
+            (json!({"mode": "content"}), "needs a pattern"),
+            (
+                json!({"mode": "content", "pattern": "x", "output": "lines"}),
+                "'find'",
+            ),
+        ] {
+            let result = fixture.run("find", args.clone()).await;
+            assert!(!result.is_success(), "{args}");
+            assert!(
+                result.output().contains(expected),
+                "{args}: {}",
+                result.output()
+            );
+        }
+        let schema = fixture.registry.get("find").unwrap().parameters();
+        assert_eq!(schema["required"], json!([]));
+        assert!(schema["properties"]["max_depth"].is_object());
     }
 
     #[tokio::test]
