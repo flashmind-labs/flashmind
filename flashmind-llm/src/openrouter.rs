@@ -649,6 +649,34 @@ struct ApiContextCompression {
 // Request Building
 // ============================================================================
 
+fn lookup_model_quantizations<'a>(
+    overrides: &'a BTreeMap<String, Vec<Quantization>>,
+    model_name: &str,
+) -> Option<&'a Vec<Quantization>> {
+    if let Some(quantizations) = overrides.get(model_name) {
+        return Some(quantizations);
+    }
+
+    let slug = model_name.trim_start_matches('~');
+    let (vendor, _) = slug.split_once('/')?;
+    if vendor.is_empty() {
+        return None;
+    }
+
+    let wildcard = format!("{vendor}/*");
+    if let Some(quantizations) = overrides.get(&wildcard) {
+        return Some(quantizations);
+    }
+
+    overrides
+        .iter()
+        .find(|(key, _)| {
+            key.strip_suffix("/*")
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(vendor))
+        })
+        .map(|(_, quantizations)| quantizations)
+}
+
 fn model_routing_preferences(
     defaults: Option<&ProviderPreferences>,
     overrides: &BTreeMap<String, Vec<Quantization>>,
@@ -656,7 +684,7 @@ fn model_routing_preferences(
     model: &Model,
 ) -> Option<ProviderPreferences> {
     let mut routing = defaults.cloned();
-    if let Some(quantizations) = overrides.get(model.capability_name()) {
+    if let Some(quantizations) = lookup_model_quantizations(overrides, model.capability_name()) {
         routing
             .get_or_insert_with(ProviderPreferences::default)
             .quantizations = quantizations.clone();
@@ -2608,6 +2636,54 @@ mod tests {
             model_routing_preferences(Some(&defaults), &overrides, &HashMap::new(), &other)
                 .unwrap();
         assert_eq!(routing.quantizations, vec![Quantization::Fp8]);
+    }
+
+    #[test]
+    fn model_quantization_vendor_wildcard_matches_and_exact_wins() {
+        let defaults = ProviderPreferences {
+            quantizations: vec![Quantization::Fp8, Quantization::Fp16],
+            zdr: Some(true),
+            ..Default::default()
+        };
+        let overrides = BTreeMap::from([
+            ("openai/*".to_string(), vec![Quantization::Unknown]),
+            ("anthropic/*".to_string(), vec![]),
+            ("openai/gpt-specific".to_string(), vec![Quantization::Bf16]),
+        ]);
+
+        let gpt: Model = "openrouter:openai/gpt-5:nitro".parse().unwrap();
+        let routing =
+            model_routing_preferences(Some(&defaults), &overrides, &HashMap::new(), &gpt).unwrap();
+        assert_eq!(routing.quantizations, vec![Quantization::Unknown]);
+        assert_eq!(routing.zdr, Some(true));
+
+        let tilde_gpt: Model = "openrouter:~openai/gpt-latest".parse().unwrap();
+        let routing =
+            model_routing_preferences(Some(&defaults), &overrides, &HashMap::new(), &tilde_gpt)
+                .unwrap();
+        assert_eq!(routing.quantizations, vec![Quantization::Unknown]);
+
+        let specific: Model = "openrouter:openai/gpt-specific".parse().unwrap();
+        let routing =
+            model_routing_preferences(Some(&defaults), &overrides, &HashMap::new(), &specific)
+                .unwrap();
+        assert_eq!(routing.quantizations, vec![Quantization::Bf16]);
+
+        let claude: Model = "openrouter:anthropic/claude-opus".parse().unwrap();
+        let routing =
+            model_routing_preferences(Some(&defaults), &overrides, &HashMap::new(), &claude)
+                .unwrap();
+        let json = serde_json::to_value(routing).unwrap();
+        assert!(json.get("quantizations").is_none());
+
+        let other: Model = "openrouter:deepseek/deepseek-v4".parse().unwrap();
+        let routing =
+            model_routing_preferences(Some(&defaults), &overrides, &HashMap::new(), &other)
+                .unwrap();
+        assert_eq!(
+            routing.quantizations,
+            vec![Quantization::Fp8, Quantization::Fp16]
+        );
     }
 
     #[test]

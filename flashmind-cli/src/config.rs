@@ -331,6 +331,7 @@ const DEFAULT_CONFIG: &str = r#"# model = "ollama:llama3.2"
 # quantizations = ["fp32", "fp16", "bf16", "unknown"]  # allow high or undisclosed precision
 # [openrouter.model_quantizations]
 # "example/model" = []  # no precision filter for this model
+# "openai/*" = ["unknown"]  # vendor wildcard for all models under openai/
 # Model routing overrides only the fields listed; empty lists clear filters.
 # [settings."openrouter:example/model".routing]
 # zdr = false  # use account ZDR settings for this model
