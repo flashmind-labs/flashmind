@@ -40,6 +40,16 @@ macro_rules! background_result {
 }
 pub(crate) use background_result;
 
+/// What the tools that start an agent say about choosing its model.
+macro_rules! model_choice {
+    () => {
+        "It runs on your model unless you set `model`. For a narrow task \
+         (search, read, summarize, run checks) pick a cheaper model from \
+         list_models; keep an expensive one for work that needs it. "
+    };
+}
+pub(crate) use model_choice;
+
 /// The tools that start or control spawned agents.
 pub const SUBAGENT_TOOL_NAMES: &[&str] = &[
     "delegate",
@@ -111,6 +121,7 @@ impl Tool for DelegateTool {
     fn description(&self) -> &str {
         concat!(
             "Delegate a task to an agent that runs independently. ",
+            model_choice!(),
             background_result!()
         )
     }
@@ -145,14 +156,19 @@ impl Tool for DelegateTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: DelegateArgs = ctx.parse_args("delegate")?;
+        let provider = ctx
+            .provider
+            .clone()
+            .unwrap_or_else(|| self.provider.clone());
+        let warning = match (ctx.llm.or(self.llm.as_ref()), &args.model) {
+            (Some(parent), Some(requested)) => {
+                price_warning(provider.as_ref(), &parent.model, requested).await
+            }
+            _ => None,
+        };
 
-        let mut builder = SpawnBuilder::new(
-            args.task.clone(),
-            ctx.provider
-                .clone()
-                .unwrap_or_else(|| self.provider.clone()),
-        )
-        .instructions(self.instructions.clone());
+        let mut builder =
+            SpawnBuilder::new(args.task.clone(), provider).instructions(self.instructions.clone());
 
         if let Some(path) = ctx.working_dir {
             builder = builder.working_dir(path.clone());
@@ -195,10 +211,12 @@ impl Tool for DelegateTool {
         match self.manager.spawn(builder).await {
             Ok(id) => {
                 let label = agent_label(id, args.name.as_deref());
-                Ok(ToolResult::success(
-                    ctx.tool_call_id,
-                    format!("Agent spawned: {label}"),
-                ))
+                let mut output = format!("Agent spawned: {label}");
+                if let Some(warning) = warning {
+                    output.push('\n');
+                    output.push_str(&warning);
+                }
+                Ok(ToolResult::success(ctx.tool_call_id, output))
             }
             Err(e) => Ok(ToolResult::failure(ctx.tool_call_id, e.to_string())),
         }
@@ -225,6 +243,48 @@ impl Tool for DelegateTool {
         }
         description
     }
+}
+
+/// How long a delegate waits for the model catalog before leaving out the
+/// price check.
+const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A requested model whose input costs more than this many times the
+/// parent's gets a warning.
+const PRICE_WARNING_RATIO: u32 = 3;
+
+/// A one-line warning when `requested` costs over [`PRICE_WARNING_RATIO`]
+/// times as much per input token as `parent`, by `provider`'s catalog. `None`
+/// when either price is unknown or the catalog does not answer in time.
+async fn price_warning(
+    provider: &dyn LlmProvider,
+    parent: &Model,
+    requested: &Model,
+) -> Option<String> {
+    if requested.provider != parent.provider
+        || requested.capability_name() == parent.capability_name()
+    {
+        return None;
+    }
+    let models = tokio::time::timeout(CATALOG_TIMEOUT, provider.list_models())
+        .await
+        .ok()??;
+    let price = |model: &Model| {
+        models
+            .iter()
+            .find(|info| info.id == model.capability_name())
+            .and_then(|info| info.pricing.prompt)
+            .filter(|price| !price.is_zero())
+    };
+    let (parent_price, requested_price) = (price(parent)?, price(requested)?);
+    if requested_price <= parent_price * rust_decimal::Decimal::from(PRICE_WARNING_RATIO) {
+        return None;
+    }
+    let ratio = (requested_price / parent_price).round();
+    Some(format!(
+        "Note: {requested} costs about {ratio}x {parent} per input token. \
+         Use a cheaper model for narrow tasks."
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -765,6 +825,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Lists three priced models and one without a price.
+    struct PricedProvider;
+
+    #[async_trait]
+    impl LlmProvider for PricedProvider {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        fn provider(&self) -> Provider {
+            Provider::Ollama
+        }
+
+        async fn list_models(&self) -> Option<Vec<flashmind_types::ModelInfo>> {
+            let model = |id: &str, prompt: Option<i64>| flashmind_types::ModelInfo {
+                id: id.into(),
+                name: None,
+                created_at: None,
+                context_length: None,
+                max_completion_tokens: None,
+                capabilities: Default::default(),
+                categories: Vec::new(),
+                pricing: flashmind_types::ModelPricing {
+                    prompt: prompt.map(|micros| rust_decimal::Decimal::new(micros, 6)),
+                    ..Default::default()
+                },
+                image: Default::default(),
+            };
+            Some(vec![
+                model("parent", Some(1)),
+                model("close", Some(3)),
+                model("costly", Some(8)),
+                model("unpriced", None),
+            ])
+        }
+
+        fn complete(&self, _request: CompletionRequest) -> CompletionStream {
+            Box::pin(futures_util::stream::iter([
+                Ok(StreamEvent::ContentDelta("Done.".to_string())),
+                Ok(StreamEvent::Finished(FinishReason::Stop)),
+            ]))
+        }
+    }
+
+    #[tokio::test]
+    async fn delegating_to_a_much_pricier_model_warns_without_blocking() {
+        use tokio_util::sync::CancellationToken;
+
+        let parent: Model = "ollama:parent".parse().unwrap();
+        let mut warnings = Vec::new();
+        for name in [
+            "ollama:close",
+            "ollama:unpriced",
+            "ollama:unlisted",
+            "ollama:parent",
+            "ollama:costly",
+        ] {
+            let requested: Model = name.parse().unwrap();
+            warnings.push(price_warning(&PricedProvider, &parent, &requested).await);
+        }
+        assert_eq!(warnings[..4], [None, None, None, None]);
+        assert_eq!(
+            warnings[4].as_deref().unwrap(),
+            "Note: ollama:costly costs about 8x ollama:parent per input token. \
+             Use a cheaper model for narrow tasks."
+        );
+
+        let manager = Arc::new(AgentManager::new(1, 1));
+        let provider = Arc::new(PricedProvider);
+        let (tools, _) = ToolBuilder::new()
+            .subagents(manager.clone(), provider.clone(), None)
+            .build_with_sync()
+            .await;
+        let llm = AgentLlmConfig::new(parent.clone());
+        let cancel = CancellationToken::new();
+        let args = json!({"task": "Find the file.", "name": "worker", "model": "ollama:costly"});
+        let result = tools
+            .get("delegate")
+            .unwrap()
+            .execute(ToolContext::new("spawn", args, None, &cancel).with_llm(&llm))
+            .await
+            .unwrap();
+        assert!(result.is_success(), "{}", result.output());
+        assert!(result.output().starts_with("Agent spawned: "));
+        assert!(result.output().contains("costs about 8x"));
+        manager
+            .wait(manager.resolve("worker").await.unwrap())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

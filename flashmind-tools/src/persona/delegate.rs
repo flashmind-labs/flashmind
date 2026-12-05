@@ -90,6 +90,7 @@ impl Tool for PersonaDelegate {
     fn description(&self) -> &str {
         concat!(
             "Spawn a subagent for a task. Select a named persona to use its personality and instructions. ",
+            crate::subagent::model_choice!(),
             crate::subagent::background_result!()
         )
     }
