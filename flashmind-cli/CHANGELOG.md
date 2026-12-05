@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.11 - 2026-12-05
+
+### Added
+
+- OpenRouter routing (`[openrouter.routing]` and `[settings."<model>".routing]`)
+  now supports `only` to whitelist upstream providers, including vendor
+  wildcards such as `openrouter:anthropic/*`.
+- `flsh models --providers <MODEL>` (with optional `--json`) lists the upstream
+  OpenRouter endpoints serving a model along with their tags, quantizations and
+  prices.
+
+### Fixed
+
+- Anthropic prompt caching now places an explicit rolling breakpoint on the last
+  cacheable message instead of relying on top-level `cache_control` alongside
+  explicit breakpoints, fixing cache misses on OpenRouter's Amazon Bedrock
+  upstream across both Chat Completions and native Messages requests.
+
 ## 0.4.10 - 2026-12-05
 
 ### Added
