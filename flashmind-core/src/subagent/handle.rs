@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use flashmind_types::{AgentEvent, Model};
 use tokio::sync::{Notify, mpsc::UnboundedSender};
@@ -58,6 +59,41 @@ pub enum SubagentEvent {
     Agent(AgentEvent),
 }
 
+/// What a subagent has done in its current response, so a parent can tell
+/// a busy agent from a stuck one.
+#[derive(Debug, Clone)]
+pub struct Activity {
+    /// When the current response started.
+    pub started: Instant,
+    /// When the agent last produced any event, including streamed text.
+    pub last_event: Instant,
+    /// The tool the agent called most recently.
+    pub last_tool: Option<String>,
+    /// How many tools the agent has called in this response.
+    pub tool_calls: usize,
+}
+
+impl Activity {
+    pub(crate) fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_event: now,
+            last_tool: None,
+            tool_calls: 0,
+        }
+    }
+
+    /// Note an event of the current response.
+    pub(crate) fn saw(&mut self, event: &AgentEvent) {
+        self.last_event = Instant::now();
+        if let AgentEvent::ToolStart { name, .. } = event {
+            self.last_tool = Some(name.clone());
+            self.tool_calls += 1;
+        }
+    }
+}
+
 pub(crate) struct SessionState {
     /// The display transcript, kept only when the manager retains it.
     pub events: Vec<SubagentEvent>,
@@ -72,6 +108,7 @@ pub(crate) struct SessionState {
     pub cancel: CancellationToken,
     pub model: Model,
     pub pending_model: Option<Model>,
+    pub activity: Activity,
 }
 
 /// A retained subagent conversation. Follow-ups use the same runtime and history.
@@ -143,6 +180,15 @@ impl AgentHandle {
         }
         state.pending_model = Some(model);
         Ok(())
+    }
+
+    /// What the agent has done in its current or last response.
+    pub fn activity(&self) -> Activity {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .activity
+            .clone()
     }
 
     pub fn status(&self) -> AgentStatus {
@@ -277,7 +323,26 @@ mod tests {
             cancel: CancellationToken::new(),
             model: "ollama:example".parse().unwrap(),
             pending_model: None,
+            activity: Activity::new(),
         }
+    }
+
+    #[test]
+    fn activity_counts_tool_calls_and_remembers_the_last_tool() {
+        let mut activity = Activity::new();
+        let before = activity.last_event;
+        activity.saw(&AgentEvent::TextDelta("Looking.".into()));
+        assert!(activity.last_event >= before);
+        assert_eq!(activity.tool_calls, 0);
+        for name in ["read", "exec"] {
+            activity.saw(&AgentEvent::ToolStart {
+                name: name.into(),
+                id: "call".into(),
+                humanized: String::new(),
+            });
+        }
+        assert_eq!(activity.tool_calls, 2);
+        assert_eq!(activity.last_tool.as_deref(), Some("exec"));
     }
 
     #[test]

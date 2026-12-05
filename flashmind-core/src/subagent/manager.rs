@@ -17,7 +17,7 @@ use crate::agent::{Agent, CompactionOverride};
 use crate::conversation::{Conversation, ConversationEntry};
 
 use super::builder::SpawnBuilder;
-use super::handle::{AgentHandle, AgentStatus, SessionState, SubagentEvent};
+use super::handle::{Activity, AgentHandle, AgentStatus, SessionState, SubagentEvent};
 
 /// What a [`ChildTranscripts`] is told about an agent when its first
 /// entries are ready.
@@ -213,6 +213,7 @@ impl AgentManager {
             cancel: CancellationToken::new(),
             model: agent.llm().model.clone(),
             pending_model: None,
+            activity: Activity::new(),
         }));
         let status = Arc::new(Mutex::new(AgentStatus::Running { turn: 0 }));
         let changed = self.changed.clone();
@@ -435,10 +436,11 @@ async fn run_agent(mut ctx: SpawnContext) {
     // Before the first request, so the saved conversation exists while it runs.
     ctx.save.open().await;
     while let Some((entry, cancel)) = next_message(&ctx).await {
-        ctx.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record(SubagentEvent::User(entry.clone()));
+        {
+            let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.activity = Activity::new();
+            state.record(SubagentEvent::User(entry.clone()));
+        }
         ctx.conversation.add(entry);
         let mut outcome = AgentStatus::Completed {
             result: String::new(),
@@ -490,6 +492,7 @@ async fn run_agent(mut ctx: SpawnContext) {
                 }
                 {
                     let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.activity.saw(&event);
                     if state.retain {
                         text.keep(&event, &mut state);
                     }
@@ -1146,6 +1149,7 @@ mod tests {
             cancel: CancellationToken::new(),
             model: "ollama:example".parse().unwrap(),
             pending_model: None,
+            activity: Activity::new(),
         };
         let mut text = RunOfText::default();
         for event in [

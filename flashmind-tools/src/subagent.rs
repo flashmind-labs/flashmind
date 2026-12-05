@@ -1,12 +1,14 @@
 //! Agent tools — delegate tasks to and control spawned agents.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
+use flashmind_core::subagent::{Activity, AgentStatus};
 use flashmind_core::{AgentManager, ConversationEntry, SpawnBuilder};
 use flashmind_types::{
     AgentLlmConfig, LlmProvider, Model, ToolRegistry,
@@ -277,23 +279,28 @@ impl Tool for AgentStatusTool {
 
         if let Some(agent_str) = args.agent {
             let id = self.manager.resolve(&agent_str).await?;
-            match self.manager.status(id).await {
-                Ok(status) => Ok(ToolResult::success(
+            match self.manager.conversation(id) {
+                Ok(handle) => Ok(ToolResult::success(
                     ctx.tool_call_id,
-                    format!("Agent {agent_str}: {status}"),
+                    format!(
+                        "Agent {agent_str}: {}",
+                        describe(&handle.status(), &handle.activity(), Instant::now())
+                    ),
                 )),
                 Err(e) => Ok(ToolResult::failure(ctx.tool_call_id, e.to_string())),
             }
         } else {
-            let statuses = self.manager.all_statuses().await;
-            if statuses.is_empty() {
+            let handles = self.manager.conversations();
+            if handles.is_empty() {
                 return Ok(ToolResult::success(ctx.tool_call_id, "No active agents."));
             }
 
+            let now = Instant::now();
             let mut output = String::from("Active agents:\n");
-            for (id, name, task, status) in &statuses {
-                let label = agent_label(*id, name.as_deref());
-                output.push_str(&format!("  {label}: {status} — {task}\n"));
+            for handle in &handles {
+                let label = agent_label(handle.id, handle.name.as_deref());
+                let status = describe(&handle.status(), &handle.activity(), now);
+                output.push_str(&format!("  {label}: {status}; task: {}\n", handle.task));
             }
             Ok(ToolResult::success(ctx.tool_call_id, output))
         }
@@ -301,6 +308,41 @@ impl Tool for AgentStatusTool {
 
     fn humanize(&self, _args: &Value) -> String {
         "Checking agent status".to_string()
+    }
+}
+
+/// A status with what a running agent has been doing, such as
+/// `running (turn 3, 7 tool calls, last tool exec, last activity 4s ago, 2m 10s so far)`.
+fn describe(status: &AgentStatus, activity: &Activity, now: Instant) -> String {
+    let AgentStatus::Running { turn } = status else {
+        return status.to_string();
+    };
+    let mut parts = vec![format!("turn {turn}")];
+    parts.push(match activity.tool_calls {
+        1 => "1 tool call".to_string(),
+        count => format!("{count} tool calls"),
+    });
+    if let Some(tool) = &activity.last_tool {
+        parts.push(format!("last tool {tool}"));
+    }
+    parts.push(format!(
+        "last activity {} ago",
+        span(now.saturating_duration_since(activity.last_event))
+    ));
+    parts.push(format!(
+        "{} so far",
+        span(now.saturating_duration_since(activity.started))
+    ));
+    format!("running ({})", parts.join(", "))
+}
+
+/// `45s`, `3m 5s` or `2h 4m`.
+fn span(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, m, _) => format!("{h}h {m}m"),
     }
 }
 
@@ -973,6 +1015,26 @@ mod tests {
         let tool = DelegateTool::new(manager, provider);
         assert_eq!(tool.name(), "delegate");
         assert!(!tool.description().is_empty());
+    }
+
+    #[test]
+    fn running_status_shows_tool_calls_and_how_long_since_the_last_event() {
+        let now = Instant::now();
+        let activity = Activity {
+            started: now - Duration::from_secs(130),
+            last_event: now - Duration::from_secs(4),
+            last_tool: Some("exec".into()),
+            tool_calls: 7,
+        };
+        assert_eq!(
+            describe(&AgentStatus::Running { turn: 3 }, &activity, now),
+            "running (turn 3, 7 tool calls, last tool exec, last activity 4s ago, 2m 10s so far)"
+        );
+        assert_eq!(
+            describe(&AgentStatus::Cancelled, &activity, now),
+            "cancelled"
+        );
+        assert_eq!(span(Duration::from_secs(7_500)), "2h 5m");
     }
 
     #[test]
