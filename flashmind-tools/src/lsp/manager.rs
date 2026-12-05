@@ -224,12 +224,16 @@ fn trim(servers: &mut HashMap<ServerKey, Arc<LspClient>>, adding: Option<&Server
         if !too_many_rust && !too_many {
             return;
         }
-        let Some(doomed) = servers
-            .iter()
-            .filter(|(key, client)| unused(client, 0) && (!too_many_rust || key.name == "rust"))
-            .max_by_key(|(_, client)| client.idle_for())
-            .map(|(key, _)| key.clone())
-        else {
+        let most_idle = |rust_only: bool| {
+            servers
+                .iter()
+                .filter(|(key, client)| unused(client, 0) && (!rust_only || key.name == "rust"))
+                .max_by_key(|(_, client)| client.idle_for())
+                .map(|(key, _)| key.clone())
+        };
+        let doomed = if too_many_rust { most_idle(true) } else { None }
+            .or_else(|| too_many.then(|| most_idle(false)).flatten());
+        let Some(doomed) = doomed else {
             return;
         };
         if let Some(evicted) = servers.remove(&doomed) {
