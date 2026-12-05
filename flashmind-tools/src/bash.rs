@@ -971,10 +971,18 @@ impl BashTool {
             }
             seconds = timeout => {
                 record_exec(start);
-                Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    format!("Command timed out after {seconds}s and was killed. Omit timeout_secs to run without a time limit."),
-                ))
+                // The command is killed when `execution` drops; what it
+                // printed until now is in `output`.
+                let (combined, full) = lock(&output).take();
+                let mut text = format!(
+                    "Command timed out after {seconds}s and was killed. Omit timeout_secs to run without a time limit."
+                );
+                let combined = combined.trim();
+                if !combined.is_empty() {
+                    text.push_str("\nOutput before the timeout:\n");
+                    text.push_str(combined);
+                }
+                Ok(self.command_result(ctx.tool_call_id, text, full, false))
             }
             result = execution => result,
         }
@@ -1960,6 +1968,34 @@ read -r line <&3"#,
 
         assert!(!result.is_success());
         assert!(result.output().contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_command_returns_the_output_it_printed() {
+        let mut tool = make_tool();
+        tool.secrets = vec!["example-secret-value".into()];
+        for (args, expected) in [
+            (json!({}), vec!["before", "[REDACTED]", "after"]),
+            (json!({"tail": 1}), vec!["[2 lines omitted]", "after"]),
+        ] {
+            let mut args = args;
+            args["command"] = json!("printf 'before\\nexample-secret-value\\nafter\\n'; sleep 30");
+            args["timeout_secs"] = json!(1);
+            let result = crate::tests::execute_tool(&tool, "test-id", args)
+                .await
+                .unwrap();
+            assert!(!result.is_success());
+            let output = result.output();
+            let mut lines = output.lines();
+            assert_eq!(
+                lines.next(),
+                Some(
+                    "Command timed out after 1s and was killed. Omit timeout_secs to run without a time limit."
+                )
+            );
+            assert_eq!(lines.next(), Some("Output before the timeout:"));
+            assert_eq!(lines.collect::<Vec<_>>(), expected, "{output}");
+        }
     }
 
     #[tokio::test]
