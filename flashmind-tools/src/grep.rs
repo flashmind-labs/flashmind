@@ -4,10 +4,10 @@
 //! Supports single files, directories (depth 1), and glob patterns.
 
 use async_trait::async_trait;
-use glob::glob;
+use glob::{MatchOptions, Pattern, glob};
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::Searcher;
 use grep_searcher::sinks::UTF8;
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ignore::WalkBuilder;
 use metrics;
 use serde::Deserialize;
@@ -29,6 +29,31 @@ struct GrepArgs {
     insensitive: Option<bool>,
     /// Match whole words only (default: false)
     whole_word: Option<bool>,
+    /// Lines of context before and after each match.
+    context: Option<usize>,
+    /// Lines of context before each match, overriding `context`.
+    before: Option<usize>,
+    /// Lines of context after each match, overriding `context`.
+    after: Option<usize>,
+    /// Comma-separated globs a file path must match, e.g. `*.rs,*.toml`.
+    include: Option<String>,
+    #[serde(default)]
+    output: GrepOutput,
+    /// Also search hidden and gitignored files.
+    include_ignored: Option<bool>,
+}
+
+/// What a search returns.
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum GrepOutput {
+    /// Matching lines as `path:line: text`.
+    #[default]
+    Matches,
+    /// Paths of files with at least one match.
+    Files,
+    /// Matching line counts per file.
+    Count,
 }
 
 /// Regex-powered file content search tool.
@@ -37,9 +62,10 @@ pub struct GrepTool;
 /// Collect files to search based on the path argument.
 ///
 /// - Glob patterns (containing `*`, `?`, `[`) are expanded recursively per the pattern.
-/// - Directories are searched recursively.
+/// - Directories are searched recursively, skipping hidden and gitignored
+///   files unless `include_ignored`.
 /// - Files are returned as-is.
-fn collect_files(path_arg: &str, base: &Path) -> Vec<PathBuf> {
+fn collect_files(path_arg: &str, base: &Path, include_ignored: bool) -> Vec<PathBuf> {
     let is_glob = path_arg.contains('*') || path_arg.contains('?') || path_arg.contains('[');
 
     if is_glob {
@@ -59,16 +85,10 @@ fn collect_files(path_arg: &str, base: &Path) -> Vec<PathBuf> {
         if resolved.is_file() {
             vec![resolved]
         } else if resolved.is_dir() {
-            // Use WalkBuilder for recursive directory traversal
-            let walker = WalkBuilder::new(&resolved)
-                .hidden(true) // ignore hidden files
-                .git_ignore(true)
-                .git_global(true)
-                .git_exclude(true)
-                .build();
-
-            walker
-                .into_iter()
+            WalkBuilder::new(&resolved)
+                .standard_filters(!include_ignored)
+                .sort_by_file_name(|a, b| a.cmp(b))
+                .build()
                 .filter_map(|e| e.ok())
                 .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
                 .map(|e| e.path().to_path_buf())
@@ -76,6 +96,105 @@ fn collect_files(path_arg: &str, base: &Path) -> Vec<PathBuf> {
         } else {
             vec![]
         }
+    }
+}
+
+/// Parse a comma-separated `include` list. A pattern matches anywhere in the
+/// path, so `*.rs` keeps Rust files in every directory.
+fn include_patterns(include: Option<&str>) -> Result<Vec<Pattern>, String> {
+    include
+        .into_iter()
+        .flat_map(|list| list.split(','))
+        .map(str::trim)
+        .filter(|glob| !glob.is_empty())
+        .map(|glob| Pattern::new(glob).map_err(|e| format!("Invalid include glob {glob}: {e}")))
+        .collect()
+}
+
+fn included(patterns: &[Pattern], path: &str) -> bool {
+    let options = MatchOptions {
+        require_literal_separator: false,
+        ..MatchOptions::new()
+    };
+    patterns.is_empty()
+        || patterns
+            .iter()
+            .any(|pattern| pattern.matches_with(path, options))
+}
+
+/// Collects search output across files, stopping at `max` results.
+struct Collector {
+    output: GrepOutput,
+    max: usize,
+    lines: Vec<String>,
+    /// Matching lines (Matches, Count) or files (Files) found so far.
+    results: usize,
+    matched_lines: usize,
+    truncated: bool,
+}
+
+impl Collector {
+    fn full(&self) -> bool {
+        self.results >= self.max
+    }
+}
+
+/// A [`Sink`] for one file, writing into the shared [`Collector`].
+struct FileSink<'a> {
+    collector: &'a mut Collector,
+    path: &'a str,
+    count: usize,
+}
+
+impl FileSink<'_> {
+    fn push_line(&mut self, separator: char, number: Option<u64>, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
+        let number = number.map_or_else(String::new, |n| n.to_string());
+        self.collector.lines.push(format!(
+            "{}{separator}{number}{separator} {}",
+            self.path,
+            text.trim_end()
+        ));
+    }
+}
+
+impl Sink for FileSink<'_> {
+    type Error = std::io::Error;
+
+    fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+        if self.collector.output == GrepOutput::Matches && self.collector.full() {
+            self.collector.truncated = true;
+            return Ok(false);
+        }
+        self.count += 1;
+        self.collector.matched_lines += 1;
+        match self.collector.output {
+            GrepOutput::Files => {
+                self.collector.results += 1;
+                self.collector.lines.push(self.path.to_owned());
+                Ok(false)
+            }
+            GrepOutput::Count => Ok(true),
+            GrepOutput::Matches => {
+                self.collector.results += 1;
+                self.push_line(':', mat.line_number(), mat.bytes());
+                Ok(true)
+            }
+        }
+    }
+
+    fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> Result<bool, Self::Error> {
+        if self.collector.output == GrepOutput::Matches {
+            self.push_line('-', context.line_number(), context.bytes());
+        }
+        Ok(true)
+    }
+
+    fn context_break(&mut self, _: &Searcher) -> Result<bool, Self::Error> {
+        if self.collector.output == GrepOutput::Matches {
+            self.collector.lines.push("--".to_owned());
+        }
+        Ok(true)
     }
 }
 
@@ -88,7 +207,7 @@ impl Tool for GrepTool {
     fn description(&self) -> &str {
         "Search file contents using regex. Returns file:line: match format. \
          Accepts a file path, directory (recursive), or glob pattern (e.g. 'src/**/*.rs'). \
-         Respects .gitignore. Use INSTEAD of bash grep — faster and structured output."
+         Respects .gitignore. Use instead of shell grep: it is faster and its output is structured."
     }
 
     fn parameters(&self) -> Value {
@@ -106,7 +225,8 @@ impl Tool for GrepTool {
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maximum number of matches to return (default: 1000)"
+                    "minimum": 1,
+                    "description": "Maximum number of matching lines, or files with output=files (default: 1000)"
                 },
                 "insensitive": {
                     "type": "boolean",
@@ -115,6 +235,34 @@ impl Tool for GrepTool {
                 "whole_word": {
                     "type": "boolean",
                     "description": "Match whole words only (default: false)"
+                },
+                "context": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Lines to show before and after each match, like grep -C"
+                },
+                "before": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Lines to show before each match, like grep -B. Overrides context."
+                },
+                "after": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Lines to show after each match, like grep -A. Overrides context."
+                },
+                "include": {
+                    "type": "string",
+                    "description": "Only search files whose path matches one of these comma-separated globs, e.g. *.rs,*.toml"
+                },
+                "output": {
+                    "type": "string",
+                    "enum": ["matches", "files", "count"],
+                    "description": "matches: matching lines (default). files: only the paths of matching files, like grep -l. count: matching lines per file, like grep -c."
+                },
+                "include_ignored": {
+                    "type": "boolean",
+                    "description": "Also search hidden and gitignored files (default: false)"
                 }
             },
             "required": ["pattern", "path"]
@@ -124,7 +272,7 @@ impl Tool for GrepTool {
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let start = std::time::Instant::now();
         let args: GrepArgs = ctx.parse_args(self.name())?;
-        let max = args.max_results.unwrap_or(1000);
+        let max = args.max_results.unwrap_or(1000).max(1);
 
         tracing::debug!(pattern = %args.pattern, path = %args.path, "grep requested");
 
@@ -144,6 +292,10 @@ impl Tool for GrepTool {
                 ));
             }
         };
+        let include = match include_patterns(args.include.as_deref()) {
+            Ok(include) => include,
+            Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
+        };
 
         let base: PathBuf = if let Some(wd) = ctx.working_dir {
             wd.clone()
@@ -156,16 +308,32 @@ impl Tool for GrepTool {
         let cancel_token = ctx.cancel_token().clone();
 
         let path_arg = args.path.clone();
+        let include_ignored = args.include_ignored == Some(true);
+        let before = args.before.or(args.context).unwrap_or(0);
+        let after = args.after.or(args.context).unwrap_or(0);
+        let output = args.output;
         let search_handle = tokio::task::spawn_blocking(move || {
-            let files = collect_files(&path_arg, &base);
+            let files = collect_files(&path_arg, &base, include_ignored);
             tracing::debug!(?files, "collected files for search");
 
-            let mut results: Vec<String> = Vec::new();
-            let mut searcher = Searcher::new();
+            let mut collector = Collector {
+                output,
+                max,
+                lines: Vec::new(),
+                results: 0,
+                matched_lines: 0,
+                truncated: false,
+            };
+            let mut searcher = SearcherBuilder::new()
+                .line_number(true)
+                .before_context(before)
+                .after_context(after)
+                .binary_detection(BinaryDetection::quit(b'\x00'))
+                .build();
 
-            'outer: for file_path in &files {
-                if cancelled_inner.load(Ordering::Relaxed) {
-                    break 'outer;
+            for file_path in &files {
+                if cancelled_inner.load(Ordering::Relaxed) || collector.truncated {
+                    break;
                 }
 
                 let display_path = file_path
@@ -173,35 +341,52 @@ impl Tool for GrepTool {
                     .unwrap_or(file_path)
                     .to_string_lossy()
                     .to_string();
+                if !included(&include, &display_path) {
+                    continue;
+                }
+                if collector.full() {
+                    // Look for one more match so truncation is reported
+                    // only when results were really left out.
+                    let mut found = false;
+                    let _ = searcher.search_path(
+                        &matcher,
+                        file_path,
+                        UTF8(|_, _| {
+                            found = true;
+                            Ok(false)
+                        }),
+                    );
+                    collector.truncated = found;
+                    continue;
+                }
+                let lines_before = collector.lines.len();
+                if output == GrepOutput::Matches && before + after > 0 && lines_before > 0 {
+                    collector.lines.push("--".to_owned());
+                }
 
-                let search_result = searcher.search_path(
-                    &matcher,
-                    file_path,
-                    UTF8(|line_num, line| {
-                        results.push(format!(
-                            "{}:{}: {}",
-                            display_path,
-                            line_num,
-                            line.trim_end()
-                        ));
-                        Ok(results.len() < max)
-                    }),
-                );
-
+                let mut sink = FileSink {
+                    collector: &mut collector,
+                    path: &display_path,
+                    count: 0,
+                };
+                let search_result = searcher.search_path(&matcher, file_path, &mut sink);
+                let count = sink.count;
                 if let Err(e) = search_result {
                     tracing::debug!(path = %display_path, error = %e, "search_file: skipping unreadable file");
                 }
-
-                if results.len() >= max {
-                    break 'outer;
+                if count == 0 {
+                    collector.lines.truncate(lines_before);
+                } else if output == GrepOutput::Count {
+                    collector.results += 1;
+                    collector.lines.push(format!("{display_path}: {count}"));
                 }
             }
 
-            results
+            collector
         });
 
         // Race between search completion and cancellation
-        let results = tokio::select! {
+        let collector = tokio::select! {
             biased;
             _ = cancel_token.cancelled() => {
                 // Cancel was requested - set flag to stop the blocking task
@@ -213,7 +398,7 @@ impl Tool for GrepTool {
             }
             result = search_handle => {
                 match result {
-                    Ok(results) => results,
+                    Ok(collector) => collector,
                     Err(e) => {
                         return Ok(ToolResult::failure(
                             ctx.tool_call_id,
@@ -223,23 +408,35 @@ impl Tool for GrepTool {
                 }
             }
         };
-        let truncated = results.len() >= max;
 
-        let output = if results.is_empty() {
+        let output = if collector.results == 0 {
             format!("No matches found for pattern: {}", args.pattern)
         } else {
-            let mut out = results.join("\n");
-            if truncated {
-                out.push_str(&format!("\n\n... truncated at {} results", max));
+            let unit = match collector.output {
+                GrepOutput::Files | GrepOutput::Count => "files",
+                GrepOutput::Matches => "results",
+            };
+            let mut out = collector.lines.join("\n");
+            if collector.truncated {
+                out.push_str(&format!(
+                    "\n\n... truncated at {max} {unit}. Pass a larger max_results or narrow the search to see more."
+                ));
+            } else if collector.output == GrepOutput::Matches {
+                out.push_str(&format!("\n\n{} matches", collector.results));
+            } else if collector.output == GrepOutput::Count {
+                out.push_str(&format!(
+                    "\n\n{} matching lines in {} files",
+                    collector.matched_lines, collector.results
+                ));
             } else {
-                out.push_str(&format!("\n\n{} matches", results.len()));
+                out.push_str(&format!("\n\n{} files", collector.results));
             }
             out
         };
 
         metrics::counter!("tools.grep.calls").increment(1);
         metrics::histogram!("tools.grep.duration_seconds").record(start.elapsed().as_secs_f64());
-        metrics::histogram!("tools.grep.matches_found").record(results.len() as f64);
+        metrics::histogram!("tools.grep.matches_found").record(collector.matched_lines as f64);
         Ok(ToolResult::success(ctx.tool_call_id, output))
     }
 
@@ -421,6 +618,105 @@ mod tests {
         assert!(
             result.output().contains("Invalid regex"),
             "should mention invalid regex"
+        );
+    }
+
+    async fn grep(dir: &Path, args: Value) -> ToolResult {
+        let cancel_token = CancellationToken::new();
+        let wd = dir.to_path_buf();
+        GrepTool
+            .execute(make_ctx("t", args, Some(&wd), &cancel_token))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn context_lines_surround_matches_like_grep_c() {
+        let dir = tempdir().unwrap();
+        let body: String = (1..=12).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.path().join("a.txt"), &body).unwrap();
+        fs::write(dir.path().join("b.txt"), "line 5\n").unwrap();
+        let result = grep(
+            dir.path(),
+            json!({"pattern": "^line (3|10)$", "path": ".", "context": 1, "after": 0}),
+        )
+        .await;
+        assert_eq!(
+            result.output(),
+            "a.txt-2- line 2\na.txt:3: line 3\n--\na.txt-9- line 9\na.txt:10: line 10\n\n2 matches"
+        );
+        let both = grep(
+            dir.path(),
+            json!({"pattern": "line 5$", "path": ".", "context": 1}),
+        )
+        .await;
+        assert_eq!(
+            both.output(),
+            "a.txt-4- line 4\na.txt:5: line 5\na.txt-6- line 6\n--\nb.txt:1: line 5\n\n2 matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn include_files_and_count_outputs() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.rs"), "todo\ntodo\n").unwrap();
+        fs::write(dir.path().join("src/b.rs"), "todo\n").unwrap();
+        fs::write(dir.path().join("notes.md"), "todo\n").unwrap();
+        let rust = grep(
+            dir.path(),
+            json!({"pattern": "todo", "path": ".", "include": "*.rs", "output": "files"}),
+        )
+        .await;
+        assert_eq!(rust.output(), "src/a.rs\nsrc/b.rs\n\n2 files");
+        let counts = grep(
+            dir.path(),
+            json!({"pattern": "todo", "path": ".", "include": "*.rs, *.md", "output": "count"}),
+        )
+        .await;
+        assert_eq!(
+            counts.output(),
+            "notes.md: 1\nsrc/a.rs: 2\nsrc/b.rs: 1\n\n4 matching lines in 3 files"
+        );
+        let capped = grep(
+            dir.path(),
+            json!({"pattern": "todo", "path": ".", "output": "files", "max_results": 2}),
+        )
+        .await;
+        assert!(
+            capped.output().contains("truncated at 2 files"),
+            "{}",
+            capped.output()
+        );
+        let exact = grep(
+            dir.path(),
+            json!({"pattern": "todo", "path": "src/a.rs", "max_results": 2}),
+        )
+        .await;
+        assert!(!exact.output().contains("truncated"), "{}", exact.output());
+    }
+
+    #[tokio::test]
+    async fn hidden_and_ignored_files_need_include_ignored() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
+        fs::create_dir_all(dir.path().join("build")).unwrap();
+        fs::write(dir.path().join("build/out.txt"), "needle\n").unwrap();
+        fs::write(dir.path().join(".env"), "needle\n").unwrap();
+        fs::write(dir.path().join("main.txt"), "needle\n").unwrap();
+        let default = grep(dir.path(), json!({"pattern": "needle", "path": "."})).await;
+        assert_eq!(default.output(), "main.txt:1: needle\n\n1 matches");
+        let all = grep(
+            dir.path(),
+            json!({"pattern": "needle", "path": ".", "include_ignored": true}),
+        )
+        .await;
+        assert!(all.output().contains(".env:1:"), "{}", all.output());
+        assert!(
+            all.output().contains("build/out.txt:1:"),
+            "{}",
+            all.output()
         );
     }
 
