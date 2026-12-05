@@ -137,10 +137,6 @@ impl LspClient {
             "initializationOptions": if !config.initialization.is_null() { config.initialization.clone() } else if rust { json!({
                 // `cargo check` on save would fight the agent's own builds for the target dir.
                 "checkOnSave": false,
-                // Index on demand instead of the whole workspace at start, and keep
-                // fewer parsed files, so one server stays near a gigabyte.
-                "cachePriming": {"enable": false},
-                "lru": {"capacity": 64},
                 // The agent edits files on disk, so let the server watch them.
                 "files": {"watcher": "server"},
                 "workspace": {"symbol": {"search": {"kind": "all_symbols", "limit": 256}}},
@@ -179,6 +175,15 @@ impl LspClient {
             .last_used
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// Whether a request is waiting for an answer.
+    pub(crate) fn busy(&self) -> bool {
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     pub(crate) fn idle_for(&self) -> Duration {
@@ -236,6 +241,7 @@ impl LspClient {
         if !self.is_alive() {
             bail!("language server has exited");
         }
+        self.touch();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending

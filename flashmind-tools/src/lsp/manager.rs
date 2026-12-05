@@ -12,7 +12,7 @@ use anyhow::{Context, bail};
 use tokio_util::sync::CancellationToken;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
-const MAX_SERVERS: usize = 1;
+const MAX_SERVERS: usize = 2;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(super) struct ServerKey {
@@ -29,8 +29,10 @@ type Servers = AsyncMutex<HashMap<ServerKey, Arc<LspClient>>>;
 
 /// Starts language servers on demand and shares them between tool calls.
 ///
-/// One server runs at a time, since rust-analyzer can hold gigabytes;
-/// starting another stops it. A server unused for two minutes is stopped.
+/// At most two servers run at once, and one rust-analyzer, since it can hold
+/// gigabytes. Starting another stops the least recently used server no call
+/// is holding; a held one is left running. A server unused for two minutes is
+/// stopped.
 pub struct LspManager {
     configs: BTreeMap<String, LanguageServerConfig>,
     servers: Arc<Servers>,
@@ -189,14 +191,25 @@ impl LspManager {
             servers.remove(key);
         }
 
-        if servers.len() >= MAX_SERVERS
-            && let Some(oldest) = servers
+        // The map holds one reference; any other is a call still using it.
+        let unused = |client: &Arc<LspClient>| Arc::strong_count(client) == 1 && !client.busy();
+        let other_rust = servers
+            .iter()
+            .find(|(other, client)| other.name == "rust" && key.name == "rust" && unused(client))
+            .map(|(other, _)| other.clone());
+        let least_used = || {
+            servers
                 .iter()
+                .filter(|(_, client)| unused(client))
                 .max_by_key(|(_, client)| client.idle_for())
-                .map(|(root, _)| root.clone())
-            && let Some(evicted) = servers.remove(&oldest)
+                .map(|(other, _)| other.clone())
+        };
+        let doomed =
+            other_rust.or_else(|| (servers.len() >= MAX_SERVERS).then(least_used).flatten());
+        if let Some(doomed) = doomed
+            && let Some(evicted) = servers.remove(&doomed)
         {
-            tracing::info!(root = %oldest.root.display(), "stopping least recently used language server");
+            tracing::info!(root = %doomed.root.display(), "stopping least recently used language server");
             tokio::spawn(async move { evicted.shutdown().await });
         }
 
@@ -220,9 +233,11 @@ async fn reap_when_idle(servers: Weak<Servers>, client: Weak<LspClient>, key: Se
             return;
         };
         let idle = client.idle_for();
-        if client.is_alive() && idle < IDLE_TIMEOUT {
-            // Used since: sleep until the new deadline.
-            wait = IDLE_TIMEOUT - idle;
+        if client.is_alive() && (client.busy() || idle < IDLE_TIMEOUT) {
+            // Used since, or still answering: sleep until the next deadline.
+            wait = IDLE_TIMEOUT
+                .saturating_sub(idle)
+                .max(Duration::from_secs(1));
             continue;
         }
         let mut map = servers.lock().await;
