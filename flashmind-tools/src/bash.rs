@@ -510,6 +510,8 @@ struct BashArgs {
     tail: Option<usize>,
     #[serde(default)]
     head: Option<usize>,
+    #[serde(default)]
+    confirmed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -559,15 +561,18 @@ impl BashTool {
     /// not allow returns a [`CommandApproval`] interrupt for the host to ask
     /// the user. Without one, every command runs, except the few that
     /// [`ProtectedPaths::confirmation_reason`] lists, which fail with a
-    /// message the model can act on. They fail instead of interrupting
-    /// because a host without an allowlist has nobody to approve them: an
-    /// interrupt only ends the turn, and an unattended run (one-shot,
-    /// scheduled, ACP or a subagent) would stop without saying why.
+    /// message the model can act on until it calls again with `confirmed`.
+    /// They fail instead of interrupting because a host without an allowlist
+    /// has nobody to approve them: an interrupt only ends the turn, and an
+    /// unattended run (one-shot, scheduled, ACP or a subagent) would stop
+    /// without saying why. `confirmed` keeps exec open for an action the user
+    /// asked for; it does not bypass an allowlist.
     pub(crate) fn check_command(
         &self,
         call_id: &str,
         command: &str,
         working_dir: &Path,
+        confirmed: bool,
     ) -> Option<ToolResult> {
         for rule in &self.forbidden_cmds {
             if let Ok(re) = Regex::new(&rule.command)
@@ -590,16 +595,14 @@ impl BashTool {
                 ))
             }
             Some(_) => None,
+            None if confirmed => None,
             None => reason.map(|reason| {
                 tracing::warn!(%reason, "command needs confirmation");
                 ToolResult::failure(
                     call_id,
                     format!(
-                        "Not run: this command {reason}, so it needs the user's explicit confirmation, \
-                        and there is no way to ask for it here. Do not retry it or reach the same result \
-                        another way. If the user asked for exactly this, give them the command to run \
-                        themselves. Otherwise use a narrower command, such as killing a process ID you \
-                        started instead of matching names, or pushing without --force."
+                        "Not run: this command {reason}. Run it only if the user explicitly asked for \
+                        this exact action; then call exec again with confirmed: true. Otherwise ask the user."
                     ),
                 )
             }),
@@ -867,6 +870,10 @@ impl Tool for BashTool {
                     "minimum": 1,
                     "maximum": 1000,
                     "description": "Return the first N combined stdout/stderr lines, plus any requested tail and the exit code. The command still runs to completion and live progress remains visible."
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Set true only when the user explicitly asked for this exact destructive action, after exec refused it as needing confirmation (force push, pkill, cloud deletes, recursive deletes outside the working directory). Defaults to false."
                 }
             },
             "required": ["command"]
@@ -969,7 +976,9 @@ impl BashTool {
             ..Output::default()
         });
 
-        if let Some(result) = self.check_command(ctx.tool_call_id, &args.command, working_dir) {
+        if let Some(result) =
+            self.check_command(ctx.tool_call_id, &args.command, working_dir, args.confirmed)
+        {
             return Ok(result);
         }
 
@@ -1845,17 +1854,40 @@ read -r line <&3"#,
         assert!(!result.is_interrupt());
         assert!(
             result.output().starts_with(&format!(
-                "Not run: this command deletes {} recursively, outside the working directory, so it needs the user's explicit confirmation",
+                "Not run: this command deletes {} recursively, outside the working directory. Run it only if the user explicitly asked for this exact action; then call exec again with confirmed: true.",
                 outside.display()
             )),
             "{}",
             result.output()
         );
 
+        let cancel = CancellationToken::new();
+        let confirmed = make_tool()
+            .execute(ToolContext::new(
+                "test",
+                json!({"command": command, "confirmed": true}),
+                Some(&cwd),
+                &cancel,
+            ))
+            .await
+            .unwrap();
+        assert!(confirmed.is_success(), "{}", confirmed.output());
+
         let policy = Arc::new(TestAllowList::default());
         let mut tool = make_tool();
         tool.allowlist = Some(policy.clone());
         let result = run(&tool, &command, &cwd).await;
+        assert!(result.is_interrupt());
+        // Confirming does not get around a host's allowlist.
+        let result = tool
+            .execute(ToolContext::new(
+                "test",
+                json!({"command": command, "confirmed": true}),
+                Some(&cwd),
+                &cancel,
+            ))
+            .await
+            .unwrap();
         assert!(result.is_interrupt());
         assert!(
             result
@@ -2263,7 +2295,8 @@ read -r line <&3"#,
         let tool = make_tool();
         let schema = tool.parameters();
         let properties = schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 4);
+        assert_eq!(properties.len(), 5);
+        assert!(properties.contains_key("confirmed"));
         assert!(properties.contains_key("command"));
         assert!(properties.contains_key("timeout_secs"));
         assert!(properties.contains_key("tail"));

@@ -606,6 +606,20 @@ mod tests {
                 result.output()
             );
         }
+        // An action the user asked for runs once confirmed.
+        let missing = "rm -rf /nonexistent-flashmind-test/example";
+        for arguments in [
+            json!({"command": missing, "confirmed": true}),
+            json!({"command": missing, "confirmed": true, "run_in_background": true}),
+        ] {
+            let call = ToolCall {
+                id: "shell".into(),
+                name: "exec".into(),
+                arguments,
+            };
+            let result = registry.execute(&call, Some(&cwd), &cancel).await;
+            assert!(result.is_success(), "{}", result.output());
+        }
     }
 
     #[tokio::test]

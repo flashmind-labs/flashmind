@@ -522,10 +522,23 @@ fn confirmation_rule(words: &[&str], cwd: &str, root: &Path) -> Option<String> {
                     && words.contains(&"--recursive"));
             (destructive || s3_delete).then(|| "deletes or stops cloud resources".to_owned())
         }
-        "gcloud" | "az" => arguments(words)
-            .iter()
-            .any(|word| matches!(*word, "delete" | "stop" | "deallocate"))
-            .then(|| "deletes or stops cloud resources".to_owned()),
+        "gcloud" | "az" => {
+            // The verb follows the command groups, before the command's own
+            // flags; words after a flag such as `--command` are its value.
+            let mut index = 1;
+            while let Some(word) = words.get(index)
+                && word.starts_with('-')
+            {
+                index += if word.contains('=') { 1 } else { 2 };
+            }
+            words
+                .get(index..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|word| !word.starts_with('-'))
+                .any(|word| matches!(*word, "delete" | "stop" | "deallocate"))
+                .then(|| "deletes or stops cloud resources".to_owned())
+        }
         "rm" => {
             let recursive = words[1..].iter().any(|word| {
                 *word == "--recursive"
@@ -1181,6 +1194,8 @@ mod tests {
             "aws s3 rm s3://bucket/prefix --recursive",
             "gcloud compute instances delete vm --zone us-central1-a",
             "az group delete --name example",
+            "gcloud --project example compute instances stop vm",
+            "az vm deallocate -g group -n vm",
             "rm -rf /srv/other",
             "rm -rf ..",
             "rm -r ~/notes",
@@ -1224,6 +1239,7 @@ mod tests {
             "aws logs filter-log-events --filter-pattern stop-x".to_owned(),
             "aws s3 rm s3://bucket/key".to_owned(),
             "gcloud compute instances list".to_owned(),
+            "gcloud compute ssh vm --command 'sudo systemctl stop app'".to_owned(),
             "rm -rf target".to_owned(),
             "rm -rf ./build dist/*".to_owned(),
             "rm -rf /srv/project/target".to_owned(),

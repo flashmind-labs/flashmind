@@ -122,7 +122,7 @@ const TOOL_RULES: &[(&str, &str)] = &[
     ),
     (
         "exec",
-        "`exec`: for builds, tests, git and other commands. Set timeout_secs for exploratory commands, usually 30 to 60 seconds; allow longer for intentionally long jobs. Use the tool's `head` and/or `tail` arguments to limit returned output, for example `head: 3, tail: 40`. Do not pipe a running command through `tail` or `head` just to shorten output; this hides progress from the user and can mask the command's exit status. The user may need to approve each command, so batch related commands and do not retry a command the user denied.",
+        "`exec`: for builds, tests, git and other commands. Set timeout_secs for exploratory commands, usually 30 to 60 seconds; allow longer for intentionally long jobs. Use the tool's `head` and/or `tail` arguments to limit returned output, for example `head: 3, tail: 40`. Do not pipe a running command through `tail` or `head` just to shorten output; this hides progress from the user and can mask the command's exit status. The user may need to approve each command, so batch related commands and do not retry a command the user denied. If exec refuses a command as needing confirmation, set `confirmed: true` only when the user explicitly asked for that exact action; otherwise ask them.",
     ),
     (
         "worktree",
