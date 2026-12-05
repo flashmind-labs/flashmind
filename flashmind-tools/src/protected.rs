@@ -6,7 +6,9 @@
 //! shell commands that need the user's confirmation before they run.
 
 use regex::Regex;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// Directories that should never be recursively deleted, chmod'd, or chown'd.
 const FORBIDDEN_DIRS: &[&str] = &[
@@ -571,7 +573,47 @@ fn is_disposable(path: &Path, root: &Path) -> bool {
 fn split_shell_commands(command: &str) -> Vec<String> {
     // Split on &&, ||, ;, | (but not inside quotes — simplified: split on delimiters)
     let re = Regex::new(r"\s*(?:&&|\|\||[;|\n])\s*").unwrap();
-    re.split(command).map(|s| s.trim().to_string()).collect()
+    re.split(&strip_heredocs(command))
+        .map(|s| s.trim().to_string())
+        .collect()
+}
+
+/// `command` without the bodies of its here-documents, which are data such
+/// as a script being written, not commands that run.
+fn strip_heredocs(command: &str) -> String {
+    static HEREDOC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([A-Za-z0-9_.-]+))"#)
+            .expect("The here-document regex is valid.")
+    });
+    let mut kept = Vec::new();
+    // Delimiters still open, in order, and whether leading tabs are ignored.
+    let mut open: VecDeque<(&str, bool)> = VecDeque::new();
+    for line in command.split('\n') {
+        if let Some(&(delimiter, tabs)) = open.front() {
+            let line = if tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if line.trim_end_matches('\r') == delimiter {
+                open.pop_front();
+            }
+            continue;
+        }
+        for captures in HEREDOC.captures_iter(line) {
+            let whole = captures.get(0).expect("A match has a whole group.");
+            // `<<<` is a here-string, which has no body.
+            if line[..whole.start()].ends_with('<') {
+                continue;
+            }
+            let delimiter = (2..=4)
+                .find_map(|group| captures.get(group))
+                .map_or("", |word| word.as_str());
+            open.push_back((delimiter, &captures[1] == "-"));
+        }
+        kept.push(line);
+    }
+    kept.join("\n")
 }
 
 /// Resolve a path string to an absolute path, expanding `~`, `$HOME`, and resolving `..`.
@@ -1148,6 +1190,8 @@ mod tests {
             "FORCE=1 env -u X sudo -u root rm -rf /srv/elsewhere",
             "bash -c 'rm -rf /srv/elsewhere'",
             "mkfs.ext4 /dev/sda1",
+            "cat <<EOF > notes.txt\ntext\nEOF\ngit push --force",
+            "cat <<-'EOF' > a\n\tEOF\npkill node",
         ] {
             assert!(confirm(command).is_some(), "{command}");
         }
@@ -1191,6 +1235,10 @@ mod tests {
             "cargo test -- --nocapture".to_owned(),
             "sudo systemctl status nginx".to_owned(),
             "ssh host 'tail -n 50 /var/log/syslog'".to_owned(),
+            "cat > deploy.sh <<'EOF'\n#!/bin/sh\npkill -f server\nrm -rf /var/www/old\nEOF\nchmod +x deploy.sh".to_owned(),
+            "cat > sync.sh <<EOF\nrm -rf /var/www/old\nEOF".to_owned(),
+            "git commit -m \"$(cat <<'EOF'\nRelease\n\ngit push --force was not needed\nEOF\n)\"".to_owned(),
+            "grep <<< 'git push --force' push".to_owned(),
         ] {
             assert_eq!(confirm(&command), None, "{command}");
         }
