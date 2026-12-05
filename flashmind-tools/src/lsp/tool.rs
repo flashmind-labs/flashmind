@@ -138,7 +138,7 @@ impl Tool for LspTool {
                 },
                 "line": {
                     "type": "integer",
-                    "description": "1-based line in `file` where the symbol appears. Nearby lines are also checked. Without it, the first occurrence in the file is used."
+                    "description": "1-based line in `file` where the symbol appears. If the symbol is not on that line, its nearest occurrence in the file is used. Without it, the first occurrence in the file is used."
                 },
                 "max_results": {
                     "type": "integer",
@@ -202,10 +202,12 @@ impl Tool for LspTool {
                         "language server exited while indexing.",
                     ));
                 }
+                // The idle timer restarts, so the server is still there for the retry.
+                client.touch();
                 return Ok(ToolResult::failure(
                     id,
                     format!(
-                        "language server is still indexing {} ({}s so far). Try again shortly, or use grep meanwhile.",
+                        "language server is still indexing {} ({}s so far) and keeps indexing in the background. Retry this call in about 30s; use grep meanwhile.",
                         root.display(),
                         client.uptime().as_secs()
                     ),
@@ -264,8 +266,21 @@ async fn run(call: &Call<'_>, args: &LspArgs, file: Option<&Path>) -> Result<Str
                 .symbol
                 .as_deref()
                 .ok_or("This operation needs `symbol`.")?;
+            let mut note = None;
             let target = match file {
-                Some(path) => locate_in_file(path, symbol, args.line)?,
+                Some(path) => {
+                    let target = locate_in_file(path, symbol, args.line)?;
+                    let found = target.position.line as usize + 1;
+                    if let Some(line) = args.line
+                        && found.abs_diff(line) > LINE_SLACK
+                    {
+                        note = Some(format!(
+                            "`{}` is not near line {line}; using its nearest occurrence, on line {found}.\n",
+                            last_segment(symbol)
+                        ));
+                    }
+                    target
+                }
                 None => match locate_by_name(call, symbol).await? {
                     ByName::Found(target) => target,
                     ByName::Definitions(output) if args.operation == Operation::Definition => {
@@ -278,7 +293,11 @@ async fn run(call: &Call<'_>, args: &LspArgs, file: Option<&Path>) -> Result<Str
                     }
                 },
             };
-            point_query(call, args.operation, symbol, &target).await
+            let output = point_query(call, args.operation, symbol, &target).await?;
+            Ok(match note {
+                Some(note) => note + &output,
+                None => output,
+            })
         }
     }
 }
@@ -570,14 +589,12 @@ fn locate_in_file(path: &Path, symbol: &str, line: Option<usize>) -> Result<Targ
 fn find_position(text: &str, name: &str, line: Option<usize>) -> Result<Position, String> {
     let lines: Vec<&str> = text.lines().collect();
     let candidates: Vec<usize> = match line {
+        // Nearest first, earlier before later at the same distance. A line
+        // that is off by more than the slack still finds the symbol by name.
         Some(line) => {
             let center = line.saturating_sub(1);
-            let mut order = vec![center];
-            for offset in 1..=LINE_SLACK {
-                order.push(center.saturating_sub(offset));
-                order.push(center + offset);
-            }
-            order.dedup();
+            let mut order: Vec<usize> = (0..lines.len()).collect();
+            order.sort_by_key(|&index| (index.abs_diff(center), index > center));
             order
         }
         None => (0..lines.len()).collect(),
@@ -599,10 +616,12 @@ fn find_position(text: &str, name: &str, line: Option<usize>) -> Result<Position
                 .get(line.saturating_sub(1))
                 .map_or("<past end of file>", |l| l.trim());
             format!(
-                "`{name}` is not within {LINE_SLACK} lines of line {line}. Line {line} is: {content}"
+                "`{name}` does not appear in the file. Line {line} is: {content}. Omit `file` and `line` to look it up across the workspace."
             )
         }
-        None => format!("`{name}` does not appear in the file."),
+        None => format!(
+            "`{name}` does not appear in the file. Omit `file` to look it up across the workspace."
+        ),
     })
 }
 
@@ -919,6 +938,13 @@ pub fn make() -> Square {
 
         let error = find_position(text, "Missing", Some(1)).expect_err("not present");
         assert!(error.contains("Line 1 is: fn a() {}"), "{error}");
+
+        // Off by more than the slack: the nearest occurrence is used.
+        let far = "use crate::Error;\n\n\n\n\n\n\n\n\nfn a() {}\nfn b() -> Error {}\n";
+        let nearest = find_position(far, "Error", Some(30)).expect("found by name");
+        assert_eq!(nearest.line, 10);
+        let tie = "Error\nx\nError\n";
+        assert_eq!(find_position(tie, "Error", Some(2)).unwrap().line, 0);
 
         let first = find_position(text, "x", None).expect("first occurrence");
         assert_eq!(first.line, 2);
