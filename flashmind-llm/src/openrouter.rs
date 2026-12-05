@@ -2995,6 +2995,43 @@ mod tests {
     }
 
     #[test]
+    fn gemini_gets_later_notes_as_user_text_so_its_system_instruction_stays_fixed() {
+        use flashmind_types::Message;
+
+        let messages = vec![
+            Message::system("Rules."),
+            Message::user("task"),
+            Message::developer("Keep live output visible."),
+            Message::system("Later note."),
+        ];
+        for model in [
+            "openrouter:google/gemini-4-carbon",
+            "openrouter:google/gemini-3-flash",
+        ] {
+            let request = CompletionRequest::new(model.parse().unwrap(), messages.clone());
+            let body = serde_json::to_value(build_api_request(&request, None)).unwrap();
+            let roles: Vec<_> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| message["role"].as_str().unwrap())
+                .collect();
+            assert_eq!(roles, ["system", "user", "user", "user"], "{model}");
+            assert_eq!(
+                body["messages"][2]["content"],
+                "<system>\nKeep live output visible.\n</system>"
+            );
+        }
+        let request = CompletionRequest::new(
+            "openrouter:deepseek/deepseek-v4.1-flash".parse().unwrap(),
+            messages,
+        );
+        let body = serde_json::to_value(build_api_request(&request, None)).unwrap();
+        assert_eq!(body["messages"][2]["role"], "developer");
+        assert_eq!(body["messages"][2]["content"], "Keep live output visible.");
+    }
+
+    #[test]
     fn qwen_caches_the_system_prompt_with_a_breakpoint() {
         let body = cached_body("openrouter:qwen/qwen3-max", 5_000);
         assert!(body.get("cache_control").is_none());
