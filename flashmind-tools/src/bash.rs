@@ -3,7 +3,8 @@
 //! # Security
 //!
 //! - Commands are subject to [`ForbiddenCmd`](flashmind_types::tool::ForbiddenCmd) patterns checked by the tool registry
-//! - Protected paths (e.g., `/etc/shadow`, `~/.ssh/`) are validated before execution
+//! - A short list of destructive commands (force pushes, `pkill`, cloud deletes, recursive
+//!   deletes outside the working directory) needs the user's confirmation; see `check_command`
 //! - Unix commands run in a new process group; Linux cleanup also follows descendants that create separate sessions
 //! - Commands have no timeout unless `timeout_secs` is supplied
 
@@ -522,6 +523,8 @@ struct BashArgs {
 pub struct CommandApproval {
     pub command: String,
     allowlist: Arc<dyn CommandAllowList>,
+    /// Why the command needs confirmation beyond not being allowed yet.
+    reason: Option<String>,
 }
 
 impl Debug for CommandApproval {
@@ -534,7 +537,11 @@ impl Debug for CommandApproval {
 
 impl CommandApproval {
     pub(crate) fn new(command: String, allowlist: Arc<dyn CommandAllowList>) -> Self {
-        Self { command, allowlist }
+        Self {
+            command,
+            allowlist,
+            reason: None,
+        }
     }
 
     /// Approve this exact command for the current session.
@@ -545,7 +552,23 @@ impl CommandApproval {
 }
 
 impl BashTool {
-    pub(crate) fn check_command(&self, call_id: &str, command: &str) -> Option<ToolResult> {
+    /// Whether `command`, run in `working_dir`, may run now. `None` lets it
+    /// run; otherwise the result stands for the call.
+    ///
+    /// Forbidden commands always fail. With an allowlist, a command it does
+    /// not allow returns a [`CommandApproval`] interrupt for the host to ask
+    /// the user. Without one, every command runs, except the few that
+    /// [`ProtectedPaths::confirmation_reason`] lists, which fail with a
+    /// message the model can act on. They fail instead of interrupting
+    /// because a host without an allowlist has nobody to approve them: an
+    /// interrupt only ends the turn, and an unattended run (one-shot,
+    /// scheduled, ACP or a subagent) would stop without saying why.
+    pub(crate) fn check_command(
+        &self,
+        call_id: &str,
+        command: &str,
+        working_dir: &Path,
+    ) -> Option<ToolResult> {
         for rule in &self.forbidden_cmds {
             if let Ok(re) = Regex::new(&rule.command)
                 && re.is_match(command)
@@ -557,15 +580,30 @@ impl BashTool {
                 ));
             }
         }
-        if let Some(allowlist) = &self.allowlist
-            && !allowlist.is_allowed(command)
-        {
-            return Some(ToolResult::interrupt(
-                call_id,
-                Arc::new(CommandApproval::new(command.to_owned(), allowlist.clone())),
-            ));
+        let reason = self.protected.confirmation_reason(command, working_dir);
+        match &self.allowlist {
+            Some(allowlist) if !allowlist.is_allowed(command) => {
+                let approval = CommandApproval::new(command.to_owned(), allowlist.clone());
+                Some(ToolResult::interrupt(
+                    call_id,
+                    Arc::new(CommandApproval { reason, ..approval }),
+                ))
+            }
+            Some(_) => None,
+            None => reason.map(|reason| {
+                tracing::warn!(%reason, "command needs confirmation");
+                ToolResult::failure(
+                    call_id,
+                    format!(
+                        "Not run: this command {reason}, so it needs the user's explicit confirmation, \
+                        and there is no way to ask for it here. Do not retry it or reach the same result \
+                        another way. If the user asked for exactly this, give them the command to run \
+                        themselves. Otherwise use a narrower command, such as killing a process ID you \
+                        started instead of matching names, or pushing without --force."
+                    ),
+                )
+            }),
         }
-        None
     }
 }
 
@@ -575,10 +613,16 @@ impl InterruptPayload for CommandApproval {
     }
 
     fn display_output(&self) -> String {
-        format!(
-            "Command '{}' requires approval. The user will be prompted.",
-            self.command
-        )
+        match &self.reason {
+            Some(reason) => format!(
+                "Command '{}' requires approval because it {reason}. The user will be prompted.",
+                self.command
+            ),
+            None => format!(
+                "Command '{}' requires approval. The user will be prompted.",
+                self.command
+            ),
+        }
     }
 }
 
@@ -925,7 +969,7 @@ impl BashTool {
             ..Output::default()
         });
 
-        if let Some(result) = self.check_command(ctx.tool_call_id, &args.command) {
+        if let Some(result) = self.check_command(ctx.tool_call_id, &args.command, working_dir) {
             return Ok(result);
         }
 
@@ -1775,6 +1819,67 @@ read -r line <&3"#,
                 .unwrap()
                 .push(glob::Pattern::new(pattern).unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn destructive_commands_fail_without_an_approver_and_ask_with_one() {
+        // Deletes under the temp directory need no confirmation, so the
+        // target lies elsewhere; it does not exist, so the command is harmless.
+        let outside = PathBuf::from("/nonexistent-flashmind-test/keep");
+        let temp = tempdir().unwrap();
+        let cwd = temp.path().to_path_buf();
+        let command = format!("rm -rf '{}'", outside.display());
+        async fn run(tool: &BashTool, command: &str, cwd: &PathBuf) -> ToolResult {
+            let cancel = CancellationToken::new();
+            tool.execute(ToolContext::new(
+                "test",
+                json!({"command": command}),
+                Some(cwd),
+                &cancel,
+            ))
+            .await
+            .unwrap()
+        }
+        let result = run(&make_tool(), &command, &cwd).await;
+        assert!(!result.is_success());
+        assert!(!result.is_interrupt());
+        assert!(
+            result.output().starts_with(&format!(
+                "Not run: this command deletes {} recursively, outside the working directory, so it needs the user's explicit confirmation",
+                outside.display()
+            )),
+            "{}",
+            result.output()
+        );
+
+        let policy = Arc::new(TestAllowList::default());
+        let mut tool = make_tool();
+        tool.allowlist = Some(policy.clone());
+        let result = run(&tool, &command, &cwd).await;
+        assert!(result.is_interrupt());
+        assert!(
+            result
+                .output()
+                .contains("requires approval because it deletes")
+        );
+        result
+            .payload()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<CommandApproval>()
+            .unwrap()
+            .approve_for_session();
+        let result = run(&tool, &command, &cwd).await;
+        assert!(result.is_success(), "{}", result.output());
+
+        let result = crate::tests::execute_tool(
+            &make_tool(),
+            "test",
+            json!({"command": "rm -rf ./build; printf ran"}),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_success(), "{}", result.output());
     }
 
     #[tokio::test]

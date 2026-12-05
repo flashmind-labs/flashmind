@@ -576,6 +576,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn destructive_shell_commands_fail_with_a_reason_instead_of_waiting_for_approval() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
+        let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
+        let skills = Arc::new(RwLock::new(
+            DiskSkillProvider::discover(vec![]).await.unwrap(),
+        ));
+        let CodingTools { registry, .. } =
+            build_coding_tools(&Config::default(), provider, llm, skills).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let cancel = CancellationToken::new();
+        for arguments in [
+            json!({"command": "git push --force origin main"}),
+            json!({"command": "pkill -f example-pattern", "run_in_background": true}),
+        ] {
+            let call = ToolCall {
+                id: "shell".into(),
+                name: "exec".into(),
+                arguments,
+            };
+            let result = registry.execute(&call, Some(&cwd), &cancel).await;
+            assert!(!result.is_success());
+            assert!(!result.is_interrupt());
+            assert!(
+                result.output().starts_with("Not run: this command "),
+                "{}",
+                result.output()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn shell_tool_names_from_other_harnesses_run_exec() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let provider = Arc::new(OllamaProvider::new(None, None).unwrap());

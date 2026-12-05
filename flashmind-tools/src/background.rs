@@ -556,7 +556,7 @@ impl Tool for BackgroundExecTool {
         let dir = CommandDir::resolve(ctx.working_dir)?;
         let cwd = dir.path.clone();
         let command = strip_redundant_cd(&args.command, &cwd);
-        if let Some(result) = self.shell.check_command(ctx.tool_call_id, command) {
+        if let Some(result) = self.shell.check_command(ctx.tool_call_id, command, &cwd) {
             return Ok(result);
         }
         ctx.args["command"] = json!(command);

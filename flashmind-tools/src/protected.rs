@@ -2,7 +2,8 @@
 //!
 //! Guards critical files (config, SOUL.md, service units, SSH private keys) and
 //! system directories from writes, recursive deletes, and permission changes.
-//! Also detects self-termination attempts and disk-wipe commands.
+//! Also detects self-termination attempts, disk-wipe commands and the few
+//! shell commands that need the user's confirmation before they run.
 
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -238,8 +239,8 @@ impl ProtectedPaths {
     /// Check if a command targets the agent process itself or its parent chain.
     pub fn is_self_termination_attempt(&self, command: &str) -> bool {
         let patterns = [
-            format!(r"kill\s+{}", self.own_pid),
-            format!(r"kill\s+-\d+\s+{}", self.own_pid),
+            format!(r"\bkill\s+{}\b", self.own_pid),
+            format!(r"\bkill\s+-\d+\s+{}\b", self.own_pid),
             r"launchctl\s+unload.*flash".to_string(),
             r"launchctl\s+stop.*flash".to_string(),
             r"systemctl\s+stop\s+flash".to_string(),
@@ -250,6 +251,62 @@ impl ProtectedPaths {
         patterns
             .iter()
             .any(|p| Regex::new(p).map(|r| r.is_match(command)).unwrap_or(false))
+    }
+
+    /// Why `command` needs the user's confirmation before it runs, if it
+    /// does. `working_dir` is where it runs.
+    ///
+    /// The list is short on purpose, so ordinary commands never ask: deleting
+    /// a GitHub repository, force pushing, killing processes by name,
+    /// destroying or auto-approving Terraform, deleting or stopping cloud
+    /// resources, recursive deletes outside `working_dir` and the temp
+    /// directory, stopping this process, and what
+    /// [`Self::is_destructive_command`] finds. Commands are matched on their
+    /// words, after wrappers such as `sudo`, `env` or `ssh host`, so a command
+    /// that only mentions one (in an echo or a commit message) does not count.
+    pub fn confirmation_reason(&self, command: &str, working_dir: &Path) -> Option<String> {
+        if let Some(reason) =
+            Self::is_destructive_command(command, Some(&working_dir.to_string_lossy()))
+        {
+            let detail = reason.trim_start_matches("Blocked: ");
+            return Some(format!("is a destructive system command ({detail})"));
+        }
+        if self.is_self_termination_attempt(command) {
+            return Some("would stop this agent's own process".to_owned());
+        }
+        let root = normalize_path(working_dir);
+        let mut cwd = root.to_string_lossy().into_owned();
+        for part in split_shell_commands(command) {
+            let mut tokens = Vec::new();
+            let mut words = part.split_whitespace();
+            while let Some(word) = words.next() {
+                // Redirections are not arguments: `> file` drops the file too.
+                let operator = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+                if operator.starts_with(['>', '<']) {
+                    if operator.trim_start_matches(['>', '<']).is_empty() {
+                        words.next();
+                    }
+                    continue;
+                }
+                let word = word.strip_prefix("$(").unwrap_or(word);
+                let word =
+                    word.trim_matches(|c| matches!(c, '\'' | '"' | '`' | '(' | ')' | '{' | '}'));
+                if !word.is_empty() {
+                    tokens.push(word);
+                }
+            }
+            let words = command_words(&tokens);
+            if let Some(path) = extract_cd_path(words) {
+                cwd = resolve_path(&path, Some(&cwd))
+                    .to_string_lossy()
+                    .into_owned();
+                continue;
+            }
+            if let Some(reason) = confirmation_rule(words, &cwd, &root) {
+                return Some(reason);
+            }
+        }
+        None
     }
 
     /// Check if a command would be destructive (recursive delete/overwrite of system dirs).
@@ -301,11 +358,219 @@ impl ProtectedPaths {
     }
 }
 
-/// Split a shell command string on `&&`, `||`, `;`, and `|` to get individual commands.
+/// `tokens` without the wrappers that run another command: variable
+/// assignments, `sudo`, `env`, `nohup`, `time`, `timeout`, `nice`, `xargs`,
+/// `bash -c` and `ssh host`.
+fn command_words<'a, 'b>(mut tokens: &'b [&'a str]) -> &'b [&'a str] {
+    /// Options of each wrapper that take a value as the next word.
+    fn takes_value(wrapper: &str, option: &str) -> bool {
+        let options: &[&str] = match wrapper {
+            "sudo" => &["-u", "-g", "-U", "-C", "-D", "-h", "-p", "-r", "-t", "-T"],
+            "env" => &["-u", "-C", "-S"],
+            "nice" => &["-n"],
+            "timeout" => &["-s", "-k"],
+            "xargs" => &["-I", "-n", "-P", "-L", "-d", "-a", "-E", "-s"],
+            "ssh" => &[
+                "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o",
+                "-p", "-Q", "-R", "-S", "-W", "-w", "-B",
+            ],
+            _ => &[],
+        };
+        options.contains(&option)
+    }
+    loop {
+        let Some((&first, rest)) = tokens.split_first() else {
+            return tokens;
+        };
+        let is_assignment = first.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if is_assignment {
+            tokens = rest;
+            continue;
+        }
+        let wrapper = program_name(first);
+        if !matches!(
+            wrapper,
+            "sudo"
+                | "env"
+                | "nohup"
+                | "time"
+                | "command"
+                | "exec"
+                | "builtin"
+                | "nice"
+                | "timeout"
+                | "xargs"
+                | "stdbuf"
+                | "bash"
+                | "sh"
+                | "zsh"
+                | "ssh"
+        ) {
+            return tokens;
+        }
+        let mut index = 1;
+        while let Some(&token) = tokens.get(index) {
+            if token == "--" {
+                index += 1;
+                break;
+            }
+            let is_option = token.starts_with('-') && token.len() > 1;
+            let is_assignment = wrapper == "env" && token.contains('=');
+            if !is_option && !is_assignment {
+                break;
+            }
+            index += if takes_value(wrapper, token) { 2 } else { 1 };
+        }
+        // `timeout` takes a duration and `ssh` a host before the command.
+        if matches!(wrapper, "timeout" | "ssh") {
+            index += 1;
+        }
+        let Some(rest) = tokens.get(index..) else {
+            return &[];
+        };
+        if rest.len() == tokens.len() {
+            return tokens;
+        }
+        tokens = rest;
+    }
+}
+
+/// The file name of a program path, such as `pkill` for `/usr/bin/pkill`.
+fn program_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Words of `words` after the first that are neither options nor, as far
+/// as the word before shows, the value of one.
+fn arguments<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    words
+        .windows(2)
+        .filter(|pair| !pair[0].starts_with('-') && !pair[1].starts_with('-'))
+        .map(|pair| pair[1])
+        .collect()
+}
+
+/// The first word after the program that is not an option or the value of
+/// one of `valued` options.
+fn subcommand<'a>(words: &[&'a str], valued: &[&str]) -> Option<(usize, &'a str)> {
+    let mut index = 1;
+    while let Some(&word) = words.get(index) {
+        if !word.starts_with('-') {
+            return Some((index, word));
+        }
+        index += if valued.contains(&word) { 2 } else { 1 };
+    }
+    None
+}
+
+/// The reason one simple command in `cwd` needs confirmation, if it does.
+/// `root` is the session's working directory.
+fn confirmation_rule(words: &[&str], cwd: &str, root: &Path) -> Option<String> {
+    let program = program_name(words.first()?);
+    match program {
+        "gh" => {
+            let mut positional = words[1..].iter().filter(|word| !word.starts_with('-'));
+            (positional.next() == Some(&"repo") && positional.next() == Some(&"delete"))
+                .then(|| "deletes a GitHub repository".to_owned())
+        }
+        "git" => {
+            let (index, subcommand) = subcommand(
+                words,
+                &["-C", "-c", "--git-dir", "--work-tree", "--namespace"],
+            )?;
+            let forced = words[index + 1..].iter().any(|word| {
+                word.starts_with("--force")
+                    || word.starts_with('+')
+                    || (word.starts_with('-')
+                        && !word.starts_with("--")
+                        && word[1..].chars().all(|c| c.is_ascii_alphanumeric())
+                        && word.contains('f'))
+            });
+            (subcommand == "push" && forced)
+                .then(|| "force pushes, which rewrites the history of a remote branch".to_owned())
+        }
+        "pkill" | "killall" => Some(
+            "kills processes by name or pattern, which can hit processes this session did not start"
+                .to_owned(),
+        ),
+        "terraform" | "tofu" | "terragrunt" => {
+            let (index, subcommand) = subcommand(words, &[])?;
+            let auto_approve = words[index + 1..].iter().any(|word| {
+                word.trim_start_matches('-').starts_with("auto-approve")
+                    || *word == "-destroy"
+                    || *word == "--destroy"
+            });
+            match subcommand {
+                "destroy" => Some("destroys infrastructure".to_owned()),
+                "apply" if auto_approve => Some("applies infrastructure changes without review".to_owned()),
+                _ => None,
+            }
+        }
+        "aws" => {
+            let arguments = arguments(words);
+            let destructive = arguments.iter().any(|word| {
+                ["delete-", "terminate-", "stop-"]
+                    .iter()
+                    .any(|prefix| word.starts_with(prefix))
+            });
+            let s3_delete = arguments.windows(2).any(|pair| pair == ["s3", "rb"])
+                || (arguments.windows(2).any(|pair| pair == ["s3", "rm"])
+                    && words.contains(&"--recursive"));
+            (destructive || s3_delete).then(|| "deletes or stops cloud resources".to_owned())
+        }
+        "gcloud" | "az" => arguments(words)
+            .iter()
+            .any(|word| matches!(*word, "delete" | "stop" | "deallocate"))
+            .then(|| "deletes or stops cloud resources".to_owned()),
+        "rm" => {
+            let recursive = words[1..].iter().any(|word| {
+                *word == "--recursive"
+                    || (word.starts_with('-')
+                        && !word.starts_with("--")
+                        && word.contains(['r', 'R']))
+            });
+            if !recursive {
+                return None;
+            }
+            let mut options = true;
+            for &word in &words[1..] {
+                if options && word == "--" {
+                    options = false;
+                    continue;
+                }
+                if options && word.starts_with('-') {
+                    continue;
+                }
+                let path = resolve_path(word, Some(cwd));
+                if !is_disposable(&path, root) {
+                    return Some(format!(
+                        "deletes {} recursively, outside the working directory",
+                        path.display()
+                    ));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Whether a recursive delete of `path` stays inside `root`, the session's
+/// working directory, or a temp directory.
+fn is_disposable(path: &Path, root: &Path) -> bool {
+    let temp = normalize_path(&std::env::temp_dir());
+    [root, temp.as_path(), Path::new("/tmp")]
+        .iter()
+        .any(|parent| path.starts_with(parent) && path != *parent)
+}
+
+/// Split a shell command string on `&&`, `||`, `;`, `|` and newlines to get individual commands.
 /// Tracks `cd` to update an effective working directory for subsequent commands.
 fn split_shell_commands(command: &str) -> Vec<String> {
     // Split on &&, ||, ;, | (but not inside quotes — simplified: split on delimiters)
-    let re = Regex::new(r"\s*(?:&&|\|\||[;|])\s*").unwrap();
+    let re = Regex::new(r"\s*(?:&&|\|\||[;|\n])\s*").unwrap();
     re.split(command).map(|s| s.trim().to_string()).collect()
 }
 
@@ -841,6 +1106,94 @@ mod tests {
         assert!(blocked("rm --recursive /home"));
         assert!(blocked("rm -rfi /home"));
         assert!(blocked("rm -Rf /etc"));
+    }
+
+    fn confirm(command: &str) -> Option<String> {
+        let dir = tempdir().unwrap();
+        ProtectedPaths::new(dir.path()).confirmation_reason(command, Path::new("/srv/project"))
+    }
+
+    #[test]
+    fn commands_that_destroy_shared_state_need_confirmation() {
+        for command in [
+            "gh repo delete owner/name --yes",
+            "git push --force origin main",
+            "git push -f",
+            "git push -uf origin topic",
+            "git push --force-with-lease origin topic",
+            "git push origin +main",
+            "git -C /srv/project push --force",
+            "git add . && git commit -m wip && git push --force",
+            "cd /srv/project\ngit push --force",
+            "pkill -f run_checks.sh",
+            "sudo killall python3",
+            "/usr/bin/pkill node",
+            "ssh -o BatchMode=yes host 'pkill -f data-pipelines'",
+            "ssh host \"sudo pkill -f job\"",
+            "terraform destroy",
+            "terraform -chdir=infra apply -auto-approve",
+            "tofu apply --auto-approve",
+            "aws ec2 stop-instances --instance-ids i-123 --force",
+            "aws --profile example --region us-east-1 ec2 terminate-instances --instance-ids i-1",
+            "aws s3 rb s3://bucket --force",
+            "aws s3 rm s3://bucket/prefix --recursive",
+            "gcloud compute instances delete vm --zone us-central1-a",
+            "az group delete --name example",
+            "rm -rf /srv/other",
+            "rm -rf ..",
+            "rm -r ~/notes",
+            "rm -rf \"$HOME/projects\"",
+            "rm -rf /srv/project",
+            "cd .. && rm -rf other",
+            "FORCE=1 env -u X sudo -u root rm -rf /srv/elsewhere",
+            "bash -c 'rm -rf /srv/elsewhere'",
+            "mkfs.ext4 /dev/sda1",
+        ] {
+            assert!(confirm(command).is_some(), "{command}");
+        }
+        assert_eq!(
+            confirm("rm -rf /srv/other").unwrap(),
+            "deletes /srv/other recursively, outside the working directory"
+        );
+    }
+
+    #[test]
+    fn ordinary_commands_do_not_need_confirmation() {
+        let temp = std::env::temp_dir().join("example");
+        for command in [
+            "git push".to_owned(),
+            "git push -u origin topic".to_owned(),
+            "git push origin topic && git status".to_owned(),
+            "git commit -m 'never git push --force'".to_owned(),
+            "echo \"git push --force\"".to_owned(),
+            "git log --format=%H -f".to_owned(),
+            "git fetch --force".to_owned(),
+            "pgrep -af run_checks".to_owned(),
+            "kill 12345".to_owned(),
+            "ps aux | grep pkill".to_owned(),
+            "gh repo view owner/name".to_owned(),
+            "gh pr list".to_owned(),
+            "terraform plan".to_owned(),
+            "terraform apply".to_owned(),
+            "aws s3 ls s3://bucket".to_owned(),
+            "aws ec2 describe-instances --filters Name=tag:Name,Values=stop-x".to_owned(),
+            "aws logs filter-log-events --filter-pattern stop-x".to_owned(),
+            "aws s3 rm s3://bucket/key".to_owned(),
+            "gcloud compute instances list".to_owned(),
+            "rm -rf target".to_owned(),
+            "rm -rf ./build dist/*".to_owned(),
+            "rm -rf /srv/project/target".to_owned(),
+            "rm -rf target > /dev/null 2>&1".to_owned(),
+            "rm -f /srv/other/file".to_owned(),
+            "rm -rf /tmp/scratch".to_owned(),
+            format!("rm -rf {}", temp.display()),
+            "cd sub && rm -rf build".to_owned(),
+            "cargo test -- --nocapture".to_owned(),
+            "sudo systemctl status nginx".to_owned(),
+            "ssh host 'tail -n 50 /var/log/syslog'".to_owned(),
+        ] {
+            assert_eq!(confirm(&command), None, "{command}");
+        }
     }
 
     #[test]
