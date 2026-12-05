@@ -55,10 +55,11 @@ fn validate_action_args(args: &Value) -> Result<()> {
     if let Some(args) = args.as_object() {
         for key in args.keys() {
             if !allowed.contains(&key.as_str()) {
-                bail!(
-                    "{key} is not supported by {action}; {action} accepts {}",
-                    allowed[1..].join(", ")
-                );
+                let accepted = match &allowed[1..] {
+                    [] => "no other arguments".to_owned(),
+                    keys => keys.join(", "),
+                };
+                bail!("{key} is not supported by {action}; {action} accepts {accepted}");
             }
         }
     }
@@ -311,17 +312,22 @@ impl WorktreeTool {
             Some(PathBuf::from(top.strip_suffix('\n').unwrap_or(&top)))
         };
         // A session whose directory was deleted moves to the worktree around it.
-        let healed = match (&location.missing, &current) {
-            (Some(missing), Some(current)) => {
-                notes.push(format!(
-                    "The working directory {} no longer exists; this session now works in {}.",
-                    missing.display(),
-                    current.display()
-                ));
-                Some(current.clone())
-            }
-            _ => None,
-        };
+        let healed =
+            match (&location.missing, &current) {
+                (Some(missing), Some(current)) => {
+                    notes.push(if matches!(args.action, Action::Switch) {
+                    format!("The working directory {} no longer exists.", missing.display())
+                } else {
+                    format!(
+                        "The working directory {} no longer exists; this session now works in {}.",
+                        missing.display(),
+                        current.display()
+                    )
+                });
+                    Some(current.clone())
+                }
+                _ => None,
+            };
         let dir = in_repository.then_some(location.dir.as_path());
         let finish = |notes: Vec<String>, body: String, working_dir: Option<PathBuf>| {
             let mut output = notes.join("\n");
