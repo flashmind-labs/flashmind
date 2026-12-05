@@ -137,6 +137,10 @@ impl LspClient {
             "initializationOptions": if !config.initialization.is_null() { config.initialization.clone() } else if rust { json!({
                 // `cargo check` on save would fight the agent's own builds for the target dir.
                 "checkOnSave": false,
+                // Index on demand instead of the whole workspace at start, and keep
+                // fewer parsed files, so one server stays near a gigabyte.
+                "cachePriming": {"enable": false},
+                "lru": {"capacity": 64},
                 // The agent edits files on disk, so let the server watch them.
                 "files": {"watcher": "server"},
                 "workspace": {"symbol": {"search": {"kind": "all_symbols", "limit": 256}}},

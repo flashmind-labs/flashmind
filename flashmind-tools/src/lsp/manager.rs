@@ -11,9 +11,8 @@ use super::servers::{LanguageServerConfig, builtins, executable};
 use anyhow::{Context, bail};
 use tokio_util::sync::CancellationToken;
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const REAP_INTERVAL: Duration = Duration::from_secs(60);
-const MAX_SERVERS: usize = 2;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+const MAX_SERVERS: usize = 1;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(super) struct ServerKey {
@@ -30,8 +29,8 @@ type Servers = AsyncMutex<HashMap<ServerKey, Arc<LspClient>>>;
 
 /// Starts language servers on demand and shares them between tool calls.
 ///
-/// At most two servers run at once; starting a third stops the one used
-/// least recently. A server unused for ten minutes is stopped.
+/// One server runs at a time, since rust-analyzer can hold gigabytes;
+/// starting another stops it. A server unused for two minutes is stopped.
 pub struct LspManager {
     configs: BTreeMap<String, LanguageServerConfig>,
     servers: Arc<Servers>,
@@ -214,12 +213,16 @@ impl LspManager {
 }
 
 async fn reap_when_idle(servers: Weak<Servers>, client: Weak<LspClient>, key: ServerKey) {
+    let mut wait = IDLE_TIMEOUT;
     loop {
-        tokio::time::sleep(REAP_INTERVAL).await;
+        tokio::time::sleep(wait).await;
         let (Some(servers), Some(client)) = (servers.upgrade(), client.upgrade()) else {
             return;
         };
-        if client.is_alive() && client.idle_for() < IDLE_TIMEOUT {
+        let idle = client.idle_for();
+        if client.is_alive() && idle < IDLE_TIMEOUT {
+            // Used since: sleep until the new deadline.
+            wait = IDLE_TIMEOUT - idle;
             continue;
         }
         let mut map = servers.lock().await;
