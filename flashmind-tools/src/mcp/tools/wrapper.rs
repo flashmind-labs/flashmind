@@ -79,10 +79,9 @@ impl InterruptPayload for McpToolApproval {
 ///
 /// # Output limits
 ///
-/// Because MCP servers can return arbitrary payloads, this wrapper returns
-/// `usize::MAX` for both [`max_output_bytes`](Self::max_output_bytes) and
-/// [`max_output_lines`](Self::max_output_lines), effectively disabling output
-/// truncation for wrapped tools.
+/// Text beyond [`MCP_MAX_OUTPUT_BYTES`](super::MCP_MAX_OUTPUT_BYTES) is saved
+/// to a file and replaced by a preview that ends with its path. Files and
+/// images are not counted.
 pub struct McpToolWrapper {
     /// Handle to the MCP registry that manages server connections.
     pub mcp: McpRegistry,
@@ -243,18 +242,11 @@ impl Tool for McpToolWrapper {
         }
     }
 
-    /// Returns `usize::MAX` — no output size limit.
-    ///
-    /// MCP servers may return arbitrarily large responses, so the wrapper
-    /// opts out of the default 256 KiB truncation.
     fn max_output_bytes(&self) -> usize {
-        usize::MAX
+        super::MCP_MAX_OUTPUT_BYTES
     }
 
-    /// Returns `usize::MAX` — no output line limit.
-    ///
-    /// MCP servers may return arbitrarily large responses, so the wrapper
-    /// opts out of the default 10,000-line truncation.
+    /// No line limit: the byte limit already bounds the text.
     fn max_output_lines(&self) -> usize {
         usize::MAX
     }

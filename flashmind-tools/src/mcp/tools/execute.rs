@@ -145,7 +145,7 @@ impl Tool for McpExecuteTool {
     }
 
     fn max_output_bytes(&self) -> usize {
-        usize::MAX
+        super::MCP_MAX_OUTPUT_BYTES
     }
 
     fn max_output_lines(&self) -> usize {
