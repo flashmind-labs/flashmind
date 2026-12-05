@@ -1186,6 +1186,7 @@ mod tests {
         responses: std::sync::Mutex<Vec<Vec<StreamEvent>>>,
         sessions: Mutex<Vec<Option<SessionId>>>,
         requests: Mutex<Vec<Vec<Message>>>,
+        tools: Mutex<Vec<Vec<flashmind_types::ToolDefinition>>>,
         response_delay: Duration,
     }
 
@@ -1195,6 +1196,7 @@ mod tests {
                 responses: std::sync::Mutex::new(responses),
                 sessions: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
+                tools: Mutex::new(Vec::new()),
                 response_delay: Duration::ZERO,
             }
         }
@@ -1205,6 +1207,7 @@ mod tests {
         fn complete(&self, request: CompletionRequest) -> CompletionStream {
             self.sessions.lock().unwrap().push(request.session_id);
             self.requests.lock().unwrap().push(request.messages);
+            self.tools.lock().unwrap().push(request.tools);
             let mut responses = self.responses.lock().unwrap();
             let events = if responses.is_empty() {
                 vec![
@@ -1667,6 +1670,71 @@ mod tests {
                 assert_eq!(wire(before), wire(after));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn consecutive_requests_share_their_prefix_across_turns() {
+        let call = |id: &str, name: &str| {
+            vec![
+                StreamEvent::ToolCallStart {
+                    index: 0,
+                    id: id.into(),
+                    name: name.into(),
+                },
+                StreamEvent::ToolCallDelta {
+                    index: 0,
+                    arguments: "{}".into(),
+                },
+                StreamEvent::Finished(FinishReason::ToolCalls),
+            ]
+        };
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::ContentDelta(text.into()),
+                StreamEvent::Finished(FinishReason::Stop),
+            ]
+        };
+        let provider = Arc::new(MockProvider::new(vec![
+            call("call-1", "zeta"),
+            answer("first"),
+            call("call-2", "alpha"),
+            answer("second"),
+        ]));
+        let mut tools = ToolRegistry::new();
+        for name in ["zeta", "alpha", "mid"] {
+            tools.register(Arc::new(Slow {
+                name,
+                concurrent: true,
+                asks: false,
+                overlap: Arc::default(),
+            }));
+        }
+        let mut agent = Agent::builder(provider.clone())
+            .tools(tools)
+            .periodic_reminder("Keep live output visible.")
+            .build_sync();
+        let mut conversation = Conversation::new();
+        conversation.add(ConversationEntry::system("You are a test agent."));
+        for task in ["first task", "second task"] {
+            agent
+                .start(
+                    &mut conversation,
+                    CancellationToken::new(),
+                    AgentInput::user(task),
+                    Some(5),
+                )
+                .collect::<Vec<_>>()
+                .await;
+        }
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_requests_extend_each_other(&requests);
+        let tools = provider.tools.lock().unwrap();
+        let names: Vec<_> = tools[0].iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "mid", "zeta"]);
+        let wire = |tools| serde_json::to_string(tools).unwrap();
+        assert!(tools.iter().all(|request| wire(request) == wire(&tools[0])));
     }
 
     #[tokio::test(start_paused = true)]
