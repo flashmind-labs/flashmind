@@ -1014,7 +1014,14 @@ impl ToolRegistry {
         ctx: ToolContext<'_>,
     ) -> ToolResult {
         let Some(tool) = self.get(&call.name) else {
-            return ToolResult::failure(&call.id, format!("Unknown tool: {}", call.name));
+            return ToolResult::failure(
+                &call.id,
+                format!(
+                    "Unknown tool: {}. Available tools: {}",
+                    call.name,
+                    self.list().join(", ")
+                ),
+            );
         };
         if let Some(gate) = &self.gate
             && let Some(refused) = pass_gate(gate.as_ref(), call, ctx.cancel_token).await
@@ -1448,6 +1455,27 @@ mod tests {
         assert!(!registry.contains("exec"));
         assert!(!registry.contains("bash_exec"));
         assert!(registry.get("bash_exec").is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_error_lists_the_available_tools() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(DummyTool("read")));
+        registry.register(Arc::new(DummyTool("exec")));
+        registry.alias("bash_exec", "exec");
+        let call = crate::ToolCall {
+            id: "call".into(),
+            name: "shell".into(),
+            arguments: serde_json::json!({}),
+        };
+        let result = registry
+            .execute(&call, None, &CancellationToken::new())
+            .await;
+        assert!(!result.is_success());
+        assert_eq!(
+            result.output(),
+            "Unknown tool: shell. Available tools: exec, read"
+        );
     }
 
     /// Tool that sleeps forever (until cancelled). Declares a long

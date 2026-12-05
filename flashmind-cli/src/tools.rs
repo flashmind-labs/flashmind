@@ -187,7 +187,10 @@ async fn build_coding_tools(
     let jobs = exec.jobs();
     registry.register(Arc::new(exec.process_tool()));
     registry.register(Arc::new(exec));
-    registry.alias("bash_exec", "exec");
+    // Names other harnesses use for their shell tool.
+    for alias in ["bash_exec", "bash", "command"] {
+        registry.alias(alias, "exec");
+    }
     registry.register(Arc::new(LspTool::with_manager(lsp.clone())));
     register_file_tools(&mut registry, &protected, Some(lsp));
     registry.register(Arc::new(SkillLoadTool {
@@ -570,6 +573,32 @@ mod tests {
             assert!(result.is_success(), "{}", result.output());
             assert!(result.output().contains("command ran"));
         }
+    }
+
+    #[tokio::test]
+    async fn shell_tool_names_from_other_harnesses_run_exec() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
+        let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
+        let skills = Arc::new(RwLock::new(
+            DiskSkillProvider::discover(vec![]).await.unwrap(),
+        ));
+        let CodingTools { registry, .. } =
+            build_coding_tools(&Config::default(), provider, llm, skills).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let cancel = CancellationToken::new();
+        for name in ["bash", "command", "bash_exec"] {
+            let call = ToolCall {
+                id: "shell".into(),
+                name: name.into(),
+                arguments: json!({"command": "printf 'command ran'"}),
+            };
+            let result = registry.execute(&call, Some(&cwd), &cancel).await;
+            assert!(result.is_success(), "{name}: {}", result.output());
+            assert!(result.output().contains("command ran"), "{name}");
+        }
+        assert!(!registry.list().contains(&"bash"));
     }
 
     #[tokio::test]
