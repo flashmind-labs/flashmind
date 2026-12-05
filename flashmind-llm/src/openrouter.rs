@@ -6,6 +6,7 @@
 //!
 //! See <https://openrouter.ai/docs/api-reference> for the API reference.
 
+mod cache;
 mod credits;
 mod native;
 mod transcription;
@@ -13,7 +14,6 @@ mod transcription;
 pub use transcription::{TimestampGranularity, TranscriptionOptions, TranscriptionResponse};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,8 +34,9 @@ use crate::http::{
 use crate::request_builder::{OpenAiCompatRequest, RequestConfig, build_openai_compat_request};
 use crate::sse::{completion_request_error, stream_timeouts_for_model, tracked_sse_stream};
 use crate::video_progress::JobProgress;
-use crate::wire_types::{ApiCacheControl, ApiContent, ApiContentPart, ApiImageUrl, ApiMessage};
+use crate::wire_types::{ApiCacheControl, ApiImageUrl};
 use crate::{ContextWindowCache, oss_capabilities};
+use cache::CacheScheme;
 use flashmind_types::llm::ImageModelCapabilities;
 use flashmind_types::model::Provider;
 use flashmind_types::{
@@ -631,6 +632,9 @@ struct ApiRequest {
     provider: Option<ProviderPreferences>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<SessionId>,
+    /// Groups requests that share a prefix on one OpenAI cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<SessionId>,
     /// Automatic prompt caching. Anthropic models only cache with it; OpenRouter
     /// moves the breakpoint to the last cacheable block on each call.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -738,10 +742,8 @@ fn build_api_request_with_reasoning_off(
             }
         }
     }
-    let is_anthropic = model_name.trim_start_matches('~').starts_with("anthropic/");
-    if is_anthropic {
-        mark_static_prefix(&mut base.messages);
-    }
+    let cache = CacheScheme::for_model(model_name);
+    cache.mark(&mut base.messages);
 
     let include_reasoning = meta.reasoning_on && !meta.has_image_output;
     let reasoning = if include_reasoning {
@@ -768,8 +770,13 @@ fn build_api_request_with_reasoning_off(
         reasoning,
         include_reasoning,
         provider: request.provider_preferences.as_ref().or(defaults).cloned(),
+        prompt_cache_key: request
+            .session_id
+            .as_ref()
+            .filter(|_| cache.cache_key)
+            .cloned(),
         session_id: request.session_id.clone(),
-        cache_control: is_anthropic.then_some(ApiCacheControl::EPHEMERAL),
+        cache_control: cache.automatic,
         plugins: vec![ApiContextCompression {
             id: "context-compression",
             enabled: false,
@@ -780,40 +787,6 @@ fn build_api_request_with_reasoning_off(
 fn is_mandatory_reasoning_error(status: StatusCode, body: &str) -> bool {
     status == StatusCode::BAD_REQUEST
         && body.to_ascii_lowercase().contains("reasoning is mandatory")
-}
-
-/// Puts a one-hour cache breakpoint on the last of the leading system messages.
-///
-/// Anthropic caches tools, then system, then messages, so this breakpoint
-/// covers the tool definitions and the system prompt. Those are the same for
-/// every conversation that shares them, which lets a new conversation read
-/// them from the cache, even one started later. The top-level `cache_control`
-/// adds a second, rolling five-minute breakpoint at the end of the
-/// conversation; Anthropic allows four, longer lifetimes first.
-fn mark_static_prefix(messages: &mut [ApiMessage]) {
-    let leading = messages
-        .iter()
-        .take_while(|message| message.role == "system")
-        .count();
-    let Some(last) = leading.checked_sub(1).and_then(|i| messages.get_mut(i)) else {
-        return;
-    };
-    match &mut last.content {
-        ApiContent::Text(text) if text.is_empty() => {}
-        ApiContent::Text(text) => {
-            let text = mem::take(text);
-            last.content = ApiContent::Parts(vec![ApiContentPart::Text {
-                text,
-                cache_control: Some(ApiCacheControl::ONE_HOUR),
-            }]);
-        }
-        ApiContent::Parts(parts) => {
-            if let Some(ApiContentPart::Text { cache_control, .. }) = parts.last_mut() {
-                *cache_control = Some(ApiCacheControl::ONE_HOUR);
-            }
-        }
-        ApiContent::NativeParts(_) => {}
-    }
 }
 
 // ============================================================================
@@ -2892,7 +2865,7 @@ mod tests {
     }
 
     #[test]
-    fn only_anthropic_models_ask_for_prompt_caching() {
+    fn only_anthropic_models_ask_for_automatic_caching() {
         use flashmind_types::Message;
 
         let cache_control = |model: &str| {
@@ -2905,7 +2878,134 @@ mod tests {
             cache_control("openrouter:anthropic/claude-haiku-5.5"),
             serde_json::json!({ "type": "ephemeral" })
         );
-        assert!(cache_control("openrouter:openai/gpt-6-luna").is_null());
+        for model in [
+            "openrouter:openai/gpt-6-luna",
+            "openrouter:google/gemini-3-pro",
+            "openrouter:google/gemini-4-carbon",
+            "openrouter:qwen/qwen3-max",
+            "openrouter:deepseek/deepseek-v4.1-flash",
+        ] {
+            assert!(cache_control(model).is_null(), "{model}");
+        }
+    }
+
+    /// The JSON body for `model` with a system prompt of `system_chars`
+    /// characters and a turn of one tool round.
+    fn cached_body(model: &str, system_chars: usize) -> Value {
+        use flashmind_types::{Message, ToolCall};
+
+        let mut request = CompletionRequest::new(
+            model.parse().unwrap(),
+            vec![
+                Message::system("s".repeat(system_chars)),
+                Message::user("task"),
+                Message::assistant_with_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "call_1".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({}),
+                    }],
+                ),
+                Message::tool_result("call_1", "contents"),
+            ],
+        );
+        request.session_id = Some("example-session".parse().unwrap());
+        serde_json::to_value(build_api_request(&request, None)).unwrap()
+    }
+
+    fn breakpoints(body: &Value) -> Vec<Value> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["content"][0]["cache_control"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn anthropic_caches_the_system_prompt_the_turn_start_and_the_tail() {
+        let body = cached_body("openrouter:anthropic/claude-haiku-5.5", 10);
+        let five_minutes = serde_json::json!({ "type": "ephemeral" });
+        assert_eq!(body["cache_control"], five_minutes);
+        assert_eq!(
+            breakpoints(&body),
+            [
+                serde_json::json!({ "type": "ephemeral", "ttl": "1h" }),
+                five_minutes,
+                Value::Null,
+                Value::Null,
+            ]
+        );
+        assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn older_gemini_caches_only_a_long_system_prompt_for_five_minutes() {
+        for model in [
+            "openrouter:google/gemini-2.5-pro",
+            "openrouter:google/gemini-3-flash",
+        ] {
+            let body = cached_body(model, 20_000);
+            assert!(body.get("cache_control").is_none(), "{model}");
+            assert_eq!(
+                breakpoints(&body),
+                [
+                    serde_json::json!({ "type": "ephemeral" }),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+                "{model}"
+            );
+        }
+        let short = cached_body("openrouter:google/gemini-3-flash", 1_000);
+        assert_eq!(breakpoints(&short), vec![Value::Null; 4]);
+        assert_eq!(short["messages"][0]["content"], "s".repeat(1_000));
+    }
+
+    #[test]
+    fn gemini_4_is_left_to_implicit_caching() {
+        let body = cached_body("openrouter:google/gemini-4-carbon", 20_000);
+        assert!(body.get("cache_control").is_none());
+        assert_eq!(breakpoints(&body), vec![Value::Null; 4]);
+        assert!(body.get("prompt_cache_key").is_none());
+        assert_eq!(body["session_id"], "example-session");
+    }
+
+    #[test]
+    fn qwen_caches_the_system_prompt_with_a_breakpoint() {
+        let body = cached_body("openrouter:qwen/qwen3-max", 5_000);
+        assert!(body.get("cache_control").is_none());
+        assert_eq!(
+            breakpoints(&body)[0],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert_eq!(breakpoints(&body)[1..], vec![Value::Null; 3]);
+    }
+
+    #[test]
+    fn openai_gets_a_cache_key_and_no_breakpoints() {
+        let body = cached_body("openrouter:openai/gpt-6-luna", 20_000);
+        assert_eq!(body["prompt_cache_key"], "example-session");
+        assert!(body.get("cache_control").is_none());
+        assert_eq!(breakpoints(&body), vec![Value::Null; 4]);
+    }
+
+    #[test]
+    fn automatic_providers_get_an_unchanged_prefix() {
+        for model in [
+            "openrouter:deepseek/deepseek-v4.1-flash",
+            "openrouter:x-ai/grok-5",
+            "openrouter:moonshotai/kimi-k3",
+            "openrouter:z-ai/glm-6",
+        ] {
+            let body = cached_body(model, 20_000);
+            assert!(body.get("cache_control").is_none(), "{model}");
+            assert!(body.get("prompt_cache_key").is_none(), "{model}");
+            assert_eq!(body["messages"][0]["content"], "s".repeat(20_000));
+            assert_eq!(body["messages"][1]["content"], "task");
+        }
     }
 
     #[test]
@@ -2969,7 +3069,7 @@ mod tests {
             .iter()
             .map(|message| message["content"][0].get("cache_control").is_some())
             .collect();
-        assert_eq!(marked, [false, true, false, false]);
+        assert_eq!(marked, [false, true, true, false]);
         assert_eq!(json["messages"][0]["content"], "Rules.");
         assert_eq!(json["messages"][3]["content"], "Later note.");
     }
