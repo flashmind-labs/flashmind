@@ -700,6 +700,65 @@ impl Tool for FileListTool {
     }
 }
 
+// === Directory listing ===
+
+/// Most entries [`list_dir`] walks before it stops counting.
+const LIST_DIR_MAX_WALK: usize = 20_000;
+
+/// The result of [`list_dir`].
+#[derive(Debug)]
+pub struct DirListing {
+    /// Paths relative to the listed directory, directories ending in `/`.
+    pub entries: Vec<String>,
+    /// Entries found, which may exceed `entries.len()`.
+    pub total: usize,
+    /// Whether the walk stopped before counting every entry.
+    pub incomplete: bool,
+}
+
+/// List `dir` down to `max_depth` levels (1 is its direct children) in name
+/// order, keeping the first `limit` entries. Hidden and gitignored entries
+/// are skipped unless `include_ignored` is set.
+pub fn list_dir(
+    dir: &Path,
+    max_depth: usize,
+    include_ignored: bool,
+    limit: usize,
+) -> Result<DirListing, String> {
+    if !dir.is_dir() {
+        return Err(format!("Not a directory: {}", dir.display()));
+    }
+    let walker = ignore::WalkBuilder::new(dir)
+        .max_depth(Some(max_depth.max(1)))
+        .standard_filters(!include_ignored)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .build();
+    let mut listing = DirListing {
+        entries: Vec::new(),
+        total: 0,
+        incomplete: false,
+    };
+    for entry in walker.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if listing.total == LIST_DIR_MAX_WALK {
+            listing.incomplete = true;
+            break;
+        }
+        listing.total += 1;
+        if listing.entries.len() < limit {
+            let relative = entry.path().strip_prefix(dir).unwrap_or(entry.path());
+            let mut name = relative.to_string_lossy().into_owned();
+            if entry.path().is_dir() {
+                name.push('/');
+            }
+            listing.entries.push(name);
+        }
+    }
+    Ok(listing)
+}
+
 // === ReadLinesTool ===
 
 /// Line-range file reading tool.
@@ -799,6 +858,29 @@ mod tests {
         assert!(select_lines(content, 3, Some(2)).is_err());
         assert!(select_lines(content, 4, None).is_err());
         assert_eq!(number_lines(9, &["x", "y"]), "     9 | x\n    10 | y");
+    }
+
+    #[test]
+    fn list_dir_respects_depth_limit_and_ignore_rules() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/nested")).unwrap();
+        std::fs::write(dir.path().join("src/nested/deep.rs"), "").unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "").unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        std::fs::write(dir.path().join(".hidden"), "").unwrap();
+        let top = list_dir(dir.path(), 1, false, 100).unwrap();
+        assert_eq!(top.entries, ["Cargo.toml", "src/"]);
+        let two = list_dir(dir.path(), 2, false, 100).unwrap();
+        assert_eq!(
+            two.entries,
+            ["Cargo.toml", "src/", "src/main.rs", "src/nested/"]
+        );
+        let capped = list_dir(dir.path(), 3, false, 2).unwrap();
+        assert_eq!(capped.entries.len(), 2);
+        assert_eq!(capped.total, 5);
+        let all = list_dir(dir.path(), 1, true, 100).unwrap();
+        assert!(all.entries.contains(&".hidden".to_owned()));
+        assert!(list_dir(&dir.path().join("Cargo.toml"), 1, false, 10).is_err());
     }
 
     #[tokio::test]

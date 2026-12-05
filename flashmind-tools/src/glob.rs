@@ -18,7 +18,11 @@ use flashmind_types::tool::{Tool, ToolResult};
 #[serde(deny_unknown_fields)]
 struct GlobArgs {
     pattern: String,
+    max_results: Option<usize>,
 }
+
+/// Paths listed when the caller does not pass `max_results`.
+const DEFAULT_MAX_RESULTS: usize = 20;
 
 /// Pattern-based file discovery tool.
 pub struct GlobTool {
@@ -43,6 +47,11 @@ impl Tool for GlobTool {
                 "pattern": {
                     "type": "string",
                     "description": "Glob pattern to match (e.g., **/*.rs, src/**/*.toml). Relative to working directory."
+                },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Most paths to list (default: 20)"
                 }
             },
             "required": ["pattern"]
@@ -123,25 +132,19 @@ impl Tool for GlobTool {
             },
         };
 
+        let max = args.max_results.unwrap_or(DEFAULT_MAX_RESULTS).max(1);
         let result = if matches.is_empty() {
             format!("No files found matching pattern: {}", args.pattern)
         } else {
             let count = matches.len();
-            let preview: String = matches
-                .iter()
-                .take(20)
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if count > 20 {
+            let preview = matches[..count.min(max)].join("\n");
+            if count > max {
                 format!(
-                    "Found {} files:\n{}\n...and {} more",
-                    count,
-                    preview,
-                    count - 20
+                    "Found {count} files:\n{preview}\n...and {} more. Pass a larger max_results to see more.",
+                    count - max
                 )
             } else {
-                format!("Found {} files:\n{}", count, preview)
+                format!("Found {count} files:\n{preview}")
             }
         };
 
@@ -203,6 +206,35 @@ mod tests {
         assert!(result.is_success());
         assert!(result.output().contains("main.rs"));
         assert!(result.output().contains("lib.rs"));
+    }
+
+    #[tokio::test]
+    async fn max_results_controls_how_many_paths_are_listed() {
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempdir().unwrap();
+        for i in 0..30 {
+            fs::write(dir.path().join(format!("f{i:02}.rs")), "").unwrap();
+        }
+        let tool = GlobTool {
+            protected: Arc::new(ProtectedPaths::new(dir.path())),
+        };
+        let cancel_token = CancellationToken::new();
+        let wd = dir.path().to_path_buf();
+        let run = |args| tool.execute(ToolContext::new("t", args, Some(&wd), &cancel_token));
+        let default = run(json!({"pattern": "*.rs"})).await.unwrap();
+        assert!(default.output().contains("f19.rs"));
+        assert!(!default.output().contains("f20.rs"));
+        assert!(
+            default
+                .output()
+                .contains("...and 10 more. Pass a larger max_results")
+        );
+        let all = run(json!({"pattern": "*.rs", "max_results": 30}))
+            .await
+            .unwrap();
+        assert!(all.output().contains("f29.rs"));
+        assert!(!all.output().contains("more"));
     }
 
     #[tokio::test]
