@@ -186,32 +186,14 @@ impl LspManager {
         if let Some(client) = servers.get(key) {
             if client.is_alive() {
                 client.touch();
-                return Ok(client.clone());
+                let client = client.clone();
+                trim(&mut servers, None);
+                return Ok(client);
             }
             servers.remove(key);
         }
 
-        // The map holds one reference; any other is a call still using it.
-        let unused = |client: &Arc<LspClient>| Arc::strong_count(client) == 1 && !client.busy();
-        let other_rust = servers
-            .iter()
-            .find(|(other, client)| other.name == "rust" && key.name == "rust" && unused(client))
-            .map(|(other, _)| other.clone());
-        let least_used = || {
-            servers
-                .iter()
-                .filter(|(_, client)| unused(client))
-                .max_by_key(|(_, client)| client.idle_for())
-                .map(|(other, _)| other.clone())
-        };
-        let doomed =
-            other_rust.or_else(|| (servers.len() >= MAX_SERVERS).then(least_used).flatten());
-        if let Some(doomed) = doomed
-            && let Some(evicted) = servers.remove(&doomed)
-        {
-            tracing::info!(root = %doomed.root.display(), "stopping least recently used language server");
-            tokio::spawn(async move { evicted.shutdown().await });
-        }
+        trim(&mut servers, Some(key));
 
         tracing::info!(root = %root.display(), server = %key.name, "starting language server");
         let client = LspClient::start(&selection.config, root, key.name == "rust").await?;
@@ -222,6 +204,38 @@ impl LspManager {
             key.clone(),
         ));
         Ok(client)
+    }
+}
+
+/// Whether no call holds `client`: the map holds one reference and
+/// `others` more are known (the reaper's own), any further one is a call.
+fn unused(client: &Arc<LspClient>, others: usize) -> bool {
+    Arc::strong_count(client) == 1 + others && !client.busy()
+}
+
+/// Stops unused servers, most idle first, until the caps hold with `adding`
+/// started too. Servers a call is using stay, even over the caps.
+fn trim(servers: &mut HashMap<ServerKey, Arc<LspClient>>, adding: Option<&ServerKey>) {
+    let adding_rust = adding.is_some_and(|key| key.name == "rust");
+    loop {
+        let rust = servers.keys().filter(|key| key.name == "rust").count();
+        let too_many_rust = rust + usize::from(adding_rust) > 1;
+        let too_many = servers.len() + usize::from(adding.is_some()) > MAX_SERVERS;
+        if !too_many_rust && !too_many {
+            return;
+        }
+        let Some(doomed) = servers
+            .iter()
+            .filter(|(key, client)| unused(client, 0) && (!too_many_rust || key.name == "rust"))
+            .max_by_key(|(_, client)| client.idle_for())
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        if let Some(evicted) = servers.remove(&doomed) {
+            tracing::info!(root = %doomed.root.display(), "stopping least recently used language server");
+            tokio::spawn(async move { evicted.shutdown().await });
+        }
     }
 }
 
@@ -241,10 +255,18 @@ async fn reap_when_idle(servers: Weak<Servers>, client: Weak<LspClient>, key: Se
             continue;
         }
         let mut map = servers.lock().await;
-        if map
+        let ours = map
             .get(&key)
-            .is_some_and(|current| Arc::ptr_eq(current, &client))
-        {
+            .is_some_and(|current| Arc::ptr_eq(current, &client));
+        // A call may have taken it while this waited for the lock.
+        if ours && client.is_alive() && (!unused(&client, 1) || client.idle_for() < IDLE_TIMEOUT) {
+            drop(map);
+            wait = IDLE_TIMEOUT
+                .saturating_sub(client.idle_for())
+                .max(Duration::from_secs(1));
+            continue;
+        }
+        if ours {
             map.remove(&key);
         }
         drop(map);
