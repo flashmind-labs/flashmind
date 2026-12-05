@@ -562,7 +562,12 @@ impl Tool for EditTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        self.tool.humanize(args)
+        let path = args
+            .get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        format!("Editing {path}")
     }
 }
 
