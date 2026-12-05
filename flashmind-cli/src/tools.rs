@@ -648,7 +648,10 @@ mod tests {
         call.arguments = json!({"name": "missing"});
         let result = registry.execute(&call, None, &cancel).await;
         assert!(!result.is_success());
-        assert_eq!(result.output(), "Skill not found: missing");
+        assert_eq!(
+            result.output(),
+            "Skill not found: missing. Available skills: example."
+        );
     }
 
     #[tokio::test]
