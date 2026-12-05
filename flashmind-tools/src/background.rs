@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::bash::{BashTool, strip_redundant_cd};
+use crate::bash::{BashTool, CommandDir, strip_redundant_cd};
 
 const MAX_JOBS: usize = 32;
 const MAX_LINES: usize = 100;
@@ -553,12 +553,8 @@ impl Tool for BackgroundExecTool {
         if ctx.cancel_token().is_cancelled() {
             return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
         }
-        let cwd = match ctx.working_dir {
-            Some(cwd) => cwd.clone(),
-            None => {
-                std::env::current_dir().context("failed to determine command working directory")?
-            }
-        };
+        let dir = CommandDir::resolve(ctx.working_dir)?;
+        let cwd = dir.path.clone();
         let command = strip_redundant_cd(&args.command, &cwd);
         if let Some(result) = self.shell.check_command(ctx.tool_call_id, command) {
             return Ok(result);
@@ -588,7 +584,7 @@ impl Tool for BackgroundExecTool {
             let job = self.spawn_job(id, &ctx, cwd, false);
             self.processes.announce(&job, ctx.tool_call_id, command);
             jobs.push(job);
-            return Ok(background_result(ctx.tool_call_id, id));
+            return Ok(dir.report(background_result(ctx.tool_call_id, id)));
         }
         let request = request.context("foreground execution requires a background control")?;
         let mut job = self.spawn_job(Uuid::new_v4(), &ctx, cwd, true);
@@ -612,7 +608,7 @@ impl Tool for BackgroundExecTool {
                     return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
                 }
                 result = job.task.as_mut().context("foreground execution has no task")? => {
-                    return result.context("foreground command task failed");
+                    return result.context("foreground command task failed").map(|result| dir.report(result));
                 }
                 () = request.requested(), if can_background => false,
                 () = &mut automatic, if can_background => true,
@@ -637,14 +633,14 @@ impl Tool for BackgroundExecTool {
             jobs.push(job);
             if automatic {
                 let secs = after.map_or(0, |after| after.as_secs());
-                return Ok(ToolResult::success(
+                return Ok(dir.report(ToolResult::success(
                     ctx.tool_call_id,
                     format!(
                         "Still running after {secs} s, so it continues as background process {id}. Use process with action=status to read its output so far, or action=stop to stop it. Set timeout_secs on a command to keep it in the foreground."
                     ),
-                ));
+                )));
             }
-            return Ok(background_result(ctx.tool_call_id, id));
+            return Ok(dir.report(background_result(ctx.tool_call_id, id)));
         }
     }
 }
@@ -1382,6 +1378,36 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn background_commands_fall_back_from_a_removed_working_directory() {
+        let temp = tempdir().unwrap();
+        let removed = temp.path().join("gone");
+        let exec = BackgroundExecTool::new(Arc::new(shell(temp.path())));
+        let cancel = CancellationToken::new();
+        let result = exec
+            .execute(ToolContext::new(
+                "test",
+                json!({"command": "pwd", "run_in_background": true}),
+                Some(&removed),
+                &cancel,
+            ))
+            .await
+            .unwrap();
+        let output = result.output();
+        assert!(
+            output.starts_with(&format!(
+                "[The working directory {} no longer exists. This command ran in {}",
+                removed.display(),
+                temp.path().display()
+            )),
+            "{output}"
+        );
+        assert_eq!(result.working_dir(), Some(temp.path()));
+        let task = exec.processes.jobs.lock().unwrap()[0].task.take().unwrap();
+        let output = task.await.unwrap().output();
+        assert_eq!(output, format!("[exit code: 0]\n{}", temp.path().display()));
     }
 
     #[tokio::test]

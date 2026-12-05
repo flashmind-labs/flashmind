@@ -345,6 +345,24 @@ impl ToolResult {
         }
     }
 
+    /// Insert text before the content of a completed result.
+    pub fn prepend_text(&mut self, text: &str) {
+        match self {
+            Self::Success { content, .. } | Self::Failure { content, .. } => {
+                match content.first_mut() {
+                    Some(ContentPart::Text { text: first }) => first.insert_str(0, text),
+                    _ => content.insert(
+                        0,
+                        ContentPart::Text {
+                            text: text.to_owned(),
+                        },
+                    ),
+                }
+            }
+            Self::Interrupt { .. } => {}
+        }
+    }
+
     /// Create a failure result with an error message.
     pub fn failure(tool_call_id: &str, output: impl Into<String>) -> Self {
         Self::failure_with_content(
@@ -1376,6 +1394,8 @@ mod tests {
         );
         result.append_text("!");
         assert_eq!(result.output(), "before after!");
+        result.prepend_text("> ");
+        assert_eq!(result.output(), "> before after!");
         assert!(!format!("{result:?}").contains("encoded"));
     }
 

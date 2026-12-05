@@ -22,9 +22,7 @@ use std::io;
 use std::io::ErrorKind;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -644,6 +642,70 @@ pub(crate) fn strip_redundant_cd<'a>(mut command: &'a str, working_dir: &Path) -
     command
 }
 
+/// The directory a command runs in.
+pub(crate) struct CommandDir {
+    pub(crate) path: PathBuf,
+    /// The session's working directory, when it no longer exists and the
+    /// command runs in `path` instead.
+    removed: Option<PathBuf>,
+}
+
+impl CommandDir {
+    /// The session's working directory, or the process's without one. A
+    /// session directory that was removed, such as a worktree the agent
+    /// deleted while working in it, gives way to the nearest directory above
+    /// it that still exists. A `.worktrees` directory gives way in turn to
+    /// the repository that holds it.
+    pub(crate) fn resolve(working_dir: Option<&PathBuf>) -> anyhow::Result<Self> {
+        let Some(dir) = working_dir else {
+            let path =
+                std::env::current_dir().context("failed to determine command working directory")?;
+            return Ok(Self {
+                path,
+                removed: None,
+            });
+        };
+        if dir.is_dir() {
+            return Ok(Self {
+                path: dir.clone(),
+                removed: None,
+            });
+        }
+        let Some(mut path) = dir.ancestors().skip(1).find(|path| path.is_dir()) else {
+            // Nothing to fall back to; spawning names the missing directory.
+            return Ok(Self {
+                path: dir.clone(),
+                removed: None,
+            });
+        };
+        if path.file_name().is_some_and(|name| name == ".worktrees")
+            && let Some(parent) = path.parent()
+        {
+            path = parent;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            removed: Some(dir.clone()),
+        })
+    }
+
+    /// Tell the model about a fallback directory at the start of `result`,
+    /// and make it the session's working directory. Only successful results
+    /// change the agent's directory, so after a failure the next command
+    /// falls back, and says so, again.
+    pub(crate) fn report(&self, mut result: ToolResult) -> ToolResult {
+        let Some(removed) = &self.removed else {
+            return result;
+        };
+        result.prepend_text(&format!(
+            "[The working directory {} no longer exists. This command ran in {}, which is now the working directory.]\n",
+            removed.display(),
+            self.path.display()
+        ));
+        result.with_working_dir(self.path.clone())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum OutputLimit {
     Head(usize),
@@ -812,6 +874,17 @@ impl BashTool {
         ctx: ToolContext<'_>,
         handler: Option<&OutputHandler>,
     ) -> anyhow::Result<ToolResult> {
+        let dir = CommandDir::resolve(ctx.working_dir)?;
+        let result = self.run_command(ctx, handler, &dir.path).await?;
+        Ok(dir.report(result))
+    }
+
+    async fn run_command(
+        &self,
+        ctx: ToolContext<'_>,
+        handler: Option<&OutputHandler>,
+        working_dir: &Path,
+    ) -> anyhow::Result<ToolResult> {
         let start = Instant::now();
         let mut args: BashArgs = ctx.parse_args(self.name())?;
         let head = args.head.unwrap_or(0);
@@ -825,15 +898,6 @@ impl BashTool {
                 "head and tail must be positive and total at most 1000 lines",
             ));
         }
-        let default_dir;
-        let working_dir = match ctx.working_dir {
-            Some(directory) => directory.as_path(),
-            None => {
-                default_dir = std::env::current_dir()
-                    .context("failed to determine command working directory")?;
-                &default_dir
-            }
-        };
         let command = strip_redundant_cd(&args.command, working_dir);
         if command != args.command {
             args.command = command.to_owned();
@@ -892,9 +956,7 @@ impl BashTool {
                 });
             }
 
-            if let Some(ref wd) = ctx.working_dir {
-                cmd.current_dir(wd);
-            }
+            cmd.current_dir(working_dir);
         });
 
         let mut child = match child {
@@ -902,7 +964,7 @@ impl BashTool {
             Err(e) => {
                 return Ok(ToolResult::failure(
                     ctx.tool_call_id,
-                    format!("Error spawning command: {}", e),
+                    format!("Error spawning command in {}: {e}", working_dir.display()),
                 ));
             }
         };
@@ -1860,6 +1922,41 @@ read -r line <&3"#,
 
         assert!(!result.is_success());
         assert!(result.output().contains("exit code: 1"));
+    }
+
+    #[tokio::test]
+    async fn a_removed_working_directory_falls_back_to_one_that_exists() {
+        let temp = tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let other = temp.path().join("other/a");
+        for (removed, expected) in [
+            (repo.join(".worktrees/task"), &repo),
+            (other.join("b"), &other),
+        ] {
+            std::fs::create_dir_all(&removed).unwrap();
+            std::fs::remove_dir(&removed).unwrap();
+            let cancel = CancellationToken::new();
+            let result = make_tool()
+                .execute(ToolContext::new(
+                    "test",
+                    json!({"command": "pwd"}),
+                    Some(&removed),
+                    &cancel,
+                ))
+                .await
+                .unwrap();
+            assert!(result.is_success(), "{}", result.output());
+            assert_eq!(
+                result.output(),
+                format!(
+                    "[The working directory {} no longer exists. This command ran in {}, which is now the working directory.]\n[exit code: 0]\n{}",
+                    removed.display(),
+                    expected.display(),
+                    expected.display()
+                )
+            );
+            assert_eq!(result.working_dir(), Some(expected.as_path()));
+        }
     }
 
     #[tokio::test]
