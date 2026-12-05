@@ -72,6 +72,7 @@ async fn generation_usage(
         native_tokens_prompt: u32,
         native_tokens_cached: Option<u32>,
         native_tokens_completion: u32,
+        provider_name: Option<String>,
     }
     let generation = request
         .query(&[("id", id)])
@@ -92,6 +93,7 @@ async fn generation_usage(
         cache_read_tokens: generation.native_tokens_cached.unwrap_or_default(),
         billed_usd: Some(generation.total_cost),
         response_model: Some(generation.model),
+        provider: generation.provider_name,
         ..Default::default()
     })
 }
@@ -2375,6 +2377,25 @@ mod tests {
             events.last(),
             Some(Ok(StreamEvent::Finished(FinishReason::Length)))
         ));
+    }
+
+    #[tokio::test]
+    async fn usage_names_the_upstream_that_served_the_request() {
+        use crate::sse::tests::USAGE;
+        let first = r#"data: {"model":"google/gemini-4-carbon","provider":"Google AI Studio","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#;
+        let events = completion_events(format!("{first}\n\n{USAGE}data: [DONE]\n\n"), false).await;
+        let usage = events
+            .iter()
+            .find_map(|event| match event {
+                Ok(StreamEvent::Usage(usage)) => Some(usage),
+                _ => None,
+            })
+            .expect("usage");
+        assert_eq!(usage.provider.as_deref(), Some("Google AI Studio"));
+        assert_eq!(
+            usage.response_model.as_deref(),
+            Some("google/gemini-4-carbon")
+        );
     }
 
     #[test]

@@ -31,7 +31,7 @@ use flashmind_types::llm::TokenUsage;
 use flashmind_types::utils::truncate_utf8;
 use flashmind_types::{
     AgentEvent, AgentInput, CompletionRequest, ContentPart, InteractionMode, LlmProvider, Model,
-    ModelCategory, ModelPricing, Provider, ReasoningLevel, SessionId, StreamEvent,
+    ModelCategory, ModelPricing, Provider, ReasoningLevel, RequestUsage, SessionId, StreamEvent,
 };
 use tokio::sync::RwLock;
 
@@ -1274,6 +1274,10 @@ pub async fn run_interactive(
                 if let Some(request_usage) = event_usage(&event) {
                     let pricing =
                         event_pricing(&event, &active.model, &active.pricing, &model_completion);
+                    store.record_request(
+                        &session_key,
+                        RequestUsage::new(event_model(&event, &active.model), request_usage),
+                    );
                     accrue_cost(repl, &mut usage, &pricing, request_usage.clone());
                 }
                 repl.emit_event(&event)?;
@@ -2714,6 +2718,10 @@ async fn stream_accounted_events(
                 accounting.pricing,
                 accounting.catalog,
             );
+            accounting.store.record_request(
+                accounting.session_key,
+                RequestUsage::new(event_model(event, accounting.model), usage),
+            );
             accrue_cost(repl, accounting.total, &pricing, usage.clone());
         }
     })
@@ -2740,6 +2748,18 @@ fn event_usage(event: &AgentEvent) -> Option<&TokenUsage> {
         AgentEvent::Usage(usage) | AgentEvent::CompactionUsage { usage, .. } => Some(usage),
         AgentEvent::SpawnedEvent { event, .. } => event_usage(event),
         _ => None,
+    }
+}
+
+/// The model that made the request `event` reports: a delegated agent's or
+/// the compaction model when it says, otherwise `parent`.
+fn event_model<'a>(event: &'a AgentEvent, parent: &'a Model) -> &'a Model {
+    match event {
+        AgentEvent::SpawnedEvent { model, event, .. } => {
+            event_model(event, model.as_ref().unwrap_or(parent))
+        }
+        AgentEvent::CompactionUsage { model, .. } => model,
+        _ => parent,
     }
 }
 
@@ -3491,6 +3511,29 @@ mod tests {
     use super::*;
     use flashmind_memory::session::SessionSummary;
 
+    #[test]
+    fn requests_are_logged_under_the_model_that_made_them() {
+        let parent: Model = "openrouter:example/parent".parse().unwrap();
+        let child: Model = "openrouter:example/child".parse().unwrap();
+        let usage = TokenUsage::default();
+        assert_eq!(
+            event_model(&AgentEvent::Usage(usage.clone()), &parent),
+            &parent
+        );
+        let spawned = AgentEvent::SpawnedEvent {
+            id: "worker".into(),
+            task: "work".into(),
+            model: Some(child.clone()),
+            event: Box::new(AgentEvent::Usage(usage.clone())),
+        };
+        assert_eq!(event_model(&spawned, &parent), &child);
+        let compaction = AgentEvent::CompactionUsage {
+            model: child.clone(),
+            usage,
+        };
+        assert_eq!(event_model(&compaction, &parent), &child);
+    }
+
     #[tokio::test]
     async fn checkpoint_finishes_persistence_before_returning_after_cancellation() {
         let store = SessionStore::in_memory();
@@ -3528,6 +3571,7 @@ mod tests {
             cache_creation_tokens: 100,
             billed_usd: None,
             response_model: None,
+            provider: None,
         };
         let events = [
             AgentEvent::Usage(usage.clone()),

@@ -83,7 +83,7 @@ pub use model::{
     Quantization, ReasoningLevel, SamplingParams,
 };
 pub use reasoning::{NativeReasoningFormat, ReasoningDetails};
-pub use session::{SessionId, SessionIdError, SessionUsage};
+pub use session::{RequestUsage, SessionId, SessionIdError, SessionUsage};
 pub use stream::{AgentStream, Outcome};
 pub use tool::{
     ForbiddenCmd, GateAnswer, GateAsk, GateDecision, Tool, ToolContext, ToolGate, ToolRegistry,

@@ -432,6 +432,7 @@ mod tests {
                 cache_creation_tokens: 1,
                 billed_usd: None,
                 response_model: None,
+                provider: None,
             })),
         ])
         .await

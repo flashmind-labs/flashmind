@@ -280,6 +280,9 @@ pub struct PromptTokensDetails {
 #[derive(Deserialize)]
 pub struct StreamChunk {
     pub model: Option<String>,
+    /// The upstream a router such as OpenRouter sent the request to.
+    #[serde(default)]
+    pub provider: Option<String>,
     pub id: Option<String>,
     #[serde(default)]
     pub choices: Vec<StreamChoice>,

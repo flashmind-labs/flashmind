@@ -1396,6 +1396,9 @@ impl Session {
                 .map_err(|error| failed("could not save the session directory", &error))?;
         }
         if let Some(saved) = saved {
+            for request in meter.requests.drain(..) {
+                saved.store.record_request(key, request);
+            }
             saved
                 .store
                 .update_session_usage_by_model(key, meter.total(), meter.last(), &meter.unsaved)

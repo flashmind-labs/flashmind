@@ -9,7 +9,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{ModelPricing, TokenUsage};
+use crate::{Model, ModelPricing, TokenUsage};
 
 /// Reuse one ID for every request in a conversation, including after resume.
 /// Create a new ID for a new conversation or convert its existing UUID.
@@ -136,9 +136,97 @@ impl SessionUsage {
     }
 }
 
+/// One model request: which model and upstream served it and how much of
+/// its prompt came from the cache, so a cache miss can be traced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestUsage {
+    /// Unix seconds.
+    pub at: i64,
+    /// The billed model, as `provider:name`.
+    pub model: String,
+    /// The upstream that served it, when a router such as OpenRouter says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Input tokens, cached input included.
+    pub prompt_tokens: u32,
+    pub cached_tokens: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_tokens: u32,
+    pub output_tokens: u32,
+    /// USD charged, when the provider reported it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub cost: Option<Decimal>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl RequestUsage {
+    /// The request `usage` reports, made on `model`.
+    pub fn new(model: &Model, usage: &TokenUsage) -> Self {
+        Self {
+            at: chrono::Utc::now().timestamp(),
+            model: Self::billed_model(model, usage),
+            provider: usage.provider.clone(),
+            prompt_tokens: usage.prompt_tokens,
+            cached_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_creation_tokens,
+            output_tokens: usage.completion_tokens,
+            cost: usage.billed_usd,
+        }
+    }
+
+    /// The model the provider says it billed, under `model`'s provider, or
+    /// `model` when it did not say.
+    pub fn billed_model(model: &Model, usage: &TokenUsage) -> String {
+        usage
+            .response_model
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map_or_else(
+                || model.to_string(),
+                |name| format!("{}:{name}", model.provider),
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_usage_names_the_billed_model_and_upstream() {
+        let model: Model = "openrouter:google/gemini-4-carbon".parse().unwrap();
+        let usage = TokenUsage {
+            prompt_tokens: 1_000,
+            cache_read_tokens: 800,
+            completion_tokens: 20,
+            billed_usd: Some(Decimal::new(12, 3)),
+            response_model: Some("google/gemini-4-carbon-20261101".into()),
+            provider: Some("Google AI Studio".into()),
+            ..Default::default()
+        };
+        let request = RequestUsage::new(&model, &usage);
+        assert_eq!(request.model, "openrouter:google/gemini-4-carbon-20261101");
+        assert_eq!(request.provider.as_deref(), Some("Google AI Studio"));
+        assert_eq!((request.prompt_tokens, request.cached_tokens), (1_000, 800));
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["cost"], "0.012");
+        assert!(json.get("cache_write_tokens").is_none());
+        assert_eq!(
+            serde_json::from_value::<RequestUsage>(json).unwrap(),
+            request
+        );
+
+        let unnamed = RequestUsage::new(&model, &TokenUsage::default());
+        assert_eq!(unnamed.model, "openrouter:google/gemini-4-carbon");
+        assert_eq!(unnamed.provider, None);
+    }
 
     #[test]
     fn accepts_existing_uuid_and_saved_id() {

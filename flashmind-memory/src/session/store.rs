@@ -1,7 +1,7 @@
 //! JSONL conversation storage.
 use super::types::{SessionEntry, SessionEntryKind};
 use anyhow::{Context, Result, ensure};
-use flashmind_types::{Model, ReasoningLevel, SessionUsage, TokenUsage};
+use flashmind_types::{Model, ReasoningLevel, RequestUsage, SessionUsage, TokenUsage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -46,6 +46,10 @@ struct TurnUsage {
     cost: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cost_known: Option<bool>,
+    /// The requests made since the previous entry, with the upstream that
+    /// served each and its cached input. Older saves lack them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    requests: Vec<RequestUsage>,
 }
 impl TurnUsage {
     /// The growth from `before` to `after`; `None` when nothing was spent.
@@ -66,6 +70,7 @@ impl TurnUsage {
             cost: (after.total_cost - before.total_cost)
                 .max(Default::default())
                 .to_string(),
+            requests: Vec::new(),
         };
         let spent =
             turn.input_tokens > 0 || turn.output_tokens > 0 || after.total_cost > before.total_cost;
@@ -205,6 +210,8 @@ pub struct SessionStore {
     backend: Backend,
     /// Where each open transcript ends, so an append does not reread it.
     tails: Arc<Mutex<HashMap<String, Tail>>>,
+    /// Requests recorded per session since its usage was last saved.
+    requests: Arc<Mutex<HashMap<String, Vec<RequestUsage>>>>,
 }
 
 /// The last record of a transcript and the size it was read at.
@@ -312,12 +319,14 @@ impl SessionStore {
         Ok(Self {
             backend: Backend::Files(directory.as_ref().to_owned()),
             tails: Arc::default(),
+            requests: Arc::default(),
         })
     }
     pub fn in_memory() -> Self {
         Self {
             backend: Backend::Memory(Arc::default()),
             tails: Arc::default(),
+            requests: Arc::default(),
         }
     }
 
@@ -809,6 +818,26 @@ impl SessionStore {
             .await
     }
 
+    /// Keeps one request of session `key` until its usage is next saved,
+    /// which writes it into that save's usage log entry.
+    pub fn record_request(&self, key: &str, request: RequestUsage) {
+        // A panic while holding the lock cannot leave the lists half-updated.
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key.to_owned())
+            .or_default()
+            .push(request);
+    }
+
+    fn take_requests(&self, key: &str) -> Vec<RequestUsage> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key)
+            .unwrap_or_default()
+    }
+
     /// Saves the session total and the usage of each model since the last save.
     pub async fn update_session_usage_by_model(
         &self,
@@ -825,14 +854,21 @@ impl SessionStore {
             .collect();
         let total = total.clone();
         let last = last.map(serde_json::to_string).transpose()?;
+        let requests = self.take_requests(key);
         self.meta(key, move |m| {
             let before = m.total_usage.clone().unwrap_or_default();
             if before != total {
+                let logged = m.usage_log.len();
                 if turns.is_empty() {
                     m.usage_log
                         .extend(TurnUsage::between(&before, &total, at, m.model.clone()));
                 } else {
                     m.usage_log.extend(turns);
+                }
+                if m.usage_log.len() > logged
+                    && let Some(entry) = m.usage_log.last_mut()
+                {
+                    entry.requests = requests;
                 }
             }
             m.total_cost = Some(total.total_cost.to_string());
@@ -1963,6 +1999,62 @@ mod tests {
     fn body_of(text: &str) -> Vec<u8> {
         text.split_once('\n').unwrap().1.as_bytes().to_vec()
     }
+    #[tokio::test]
+    async fn saved_usage_lists_each_request_since_the_previous_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let key = "chat";
+        let model: Model = "openrouter:google/gemini-4-carbon".parse().unwrap();
+        let request = |cached, provider: &str| {
+            RequestUsage::new(
+                &model,
+                &TokenUsage {
+                    prompt_tokens: 1_000,
+                    cache_read_tokens: cached,
+                    completion_tokens: 10,
+                    provider: Some(provider.to_owned()),
+                    ..TokenUsage::default()
+                },
+            )
+        };
+        let total = |input_tokens| SessionUsage {
+            input_tokens,
+            ..SessionUsage::default()
+        };
+        store.record_request(key, request(900, "Google AI Studio"));
+        store.record_request(key, request(0, "Google Vertex"));
+        store
+            .update_session_usage(key, &total(2_000), None)
+            .await
+            .unwrap();
+        store.record_request(key, request(950, "Google AI Studio"));
+        store
+            .update_session_usage(key, &total(3_000), None)
+            .await
+            .unwrap();
+
+        let saved = fs::read_to_string(session_path(dir.path(), key)).unwrap();
+        let header: serde_json::Value =
+            serde_json::from_str(saved.lines().next().unwrap()).unwrap();
+        let log = header["metadata"]["usage_log"].as_array().unwrap();
+        let requests = |row: usize| log[row]["requests"].as_array().unwrap().clone();
+        assert_eq!(requests(0).len(), 2);
+        assert_eq!(requests(0)[1]["provider"], "Google Vertex");
+        assert_eq!(requests(0)[1]["cached_tokens"], 0);
+        assert_eq!(requests(0)[1]["prompt_tokens"], 1_000);
+        assert_eq!(requests(0)[1]["model"], "openrouter:google/gemini-4-carbon");
+        assert_eq!(requests(1).len(), 1);
+        assert_eq!(requests(1)[0]["cached_tokens"], 950);
+
+        // Entries saved before requests were logged still read.
+        let old: TurnUsage = serde_json::from_value(serde_json::json!({
+            "at": 1, "model": "provider:model", "input_tokens": 5,
+            "cached_input_tokens": 0, "output_tokens": 1, "cost": "0"
+        }))
+        .unwrap();
+        assert!(old.requests.is_empty());
+    }
+
     #[tokio::test]
     async fn a_mixed_model_turn_is_saved_once_with_its_billed_costs() {
         let dir = tempfile::tempdir().unwrap();

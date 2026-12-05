@@ -2,7 +2,7 @@
 //! `usage_update`.
 
 use agent_client_protocol::v1::schema::{Cost, SessionUpdate, UsageUpdate};
-use flashmind_types::{AgentEvent, Model, ModelPricing, SessionUsage, TokenUsage};
+use flashmind_types::{AgentEvent, Model, ModelPricing, RequestUsage, SessionUsage, TokenUsage};
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 
@@ -13,6 +13,8 @@ pub(crate) struct Meter {
     pricing: ModelPricing,
     total: SessionUsage,
     pub(super) unsaved: BTreeMap<String, SessionUsage>,
+    /// Each call since the last save, for the session's request log.
+    pub(super) requests: Vec<RequestUsage>,
     last: Option<TokenUsage>,
 }
 
@@ -25,6 +27,7 @@ impl Meter {
             total: SessionUsage::default(),
             last: None,
             unsaved: BTreeMap::new(),
+            requests: Vec::new(),
         }
     }
 
@@ -78,18 +81,12 @@ impl Meter {
             &unknown
         };
         self.total.add(usage, pricing);
-        let billed_model = usage
-            .response_model
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .map_or_else(
-                || model.to_string(),
-                |name| format!("{}:{name}", model.provider),
-            );
+        let request = RequestUsage::new(model, usage);
         self.unsaved
-            .entry(billed_model)
+            .entry(request.model.clone())
             .or_default()
             .add(usage, pricing);
+        self.requests.push(request);
         true
     }
 
@@ -212,6 +209,18 @@ mod tests {
             Decimal::new(3, 4)
         );
         assert!(!meter.total().cost_unknown);
+        let requests: Vec<_> = meter
+            .requests
+            .iter()
+            .map(|request| (request.model.as_str(), request.cost))
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                ("ollama:served-model", Some(Decimal::new(3, 4))),
+                ("openrouter:another-model", Some(Decimal::new(17, 4))),
+            ]
+        );
     }
 
     #[test]

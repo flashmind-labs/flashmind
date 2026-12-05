@@ -151,6 +151,7 @@ fn usage() -> StreamEvent {
         cache_creation_tokens: 0,
         billed_usd: None,
         response_model: None,
+        provider: None,
     })
 }
 

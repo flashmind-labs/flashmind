@@ -1229,6 +1229,7 @@ fn process_sse_stream(
                 cache_creation_tokens,
                 billed_usd,
                 response_model,
+                provider: None,
             }));
         }
 

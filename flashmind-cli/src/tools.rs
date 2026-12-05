@@ -436,6 +436,7 @@ mod tests {
                     cache_creation_tokens: 100,
                     billed_usd: None,
                     response_model: None,
+                    provider: None,
                 })),
                 Ok(StreamEvent::Finished(FinishReason::Stop)),
             ]))

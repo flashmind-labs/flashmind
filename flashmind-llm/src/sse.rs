@@ -362,6 +362,7 @@ pub(crate) fn process_chunk(
             cache_creation_tokens: written,
             billed_usd: u.cost,
             response_model: chunk.model.clone(),
+            provider: chunk.provider.clone(),
         }));
     }
 
@@ -507,6 +508,7 @@ pub(crate) fn process_sse_events(
         let mut tracker = ToolCallTracker::default();
         let mut finish_reason = FinishReason::Stop;
         let mut response_model = None;
+        let mut upstream = None;
         let mut event_count: u32 = 0;
         let mut error_count: u32 = 0;
         let mut json_errors: u32 = 0;
@@ -590,6 +592,11 @@ pub(crate) fn process_sse_events(
                 }
             } else if chunk.usage.is_some() {
                 chunk.model.clone_from(&response_model);
+            }
+            if chunk.provider.is_some() {
+                upstream.clone_from(&chunk.provider);
+            } else if chunk.usage.is_some() {
+                chunk.provider.clone_from(&upstream);
             }
             if chunk.id.is_some() {
                 generation_id.clone_from(&chunk.id);

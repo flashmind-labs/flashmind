@@ -440,6 +440,10 @@ fn response_usage(event: &Value) -> Result<Option<TokenUsage>> {
             .pointer("/response/model")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        provider: event
+            .pointer("/response/provider")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         billed_usd: usage
             .get("cost")
             .cloned()
