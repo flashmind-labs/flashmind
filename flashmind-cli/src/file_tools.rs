@@ -11,7 +11,7 @@ use flashmind_tools::glob::GlobTool;
 use flashmind_tools::grep::GrepTool;
 use flashmind_tools::lsp::LspManager;
 use flashmind_tools::protected::ProtectedPaths;
-use flashmind_tools::text_replace::StrReplaceTool;
+use flashmind_tools::text_replace::{StrReplaceTool, TextEdit};
 use flashmind_types::tool::{Tool, ToolContext, ToolRegistry, ToolResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -62,14 +62,14 @@ pub fn register_file_tools(
     registry.alias("str_replace", "edit");
 }
 
-fn diagnostic_path(ctx: &ToolContext<'_>) -> Option<PathBuf> {
-    let path = ctx.args.get("path")?.as_str()?;
+/// `path` with `~` expanded and made absolute against the working directory.
+fn absolute_path(path: &str, working_dir: Option<&PathBuf>) -> PathBuf {
     let path = PathBuf::from(expand_tilde(path).as_ref());
-    Some(if path.is_absolute() {
+    if path.is_absolute() {
         path
     } else {
-        ctx.working_dir.map_or(path.clone(), |cwd| cwd.join(&path))
-    })
+        working_dir.map_or(path.clone(), |cwd| cwd.join(&path))
+    }
 }
 
 async fn append_diagnostics(
@@ -388,6 +388,14 @@ impl Tool for ReadTool {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteArgs {
+    #[serde(alias = "file_path")]
+    path: String,
+    content: String,
+}
+
 struct WriteTool {
     tool: FileWriteTool,
     lsp: Option<Arc<LspManager>>,
@@ -416,14 +424,16 @@ impl Tool for WriteTool {
         schema
     }
 
-    async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
+    async fn execute(&self, mut ctx: ToolContext<'_>) -> Result<ToolResult> {
         if ctx.args.get("from_line").is_some() || ctx.args.get("to_line").is_some() {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,
                 "write replaces a whole file. Use edit for targeted changes.",
             ));
         }
-        let path = diagnostic_path(&ctx);
+        let args: WriteArgs = ctx.parse_args(self.name())?;
+        let path = Some(absolute_path(&args.path, ctx.working_dir));
+        ctx.args = json!({"path": args.path, "content": args.content});
         let cwd = ctx.working_dir.cloned();
         let cancel = ctx.cancel_token().clone();
         let mut result = self.tool.execute(ctx).await?;
@@ -443,6 +453,40 @@ impl Tool for WriteTool {
     }
 }
 
+/// Arguments for `edit`: one replacement, or several in `edits`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditArgs {
+    #[serde(alias = "file_path")]
+    path: String,
+    old_string: Option<String>,
+    new_string: Option<String>,
+    replace_all: Option<bool>,
+    edits: Option<Vec<TextEdit>>,
+}
+
+impl EditArgs {
+    fn edits(&self) -> Result<Vec<TextEdit>, String> {
+        match (&self.edits, &self.old_string, &self.new_string) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                Err("Use either old_string/new_string or edits, not both.".into())
+            }
+            (Some(_), None, None) if self.replace_all.is_some() => {
+                Err("With edits, set replace_all inside each entry.".into())
+            }
+            (Some(edits), None, None) if edits.is_empty() => Err("edits is empty.".into()),
+            (Some(edits), None, None) => Ok(edits.clone()),
+            (None, Some(old), Some(new)) => Ok(vec![TextEdit {
+                old_string: old.clone(),
+                new_string: new.clone(),
+                replace_all: self.replace_all.unwrap_or(false),
+            }]),
+            (None, None, _) => Err("edit needs old_string and new_string, or edits.".into()),
+            (None, Some(_), None) => Err("edit needs new_string.".into()),
+        }
+    }
+}
+
 struct EditTool {
     tool: StrReplaceTool,
     lsp: Option<Arc<LspManager>>,
@@ -459,32 +503,59 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Replace exact text in a file. old_string must be nonempty and match exactly once; include enough context to make it unique."
+        "Replace exact text in one file. old_string must match exactly once unless replace_all is set. edits applies several replacements in order and writes nothing if any of them fails."
     }
 
     fn parameters(&self) -> Value {
-        let mut schema = self.tool.parameters();
-        schema["properties"]["old_string"]["description"] =
-            json!("Exact text to replace. Must be nonempty and match exactly once.");
-        schema["properties"]["old_string"]["minLength"] = json!(1);
-        schema
+        let replacement = json!({
+            "old_string": {
+                "type": "string", "minLength": 1,
+                "description": "Exact text to replace. Must match exactly once unless replace_all is set."
+            },
+            "new_string": {"type": "string", "description": "Replacement text."},
+            "replace_all": {
+                "type": "boolean",
+                "description": "Replace every occurrence, for example to rename. Default false."
+            },
+        });
+        let mut properties = replacement.clone();
+        properties["path"] = json!({"type": "string", "description": "File to edit."});
+        properties["edits"] = json!({
+            "type": "array",
+            "minItems": 1,
+            "description": "Several replacements in this file, applied in order. Use instead of old_string/new_string.",
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": replacement,
+                "required": ["old_string", "new_string"]
+            }
+        });
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": properties,
+            "required": ["path"]
+        })
     }
 
-    async fn execute(&self, mut ctx: ToolContext<'_>) -> Result<ToolResult> {
-        if let Some(path) = ctx.args.get("path").and_then(Value::as_str) {
-            let expanded = expand_tilde(path).into_owned();
-            ctx.args["path"] = json!(expanded);
-        }
-        let path = diagnostic_path(&ctx);
-        let cwd = ctx.working_dir.cloned();
-        let cancel = ctx.cancel_token().clone();
-        let mut result = self.tool.execute_unique(ctx).await?;
+    async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
+        let args: EditArgs = ctx.parse_args(self.name())?;
+        let edits = match args.edits() {
+            Ok(edits) => edits,
+            Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
+        };
+        let path = expand_tilde(&args.path).into_owned();
+        let mut result = self
+            .tool
+            .edit_file(ctx.tool_call_id, &path, ctx.working_dir, &edits)
+            .await;
         append_diagnostics(
             &mut result,
             self.lsp.as_deref(),
-            path.as_deref(),
-            cwd.as_deref(),
-            &cancel,
+            Some(&absolute_path(&path, ctx.working_dir)),
+            ctx.working_dir.map(PathBuf::as_path),
+            ctx.cancel_token(),
         )
         .await;
         Ok(result)
@@ -983,6 +1054,104 @@ mod tests {
             )
             .await;
         assert!(unchanged.is_success());
+    }
+
+    #[tokio::test]
+    async fn edit_applies_several_edits_atomically() {
+        let fixture = Fixture::new();
+        let path = fixture.dir.path().join("sample.rs");
+        fs::write(&path, "fn alpha() {}\nfn beta() {\n    alpha();\n}\n").unwrap();
+        let applied = fixture
+            .run(
+                "edit",
+                json!({"file_path": "sample.rs", "edits": [
+                    {"old_string": "alpha", "new_string": "first", "replace_all": true},
+                    {"old_string": "fn beta()", "new_string": "fn second()"},
+                ]}),
+            )
+            .await;
+        assert!(applied.is_success(), "{}", applied.output());
+        assert!(applied.output().contains("3 replacements from 2 edits"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "fn first() {}\nfn second() {\n    first();\n}\n"
+        );
+        let failed = fixture
+            .run(
+                "edit",
+                json!({"path": "sample.rs", "edits": [
+                    {"old_string": "first", "new_string": "x", "replace_all": true},
+                    {"old_string": "fn secnd() {", "new_string": "y"},
+                ]}),
+            )
+            .await;
+        assert!(!failed.is_success());
+        let message = failed.output();
+        assert!(message.contains("Edit 2 of 2"), "{message}");
+        assert!(message.contains("     2 | fn second() {"), "{message}");
+        assert!(message.contains("Nothing was written"), "{message}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "fn first() {}\nfn second() {\n    first();\n}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_replace_all_and_argument_errors() {
+        let fixture = Fixture::new();
+        let path = fixture.dir.path().join("sample.txt");
+        fs::write(&path, "a b a b a").unwrap();
+        let ambiguous = fixture
+            .run(
+                "edit",
+                json!({"path": "sample.txt", "old_string": "a", "new_string": "c"}),
+            )
+            .await;
+        assert!(!ambiguous.is_success());
+        assert!(ambiguous.output().contains("replace_all"));
+        let all = fixture
+            .run(
+                "edit",
+                json!({"path": "sample.txt", "old_string": "a", "new_string": "c", "replace_all": true}),
+            )
+            .await;
+        assert!(all.is_success(), "{}", all.output());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "c b c b c");
+        for args in [
+            json!({"path": "sample.txt", "old_string": "b", "edits": [{"old_string": "b", "new_string": "d"}]}),
+            json!({"path": "sample.txt", "edits": []}),
+            json!({"path": "sample.txt", "old_string": "b"}),
+            json!({"path": "sample.txt", "replace_all": true, "edits": [{"old_string": "b", "new_string": "d"}]}),
+        ] {
+            let result = fixture.run("edit", args.clone()).await;
+            assert!(!result.is_success(), "{args}");
+        }
+        let unknown = fixture
+            .run(
+                "edit",
+                json!({"path": "sample.txt", "old_str": "b", "new_string": "d"}),
+            )
+            .await;
+        assert!(unknown.output().contains("'edit'"), "{}", unknown.output());
+        assert!(
+            !unknown.output().contains("str_replace"),
+            "{}",
+            unknown.output()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "c b c b c");
+    }
+
+    #[tokio::test]
+    async fn write_accepts_file_path() {
+        let fixture = Fixture::new();
+        let written = fixture
+            .run("write", json!({"file_path": "new.txt", "content": "hi\n"}))
+            .await;
+        assert!(written.is_success(), "{}", written.output());
+        assert_eq!(
+            fs::read_to_string(fixture.dir.path().join("new.txt")).unwrap(),
+            "hi\n"
+        );
     }
 
     #[tokio::test]

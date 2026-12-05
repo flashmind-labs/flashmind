@@ -6,12 +6,12 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::file_diff::diff_vec;
 use crate::file_ops::resolve_path;
 use crate::protected::ProtectedPaths;
-use crate::utils::truncate_utf8;
 use flashmind_types::tool::ToolContext;
 use flashmind_types::tool::{Tool, ToolResult};
 
@@ -63,7 +63,7 @@ impl Tool for StrReplaceTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        self.replace(ctx, false).await
+        self.replace(ctx).await
     }
 
     fn humanize(&self, args: &serde_json::Value) -> String {
@@ -73,16 +73,63 @@ impl Tool for StrReplaceTool {
 }
 
 impl StrReplaceTool {
-    /// Replace exact text only when it identifies a single match.
-    pub async fn execute_unique(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        self.replace(ctx, true).await
+    /// Apply `edits` in order to the file at `path`, writing it once and only
+    /// when every edit matches. See [`apply_edits`].
+    pub async fn edit_file(
+        &self,
+        tool_call_id: &str,
+        path: &str,
+        working_dir: Option<&PathBuf>,
+        edits: &[TextEdit],
+    ) -> ToolResult {
+        let resolved_path = resolve_path(path, working_dir);
+        if self.protected.is_write_protected(&resolved_path) {
+            tracing::warn!(path = %resolved_path.display(), "edit blocked: write-protected path");
+            return ToolResult::failure(
+                tool_call_id,
+                format!("Error: Cannot modify write-protected file: {path}"),
+            );
+        }
+        let content = match tokio::fs::read_to_string(&resolved_path).await {
+            Ok(content) => content,
+            Err(e) => {
+                return ToolResult::failure(
+                    tool_call_id,
+                    format!("Error reading {}: {e}", resolved_path.display()),
+                );
+            }
+        };
+        let applied = match apply_edits(&content, edits) {
+            Ok(applied) => applied,
+            Err(error) => {
+                return ToolResult::failure(
+                    tool_call_id,
+                    format!("{error}\nNothing was written to {path}."),
+                );
+            }
+        };
+        let summary = if edits.len() > 1 || applied.replacements > 1 {
+            format!(
+                "OK, {} replacements from {} edits",
+                applied.replacements,
+                edits.len()
+            )
+        } else {
+            "OK".to_owned()
+        };
+        if applied.content == content {
+            return ToolResult::success(tool_call_id, summary);
+        }
+        match tokio::fs::write(&resolved_path, &applied.content).await {
+            Ok(()) => {
+                let diffs = diff_vec(&resolved_path, &content, &applied.content, working_dir);
+                ToolResult::success_with_diffs(tool_call_id, summary, diffs)
+            }
+            Err(e) => ToolResult::failure(tool_call_id, format!("Error writing file: {e}")),
+        }
     }
 
-    async fn replace(
-        &self,
-        ctx: ToolContext<'_>,
-        require_unique: bool,
-    ) -> anyhow::Result<ToolResult> {
+    async fn replace(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: StrReplaceArgs = ctx.parse_args(self.name())?;
 
         let resolved_path = resolve_path(&args.path, ctx.working_dir);
@@ -109,25 +156,6 @@ impl StrReplaceTool {
             }
         };
 
-        if require_unique {
-            if args.old_string.is_empty() {
-                return Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    "old_string must not be empty",
-                ));
-            }
-            let first = content.find(&args.old_string);
-            if first.is_some() && first != content.rfind(&args.old_string) {
-                return Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    "old_string matches more than once. Include more surrounding context.",
-                ));
-            }
-            if first.is_some() && args.old_string == args.new_string {
-                return Ok(ToolResult::success(ctx.tool_call_id, "OK"));
-            }
-        }
-
         // Use replacen to replace first occurrence only
         let new_content = content.replacen(&args.old_string, &args.new_string, 1);
 
@@ -136,9 +164,9 @@ impl StrReplaceTool {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,
                 format!(
-                    "Pattern not found in file.\n\nLooking for:\n{}\n\nFile preview (first 500 chars):\n{}",
+                    "Pattern not found in file.\n\nLooking for:\n{}\n\n{}",
                     args.old_string,
-                    truncate_utf8(&content, 500),
+                    nearest_lines(&content, &args.old_string),
                 ),
             ));
         }
@@ -164,6 +192,184 @@ impl StrReplaceTool {
     }
 }
 
+/// One exact-text replacement for [`apply_edits`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextEdit {
+    /// Exact text to find. Must not be empty.
+    pub old_string: String,
+    /// Replacement text.
+    pub new_string: String,
+    /// Replace every occurrence instead of requiring exactly one.
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+/// The result of [`apply_edits`].
+#[derive(Debug)]
+pub struct AppliedEdits {
+    /// The edited text.
+    pub content: String,
+    /// How many occurrences were replaced across all edits.
+    pub replacements: usize,
+}
+
+/// Apply `edits` in order, each to the result of the previous one.
+///
+/// Each `old_string` must be nonempty and match exactly once, or at least
+/// once with `replace_all`. The first edit that does not fails the whole
+/// call; when its text is missing, the error shows the closest lines.
+pub fn apply_edits(content: &str, edits: &[TextEdit]) -> Result<AppliedEdits, String> {
+    let mut current = content.to_owned();
+    let mut replacements = 0;
+    for (index, edit) in edits.iter().enumerate() {
+        let label = if edits.len() > 1 {
+            format!("Edit {} of {}: ", index + 1, edits.len())
+        } else {
+            String::new()
+        };
+        if edit.old_string.is_empty() {
+            return Err(format!("{label}old_string must not be empty."));
+        }
+        let starts = overlapping_matches(&current, &edit.old_string);
+        match starts.len() {
+            0 => {
+                return Err(format!(
+                    "{label}old_string not found.\n{}",
+                    nearest_lines(&current, &edit.old_string)
+                ));
+            }
+            1 => {}
+            count if !edit.replace_all => {
+                let lines: Vec<String> = starts
+                    .iter()
+                    .take(10)
+                    .map(|&start| (current[..start].matches('\n').count() + 1).to_string())
+                    .collect();
+                return Err(format!(
+                    "{label}old_string matches {count} times (lines {}). Include more surrounding context, or set replace_all.",
+                    lines.join(", ")
+                ));
+            }
+            _ => {}
+        }
+        if edit.replace_all {
+            replacements += current.matches(&edit.old_string).count();
+            current = current.replace(&edit.old_string, &edit.new_string);
+        } else {
+            replacements += 1;
+            current = current.replacen(&edit.old_string, &edit.new_string, 1);
+        }
+    }
+    Ok(AppliedEdits {
+        content: current,
+        replacements,
+    })
+}
+
+/// Byte offsets of every match of `needle`, including overlapping ones, so
+/// that "aa" in "aaa" counts as two and is ambiguous.
+fn overlapping_matches(haystack: &str, needle: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut from = 0;
+    while let Some(found) = haystack[from..].find(needle) {
+        let start = from + found;
+        starts.push(start);
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        from = start + step;
+    }
+    starts
+}
+
+/// Most lines of `old_string` compared when looking for the closest match.
+const NEAREST_MAX_LINES: usize = 20;
+
+/// Describe where `content` comes closest to `needle`, with numbered lines,
+/// for an edit whose text was not found.
+pub fn nearest_lines(content: &str, needle: &str) -> String {
+    let wanted: Vec<&str> = needle.lines().map(str::trim).collect();
+    let wanted = &wanted[..wanted.len().min(NEAREST_MAX_LINES)];
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() || wanted.iter().all(|line| line.is_empty()) {
+        return "The file has no similar lines. Read it again before editing.".into();
+    }
+    let wanted_grams: Vec<Vec<(char, char)>> = wanted.iter().map(|line| bigrams(line)).collect();
+    let file_grams: Vec<Vec<(char, char)>> =
+        lines.iter().map(|line| bigrams(line.trim())).collect();
+    let mut best = (0.0_f64, 0);
+    for start in 0..lines.len() {
+        let mut score = 0.0;
+        for (offset, grams) in wanted_grams.iter().enumerate() {
+            let Some(line) = lines.get(start + offset) else {
+                break;
+            };
+            score += similarity(
+                wanted[offset],
+                line.trim(),
+                grams,
+                &file_grams[start + offset],
+            );
+        }
+        let score = score / wanted.len() as f64;
+        if score > best.0 {
+            best = (score, start);
+        }
+    }
+    let (score, start) = best;
+    if score < 0.3 {
+        return "The file has no similar lines. Read it again before editing.".into();
+    }
+    let end = (start + wanted.len()).min(lines.len());
+    let same_when_trimmed = end - start == wanted.len()
+        && lines[start..end]
+            .iter()
+            .zip(wanted)
+            .all(|(line, want)| line.trim() == *want);
+    let first = start.saturating_sub(2);
+    let last = (end + 2).min(lines.len());
+    let shown: String = lines[first..last]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{:>6} | {line}\n", first + i + 1))
+        .collect();
+    let note = if same_when_trimmed {
+        "These lines match except for indentation or trailing spaces; copy them exactly."
+    } else {
+        "Closest lines in the file:"
+    };
+    format!("{note}\n{shown}")
+}
+
+fn bigrams(line: &str) -> Vec<(char, char)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut grams: Vec<(char, char)> = chars.windows(2).map(|w| (w[0], w[1])).collect();
+    grams.sort_unstable();
+    grams
+}
+
+/// Dice coefficient over character bigrams, 1.0 for identical lines.
+fn similarity(a: &str, b: &str, a_grams: &[(char, char)], b_grams: &[(char, char)]) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a_grams.is_empty() || b_grams.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut shared) = (0, 0, 0);
+    while i < a_grams.len() && j < b_grams.len() {
+        match a_grams[i].cmp(&b_grams[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    2.0 * shared as f64 / (a_grams.len() + b_grams.len()) as f64
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -180,6 +386,45 @@ mod tests {
 
     use super::*;
     use tempfile::tempdir;
+
+    fn edit(old: &str, new: &str) -> TextEdit {
+        TextEdit {
+            old_string: old.into(),
+            new_string: new.into(),
+            replace_all: false,
+        }
+    }
+
+    #[test]
+    fn apply_edits_runs_in_order_and_counts_overlaps_as_ambiguous() {
+        let applied = apply_edits("one two", &[edit("one", "1"), edit("1 two", "done")]).unwrap();
+        assert_eq!(applied.content, "done");
+        assert_eq!(applied.replacements, 2);
+        let error = apply_edits("aaa", &[edit("aa", "b")]).unwrap_err();
+        assert!(error.contains("matches 2 times (lines 1, 1)"), "{error}");
+        assert!(apply_edits("x", &[edit("", "y")]).is_err());
+        let all = TextEdit {
+            replace_all: true,
+            ..edit("a", "b")
+        };
+        assert_eq!(apply_edits("a-a-a", &[all]).unwrap().replacements, 3);
+    }
+
+    #[test]
+    fn nearest_lines_points_at_the_closest_block() {
+        let content = "use std::io;\n\nfn main() {\n    let value = compute(1);\n    println!(\"{value}\");\n}\n";
+        let hint = nearest_lines(content, "let value = compute(2);\nprintln!(\"{value}\");");
+        assert!(hint.starts_with("Closest lines"), "{hint}");
+        assert!(
+            hint.contains("     4 |     let value = compute(1);"),
+            "{hint}"
+        );
+        assert!(hint.contains("     5 |"), "{hint}");
+        let indented = nearest_lines(content, "let value = compute(1);");
+        assert!(indented.contains("except for indentation"), "{indented}");
+        let unrelated = nearest_lines(content, "zzzz qqqq");
+        assert!(unrelated.contains("no similar lines"), "{unrelated}");
+    }
 
     #[tokio::test]
     async fn test_str_replace_success() {
@@ -603,7 +848,7 @@ fn other() {}
     }
 
     #[tokio::test]
-    async fn test_str_replace_not_found_shows_preview() {
+    async fn test_str_replace_not_found_shows_nearest_lines() {
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "actual file content here").unwrap();
@@ -614,7 +859,7 @@ fn other() {}
 
         let args = json!({
             "path": file_path.to_str().unwrap(),
-            "old_string": "nonexistent pattern",
+            "old_string": "actual file contents here",
             "new_string": "replacement"
         });
 
@@ -623,6 +868,10 @@ fn other() {}
             .unwrap();
 
         assert!(!result.is_success());
-        assert!(result.output().contains("actual file content here"));
+        assert!(
+            result
+                .output()
+                .contains("     1 | actual file content here")
+        );
     }
 }
