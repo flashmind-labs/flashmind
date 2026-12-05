@@ -17,7 +17,7 @@ use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 use crate::installer::SkillInstaller;
 use crate::registry::DiskSkillProvider;
 use crate::runner::SkillRunner;
-use crate::skill::SkillProvider;
+use crate::skill::{Skill, SkillProvider};
 
 /// Directory new skills are written to: the first search dir, else the
 /// working directory, else the process's current directory.
@@ -135,10 +135,38 @@ impl Tool for SkillLoadTool {
             )),
             None => Ok(ToolResult::failure(
                 ctx.tool_call_id,
-                format!("Skill not found: {}", args.name),
+                not_found(&args.name, &provider.list()),
             )),
         }
     }
+}
+
+/// Skill names listed when a name is not found, at most.
+const LISTED_NAMES: usize = 60;
+
+/// Says `name` is not a skill and lists the ones there are, close names first.
+fn not_found(name: &str, skills: &[&Skill]) -> String {
+    if skills.is_empty() {
+        return format!("Skill not found: {name}. No skills are installed.");
+    }
+    let wanted = name.trim().to_lowercase();
+    let mut names: Vec<&str> = skills.iter().map(|s| s.meta.name.as_str()).collect();
+    names.sort_by_key(|candidate| {
+        let candidate = candidate.to_lowercase();
+        let close = !wanted.is_empty()
+            && (candidate.contains(&wanted) || wanted.contains(candidate.as_str()));
+        !close
+    });
+    let shown = names.len().min(LISTED_NAMES);
+    let mut message = format!(
+        "Skill not found: {name}. Available skills: {}",
+        names[..shown].join(", ")
+    );
+    if names.len() > shown {
+        message.push_str(&format!(" and {} more", names.len() - shown));
+    }
+    message.push('.');
+    message
 }
 
 // ---------------------------------------------------------------------------
@@ -375,5 +403,42 @@ impl Tool for SkillInstallTool {
             ctx.tool_call_id,
             format!("Skill '{}' installed at {}", args.name, skill_dir.display()),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn a_missing_skill_lists_the_available_names_closest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["alpha", "report-writer", "zeta"] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "Instructions.").unwrap();
+        }
+        let provider = DiskSkillProvider::discover(vec![tmp.path().to_path_buf()])
+            .await
+            .unwrap();
+        let tool = SkillLoadTool {
+            provider: Arc::new(RwLock::new(provider)),
+        };
+        let cancel = CancellationToken::new();
+        let result = tool
+            .execute(ToolContext::new(
+                "call",
+                json!({"name": "report"}),
+                None,
+                &cancel,
+            ))
+            .await
+            .unwrap();
+        assert!(!result.is_success());
+        assert_eq!(
+            result.output(),
+            "Skill not found: report. Available skills: report-writer, alpha, zeta."
+        );
     }
 }

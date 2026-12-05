@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -62,6 +63,12 @@ fn compute_skill_dirs(config: &Config) -> Vec<PathBuf> {
         }
     }
 
+    for dir in beep_skill_dirs(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir()) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+
     if let Some(claude_dir) = claude_config_dir() {
         let cwd = std::env::current_dir().unwrap_or_default();
         match crate::plugins::skill_dirs(&claude_dir, &cwd) {
@@ -77,6 +84,23 @@ fn compute_skill_dirs(config: &Config) -> Vec<PathBuf> {
     }
 
     dirs
+}
+
+/// The skills Beep keeps for the agents it runs, under `$XDG_CONFIG_HOME`
+/// and `~/.config`, where they exist.
+fn beep_skill_dirs(xdg_config: Option<OsString>, home: Option<PathBuf>) -> Vec<PathBuf> {
+    let xdg = xdg_config
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let fallback = home.map(|home| home.join(".config"));
+    let mut found: Vec<PathBuf> = Vec::new();
+    for config in xdg.into_iter().chain(fallback) {
+        let dir = config.join("beep/skills");
+        if dir.is_dir() && !found.contains(&dir) {
+            found.push(dir);
+        }
+    }
+    found
 }
 
 pub struct ToolSetup {
@@ -353,6 +377,27 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[test]
+    fn beep_skills_are_found_under_xdg_config_and_the_home_config() {
+        let xdg = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        assert!(
+            beep_skill_dirs(Some(xdg.path().into()), Some(home.path().to_path_buf())).is_empty()
+        );
+        let xdg_skills = xdg.path().join("beep/skills");
+        let home_skills = home.path().join(".config/beep/skills");
+        std::fs::create_dir_all(&xdg_skills).unwrap();
+        std::fs::create_dir_all(&home_skills).unwrap();
+        assert_eq!(
+            beep_skill_dirs(Some(xdg.path().into()), Some(home.path().to_path_buf())),
+            [xdg_skills.clone(), home_skills.clone()]
+        );
+        assert_eq!(
+            beep_skill_dirs(Some("relative".into()), Some(home.path().to_path_buf())),
+            [home_skills]
+        );
+    }
 
     #[test]
     fn skill_catalog_is_hidden_when_the_loader_is_unavailable() {
