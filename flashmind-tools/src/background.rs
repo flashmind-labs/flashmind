@@ -56,6 +56,12 @@ pub enum JobEvent {
 #[derive(Default)]
 struct ProcessState {
     lines: VecDeque<String>,
+    /// Lines the job has printed, including those `lines` no longer holds.
+    printed: usize,
+    /// `printed` when `process` last returned this job's output.
+    read: usize,
+    /// `process` has returned the job's result.
+    result_read: bool,
     result: Option<ToolResult>,
     progress: Option<UnboundedSender<String>>,
     background: bool,
@@ -80,6 +86,55 @@ impl ProcessState {
             output.push('\n');
             output.push_str(&result.output());
         }
+        output
+    }
+
+    /// The status line and the output `process` has not returned before,
+    /// or with `all` everything still retained. Marks it as returned, so
+    /// polling a job does not resend its whole log each time.
+    fn unread_output(&mut self, id: Uuid, all: bool) -> String {
+        let status = match &self.result {
+            None => "running",
+            Some(result) if result.is_success() => "completed",
+            Some(_) => "failed or stopped",
+        };
+        let mut output = format!("Process {id}: {status}");
+        let shown = if all {
+            self.lines.len()
+        } else {
+            (self.printed - self.read).min(self.lines.len())
+        };
+        let earlier = self.printed - shown;
+        if earlier > 0 {
+            let unit = if earlier == 1 { "line" } else { "lines" };
+            if all {
+                output.push_str(&format!(
+                    "\n[{earlier} earlier {unit} no longer kept; only the last {MAX_LINES} are]"
+                ));
+            } else {
+                let lost = earlier.saturating_sub(self.read);
+                let lost = if lost > 0 {
+                    format!(", {lost} of them dropped before they were read")
+                } else {
+                    String::new()
+                };
+                output.push_str(&format!(
+                    "\n[{earlier} earlier {unit} not shown{lost}; pass all=true to get the last {MAX_LINES} lines again]"
+                ));
+            }
+        }
+        for line in self.lines.range(self.lines.len() - shown..) {
+            output.push('\n');
+            output.push_str(line);
+        }
+        if let Some(result) = &self.result
+            && (all || !self.result_read)
+        {
+            output.push('\n');
+            output.push_str(&result.output());
+            self.result_read = true;
+        }
+        self.read = self.printed;
         output
     }
 }
@@ -382,6 +437,7 @@ impl BackgroundExecTool {
                 if state.lines.len() == MAX_LINES {
                     state.lines.pop_front();
                 }
+                state.printed += 1;
                 state
                     .lines
                     .push_back(truncate_utf8(line, MAX_LINE_BYTES).to_owned());
@@ -616,6 +672,8 @@ struct ProcessArgs {
     action: Action,
     id: Option<Uuid>,
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    all: bool,
 }
 
 #[async_trait]
@@ -631,6 +689,7 @@ impl Tool for ProcessTool {
     fn description(&self) -> &str {
         "List background shell tasks, read their latest output and completion status, wait for one to finish, or stop one. \
         Use the process ID returned by exec. wait returns when the task finishes or after timeout_secs (default 60, max 600), whichever comes first. \
+        The status, wait and stop actions return only output that earlier calls did not return; set all=true for all retained output. \
         Output retains the last 100 lines. \
         Up to 32 tasks are retained; completed tasks may be removed when new tasks start."
     }
@@ -642,7 +701,8 @@ impl Tool for ProcessTool {
             "properties": {
                 "action": { "type": "string", "enum": ["list", "status", "wait", "stop"] },
                 "id": { "type": "string", "description": "Process ID, required for status, wait and stop." },
-                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "description": "Longest time wait blocks, in seconds. Defaults to 60." }
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "description": "Longest time wait blocks, in seconds. Defaults to 60." },
+                "all": { "type": "boolean", "description": "Return all retained output, not only what earlier calls did not return. Defaults to false." }
             },
             "required": ["action"]
         })
@@ -655,6 +715,9 @@ impl Tool for ProcessTool {
         }
         if !matches!(args.action, Action::Wait) && args.timeout_secs.is_some() {
             anyhow::bail!("timeout_secs is only supported by wait");
+        }
+        if matches!(args.action, Action::List) && args.all {
+            anyhow::bail!("all is not supported by list");
         }
         let state;
         let task;
@@ -736,7 +799,10 @@ impl Tool for ProcessTool {
                 }
             }
         }
-        let output = state.lock().unwrap_or_else(|e| e.into_inner()).output(id);
+        let output = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unread_output(id, args.all);
         Ok(ToolResult::success(ctx.tool_call_id, output))
     }
 }
@@ -1316,6 +1382,81 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn status_and_wait_return_only_output_not_returned_before() {
+        let cwd = tempdir().unwrap();
+        let go = cwd.path().join("go");
+        let exec = BackgroundExecTool::new(Arc::new(shell(cwd.path())));
+        let process = exec.process_tool();
+        let command = format!(
+            "echo one; echo two; while [ ! -e '{}' ]; do sleep 0.05; done; echo three",
+            go.display()
+        );
+        let id = process_id(
+            &crate::tests::execute_tool(
+                &exec,
+                "start",
+                json!({ "command": command, "run_in_background": true }),
+            )
+            .await
+            .unwrap(),
+        );
+        let call = |args: Value| crate::tests::execute_tool(&process, "process", args);
+        let status = json!({ "action": "status", "id": id.to_string() });
+
+        // Each poll returns only lines the ones before it did not.
+        let mut seen = Vec::new();
+        for _ in 0..100 {
+            let output = call(status.clone()).await.unwrap().output();
+            seen.extend(
+                output
+                    .lines()
+                    .skip(1)
+                    .filter(|line| !line.starts_with('['))
+                    .map(str::to_owned),
+            );
+            if seen.iter().any(|line| line == "two") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen, ["one", "two"]);
+        let returned = 2;
+
+        std::fs::write(&go, "").unwrap();
+        let done = call(json!({ "action": "wait", "id": id.to_string(), "timeout_secs": 30 }))
+            .await
+            .unwrap()
+            .output();
+        let done: Vec<_> = done.lines().collect();
+        assert_eq!(
+            done[..3],
+            [
+                format!("Process {id}: completed").as_str(),
+                format!("[{returned} earlier lines not shown; pass all=true to get the last 100 lines again]").as_str(),
+                "three",
+            ],
+            "{done:?}"
+        );
+        assert!(done[3].starts_with("[exit code: 0]"), "{done:?}");
+
+        let again = call(status.clone()).await.unwrap().output();
+        assert_eq!(
+            again,
+            format!(
+                "Process {id}: completed\n[{} earlier lines not shown; pass all=true to get the last 100 lines again]",
+                returned + 1
+            )
+        );
+
+        let all = call(json!({ "action": "status", "id": id.to_string(), "all": true }))
+            .await
+            .unwrap()
+            .output();
+        assert!(all.contains("one\ntwo\nthree\n[exit code: 0]"), "{all}");
+        assert!(!all.contains("not shown"), "{all}");
     }
 
     #[tokio::test]
