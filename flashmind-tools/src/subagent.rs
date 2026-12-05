@@ -26,6 +26,18 @@ pub struct DelegateTool {
     instructions: String,
 }
 
+/// What every tool that starts a background agent says about its result.
+macro_rules! background_result {
+    () => {
+        "It runs in the background and returns its ID at once. You are notified \
+         with its final response when it finishes, so end your turn instead of \
+         waiting, and do not poll `agent_status` for it. Never write or predict \
+         its result before that notification arrives; if the user asks first, \
+         say it is still running."
+    };
+}
+pub(crate) use background_result;
+
 /// The tools that start or control spawned agents.
 pub const SUBAGENT_TOOL_NAMES: &[&str] = &[
     "delegate",
@@ -95,9 +107,10 @@ impl Tool for DelegateTool {
     }
 
     fn description(&self) -> &str {
-        "Delegate a task to an agent that runs independently in the background. \
-         Returns the agent ID immediately. Its final response arrives as a message \
-         when it finishes; use `agent_status` to check progress."
+        concat!(
+            "Delegate a task to an agent that runs independently. ",
+            background_result!()
+        )
     }
 
     fn parameters(&self) -> Value {
@@ -242,7 +255,8 @@ impl Tool for AgentStatusTool {
     }
 
     fn description(&self) -> &str {
-        "Check the status of an agent by name or ID, or list all active agents if omitted."
+        "Check the status of an agent by name or ID, or list all active agents if omitted. \
+         Use it when the user asks about progress, not to wait for a result."
     }
 
     fn parameters(&self) -> Value {
