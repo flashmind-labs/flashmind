@@ -88,6 +88,7 @@ fn content_only(fields: &ToolCallUpdateFields) -> bool {
 #[derive(Default)]
 pub(super) struct Updates {
     children: HashMap<String, Updates>,
+    ended: bool,
     text: String,
     changed: Vec<PathBuf>,
     progress: HashMap<String, String>,
@@ -125,6 +126,17 @@ impl Updates {
                     ));
                 }
                 let child = self.children.entry(id.clone()).or_default();
+                let terminal = matches!(
+                    event.as_ref(),
+                    AgentEvent::Done(_) | AgentEvent::Error(_) | AgentEvent::Cancelled
+                );
+                if child.ended && !terminal {
+                    child.ended = false;
+                    updates.push(update(
+                        &owner,
+                        ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
+                    ));
+                }
                 match event.as_ref() {
                     AgentEvent::TextDelta(text) => {
                         child.text.push_str(text);
@@ -135,6 +147,8 @@ impl Updates {
                         ));
                     }
                     AgentEvent::Done(result) | AgentEvent::Error(result) => {
+                        child.begin_turn();
+                        child.ended = true;
                         let status = if matches!(event.as_ref(), AgentEvent::Done(_)) {
                             ToolCallStatus::Completed
                         } else {
@@ -148,6 +162,8 @@ impl Updates {
                         ));
                     }
                     AgentEvent::Cancelled => {
+                        child.begin_turn();
+                        child.ended = true;
                         updates.push(update(
                             &owner,
                             ToolCallUpdateFields::new().status(ToolCallStatus::Failed),
@@ -369,6 +385,37 @@ mod tests {
             panic!("expected completion")
         };
         assert_eq!(card.fields.status, Some(ToolCallStatus::Completed));
+    }
+
+    #[test]
+    fn spawned_subagent_reopens_card_and_resets_text_on_followup_turn() {
+        let mut updates = Updates::default();
+        let _ = updates.updates(&spawned(AgentEvent::TextDelta("First turn.".into())));
+        let _ = updates.updates(&spawned(AgentEvent::Done("First turn.".into())));
+
+        let resumed = updates.updates(&spawned(AgentEvent::ToolStart {
+            name: "exec".into(),
+            id: "call-2".into(),
+            humanized: "cargo test".into(),
+        }));
+        assert_eq!(resumed.len(), 2);
+        let SessionUpdate::ToolCallUpdate(card) = &resumed[0] else {
+            panic!("expected reopened status update, got {resumed:?}");
+        };
+        assert_eq!(card.tool_call_id.to_string(), "flsh-agent:worker");
+        assert_eq!(card.fields.status, Some(ToolCallStatus::InProgress));
+        let SessionUpdate::ToolCall(step) = &resumed[1] else {
+            panic!("expected step, got {resumed:?}");
+        };
+        assert_eq!(step.tool_call_id.to_string(), "flsh-agent:worker:call-2");
+
+        let text = updates.updates(&spawned(AgentEvent::TextDelta("Second turn.".into())));
+        let [SessionUpdate::ToolCallUpdate(update)] = text.as_slice() else {
+            panic!("expected text update, got {text:?}");
+        };
+        let body = serde_json::to_string(&update.fields.content).unwrap();
+        assert!(body.contains("Second turn."));
+        assert!(!body.contains("First turn."));
     }
 
     #[test]
