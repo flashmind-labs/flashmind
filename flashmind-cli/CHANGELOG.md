@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.12 - 2026-12-06
+
+### Fixed
+
+- ACP subagent cards now emit an `in_progress` status update and reset streamed
+  output when a completed subagent resumes on a follow-up `communicate` turn.
+
 ## 0.4.11 - 2026-12-05
 
 ### Added
