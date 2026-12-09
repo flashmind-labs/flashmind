@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.13 - 2026-12-09
+
+### Fixed
+
+- ACP clients now receive a tool call's arguments as `rawInput` while it runs,
+  not only when a session is replayed, so they can show what a call does (for
+  example an MCP tool's command) as soon as it starts.
+
 ## 0.4.12 - 2026-12-06
 
 ### Fixed
