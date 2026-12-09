@@ -693,6 +693,7 @@ impl EventRenderer {
                 id,
                 name,
                 humanized,
+                ..
             } => self.start_tool(id, name, humanized),
             AgentEvent::ToolProgress { id, line } => self.tool_progress(id, line),
             AgentEvent::ToolResult {

@@ -343,6 +343,7 @@ mod tests {
                 name: "grep".into(),
                 id: "t1".into(),
                 humanized: "Searching files".into(),
+                arguments: Default::default(),
             },
         ));
 
@@ -362,6 +363,7 @@ mod tests {
                 name: "exec".into(),
                 id: "t1".into(),
                 humanized: "Running tests".into(),
+                arguments: Default::default(),
             },
         ));
         progress.handle_event(&spawn_event(
@@ -486,6 +488,7 @@ mod tests {
                         name: "exec".into(),
                         id: "t2".into(),
                         humanized: humanized.into(),
+                        arguments: Default::default(),
                     },
                 ));
                 assert_eq!(progress.lines_at(80, now, None), lines);
@@ -541,6 +544,7 @@ mod tests {
                 name: "exec".into(),
                 id: "t2".into(),
                 humanized: tool,
+                arguments: Default::default(),
             },
         ));
 

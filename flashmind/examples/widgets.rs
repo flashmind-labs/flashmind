@@ -136,6 +136,7 @@ fn fake_agent_stream() -> impl futures::Stream<Item = AgentEvent> {
             name: "read_file".into(),
             id: "t1".into(),
             humanized: "src/auth/mod.rs".into(),
+            arguments: serde_json::Value::Null,
         };
         tokio::time::sleep(Duration::from_millis(800)).await;
         yield AgentEvent::ToolResult {

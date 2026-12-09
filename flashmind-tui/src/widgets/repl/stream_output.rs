@@ -172,6 +172,7 @@ mod tests {
             id: id.into(),
             name: "exec".into(),
             humanized: "Example command".into(),
+            arguments: Default::default(),
         }
     }
 

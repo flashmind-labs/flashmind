@@ -152,6 +152,7 @@ impl Agent {
                     id: call.id.clone(),
                     name: call.name.clone(),
                     humanized: self.tools().humanize(call),
+                    arguments: call.arguments.clone(),
                 }));
                 if let Some(request) = request {
                     yield Outcome::Item(ToolBatchEvent::Event(AgentEvent::ToolBackgroundReady {

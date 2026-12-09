@@ -480,6 +480,7 @@ mod tests {
             id: id.into(),
             name: "exec".into(),
             humanized: format!("command {id}"),
+            arguments: Default::default(),
         };
         let result = |id: &str| AgentEvent::ToolResult {
             id: id.into(),
@@ -535,6 +536,7 @@ mod tests {
             id: "edit".into(),
             name: "file_write".into(),
             humanized: "write example.txt".into(),
+            arguments: Default::default(),
         })
         .unwrap();
         repl.replay_event(&AgentEvent::FileDiff {
@@ -927,6 +929,7 @@ mod tests {
                 id: "call-example".into(),
                 name: "exec".into(),
                 humanized: "Example command".into(),
+                arguments: Default::default(),
             },
         ] {
             let mut repl = Repl::new(ReplConfig::default());

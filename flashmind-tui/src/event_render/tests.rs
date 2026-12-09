@@ -25,6 +25,7 @@ fn command_text_is_white_and_output_stays_grey() {
             name: "exec".into(),
             id: "command".into(),
             humanized: "Running `echo first\necho second`".into(),
+            arguments: Default::default(),
         });
         renderer.record_actions(&start);
         for event in [
@@ -71,6 +72,7 @@ fn tool_start(id: &str) -> AgentEvent {
         id: id.into(),
         name: "exec".into(),
         humanized: format!("Command {id}"),
+        arguments: Default::default(),
     }
 }
 
@@ -237,6 +239,7 @@ fn file_activities_use_paths_without_read_ranges_or_line_counts() {
             id: "call".into(),
             name: tool.name.clone(),
             humanized: tool.description,
+            arguments: Default::default(),
         });
         let actions = renderer.render(&AgentEvent::ToolResult {
             id: "call".into(),
@@ -295,6 +298,7 @@ fn silent_parallel_tool_does_not_erase_another_tools_live_lines() {
                 id: "b".into(),
                 name: "file_write".into(),
                 humanized: "Write example.rs".into(),
+                arguments: Default::default(),
             })
             .is_empty()
     );
@@ -363,6 +367,7 @@ fn cancellation_finishes_the_running_tool_and_keeps_its_progress() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "Run checks".into(),
+        arguments: Default::default(),
     });
     renderer.render(&AgentEvent::ToolProgress {
         id: "1".into(),
@@ -432,6 +437,7 @@ fn collapsed_commands_show_live_progress_and_errors() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "Run checks".into(),
+        arguments: Default::default(),
     });
     let progress = renderer.render(&AgentEvent::ToolProgress {
         id: "1".into(),
@@ -471,6 +477,7 @@ fn running_commands_show_three_command_lines_and_five_output_lines() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "first command\nsecond command\nthird command\nfourth command".into(),
+        arguments: Default::default(),
     });
     let text = line_text(&start);
     assert!(text.contains("first command"));
@@ -504,6 +511,7 @@ fn long_commands_wrap_before_the_three_row_limit_and_reflow_on_resize() {
         name: "exec".into(),
         id: "1".into(),
         humanized: command.clone(),
+        arguments: Default::default(),
     });
     let header = start
         .iter()
@@ -541,6 +549,7 @@ fn command_row_limit_counts_wrapping_before_explicit_newlines() {
             name: "exec".into(),
             id: "command".into(),
             humanized: command,
+            arguments: Default::default(),
         });
         let actions = renderer.tick_tool();
         let RenderAction::ReplaceTool { lines, .. } = &actions[0] else {
@@ -570,6 +579,7 @@ fn finished_commands_retain_the_output_tail_and_expand_to_full_output() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "List files".into(),
+        arguments: Default::default(),
     });
     let actions = renderer.render(&AgentEvent::ToolResult {
         name: "exec".into(),
@@ -611,6 +621,7 @@ fn tool_time_uses_the_start_instant_when_the_result_has_no_duration() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "Run checks".into(),
+        arguments: Default::default(),
     });
     renderer.tools.front_mut().unwrap().started = Some(Instant::now() - Duration::from_millis(500));
     let actions = renderer.render(&AgentEvent::ToolResult {
@@ -733,6 +744,7 @@ fn successful_tool_shows_dimmed_output_preview() {
         name: "grep".into(),
         id: "1".into(),
         humanized: "grep foo".into(),
+        arguments: Default::default(),
     });
     let actions = r.render(&AgentEvent::ToolResult {
         name: "grep".into(),
@@ -759,6 +771,7 @@ fn expanded_tool_output_retains_lines_before_the_preview_tail() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "exec ls".into(),
+        arguments: Default::default(),
     });
     let many: String = (0..50).map(|i| format!("row {i}\n")).collect();
     let actions = r.render(&AgentEvent::ToolResult {
@@ -808,6 +821,7 @@ fn expanded_tool_output_keeps_every_line() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "exec ls".into(),
+        arguments: Default::default(),
     });
     let many: String = (0..20).map(|i| format!("row {i}\n")).collect();
     let actions = r.render(&AgentEvent::ToolResult {
@@ -838,6 +852,7 @@ fn multiline_descriptions_survive_ticks_progress_and_completion() {
             name: "read".into(),
             id: "1".into(),
             humanized: description.into(),
+            arguments: Default::default(),
         });
         renderer.record_actions(&start);
         for event in [
@@ -930,6 +945,7 @@ fn adjacent_tools_share_one_block() {
             name: name.into(),
             id: name.into(),
             humanized: format!("Example {name}"),
+            arguments: Default::default(),
         });
         renderer.record_actions(&start);
         let result = renderer.render(&AgentEvent::ToolResult {
@@ -958,6 +974,7 @@ fn edit_diffs_survive_the_completed_tool_replacement() {
         name: "edit".into(),
         id: "1".into(),
         humanized: "Editing example.rs".into(),
+        arguments: Default::default(),
     });
     renderer.record_actions(&start);
     let diff = renderer.render(&AgentEvent::FileDiff {
@@ -996,6 +1013,7 @@ fn interrupted_edit_keeps_its_diff_when_tracking_is_cleared() {
         name: "edit".into(),
         id: "1".into(),
         humanized: "Editing example.rs".into(),
+        arguments: Default::default(),
     });
     renderer.record_actions(&start);
     let diff = renderer.render(&AgentEvent::FileDiff {
@@ -1024,6 +1042,7 @@ fn edit_tool_success_retains_output() {
         name: "str_replace".into(),
         id: "1".into(),
         humanized: "str_replace foo.rs".into(),
+        arguments: Default::default(),
     });
     let actions = r.render(&AgentEvent::ToolResult {
         name: "str_replace".into(),
@@ -1049,6 +1068,7 @@ fn clear_running_tool_disarms_phantom_spinner_tick() {
         name: "propose_choice".into(),
         id: "1".into(),
         humanized: "Propose \"pick\" (2 options)".into(),
+        arguments: Default::default(),
     });
 
     // Without clearing, the tick stays armed and would re-print the running
@@ -1080,6 +1100,7 @@ fn collapsed_tools_show_the_latest_progress_line() {
         name: "generate_video".into(),
         id: "1".into(),
         humanized: "Generating video: waves".into(),
+        arguments: Default::default(),
     });
     renderer.render(&AgentEvent::ToolProgress {
         id: "1".into(),
@@ -1103,6 +1124,7 @@ fn tool_progress_shows_truncation_indicator() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "exec build".into(),
+        arguments: Default::default(),
     });
     // Emit more progress lines than MAX_PROGRESS (10) so older ones drop.
     let mut actions = Vec::new();
@@ -1158,6 +1180,7 @@ fn tool_lines_use_glyph_vocabulary() {
         name: "grep".into(),
         id: "1".into(),
         humanized: "grep foo".into(),
+        arguments: Default::default(),
     });
     assert!(
         line_text(&start).contains('\u{25cc}'),
@@ -1332,6 +1355,7 @@ fn queued_silent_failure_keeps_its_description_and_error() {
                 id: "write".into(),
                 name: "file_write".into(),
                 humanized: "Write example.rs".into(),
+                arguments: Default::default(),
             })
             .is_empty()
     );
@@ -1499,6 +1523,7 @@ fn command_output_truncates_each_row_and_restores_it_on_resize() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "python3 - <<'PY'\nprint('example')\nPY".into(),
+        arguments: Default::default(),
     });
     let long = format!("example {} final-output", "argument ".repeat(20));
     for index in 0..7 {
@@ -1576,6 +1601,7 @@ fn collapsed_commands_keep_three_lines_through_updates_and_completion() {
             name: "exec".into(),
             id: "1".into(),
             humanized: "Running `python3 - <<'PY'\n  print('first')\n  print('second')\nPY`".into(),
+            arguments: Default::default(),
         });
         renderer.record_actions(&start);
         for event in [
@@ -1631,6 +1657,7 @@ fn discarded_tool_reruns_as_one_block() {
         name: "exec".into(),
         id: "command".into(),
         humanized: "Running `ls`".into(),
+        arguments: Default::default(),
     };
     let actions = renderer.render(&start);
     renderer.record_actions(&actions);
@@ -1671,6 +1698,7 @@ fn collapsed_command_output_says_how_many_lines_are_hidden() {
         name: "exec".into(),
         id: "1".into(),
         humanized: "List files".into(),
+        arguments: Default::default(),
     });
     let actions = renderer.render(&AgentEvent::ToolResult {
         name: "exec".into(),
@@ -1722,6 +1750,7 @@ fn finished_thinking_names_its_key_and_leaves_one_blank_line() {
             name: "exec".into(),
             id: "1".into(),
             humanized: "List files".into(),
+            arguments: Default::default(),
         },
     ] {
         let actions = renderer.render(&event);
@@ -1802,6 +1831,7 @@ fn successful_commands_hide_a_zero_exit_code_and_failures_keep_theirs() {
             name: "exec".into(),
             id: "1".into(),
             humanized: "Run it".into(),
+            arguments: Default::default(),
         });
         let actions = renderer.render(&AgentEvent::ToolResult {
             name: "exec".into(),
@@ -1869,6 +1899,7 @@ fn finished_read(output: &str) -> ToolOutput {
         id: "read".into(),
         name: "file_read".into(),
         humanized: "Reading src/lib.rs".into(),
+        arguments: Default::default(),
     });
     let actions = renderer.render(&AgentEvent::ToolResult {
         id: "read".into(),
@@ -1931,6 +1962,7 @@ fn a_running_tool_keeps_only_the_tail_of_its_progress() {
         name: "exec".into(),
         id: "call".into(),
         humanized: "example".into(),
+        arguments: Default::default(),
     });
     for number in 0..5_000 {
         renderer.render(&AgentEvent::ToolProgress {

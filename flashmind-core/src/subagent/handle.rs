@@ -339,6 +339,7 @@ mod tests {
                 name: name.into(),
                 id: "call".into(),
                 humanized: String::new(),
+                arguments: serde_json::Value::Null,
             });
         }
         assert_eq!(activity.tool_calls, 2);

@@ -691,6 +691,7 @@ mod tests {
             id: "first".into(),
             name: "exec".into(),
             humanized: "Running `printf example`".into(),
+            arguments: Default::default(),
         })
         .unwrap();
         repl.apply_event(&AgentEvent::ToolResult {
@@ -720,6 +721,7 @@ mod tests {
             id: "second".into(),
             name: "exec".into(),
             humanized: "Running `printf next`".into(),
+            arguments: Default::default(),
         })
         .unwrap();
         let next = text(&repl);

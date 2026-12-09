@@ -821,6 +821,7 @@ mod tests {
                     id: id.clone(),
                     name: "exec".into(),
                     humanized: "example command".into(),
+                    arguments: Default::default(),
                 },
                 AgentEvent::ToolResult {
                     id,
@@ -999,6 +1000,7 @@ mod tests {
             name: "exec".into(),
             id: "1".into(),
             humanized: label.into(),
+            arguments: Default::default(),
         });
         let actions = repl.renderer.render(&AgentEvent::ToolResult {
             name: "exec".into(),
@@ -1454,6 +1456,7 @@ mod tests {
             name: "exec".into(),
             id: "first".into(),
             humanized: "First command".into(),
+            arguments: Default::default(),
         };
         repl.apply_event(&start).unwrap();
         repl.live_output = (0..4).map(|i| Line::from(format!("output {i}"))).collect();
@@ -1475,6 +1478,7 @@ mod tests {
             name: "exec".into(),
             id: "second".into(),
             humanized: "Second command".into(),
+            arguments: Default::default(),
         })
         .unwrap();
         repl.live_output = vec![Line::from("one line")];
@@ -1499,6 +1503,7 @@ mod tests {
                 name: "edit".into(),
                 id: "edit".into(),
                 humanized: "Editing example.rs".into(),
+                arguments: Default::default(),
             })
             .unwrap();
             repl.apply_event(&AgentEvent::FileDiff {
@@ -1557,6 +1562,7 @@ mod tests {
             name: "exec".into(),
             id: "call-1".into(),
             humanized: "Example command".into(),
+            arguments: Default::default(),
         };
         apply_to_lines(&mut live, &renderer.render(&start), true);
         for index in 0..100 {

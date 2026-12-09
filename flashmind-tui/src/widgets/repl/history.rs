@@ -578,6 +578,7 @@ mod tests {
                 id: format!("call {number}"),
                 name: "exec".into(),
                 humanized: "example".into(),
+                arguments: Default::default(),
             },
             AgentEvent::ToolResult {
                 id: format!("call {number}"),

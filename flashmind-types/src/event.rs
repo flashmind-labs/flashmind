@@ -166,6 +166,9 @@ pub enum AgentEvent {
         id: String,
         /// Human-readable summary of the arguments (for display in TUI/cards).
         humanized: String,
+        /// The call's arguments as the model gave them.
+        #[serde(default)]
+        arguments: serde_json::Value,
     },
     /// A running tool accepts a user request to continue in the background.
     ToolBackgroundReady {

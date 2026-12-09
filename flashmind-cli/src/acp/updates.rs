@@ -205,9 +205,11 @@ impl Updates {
                 name,
                 id,
                 humanized,
+                arguments,
             } => {
                 let call = ToolCall::new(id.clone(), title(name, humanized))
                     .kind(kind(name))
+                    .raw_input(arguments.clone())
                     .status(ToolCallStatus::InProgress);
                 vec![SessionUpdate::ToolCall(call)]
             }
@@ -353,6 +355,7 @@ mod tests {
             name: "read".into(),
             id: "call-1".into(),
             humanized: "src/lib.rs".into(),
+            arguments: serde_json::Value::Null,
         }));
         assert_eq!(started.len(), 2);
         let SessionUpdate::ToolCall(card) = &started[0] else {
@@ -397,6 +400,7 @@ mod tests {
             name: "exec".into(),
             id: "call-2".into(),
             humanized: "cargo test".into(),
+            arguments: serde_json::Value::Null,
         }));
         assert_eq!(resumed.len(), 2);
         let SessionUpdate::ToolCallUpdate(card) = &resumed[0] else {
@@ -451,10 +455,15 @@ mod tests {
             name: "edit".into(),
             id: "call-1".into(),
             humanized: "src/lib.rs".into(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
         });
         let [SessionUpdate::ToolCall(call)] = started.as_slice() else {
             panic!("expected a tool call, got {started:?}");
         };
+        assert_eq!(
+            call.raw_input,
+            Some(serde_json::json!({ "path": "src/lib.rs" }))
+        );
         assert_eq!(call.title, "edit: src/lib.rs");
         assert_eq!(call.kind, ToolKind::Edit);
         assert_eq!(call.status, ToolCallStatus::InProgress);
