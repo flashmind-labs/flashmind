@@ -76,6 +76,7 @@ pub mod bash;
 pub mod file_ops;
 pub mod glob;
 pub mod grep;
+pub(crate) mod process_group;
 pub mod text_replace;
 pub mod text_replace_regex;
 

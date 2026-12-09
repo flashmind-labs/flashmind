@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 
+use crate::process_group::ProcessGroup;
 use crate::protected::ProtectedPaths;
 use flashmind_types::MIN_SECRET_REDACT_LEN;
 use flashmind_types::tool::{CommandAllowList, InterruptPayload, ToolContext};
@@ -60,8 +61,10 @@ impl ChildGuard {
         Self { pid: child.id() }
     }
 
-    fn completed(&mut self) {
-        self.pid = None;
+    /// The command has been reaped. Returns its pid, which names the process
+    /// group it started, so the caller decides what to do with leftovers.
+    fn completed(&mut self) -> Option<u32> {
+        self.pid.take()
     }
 }
 
@@ -76,7 +79,7 @@ impl Drop for ChildGuard {
             // Descendants can create their own sessions, escaping the root's
             // process group. Find them before killing their parents.
             #[cfg(target_os = "linux")]
-            kill_descendants(pid);
+            kill_tree(&[pid]);
             // SAFETY: The positive child pid identifies the process group
             // created by setsid; negating it addresses that group only.
             let result = unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -91,7 +94,7 @@ impl Drop for ChildGuard {
 }
 
 #[cfg(target_os = "linux")]
-struct ProcessHandle {
+pub(crate) struct ProcessHandle {
     pid: libc::pid_t,
     descriptor: OwnedFd,
     directory: File,
@@ -99,7 +102,7 @@ struct ProcessHandle {
 
 #[cfg(target_os = "linux")]
 impl ProcessHandle {
-    fn open(pid: libc::pid_t) -> io::Result<Self> {
+    pub(crate) fn open(pid: libc::pid_t) -> io::Result<Self> {
         // SAFETY: pidfd_open accepts a positive process id and zero flags.
         let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if descriptor == -1 {
@@ -165,30 +168,61 @@ impl ProcessHandle {
             .and_then(|pid| pid.parse::<libc::pid_t>().ok());
         Ok(parent_pid == Some(parent))
     }
+
+    /// The process group of the pinned process.
+    pub(crate) fn pgrp(&self) -> io::Result<libc::pid_t> {
+        let stat = std::fs::read_to_string(self.proc_path().join("stat"))?;
+        parse_stat(&stat)
+            .map(|(_, pgrp)| pgrp)
+            .ok_or_else(|| io::Error::other("malformed process stat"))
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn process_disappeared(error: &io::Error) -> bool {
+impl AsRawFd for ProcessHandle {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.descriptor.as_raw_fd()
+    }
+}
+
+/// The state letter and process group of a `/proc/<pid>/stat` line. The
+/// command name may hold parentheses, so the fields follow the last `)`.
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_stat(stat: &str) -> Option<(char, libc::pid_t)> {
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let pgrp = fields.nth(1)?.parse().ok()?;
+    Some((state, pgrp))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_disappeared(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
+/// Stop `roots` and everything descended from them, then kill them all.
+/// The roots may be reaped already, as when they are the leftovers of a
+/// command whose shell has exited.
 #[cfg(target_os = "linux")]
-fn kill_descendants(pid: libc::pid_t) {
+pub(crate) fn kill_tree(roots: &[libc::pid_t]) {
     // Bound synchronous Drop work and retained descriptors. The process-group
     // fallback still runs if the tree cannot be completely inspected.
     // Daemons already reparented before cancellation are outside this tree.
     const MAX_PROCESSES: usize = 4096;
-    let root = match ProcessHandle::open(pid) {
-        Ok(process) => process,
-        Err(error) => {
-            if !process_disappeared(&error) {
-                tracing::warn!(%error, "failed to inspect command descendants");
+    let mut processes = Vec::new();
+    for &pid in roots {
+        match ProcessHandle::open(pid) {
+            Ok(root) => {
+                root.signal(libc::SIGSTOP);
+                processes.push(root);
             }
-            return;
+            Err(error) => {
+                if !process_disappeared(&error) {
+                    tracing::warn!(%error, "failed to inspect command descendants");
+                }
+            }
         }
-    };
-    root.signal(libc::SIGSTOP);
-    let mut processes = vec![root];
+    }
     let mut next = 0;
     let inspection = (|| -> io::Result<()> {
         while next < processes.len() {
@@ -889,7 +923,13 @@ impl Tool for BashTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        self.execute_with_output(ctx, None).await
+        let (result, group) = self.execute_with_output(ctx, None).await?;
+        // Leftover processes keep running untracked, as a plain command always
+        // has: only a background-capable caller can adopt them.
+        if let Some(group) = group {
+            group.release();
+        }
+        Ok(result)
     }
 
     fn humanize(&self, args: &Value) -> String {
@@ -920,14 +960,16 @@ impl BashTool {
         }
     }
 
+    /// Runs the command. When the shell exits and leaves processes running in
+    /// its process group, they are returned: dropping the group kills them.
     pub(crate) async fn execute_with_output(
         &self,
         ctx: ToolContext<'_>,
         handler: Option<&OutputHandler>,
-    ) -> anyhow::Result<ToolResult> {
+    ) -> anyhow::Result<(ToolResult, Option<ProcessGroup>)> {
         let dir = CommandDir::resolve(ctx.working_dir)?;
-        let result = self.run_command(ctx, handler, &dir.path).await?;
-        Ok(dir.report(result))
+        let (result, group) = self.run_command(ctx, handler, &dir.path).await?;
+        Ok((dir.report(result), group))
     }
 
     async fn run_command(
@@ -935,7 +977,7 @@ impl BashTool {
         ctx: ToolContext<'_>,
         handler: Option<&OutputHandler>,
         working_dir: &Path,
-    ) -> anyhow::Result<ToolResult> {
+    ) -> anyhow::Result<(ToolResult, Option<ProcessGroup>)> {
         let start = Instant::now();
         let mut args: BashArgs = ctx.parse_args(self.name())?;
         let head = args.head.unwrap_or(0);
@@ -944,9 +986,12 @@ impl BashTool {
             || args.tail == Some(0)
             || head.checked_add(tail).is_none_or(|total| total > 1000)
         {
-            return Ok(ToolResult::failure(
-                ctx.tool_call_id,
-                "head and tail must be positive and total at most 1000 lines",
+            return Ok((
+                ToolResult::failure(
+                    ctx.tool_call_id,
+                    "head and tail must be positive and total at most 1000 lines",
+                ),
+                None,
             ));
         }
         let command = strip_redundant_cd(&args.command, working_dir);
@@ -979,7 +1024,7 @@ impl BashTool {
         if let Some(result) =
             self.check_command(ctx.tool_call_id, &args.command, working_dir, args.confirmed)
         {
-            return Ok(result);
+            return Ok((result, None));
         }
 
         let child = spawn_shell(|cmd| {
@@ -1015,9 +1060,12 @@ impl BashTool {
         let mut child = match child {
             Ok(c) => c,
             Err(e) => {
-                return Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    format!("Error spawning command in {}: {e}", working_dir.display()),
+                return Ok((
+                    ToolResult::failure(
+                        ctx.tool_call_id,
+                        format!("Error spawning command in {}: {e}", working_dir.display()),
+                    ),
+                    None,
                 ));
             }
         };
@@ -1051,21 +1099,28 @@ impl BashTool {
                 Err(error) => {
                     tracing::warn!(%error, "exec: command execution error");
                     record_exec(start);
-                    return Ok(ToolResult::failure(
-                        ctx.tool_call_id,
-                        format!("Error executing command: {error}"),
+                    return Ok((
+                        ToolResult::failure(
+                            ctx.tool_call_id,
+                            format!("Error executing command: {error}"),
+                        ),
+                        None,
                     ));
                 }
             };
-            guard.completed();
+            // Anything the shell left running is still in its process group.
+            let leftovers = guard.completed().and_then(ProcessGroup::capture);
 
             let (combined, full) = lock(&output).take();
             record_exec(start);
-            Ok(self.command_result(
-                ctx.tool_call_id,
-                format!("[exit code: {}]\n{}", exit_code, combined.trim()),
-                full,
-                exit_code == 0,
+            Ok((
+                self.command_result(
+                    ctx.tool_call_id,
+                    format!("[exit code: {}]\n{}", exit_code, combined.trim()),
+                    full,
+                    exit_code == 0,
+                ),
+                leftovers,
             ))
         };
         let timeout = async {
@@ -1082,7 +1137,7 @@ impl BashTool {
             biased;
             _ = ctx.cancel_token().cancelled() => {
                 record_exec(start);
-                Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"))
+                Ok((ToolResult::failure(ctx.tool_call_id, "Cancelled"), None))
             }
             seconds = timeout => {
                 record_exec(start);
@@ -1097,7 +1152,7 @@ impl BashTool {
                     text.push_str("\nOutput before the timeout:\n");
                     text.push_str(combined);
                 }
-                Ok(self.command_result(ctx.tool_call_id, text, full, false))
+                Ok((self.command_result(ctx.tool_call_id, text, full, false), None))
             }
             result = execution => result,
         }

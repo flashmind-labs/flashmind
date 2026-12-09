@@ -13,12 +13,13 @@ use flashmind_types::utils::truncate_utf8;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::bash::{BashTool, CommandDir, strip_redundant_cd};
+use crate::process_group::ProcessGroup;
 
 const MAX_JOBS: usize = 32;
 const MAX_LINES: usize = 100;
@@ -137,6 +138,15 @@ impl ProcessState {
         self.read = self.printed;
         output
     }
+}
+
+/// A foreground command's shell exited and left processes running.
+struct Orphaned {
+    result: ToolResult,
+    group: ProcessGroup,
+    /// Answered with the group when the job takes it over. Dropped unanswered,
+    /// the foreground has released the group or gone.
+    adopt: oneshot::Sender<ProcessGroup>,
 }
 
 struct BackgroundJob {
@@ -408,7 +418,7 @@ impl BackgroundExecTool {
         ctx: &ToolContext<'_>,
         cwd: PathBuf,
         foreground: bool,
-    ) -> BackgroundJob {
+    ) -> (BackgroundJob, oneshot::Receiver<Orphaned>) {
         let cancel = CancellationToken::new();
         let state = Arc::new(Mutex::new(ProcessState {
             progress: if foreground {
@@ -429,6 +439,9 @@ impl BackgroundExecTool {
         let args = ctx.args.clone();
         let retain_preview = args.get("head").is_some() || args.get("tail").is_some();
         let (finish, finished) = watch::channel(false);
+        // Only a job still in the foreground has a reader: a job that is
+        // already in the background keeps its leftovers without asking.
+        let (orphan_sender, orphan_receiver) = oneshot::channel();
         let task = tokio::spawn(async move {
             let context = ToolContext::new(&call_id, args, Some(&cwd), &task_cancel);
             let output_state = task_state.clone();
@@ -448,12 +461,34 @@ impl BackgroundExecTool {
                 }
                 !state.background || retain_preview
             };
-            let result = match shell.execute_with_output(context, Some(&capture)).await {
-                Ok(result) => result,
-                Err(error) => {
-                    ToolResult::failure(&call_id, format!("Background command failed: {error:#}"))
-                }
+            let (result, group) = match shell.execute_with_output(context, Some(&capture)).await {
+                Ok(executed) => executed,
+                Err(error) => (
+                    ToolResult::failure(&call_id, format!("Background command failed: {error:#}")),
+                    None,
+                ),
             };
+            // The job runs until what the shell left running has exited.
+            // Its result is not recorded before, so the job counts as running.
+            if let Some(group) = group {
+                let (adopt, adopted) = oneshot::channel();
+                let group = match orphan_sender.send(Orphaned {
+                    result: result.clone(),
+                    group,
+                    adopt,
+                }) {
+                    Ok(()) => adopted.await.ok(),
+                    Err(orphaned) => Some(orphaned.group),
+                };
+                if let Some(mut group) = group {
+                    // Stopping the job kills the group when it drops here.
+                    tokio::select! {
+                        biased;
+                        () = task_cancel.cancelled() => {}
+                        () = group.exited() => {}
+                    }
+                }
+            }
             let output = result.output();
             let output = truncate_utf8(&output, MAX_LINE_BYTES).to_owned();
             let summary = if result.is_success() {
@@ -480,13 +515,14 @@ impl BackgroundExecTool {
             }
             result
         });
-        BackgroundJob {
+        let job = BackgroundJob {
             id,
             cancel,
             state,
             task: Some(task),
             finished,
-        }
+        };
+        (job, orphan_receiver)
     }
 }
 
@@ -586,13 +622,13 @@ impl Tool for BackgroundExecTool {
                 let log = std::env::temp_dir().join(format!("flsh-job-{id}.log"));
                 ctx.args["command"] = json!(outliving_command(command, &log));
             }
-            let job = self.spawn_job(id, &ctx, cwd, false);
+            let (job, _) = self.spawn_job(id, &ctx, cwd, false);
             self.processes.announce(&job, ctx.tool_call_id, command);
             jobs.push(job);
             return Ok(dir.report(background_result(ctx.tool_call_id, id)));
         }
         let request = request.context("foreground execution requires a background control")?;
-        let mut job = self.spawn_job(Uuid::new_v4(), &ctx, cwd, true);
+        let (mut job, mut orphaned) = self.spawn_job(Uuid::new_v4(), &ctx, cwd, true);
         let after = match self.processes.background_after_ms.load(Ordering::Relaxed) {
             0 => None,
             _ if ctx.args.get("timeout_secs").is_some() => None,
@@ -606,7 +642,10 @@ impl Tool for BackgroundExecTool {
         };
         tokio::pin!(automatic);
         let mut can_background = true;
+        // False once the job ended without leftovers to adopt.
+        let mut watch_orphans = true;
         loop {
+            let mut orphan = None;
             let automatic = tokio::select! {
                 biased;
                 () = ctx.cancel_token().cancelled() => {
@@ -617,6 +656,18 @@ impl Tool for BackgroundExecTool {
                 }
                 () = request.requested(), if can_background => false,
                 () = &mut automatic, if can_background => true,
+                received = &mut orphaned, if watch_orphans => {
+                    match received {
+                        Ok(left) => {
+                            orphan = Some(left);
+                            false
+                        }
+                        Err(_) => {
+                            watch_orphans = false;
+                            continue;
+                        }
+                    }
+                }
             };
             let mut jobs = self
                 .processes
@@ -624,6 +675,16 @@ impl Tool for BackgroundExecTool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if !make_room(&mut jobs) {
+                if let Some(left) = orphan.take() {
+                    // Left running and untracked, as a command's leftovers were
+                    // before jobs could adopt them.
+                    left.group.release();
+                    let mut result = left.result;
+                    result.append_text(&format!(
+                        "\n[Processes this command left running were not tracked: the background process limit ({MAX_JOBS}) was reached.]"
+                    ));
+                    return Ok(dir.report(result));
+                }
                 ctx.progress("Background process limit reached (32). This command is still running in the foreground.");
                 can_background = false;
                 continue;
@@ -636,6 +697,21 @@ impl Tool for BackgroundExecTool {
             let id = job.id;
             self.processes.announce(&job, ctx.tool_call_id, command);
             jobs.push(job);
+            if let Some(left) = orphan {
+                let mut result = left.result;
+                result.append_text(&format!(
+                    "\n[Processes this command left running continue as background process {id}. Use process with action=status or action=stop.]"
+                ));
+                let _ = left.adopt.send(left.group);
+                return Ok(dir.report(result));
+            }
+            // Leftovers that arrived as the command was moved to the background.
+            // Closed first, so leftovers that come later go back to the job
+            // instead of being dropped here, which would kill them.
+            orphaned.close();
+            if let Ok(left) = orphaned.try_recv() {
+                let _ = left.adopt.send(left.group);
+            }
             if automatic {
                 let secs = after.map_or(0, |after| after.as_secs());
                 return Ok(dir.report(ToolResult::success(
@@ -1528,5 +1604,100 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(jobs.running(), 0);
+    }
+
+    /// Runs `command` in the foreground, with a background request available.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn foreground(exec: &BackgroundExecTool, command: &str) -> ToolResult {
+        let cancel = CancellationToken::new();
+        let request = BackgroundRequest::default();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            exec.execute(
+                ToolContext::new("call", json!({ "command": command }), None, &cancel)
+                    .with_background_request(&request),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn processes_left_running_by_a_foreground_command_become_a_background_job() {
+        use tokio::io::Interest;
+        use tokio::io::unix::AsyncFd;
+
+        let cwd = tempdir().unwrap();
+        let exec = BackgroundExecTool::new(Arc::new(shell(cwd.path())));
+        let jobs = exec.jobs();
+        let mut events = jobs.subscribe();
+        let command = "sleep 30 > /dev/null 2>&1 & echo $!";
+        let result = foreground(&exec, command).await;
+        assert!(result.is_success(), "{}", result.output());
+        let output = result.output();
+        let pid: libc::pid_t = output.lines().nth(1).unwrap().parse().unwrap();
+        let note = output.lines().last().unwrap();
+        assert!(
+            note.starts_with(
+                "[Processes this command left running continue as background process "
+            ),
+            "{output}"
+        );
+        let Some(JobEvent::Started {
+            id,
+            tool_call_id,
+            command: started,
+        }) = events.recv().await
+        else {
+            panic!("the leftover should be announced as a job");
+        };
+        assert_eq!((tool_call_id.as_str(), started.as_str()), ("call", command));
+        assert!(note.contains(&id.to_string()));
+        assert_eq!(jobs.running(), 1);
+
+        let process = crate::bash::ProcessHandle::open(pid).unwrap();
+        // SAFETY: The handle owns its pidfd, which stays open while registered.
+        let exit = unsafe { AsyncFd::register_with_interest(process, Interest::READABLE) }.unwrap();
+        assert!(jobs.stop(id));
+        let Some(JobEvent::Ended { id: ended, end, .. }) = events.recv().await else {
+            panic!("the job should report its end");
+        };
+        assert_eq!((ended, end), (id, JobEnd::Stopped));
+        let _ = tokio::time::timeout(Duration::from_secs(5), exit.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(jobs.running(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_job_adopted_from_leftovers_ends_when_they_exit() {
+        let cwd = tempdir().unwrap();
+        let exec = BackgroundExecTool::new(Arc::new(shell(cwd.path())));
+        let mut events = exec.jobs().subscribe();
+        let result = foreground(&exec, "(sleep 1) >/dev/null 2>&1 &").await;
+        assert!(result.output().contains("continue as background process"));
+        let Some(JobEvent::Started { id, .. }) = events.recv().await else {
+            panic!("the leftover should be announced as a job");
+        };
+        let Some(JobEvent::Ended { id: ended, end, .. }) = events.recv().await else {
+            panic!("the job should report its end");
+        };
+        assert_eq!((ended, end), (id, JobEnd::Completed));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_command_that_leaves_nothing_running_is_not_a_job() {
+        let cwd = tempdir().unwrap();
+        let exec = BackgroundExecTool::new(Arc::new(shell(cwd.path())));
+        let mut events = exec.jobs().subscribe();
+        let result = foreground(&exec, "echo hi").await;
+        assert_eq!(result.output(), "[exit code: 0]\nhi");
+        assert!(events.try_recv().is_err());
+        assert!(exec.processes.jobs.lock().unwrap().is_empty());
     }
 }

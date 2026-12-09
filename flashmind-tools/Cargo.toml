@@ -59,7 +59,7 @@ flashmind-llm = { workspace = true, optional = true }
 flashmind-core = { workspace = true, optional = true }
 flashmind-skills = { workspace = true, optional = true }
 
-tokio = { workspace = true, features = ["sync", "time", "process", "fs", "io-util", "rt", "macros"] }
+tokio = { workspace = true, features = ["sync", "time", "process", "fs", "io-util", "rt", "macros", "net"] }
 tokio-util = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
