@@ -268,12 +268,15 @@ enum Command {
         /// Filter by model feature
         #[arg(short = 'f', long = "feature")]
         feature: Option<flashmind_types::ModelCategory>,
+        /// Keep only models whose output is this
+        #[arg(long, value_enum)]
+        output: Option<models::Output>,
         /// List upstream OpenRouter providers serving a model (e.g. `openrouter:anthropic/claude-opus-5.5`)
         #[arg(
             long = "providers",
             alias = "endpoints",
             value_name = "MODEL",
-            conflicts_with_all = ["provider", "provider_filter", "feature"]
+            conflicts_with_all = ["provider", "provider_filter", "feature", "output"]
         )]
         providers_for: Option<String>,
         /// Print JSON output (with `--providers`)
@@ -456,6 +459,7 @@ async fn main() -> Result<()> {
             ref provider,
             ref provider_filter,
             ref feature,
+            output,
             ref providers_for,
             json,
         }) => {
@@ -469,6 +473,7 @@ async fn main() -> Result<()> {
                     Some(feature) => Some(*feature),
                     None => cli.model.as_deref().map(str::parse).transpose()?,
                 },
+                output,
                 &config,
             )
             .await;
@@ -1279,6 +1284,15 @@ mod cli_tests {
                 matches!(cli.command, Some(Command::Models { provider_filter: Some(flashmind_types::Provider::OpenRouter), feature: Some(ref feature), .. }) if *feature == flashmind_types::ModelCategory::ImageToVideo)
             );
         }
+        let cli =
+            Cli::try_parse_from(["flsh", "models", "-f", "tools", "--output", "text"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Models {
+                output: Some(models::Output::Text),
+                ..
+            })
+        ));
         let cli = Cli::try_parse_from([
             "flsh",
             "models",

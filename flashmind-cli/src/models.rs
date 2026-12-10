@@ -3,19 +3,47 @@ use std::sync::Arc;
 use anyhow::Result;
 use flashmind_llm::openrouter::{ModelEndpoint, OpenRouterProvider, fetch_model_endpoints};
 use flashmind_tools::{ToolBuilder, list_models::list_models};
-use flashmind_types::{ApiKey, ModelCategory, Provider, ProviderRegistry};
+use flashmind_types::{ApiKey, ModelCategory, ModelInfo, Provider, ProviderRegistry};
 
 use crate::config::Config;
 use crate::interactive::configured_providers;
 use crate::provider::build_provider;
 
+/// What a listed model's output has to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Output {
+    /// Text only: no images, video, audio or 3D.
+    Text,
+}
+
+impl Output {
+    fn matches(self, model: &ModelInfo) -> bool {
+        match self {
+            Self::Text => !MEDIA_OUTPUT.iter().any(|media| media.matches(model)),
+        }
+    }
+}
+
+/// The categories whose models make more than text.
+const MEDIA_OUTPUT: [ModelCategory; 5] = [
+    ModelCategory::ImageGeneration,
+    ModelCategory::ImageToVideo,
+    ModelCategory::VideoGeneration,
+    ModelCategory::Tts,
+    ModelCategory::ThreeD,
+];
+
 pub(crate) async fn run(
     filter: Option<&Provider>,
     feature: Option<ModelCategory>,
+    output: Option<Output>,
     config: &Config,
 ) -> Result<()> {
     let registry = catalogs(filter, config)?;
     let mut models = list_models(&registry, feature, filter, None).await?;
+    if let Some(output) = output {
+        models.retain(|model| output.matches(model));
+    }
     // Newest first, as the interactive model picker orders them.
     models.sort_by(|a, b| {
         b.created_at
@@ -168,6 +196,27 @@ mod tests {
                     .all(|model| model.id.starts_with(&format!("{provider}:")))
             );
         }
+    }
+
+    #[test]
+    fn text_output_drops_models_that_make_media() {
+        let model = |capabilities| ModelInfo {
+            id: "example".into(),
+            name: None,
+            created_at: None,
+            context_length: None,
+            max_completion_tokens: None,
+            capabilities,
+            categories: vec![],
+            pricing: Default::default(),
+            image: Default::default(),
+        };
+        assert!(Output::Text.matches(&model(Default::default())));
+        let images = flashmind_types::ModelCapabilities {
+            image_generation: true,
+            ..Default::default()
+        };
+        assert!(!Output::Text.matches(&model(images)));
     }
 
     #[test]

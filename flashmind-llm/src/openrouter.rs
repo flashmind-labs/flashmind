@@ -702,7 +702,7 @@ impl OpenRouterProvider {
             .any(|p| p == "include_reasoning" || p == "reasoning");
 
         ModelCapabilities {
-            tool_calling: true,
+            tool_calling: entry.supported_parameters.iter().any(|p| p == "tools"),
             images: input.iter().any(|m| m == "image"),
             documents: input.iter().any(|m| m == "file"),
             video: input.iter().any(|m| m == "video"),
