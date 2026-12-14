@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.14 - 2026-12-14
+
+### Added
+
+- `flsh models --output text` filters the model listing to text-only models,
+  excluding image, video, audio and 3D generation models.
+
+### Fixed
+
+- OpenRouter model listings now read tool-calling support from each catalog
+  entry's `supported_parameters` instead of assuming every model supports tools.
+- Processes a command leaves running, such as `./job.sh > out 2>&1 &`, now
+  show up as background tasks that can be checked and stopped, on Linux and
+  macOS. Before, they kept running untracked.
+
 ## 0.4.13 - 2026-12-09
 
 ### Fixed
