@@ -11,7 +11,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use flashmind_types::{AgentEvent, AgentInput, AgentLlmConfig, Model, ToolGate};
+use flashmind_types::{AgentEvent, AgentInput, AgentLlmConfig, LlmProvider, Model, ToolGate};
 
 use crate::agent::{Agent, CompactionOverride};
 use crate::conversation::{Conversation, ConversationEntry};
@@ -213,6 +213,7 @@ impl AgentManager {
             cancel: CancellationToken::new(),
             model: agent.llm().model.clone(),
             pending_model: None,
+            pending_provider: None,
             activity: Activity::new(),
         }));
         let status = Arc::new(Mutex::new(AgentStatus::Running { turn: 0 }));
@@ -371,6 +372,14 @@ impl AgentManager {
         self.conversation(id)?.set_model(model)
     }
 
+    /// Replace the provider used by retained subagents on the same provider
+    /// before their next model request.
+    pub fn set_provider(&self, provider: Arc<dyn LlmProvider>) {
+        for handle in self.conversations() {
+            handle.set_provider(provider.clone());
+        }
+    }
+
     pub async fn status(&self, id: Uuid) -> anyhow::Result<AgentStatus> {
         Ok(self.conversation(id)?.status())
     }
@@ -436,10 +445,14 @@ async fn run_agent(mut ctx: SpawnContext) {
     // Before the first request, so the saved conversation exists while it runs.
     ctx.save.open().await;
     while let Some((entry, cancel)) = next_message(&ctx).await {
-        {
+        let pending_provider = {
             let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             state.activity = Activity::new();
             state.record(SubagentEvent::User(entry.clone()));
+            state.pending_provider.take()
+        };
+        if let Some(provider) = pending_provider {
+            ctx.agent.set_provider(provider);
         }
         ctx.conversation.add(entry);
         let mut outcome = AgentStatus::Completed {
@@ -457,9 +470,12 @@ async fn run_agent(mut ctx: SpawnContext) {
                 ctx.max_iterations,
                 || {
                     let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let model = state.pending_model.take()?;
-                    state.model = model.clone();
-                    Some(model)
+                    let provider = state.pending_provider.take();
+                    let model = state.pending_model.take();
+                    if let Some(model) = &model {
+                        state.model = model.clone();
+                    }
+                    (provider, model)
                 },
                 move |conversation| {
                     let save = save.clone();
@@ -1149,6 +1165,7 @@ mod tests {
             cancel: CancellationToken::new(),
             model: "ollama:example".parse().unwrap(),
             pending_model: None,
+            pending_provider: None,
             activity: Activity::new(),
         };
         let mut text = RunOfText::default();
@@ -1496,5 +1513,64 @@ mod tests {
             AgentStatus::Cancelled
         ));
         assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn set_provider_updates_retained_subagents_on_matching_provider() {
+        #[derive(Default)]
+        struct OpenRouterRecording(Mutex<Vec<CompletionRequest>>);
+
+        #[async_trait]
+        impl LlmProvider for OpenRouterRecording {
+            fn name(&self) -> &str {
+                "openrouter"
+            }
+
+            fn provider(&self) -> Provider {
+                Provider::OpenRouter
+            }
+
+            fn complete(&self, request: CompletionRequest) -> CompletionStream {
+                self.0.lock().unwrap().push(request);
+                Box::pin(futures_util::stream::iter([
+                    Ok(StreamEvent::ContentDelta("Done.".into())),
+                    Ok(StreamEvent::Finished(FinishReason::Stop)),
+                ]))
+            }
+        }
+
+        let first = Arc::new(OpenRouterRecording::default());
+        let second = Arc::new(OpenRouterRecording::default());
+        let unrelated = Arc::new(RecordingProvider::default());
+        let manager = AgentManager::new(2, 1);
+        let id = manager
+            .spawn(
+                SpawnBuilder::new("First task.", first.clone())
+                    .llm(AgentLlmConfig::new(
+                        "openrouter:vendor/example".parse().unwrap(),
+                    ))
+                    .name("worker"),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), manager.wait(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.0.lock().unwrap().len(), 1);
+
+        manager.set_provider(unrelated.clone());
+        manager.set_provider(second.clone());
+        manager
+            .follow_up(id, ConversationEntry::user("Second task."))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), manager.wait(id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(first.0.lock().unwrap().len(), 1);
+        assert_eq!(second.0.lock().unwrap().len(), 1);
+        assert!(unrelated.requests.lock().unwrap().is_empty());
     }
 }

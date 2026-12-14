@@ -705,7 +705,7 @@ impl Agent {
             cancel_token,
             input,
             max_iterations,
-            || None,
+            || (None, None),
             |_| Box::pin(async {}),
         )
     }
@@ -718,7 +718,7 @@ impl Agent {
         cancel_token: CancellationToken,
         input: AgentInput,
         max_iterations: Option<usize>,
-        mut next_model: impl FnMut() -> Option<Model> + 'a,
+        mut next_change: impl FnMut() -> (Option<Arc<dyn LlmProvider>>, Option<Model>) + 'a,
         mut checkpoint: impl for<'c> FnMut(&'c mut Conversation) -> BoxFuture<'c, ()> + Send + 'a,
     ) -> impl Stream<Item = AgentEvent> + 'a {
         let cancel_token = cancel_token.child_token();
@@ -735,7 +735,11 @@ impl Agent {
                 };
                 match boundary {
                     Ok(RunBoundary::BeforeModel) => {
-                        if let Some(model) = next_model() {
+                        let (provider, model) = next_change();
+                        if let Some(provider) = provider {
+                            self.set_provider(provider);
+                        }
+                        if let Some(model) = model {
                             self.llm.model = model;
                             self.refresh_features().await;
                             yield AgentEvent::Status(format!("Model changed to {}", self.llm.model));

@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -12,7 +12,7 @@ use agent_client_protocol::{
     Error,
     v1::schema::{SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption},
 };
-use flashmind_core::Agent;
+use flashmind_core::{Agent, AgentManager};
 use flashmind_memory::session::SessionStore;
 use flashmind_types::{LlmProvider, Model, ModelCapabilities, ModelPricing, ReasoningLevel};
 use tokio::time::timeout;
@@ -31,6 +31,7 @@ const MAX_MODELS: usize = 500;
 struct Selection {
     model: Model,
     provider: Arc<dyn LlmProvider>,
+    config_version: u64,
     pricing: ModelPricing,
     capabilities: ModelCapabilities,
     context_window: Option<u32>,
@@ -41,6 +42,7 @@ struct Selection {
 pub(super) struct Settings {
     level: AsyncMutex<ReasoningLevel>,
     images: AtomicBool,
+    applied_version: AtomicU64,
     selected: AsyncMutex<Selection>,
     store: Option<SessionStore>,
     key: String,
@@ -55,9 +57,11 @@ impl Settings {
         Self {
             level: AsyncMutex::new(opened.agent.llm().reasoning),
             images: AtomicBool::new(opened.agent.capabilities().images),
+            applied_version: AtomicU64::new(opened.config_version),
             selected: AsyncMutex::new(Selection {
                 model,
                 provider,
+                config_version: opened.config_version,
                 options,
                 pricing: ModelPricing::default(),
                 capabilities: opened.agent.capabilities(),
@@ -104,10 +108,12 @@ impl Settings {
             return Err(Error::invalid_params().data("expected provider:model"));
         }
         let mut selected = self.selected.lock().await;
-        if selected.model == model {
+        let config_version = self.opener.config_version();
+        let config_changed = selected.config_version != config_version;
+        if selected.model == model && !config_changed {
             return Ok(());
         }
-        let provider = if model.provider == selected.model.provider {
+        let provider = if model.provider == selected.model.provider && !config_changed {
             selected.provider.clone()
         } else {
             self.opener
@@ -130,6 +136,7 @@ impl Settings {
         *selected = Selection {
             model,
             provider,
+            config_version,
             pricing,
             options,
             capabilities,
@@ -140,14 +147,44 @@ impl Settings {
 
     /// The running call keeps its model; the next turn uses the latest selection.
     pub(super) async fn apply(&self, opened: &mut Opened) {
-        self.apply_to(&mut opened.agent, &mut opened.meter).await;
+        let previous_version = self.applied_version.load(Ordering::Relaxed);
+        self.apply_to(
+            &mut opened.agent,
+            &mut opened.meter,
+            opened.subagents.as_deref(),
+        )
+        .await;
+        if self.applied_version.load(Ordering::Relaxed) != previous_version
+            && let Some(titles) = self.opener.titles()
+        {
+            opened.titles = titles;
+        }
     }
 
     /// Puts the latest selection on `agent`, between turns or before a
     /// retry. Says whether the model changed.
-    pub(super) async fn apply_to(&self, agent: &mut Agent, meter: &mut Meter) -> bool {
-        let selected = self.selected.lock().await;
+    pub(super) async fn apply_to(
+        &self,
+        agent: &mut Agent,
+        meter: &mut Meter,
+        subagents: Option<&AgentManager>,
+    ) -> bool {
+        let mut selected = self.selected.lock().await;
+        let config_version = self.opener.config_version();
+        if selected.config_version != config_version {
+            match self.opener.provider(&selected.model) {
+                Ok(provider) => selected.provider = provider,
+                Err(error) => {
+                    tracing::warn!(
+                        model = %selected.model,
+                        "keeping previous provider after config reload: {error:#}"
+                    );
+                }
+            }
+            selected.config_version = config_version;
+        }
         let switched = agent.llm().model != selected.model;
+        let reconfigured = self.applied_version.load(Ordering::Relaxed) != selected.config_version;
         if switched {
             agent.set_provider(selected.provider.clone());
             agent.llm_mut().model = selected.model.clone();
@@ -156,6 +193,30 @@ impl Settings {
                 .store(selected.capabilities.images, Ordering::Relaxed);
             self.opener.configure_model(agent);
             meter.switch_model(selected.model.clone(), selected.pricing.clone());
+            self.applied_version
+                .store(selected.config_version, Ordering::Relaxed);
+        } else if reconfigured {
+            agent.set_provider(selected.provider.clone());
+            self.opener.configure_model(agent);
+            self.applied_version
+                .store(selected.config_version, Ordering::Relaxed);
+        }
+        if (switched || reconfigured)
+            && let Some(subagents) = subagents
+        {
+            subagents.set_provider(selected.provider.clone());
+            if reconfigured {
+                let mut updated = vec![selected.model.provider.clone()];
+                for handle in subagents.conversations() {
+                    let child_model = handle.model();
+                    if !updated.contains(&child_model.provider) {
+                        updated.push(child_model.provider.clone());
+                        if let Ok(provider) = self.opener.provider(&child_model) {
+                            subagents.set_provider(provider);
+                        }
+                    }
+                }
+            }
         }
         agent.llm_mut().reasoning = *self.level.lock().await;
         switched

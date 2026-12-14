@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use flashmind_types::{AgentEvent, Model};
+use flashmind_types::{AgentEvent, LlmProvider, Model};
 use tokio::sync::{Notify, mpsc::UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -108,6 +108,7 @@ pub(crate) struct SessionState {
     pub cancel: CancellationToken,
     pub model: Model,
     pub pending_model: Option<Model>,
+    pub pending_provider: Option<Arc<dyn LlmProvider>>,
     pub activity: Activity,
 }
 
@@ -180,6 +181,17 @@ impl AgentHandle {
         }
         state.pending_model = Some(model);
         Ok(())
+    }
+
+    pub(crate) fn set_provider(&self, provider: Arc<dyn LlmProvider>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let current = state
+            .pending_model
+            .as_ref()
+            .map_or(&state.model.provider, |model| &model.provider);
+        if !state.closed && *current == provider.provider() {
+            state.pending_provider = Some(provider);
+        }
     }
 
     /// What the agent has done in its current or last response.
@@ -323,6 +335,7 @@ mod tests {
             cancel: CancellationToken::new(),
             model: "ollama:example".parse().unwrap(),
             pending_model: None,
+            pending_provider: None,
             activity: Activity::new(),
         }
     }

@@ -355,6 +355,7 @@ impl Opener for Scripted {
             super::open::Saved::new(flashmind_memory::session::SessionStore::in_memory(), &key)?;
         Ok(Opened {
             key,
+            config_version: 0,
             agent,
             conversation: crate::session::new_conversation("You are a test."),
             system_instructions: SystemInstructions::default(),
@@ -4298,4 +4299,693 @@ async fn a_result_that_finishes_during_a_stopped_turn_waits_for_the_next_prompt(
             .iter()
             .any(|message| message.content.contains("Subagent reviewer"))
     );
+}
+
+enum StubOpenRouterReply {
+    Text(&'static str),
+    Delegate {
+        task: &'static str,
+        name: &'static str,
+    },
+    Communicate {
+        agent: &'static str,
+        message: &'static str,
+    },
+}
+
+struct StubOpenRouter {
+    base_url: String,
+    replies: Arc<Mutex<VecDeque<StubOpenRouterReply>>>,
+    chat_requests: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+impl StubOpenRouter {
+    async fn start(replies: impl IntoIterator<Item = StubOpenRouterReply>) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let replies = Arc::new(Mutex::new(replies.into_iter().collect::<VecDeque<_>>()));
+        let chat_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_replies = replies.clone();
+        let server_requests = chat_requests.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let replies = server_replies.clone();
+                let chat_requests = server_requests.clone();
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        data.extend_from_slice(&buf[..n]);
+                        if header_end.is_none()
+                            && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos);
+                            let headers = String::from_utf8_lossy(&data[..pos]);
+                            content_length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                        }
+                        if let Some(pos) = header_end
+                            && data.len() >= pos + 4 + content_length
+                        {
+                            break;
+                        }
+                    }
+                    let Some(pos) = header_end else {
+                        return;
+                    };
+                    let headers = String::from_utf8_lossy(&data[..pos]);
+                    let first_line = headers.lines().next().unwrap_or_default();
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default();
+                    let path = parts.next().unwrap_or_default();
+                    let body_bytes = &data[pos + 4..pos + 4 + content_length];
+
+                    let (status, content_type, response_body) = match (method, path) {
+                        ("GET", "/api/v1/models") => (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "data": [
+                                    {
+                                        "id": "deepseek/deepseek-v4.1-flash-1214",
+                                        "name": "DeepSeek Flash",
+                                        "context_length": 200_000,
+                                        "supported_parameters": ["tools"],
+                                        "pricing": {
+                                            "prompt": "0.000001",
+                                            "completion": "0.000002"
+                                        }
+                                    },
+                                    {
+                                        "id": "vendor/second-model",
+                                        "name": "Second Model",
+                                        "context_length": 128_000,
+                                        "supported_parameters": ["tools"],
+                                        "pricing": {
+                                            "prompt": "0.000001",
+                                            "completion": "0.000002"
+                                        }
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        ),
+                        ("GET", p)
+                            if p.starts_with("/api/v1/models?")
+                                || p == "/api/v1/images/models"
+                                || p == "/api/v1/videos/models" =>
+                        {
+                            ("200 OK", "application/json", r#"{"data":[]}"#.to_owned())
+                        }
+                        ("POST", "/api/v1/chat/completions") => {
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(body_bytes).unwrap();
+                            chat_requests.lock().unwrap().push(parsed);
+                            let reply = replies
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or(StubOpenRouterReply::Text("Done."));
+                            let sse = match reply {
+                                StubOpenRouterReply::Text(answer) => format!(
+                                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                                    json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {"content": answer},
+                                            "finish_reason": null
+                                        }]
+                                    }),
+                                    json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {},
+                                            "finish_reason": "stop"
+                                        }],
+                                        "usage": {
+                                            "prompt_tokens": 10,
+                                            "completion_tokens": 5,
+                                            "total_tokens": 15
+                                        }
+                                    })
+                                ),
+                                StubOpenRouterReply::Delegate { task, name } => format!(
+                                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                                    json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {
+                                                "tool_calls": [{
+                                                    "index": 0,
+                                                    "id": "call-delegate",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "delegate",
+                                                        "arguments": json!({"task": task, "name": name}).to_string()
+                                                    }
+                                                }]
+                                            },
+                                            "finish_reason": null
+                                        }]
+                                    }),
+                                    json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {},
+                                            "finish_reason": "tool_calls"
+                                        }]
+                                    })
+                                ),
+                                StubOpenRouterReply::Communicate { agent, message } => format!(
+                                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                                    json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {
+                                                "tool_calls": [{
+                                                    "index": 0,
+                                                    "id": "call-communicate",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": "communicate",
+                                                        "arguments": json!({"agent": agent, "message": message}).to_string()
+                                                    }
+                                                }]
+                                            },
+                                            "finish_reason": null
+                                        }]
+                                    }),
+                                    json!({
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {},
+                                            "finish_reason": "tool_calls"
+                                        }]
+                                    })
+                                ),
+                            };
+                            ("200 OK", "text/event-stream", sse)
+                        }
+                        _ => ("404 Not Found", "application/json", "{}".to_owned()),
+                    };
+
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                        response_body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        Self {
+            base_url,
+            replies,
+            chat_requests,
+        }
+    }
+}
+
+fn atomic_write_config(config_path: &Path, contents: &str) {
+    let tmp = config_path.with_extension("toml.tmp");
+    std::fs::write(&tmp, contents).unwrap();
+    std::fs::rename(&tmp, config_path).unwrap();
+}
+
+#[tokio::test]
+async fn atomic_config_reload_updates_same_model_openrouter_routing_and_autocompact() {
+    use clap::Parser;
+    use flashmind_memory::session::SessionStore;
+
+    let stub = StubOpenRouter::start([
+        StubOpenRouterReply::Text("First turn."),
+        StubOpenRouterReply::Text("Second turn."),
+        StubOpenRouterReply::Text("Third turn after invalid config."),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let config_path = dir.path().join("config.toml");
+
+    // Start with an initial config before constructing FlshOpener, then replace
+    // it atomically before opening the session so `FlshOpener::open` itself
+    // picks up the pre-open change.
+    atomic_write_config(
+        &config_path,
+        &format!(
+            r#"
+model = "openrouter:vendor/second-model"
+[providers.openrouter]
+api_key = "example-key"
+url = "{}"
+"#,
+            stub.base_url
+        ),
+    );
+    let cli = crate::Cli::try_parse_from([
+        "flsh",
+        "--title-model",
+        "off",
+        "--tools",
+        "read",
+        "-e",
+        "trace_tag=7",
+        "acp",
+    ])
+    .unwrap();
+    let live = crate::config::LiveConfig::without_env(config_path.clone(), &cli).unwrap();
+    let titles = TitleWriter::new(&cli, &live.current(&cli)).unwrap();
+    let opener = super::FlshOpener::new(cli, live, titles).with_store(SessionStore::in_memory());
+
+    // Atomic update before `session/new` switches default model and sets initial quantizations.
+    atomic_write_config(
+        &config_path,
+        &format!(
+            r#"
+model = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+[providers.openrouter]
+api_key = "example-key"
+url = "{}"
+[openrouter.routing]
+quantizations = ["fp16", "bf16"]
+"#,
+            stub.base_url
+        ),
+    );
+
+    connect_opener(opener, async |cx, mut updates| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let id = cx
+            .send_request(NewSessionRequest::new(cwd.clone()))
+            .block_task()
+            .await?
+            .session_id;
+        drain(&mut updates);
+
+        cx.send_request(PromptRequest::new(id.clone(), text("Turn one")))
+            .block_task()
+            .await?;
+        drain(&mut updates);
+
+        {
+            let requests = stub.chat_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["model"], "deepseek/deepseek-v4.1-flash-1214");
+            assert_eq!(requests[0]["trace_tag"], 7);
+            assert_eq!(
+                requests[0]["provider"]["quantizations"],
+                json!(["fp16", "bf16"])
+            );
+            assert!(requests[0]["provider"].get("only").is_none());
+        }
+
+        // Between turns on the same `openrouter:` model, atomically replace `config.toml`
+        // to clear quantizations, pin `only = ["cloudflare"]`, and lower autocompact tokens.
+        atomic_write_config(
+            &config_path,
+            &format!(
+                r#"
+model = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+[providers.openrouter]
+api_key = "example-key"
+url = "{}"
+[openrouter.routing]
+quantizations = ["fp16", "bf16"]
+[openrouter.model_quantizations]
+"deepseek/deepseek-v4.1-flash-1214" = []
+[settings."openrouter:deepseek/deepseek-v4.1-flash-1214".routing]
+only = ["cloudflare"]
+[autocompact]
+enable = true
+tokens = 64000
+"#,
+                stub.base_url
+            ),
+        );
+
+        cx.send_request(PromptRequest::new(id.clone(), text("Turn two")))
+            .block_task()
+            .await?;
+        drain(&mut updates);
+
+        {
+            let requests = stub.chat_requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1]["model"], "deepseek/deepseek-v4.1-flash-1214");
+            assert_eq!(requests[1]["trace_tag"], 7);
+            assert_eq!(requests[1]["provider"]["only"], json!(["cloudflare"]));
+            assert!(
+                requests[1]["provider"].get("quantizations").is_none(),
+                "expected empty quantization list to clear inherited filter: {}",
+                requests[1]["provider"]
+            );
+        }
+
+        cx.send_request(PromptRequest::new(id.clone(), text("/autocompact")))
+            .block_task()
+            .await?;
+        let said = message(&drain(&mut updates));
+        assert!(
+            said.contains("Auto-compact: at 64000 of 200000 tokens"),
+            "unexpected autocompact output: {said}"
+        );
+
+        // Temporarily invalid TOML must keep the last good config without failing the turn.
+        atomic_write_config(&config_path, "[openrouter\ninvalid = ");
+        let done = cx
+            .send_request(PromptRequest::new(id.clone(), text("Turn three")))
+            .block_task()
+            .await?;
+        assert_eq!(done.stop_reason, StopReason::EndTurn);
+        drain(&mut updates);
+        {
+            let requests = stub.chat_requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[2]["provider"]["only"], json!(["cloudflare"]));
+            assert_eq!(requests[2]["trace_tag"], 7);
+        }
+
+        // Per-model autocompact disable also takes effect on reload.
+        atomic_write_config(
+            &config_path,
+            &format!(
+                r#"
+model = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+[providers.openrouter]
+api_key = "example-key"
+url = "{}"
+[auto_compact_models."openrouter:deepseek/deepseek-v4.1-flash-1214"]
+enabled = false
+"#,
+                stub.base_url
+            ),
+        );
+        cx.send_request(PromptRequest::new(id, text("/autocompact")))
+            .block_task()
+            .await?;
+        let said = message(&drain(&mut updates));
+        assert!(
+            said.contains("Auto-compact: off"),
+            "unexpected autocompact output: {said}"
+        );
+
+        Ok(())
+    })
+    .await;
+    let _ = stub.replies;
+}
+
+#[tokio::test]
+async fn switching_between_openrouter_models_after_config_change_picks_up_new_routing() {
+    use agent_client_protocol::v1::schema::SetSessionConfigOptionRequest;
+    use clap::Parser;
+    use flashmind_memory::session::SessionStore;
+
+    let stub = StubOpenRouter::start([
+        StubOpenRouterReply::Text("First model answer."),
+        StubOpenRouterReply::Text("Second model answer."),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let config_path = dir.path().join("config.toml");
+
+    atomic_write_config(
+        &config_path,
+        &format!(
+            r#"
+model = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+[providers.openrouter]
+api_key = "example-key"
+url = "{}"
+[openrouter.routing]
+quantizations = ["fp16"]
+"#,
+            stub.base_url
+        ),
+    );
+    let cli =
+        crate::Cli::try_parse_from(["flsh", "--title-model", "off", "--tools", "read", "acp"])
+            .unwrap();
+    let live = crate::config::LiveConfig::without_env(config_path.clone(), &cli).unwrap();
+    let titles = TitleWriter::new(&cli, &live.current(&cli)).unwrap();
+    let opener = super::FlshOpener::new(cli, live, titles).with_store(SessionStore::in_memory());
+
+    connect_opener(opener, async |cx, mut updates| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let id = cx
+            .send_request(NewSessionRequest::new(cwd.clone()))
+            .block_task()
+            .await?
+            .session_id;
+
+        cx.send_request(PromptRequest::new(id.clone(), text("First prompt")))
+            .block_task()
+            .await?;
+        drain(&mut updates);
+
+        // Atomically add routing rules for another `openrouter:` model, then switch to it.
+        atomic_write_config(
+            &config_path,
+            &format!(
+                r#"
+model = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+[providers.openrouter]
+api_key = "example-key"
+url = "{}"
+[openrouter.routing]
+quantizations = ["fp16"]
+[openrouter.model_quantizations]
+"vendor/second-model" = ["fp8"]
+[settings."openrouter:vendor/second-model".routing]
+only = ["together"]
+[auto_compact_models."openrouter:vendor/second-model"]
+enabled = true
+tokens = 48000
+"#,
+                stub.base_url
+            ),
+        );
+
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            id.clone(),
+            "model",
+            "openrouter:vendor/second-model",
+        ))
+        .block_task()
+        .await?;
+
+        cx.send_request(PromptRequest::new(id.clone(), text("Second prompt")))
+            .block_task()
+            .await?;
+        drain(&mut updates);
+
+        {
+            let requests = stub.chat_requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["model"], "deepseek/deepseek-v4.1-flash-1214");
+            assert_eq!(requests[0]["provider"]["quantizations"], json!(["fp16"]));
+
+            assert_eq!(requests[1]["model"], "vendor/second-model");
+            assert_eq!(requests[1]["provider"]["only"], json!(["together"]));
+            assert_eq!(requests[1]["provider"]["quantizations"], json!(["fp8"]));
+        }
+
+        cx.send_request(PromptRequest::new(id, text("/autocompact")))
+            .block_task()
+            .await?;
+        let said = message(&drain(&mut updates));
+        assert!(
+            said.contains("Auto-compact: at 48000 of 128000 tokens"),
+            "unexpected autocompact output: {said}"
+        );
+
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn delegated_subagents_pick_up_reloaded_openrouter_routing() {
+    use clap::Parser;
+    use flashmind_memory::session::SessionStore;
+
+    let stub = StubOpenRouter::start([StubOpenRouterReply::Delegate {
+        task: "Initial check.",
+        name: "retained-worker",
+    }])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    let config_path = dir.path().join("config.toml");
+
+    atomic_write_config(
+        &config_path,
+        &format!(
+            r#"
+model = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+[providers.openrouter]
+api_key = "example-key"
+url = "{}"
+[openrouter.routing]
+quantizations = ["fp16"]
+"#,
+            stub.base_url
+        ),
+    );
+    let cli = crate::Cli::try_parse_from([
+        "flsh",
+        "--title-model",
+        "off",
+        "--tools",
+        "delegate,communicate",
+        "acp",
+    ])
+    .unwrap();
+    let live = crate::config::LiveConfig::without_env(config_path.clone(), &cli).unwrap();
+    let titles = TitleWriter::new(&cli, &live.current(&cli)).unwrap();
+    let opener = super::FlshOpener::new(cli, live, titles).with_store(SessionStore::in_memory());
+
+    connect_opener(opener, async |cx, _updates| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let id = cx
+            .send_request(NewSessionRequest::new(cwd.clone()))
+            .block_task()
+            .await?
+            .session_id;
+
+        cx.send_request(PromptRequest::new(
+            id.clone(),
+            text("Start retained worker"),
+        ))
+        .block_task()
+        .await?;
+        // 4 requests: parent delegate call, parent post-tool, child turn, parent wake turn.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stub.chat_requests.lock().unwrap().len() < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial delegated worker and wake turn should settle");
+
+        let before_reload = stub.chat_requests.lock().unwrap().len();
+        for (idx, req) in stub.chat_requests.lock().unwrap().iter().enumerate() {
+            assert_eq!(
+                req["provider"]["quantizations"],
+                json!(["fp16"]),
+                "request #{idx} before reload: {req}"
+            );
+            assert!(req["provider"].get("only").is_none());
+        }
+
+        atomic_write_config(
+            &config_path,
+            &format!(
+                r#"
+model = "openrouter:deepseek/deepseek-v4.1-flash-1214"
+[providers.openrouter]
+api_key = "example-key"
+url = "{}"
+[openrouter.routing]
+quantizations = ["fp16"]
+[openrouter.model_quantizations]
+"deepseek/deepseek-v4.1-flash-1214" = []
+[settings."openrouter:deepseek/deepseek-v4.1-flash-1214".routing]
+only = ["cloudflare"]
+"#,
+                stub.base_url
+            ),
+        );
+
+        // Follow up with the already-retained subagent after config reload.
+        stub.replies
+            .lock()
+            .unwrap()
+            .push_back(StubOpenRouterReply::Communicate {
+                agent: "retained-worker",
+                message: "Follow-up check.",
+            });
+        cx.send_request(PromptRequest::new(id.clone(), text("Follow up worker")))
+            .block_task()
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stub.chat_requests.lock().unwrap().len() < before_reload + 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("retained subagent follow-up should reach OpenRouter");
+        // Let any idle wake turn settle before queuing the next scripted tool call.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stub.chat_requests.lock().unwrap().len() < before_reload + 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("retained subagent wake turn should settle");
+
+        let after_followup = stub.chat_requests.lock().unwrap().len();
+
+        // Also spawn a brand-new subagent after config reload.
+        stub.replies
+            .lock()
+            .unwrap()
+            .push_back(StubOpenRouterReply::Delegate {
+                task: "Fresh check.",
+                name: "fresh-worker",
+            });
+        cx.send_request(PromptRequest::new(id, text("Delegate fresh worker")))
+            .block_task()
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while stub.chat_requests.lock().unwrap().len() < after_followup + 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("newly delegated subagent request should reach OpenRouter");
+
+        let requests = stub.chat_requests.lock().unwrap();
+        for (idx, req) in requests.iter().enumerate().skip(before_reload) {
+            assert_eq!(
+                req["provider"]["only"],
+                json!(["cloudflare"]),
+                "request #{idx} should carry reloaded routing: {req}"
+            );
+            assert!(
+                req["provider"].get("quantizations").is_none(),
+                "request #{idx} should clear quantizations: {req}"
+            );
+        }
+        Ok(())
+    })
+    .await;
 }

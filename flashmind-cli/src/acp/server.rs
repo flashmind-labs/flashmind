@@ -1023,6 +1023,7 @@ impl Session {
 
     /// Answers a command flsh runs itself, without the model.
     async fn local(&mut self, command: &str, args: &str) -> Result<String, Error> {
+        self.settings.apply(&mut self.opened).await;
         let agent = &mut self.opened.agent;
         Ok(match command {
             "/status" | "/session" => {
@@ -1231,6 +1232,7 @@ impl Session {
         let Opened {
             agent,
             conversation,
+            subagents,
             tool_sync,
             meter,
             key,
@@ -1298,7 +1300,11 @@ impl Session {
                     }
                     Ok(RunBoundary::Checkpoint(Checkpoint::Recovery)) => {
                         // A model picked during the turn takes over the retry.
-                        if self.settings.apply_to(agent, output.meter).await {
+                        if self
+                            .settings
+                            .apply_to(agent, output.meter, subagents.as_deref())
+                            .await
+                        {
                             output.size = agent.context_window();
                             let model = &agent.llm().model;
                             output
@@ -1477,6 +1483,7 @@ impl Session {
 
     /// Summarizes the conversation in place of a turn, for `/compact`.
     async fn compact(&mut self, cancel: &CancellationToken) -> Result<StopReason, Error> {
+        self.settings.apply(&mut self.opened).await;
         let result = self.compact_stream(cancel).await;
         self.save_transcript().await?;
         result

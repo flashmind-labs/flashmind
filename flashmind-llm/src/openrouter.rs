@@ -49,13 +49,10 @@ use flashmind_types::{
 use metrics;
 use ratelimit::Ratelimiter;
 
-const OPENROUTER_API_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 // Leave room inside the shared catalog deadline to return successful categories.
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions";
 const OPENROUTER_SYSTEM_ONE_URL: &str = "https://openrouter.ai/api/v1/systemone";
-const OPENROUTER_IMAGES_URL: &str = "https://openrouter.ai/api/v1/images";
 
 /// Recovers the invoice when the stream did not carry a charge.
 async fn generation_usage(
@@ -390,6 +387,36 @@ impl OpenRouterProvider {
         self
     }
 
+    /// Override the OpenRouter `/api/v1` base URL used for model, chat and credit requests.
+    pub fn with_base_url(mut self, url: Url) -> Self {
+        self.native_base_url = url.as_str().trim_end_matches('/').to_owned();
+        self
+    }
+
+    fn api_url(&self) -> String {
+        format!("{}/chat/completions", self.native_base_url)
+    }
+
+    fn models_url(&self) -> String {
+        format!("{}/models", self.native_base_url)
+    }
+
+    fn images_url(&self) -> String {
+        format!("{}/images", self.native_base_url)
+    }
+
+    fn videos_url(&self) -> String {
+        format!("{}/videos", self.native_base_url)
+    }
+
+    fn generation_url(&self) -> String {
+        format!("{}/generation", self.native_base_url)
+    }
+
+    fn credits_base_url(&self) -> String {
+        format!("{}/", self.native_base_url)
+    }
+
     /// Override the System One endpoint used by [`decide`](Self::decide).
     ///
     /// Defaults to OpenRouter's `/api/v1/systemone`. Useful for tests and proxies.
@@ -656,7 +683,7 @@ impl OpenRouterProvider {
     async fn fetch_model_entries(&self) -> Option<Vec<ModelEntry>> {
         let resp = match self
             .client
-            .get(OPENROUTER_MODELS_URL)
+            .get(self.models_url())
             .timeout(CATALOG_REQUEST_TIMEOUT)
             .send()
             .await
@@ -988,7 +1015,7 @@ impl LlmProvider for OpenRouterProvider {
     }
 
     async fn credit_balance(&self) -> anyhow::Result<Option<CreditBalance>> {
-        self.fetch_credit_balance("https://openrouter.ai/api/v1/")
+        self.fetch_credit_balance(&self.credits_base_url())
             .await
             .map(Some)
     }
@@ -1005,7 +1032,7 @@ impl LlmProvider for OpenRouterProvider {
         // Query OpenRouter models API
         let resp = self
             .client
-            .get(OPENROUTER_MODELS_URL)
+            .get(self.models_url())
             .header("Authorization", format!("Bearer {}", self.api_key))
             .send()
             .await
@@ -1239,6 +1266,8 @@ impl LlmProvider for OpenRouterProvider {
         let provider_str = self.provider().to_string();
         let app = self.app.clone();
         let extra_args = self.extra_args.clone();
+        let api_url = self.api_url();
+        let generation_url = self.generation_url();
         let mandatory_reasoning = Arc::clone(&self.mandatory_reasoning);
 
         Box::pin(stream! {
@@ -1279,7 +1308,7 @@ impl LlmProvider for OpenRouterProvider {
             let mut response = match send_stream_with_retry(|| {
                 app.apply(
                     client
-                        .post(OPENROUTER_API_URL)
+                        .post(&api_url)
                         .header("Authorization", format!("Bearer {}", api_key))
                         .json(&api_request),
                 )
@@ -1322,7 +1351,7 @@ impl LlmProvider for OpenRouterProvider {
                     response = match send_stream_with_retry(|| {
                         app.apply(
                             client
-                                .post(OPENROUTER_API_URL)
+                                .post(&api_url)
                                 .header("Authorization", format!("Bearer {}", api_key))
                                 .json(&api_request),
                         )
@@ -1408,7 +1437,8 @@ impl LlmProvider for OpenRouterProvider {
             // An interrupted stream can be billed before its final usage chunk arrives.
             if reported.as_ref().is_none_or(|usage| usage.billed_usd.is_none())
                 && let Some(id) = generation.as_deref()
-                && let Ok(usage) = generation_usage(client.get("https://openrouter.ai/api/v1/generation").bearer_auth(&api_key), id).await
+                && let Ok(usage) =
+                    generation_usage(client.get(&generation_url).bearer_auth(&api_key), id).await
             {
                 reported = Some(usage);
             }
@@ -1508,6 +1538,7 @@ impl LlmProvider for OpenRouterProvider {
         let api_key = self.api_key.clone();
         let rate_limiter = self.rate_limiter.clone();
         let app = self.app.clone();
+        let images_url = self.images_url();
         let extra_args = self.extra_args.clone();
 
         Box::pin(async_stream::stream! {
@@ -1549,7 +1580,7 @@ impl LlmProvider for OpenRouterProvider {
                 Err(error) => { yield Err(error); return; }
             };
             let req = app
-                .apply(client.post(OPENROUTER_IMAGES_URL).json(&api_request))
+                .apply(client.post(&images_url).json(&api_request))
                 .bearer_auth(&api_key);
 
             wait_for_rate_limit(&rate_limiter).await;
@@ -1901,7 +1932,7 @@ impl OpenRouterProvider {
 
     /// Fetch the list of video generation models from OpenRouter.
     pub async fn list_video_models(&self) -> anyhow::Result<Vec<VideoModelInfo>> {
-        let url = format!("{}/models", OPENROUTER_VIDEOS_URL);
+        let url = format!("{}/models", self.videos_url());
         let resp = self
             .client
             .get(&url)
@@ -1927,7 +1958,7 @@ impl OpenRouterProvider {
     pub async fn list_image_models(&self) -> anyhow::Result<Vec<ImageModelInfo>> {
         let resp = self
             .client
-            .get(format!("{OPENROUTER_IMAGES_URL}/models"))
+            .get(format!("{}/models", self.images_url()))
             .bearer_auth(&self.api_key)
             .timeout(CATALOG_REQUEST_TIMEOUT)
             .send()
@@ -1959,7 +1990,8 @@ impl OpenRouterProvider {
         let resp = self
             .client
             .get(format!(
-                "{OPENROUTER_MODELS_URL}?output_modalities={modality}"
+                "{}?output_modalities={modality}",
+                self.models_url()
             ))
             .bearer_auth(&self.api_key)
             .timeout(CATALOG_REQUEST_TIMEOUT)

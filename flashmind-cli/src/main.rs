@@ -205,7 +205,7 @@ impl FromStr for ApiKey {
 }
 
 impl Cli {
-    fn apply_provider_overrides(&self, mut config: Config) -> Config {
+    pub(crate) fn apply_provider_overrides(&self, mut config: Config) -> Config {
         config.endpoint_override.extra_args = self
             .extra_args
             .iter()
@@ -425,14 +425,9 @@ async fn main() -> Result<()> {
         }
         #[cfg(feature = "acp")]
         Some(Command::Acp { .. }) => {
-            let config = cli.apply_provider_overrides(load_config()?);
-            let titles = session_title::TitleWriter::new(&cli, &config)?;
-            return acp::run(acp::FlshOpener {
-                cli,
-                config,
-                titles,
-            })
-            .await;
+            let config = config::LiveConfig::load(&cli)?;
+            let titles = session_title::TitleWriter::new(&cli, &config.current(&cli))?;
+            return acp::run(acp::FlshOpener::new(cli, config, titles)).await;
         }
         #[cfg(feature = "openai-login")]
         Some(Command::Login {

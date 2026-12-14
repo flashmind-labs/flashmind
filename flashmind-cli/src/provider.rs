@@ -43,6 +43,13 @@ pub fn build_provider(provider: &Provider, config: &Config) -> Result<Arc<dyn Ll
                 .api_key_for(provider)
                 .context("providers.openrouter.api_key required for OpenRouter models")?;
             let mut provider = OpenRouterProvider::new(key.to_owned());
+            if let Some(url) = config.endpoint_override.url.as_ref().or_else(|| {
+                config
+                    .compatible_provider("openrouter")
+                    .and_then(|entry| entry.url.as_ref())
+            }) {
+                provider = provider.with_base_url(url.clone());
+            }
             if !extra.is_empty() {
                 provider = provider.with_extra_args(extra.clone());
             }

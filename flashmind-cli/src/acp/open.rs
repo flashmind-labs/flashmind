@@ -16,7 +16,7 @@ use flashmind_types::{LlmProvider, Model, ModelPricing};
 use super::system::SystemInstructions;
 use super::usage::Meter;
 
-use crate::config::Config;
+use crate::config::LiveConfig;
 use crate::provider::fetch_pricing;
 use crate::session::{
     ChildSaver, load_session, new_conversation, new_session_key, open_session_store_for,
@@ -44,6 +44,8 @@ impl Saved {
 pub(crate) struct Opened {
     /// The flsh session key, which is also the ACP session id.
     pub key: String,
+    /// Configuration version this session was opened with.
+    pub config_version: u64,
     pub agent: Agent,
     pub conversation: Conversation,
     pub system_instructions: SystemInstructions,
@@ -70,34 +72,80 @@ const PRICING_TIMEOUT: Duration = Duration::from_secs(15);
 /// Opens flsh sessions; tests open them over a stub model.
 #[async_trait]
 pub(crate) trait Opener: Send + Sync + 'static {
+    /// Current configuration version, refreshing from disk when file-backed.
+    fn config_version(&self) -> u64 {
+        0
+    }
+
     /// A new session working in `cwd`, or the saved session `resume`.
     /// Without `subagents` the model gets no tools that spawn agents.
     async fn open(&self, cwd: &Path, resume: Option<&str>, subagents: bool) -> Result<Opened>;
 
-    /// Builds a provider when a running session switches to another provider.
+    /// Builds a provider when a running session switches models or reloads config.
     fn provider(&self, _model: &Model) -> Result<Arc<dyn LlmProvider>> {
         anyhow::bail!("this session cannot switch providers")
     }
 
     fn configure_model(&self, _agent: &mut Agent) {}
+
+    fn titles(&self) -> Option<TitleWriter> {
+        None
+    }
 }
 
 /// Opens sessions as `flsh` does: the configured model, every tool, and
 /// the default system prompt with the project's instructions.
 pub(crate) struct FlshOpener {
     pub cli: Cli,
-    pub config: Config,
+    pub config: LiveConfig,
     pub titles: TitleWriter,
+    #[cfg(test)]
+    pub store: Option<SessionStore>,
+}
+
+impl FlshOpener {
+    pub(crate) fn new(cli: Cli, config: LiveConfig, titles: TitleWriter) -> Self {
+        Self {
+            cli,
+            config,
+            titles,
+            #[cfg(test)]
+            store: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store(mut self, store: SessionStore) -> Self {
+        self.store = Some(store);
+        self
+    }
 }
 
 #[async_trait]
 impl Opener for FlshOpener {
+    fn config_version(&self) -> u64 {
+        self.config.version(&self.cli)
+    }
+
     fn provider(&self, model: &Model) -> Result<Arc<dyn LlmProvider>> {
-        crate::provider::build_provider(&model.provider, &self.config)
+        let config = self.config.current(&self.cli);
+        crate::provider::build_provider(&model.provider, &config)
     }
 
     fn configure_model(&self, agent: &mut Agent) {
-        crate::autocompact::apply_settings(agent, &self.config);
+        let config = self.config.current(&self.cli);
+        crate::autocompact::apply_settings(agent, &config);
+    }
+
+    fn titles(&self) -> Option<TitleWriter> {
+        let config = self.config.current(&self.cli);
+        match TitleWriter::new(&self.cli, &config) {
+            Ok(titles) => Some(titles),
+            Err(error) => {
+                tracing::warn!("keeping previous title model after config reload: {error:#}");
+                None
+            }
+        }
     }
 
     async fn open(&self, cwd: &Path, resume: Option<&str>, subagents: bool) -> Result<Opened> {
@@ -106,6 +154,13 @@ impl Opener for FlshOpener {
             "the session directory {} does not exist",
             cwd.display()
         );
+        let (config_version, config) = self.config.snapshot(&self.cli);
+        #[cfg(test)]
+        let store = match &self.store {
+            Some(store) => store.clone(),
+            None => open_session_store_for(cwd).await?,
+        };
+        #[cfg(not(test))]
         let store = open_session_store_for(cwd).await?;
         let key = resume.map_or_else(new_session_key, str::to_owned);
         let saved = Saved::new(store, &key)?;
@@ -118,7 +173,7 @@ impl Opener for FlshOpener {
                     .header(key)
                     .await?
                     .with_context(|| format!("no saved session {key} in {}", cwd.display()))?;
-                let model = crate::interactive::resume_model(&self.cli, &self.config, &summary)?;
+                let model = crate::interactive::resume_model(&self.cli, &config, &summary)?;
                 saved_usage = Some((
                     crate::interactive::summary_totals(&summary),
                     crate::interactive::summary_usage(&summary),
@@ -126,7 +181,7 @@ impl Opener for FlshOpener {
                 title = summary.title.clone();
                 model
             }
-            None => crate::provider::resolve_model(&self.cli, &self.config)?,
+            None => crate::provider::resolve_model(&self.cli, &config)?,
         };
         let Startup {
             mut agent,
@@ -136,7 +191,7 @@ impl Opener for FlshOpener {
             system_prompt,
             jobs,
             ..
-        } = start_session(&self.cli, &self.config, &model, cwd, subagents).await?;
+        } = start_session(&self.cli, &config, &model, cwd, subagents).await?;
         manager.set_child_transcripts(Arc::new(ChildSaver::new(store.clone(), &key)));
         let provider = agent.provider_arc().clone();
         let pricing = async {
@@ -170,8 +225,13 @@ impl Opener for FlshOpener {
                 SystemInstructions::default(),
             ),
         };
+        let titles = TitleWriter::new(&self.cli, &config).unwrap_or_else(|error| {
+            tracing::warn!("keeping previous title model after config reload: {error:#}");
+            self.titles.clone()
+        });
         Ok(Opened {
             key,
+            config_version,
             agent,
             conversation,
             system_instructions,
@@ -181,7 +241,7 @@ impl Opener for FlshOpener {
             jobs: Some(jobs),
             meter,
             title,
-            titles: self.titles.clone(),
+            titles,
             skills: skill_provider
                 .read()
                 .await

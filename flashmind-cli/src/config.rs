@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use toml_edit::DocumentMut;
 use url::Url;
 
-use crate::ApiKey;
+use crate::{ApiKey, Cli};
 
 use flashmind_core::CompactionOverride;
 use flashmind_llm::OpenAiCompatProfile;
@@ -357,89 +358,65 @@ pub(crate) fn compaction_override_from(value: Option<&str>) -> Option<Compaction
 
 pub fn load_config() -> Result<Config> {
     let path = config_dir()?.join("config.toml");
-    let mut config: Config = if path.exists() {
-        let text = std::fs::read_to_string(&path)?;
-        toml::from_str(&text).with_context(|| format!("invalid config: {}", path.display()))?
+    let config = if path.exists() {
+        let bytes = std::fs::read(&path)?;
+        parse_config_bytes(&bytes, &path)?
     } else {
         std::fs::write(&path, DEFAULT_CONFIG)?;
         Config::default()
     };
-    config.compaction_override =
-        compaction_override_from(std::env::var(AUTOCOMPACT_ENV).ok().as_deref());
-    config.env_keys = env_provider_keys(EnvironmentApiKey::read_env);
+    Ok(apply_process_env(config))
+}
 
+fn parse_config_bytes(bytes: &[u8], path: &Path) -> Result<Config> {
+    let text = std::str::from_utf8(bytes)
+        .with_context(|| format!("invalid UTF-8 in config: {}", path.display()))?;
+    toml::from_str(text).with_context(|| format!("invalid config: {}", path.display()))
+}
+
+fn apply_process_env(config: Config) -> Config {
+    apply_env(config, EnvironmentApiKey::read_env, |name| {
+        std::env::var(name).ok()
+    })
+}
+
+fn apply_env(
+    mut config: Config,
+    mut read_key: impl FnMut(EnvironmentApiKey) -> Option<String>,
+    mut read_var: impl FnMut(&str) -> Option<String>,
+) -> Config {
+    config.compaction_override = compaction_override_from(read_var(AUTOCOMPACT_ENV).as_deref());
+    config.env_keys = env_provider_keys(&mut read_key);
+
+    macro_rules! env_api_key {
+        ($field:ident, $key:expr) => {
+            if config.$field.is_none() {
+                config.$field = read_key($key).filter(|key| !key.is_empty()).map(ApiKey);
+            }
+        };
+    }
     macro_rules! env_override {
         ($field:ident, $key:expr) => {
             if config.$field.is_none() {
-                config.$field = $key.read_env().filter(|s| !s.is_empty());
+                config.$field = read_key($key).filter(|s| !s.is_empty());
             }
         };
         ($field:ident, env $var:literal) => {
             if config.$field.is_none() {
-                config.$field = std::env::var($var).ok().filter(|s| !s.is_empty());
+                config.$field = read_var($var).filter(|s| !s.is_empty());
             }
         };
     }
-    if config.elevenlabs_api_key.is_none() {
-        config.elevenlabs_api_key = EnvironmentApiKey::ElevenLabs
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
-    if config.meshy_api_key.is_none() {
-        config.meshy_api_key = EnvironmentApiKey::Meshy
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
-    if config.tripo_api_key.is_none() {
-        config.tripo_api_key = EnvironmentApiKey::Tripo
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
-    if config.google_api_key.is_none() {
-        config.google_api_key = EnvironmentApiKey::Gemini
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
-    if config.fal_api_key.is_none() {
-        config.fal_api_key = EnvironmentApiKey::Fal
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
-    if config.moonshot_api_key.is_none() {
-        config.moonshot_api_key = EnvironmentApiKey::Moonshot
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
-    if config.zai_api_key.is_none() {
-        config.zai_api_key = EnvironmentApiKey::Zai
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
-    if config.boundless_api_key.is_none() {
-        config.boundless_api_key = EnvironmentApiKey::Boundless
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
-    if config.subq_api_key.is_none() {
-        config.subq_api_key = EnvironmentApiKey::Subq
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
-    if config.kimi_code_api_key.is_none() {
-        config.kimi_code_api_key = EnvironmentApiKey::KimiCode
-            .read_env()
-            .filter(|key| !key.is_empty())
-            .map(ApiKey);
-    }
+    env_api_key!(elevenlabs_api_key, EnvironmentApiKey::ElevenLabs);
+    env_api_key!(meshy_api_key, EnvironmentApiKey::Meshy);
+    env_api_key!(tripo_api_key, EnvironmentApiKey::Tripo);
+    env_api_key!(google_api_key, EnvironmentApiKey::Gemini);
+    env_api_key!(fal_api_key, EnvironmentApiKey::Fal);
+    env_api_key!(moonshot_api_key, EnvironmentApiKey::Moonshot);
+    env_api_key!(zai_api_key, EnvironmentApiKey::Zai);
+    env_api_key!(boundless_api_key, EnvironmentApiKey::Boundless);
+    env_api_key!(subq_api_key, EnvironmentApiKey::Subq);
+    env_api_key!(kimi_code_api_key, EnvironmentApiKey::KimiCode);
     env_override!(openrouter_api_key, EnvironmentApiKey::OpenRouter);
     env_override!(anthropic_api_key, EnvironmentApiKey::Anthropic);
     env_override!(openai_api_key, EnvironmentApiKey::OpenAi);
@@ -448,7 +425,131 @@ pub fn load_config() -> Result<Config> {
     env_override!(ollama_url, env "OLLAMA_URL");
     env_override!(firecrawl_api_key, EnvironmentApiKey::Firecrawl);
 
-    Ok(config)
+    config
+}
+
+/// Reloads `config.toml` when its bytes on disk change, keeping the last valid
+/// [`Config`] when the file is temporarily invalid or unreadable.
+pub(crate) struct LiveConfig {
+    path: PathBuf,
+    use_process_env: bool,
+    state: Mutex<LiveConfigState>,
+}
+
+struct LiveConfigState {
+    version: u64,
+    good_bytes: Option<Vec<u8>>,
+    bad_bytes: Option<Vec<u8>>,
+    config: Arc<Config>,
+}
+
+impl LiveConfig {
+    pub(crate) fn load(cli: &Cli) -> Result<Self> {
+        let path = config_dir()?.join("config.toml");
+        if !path.exists() {
+            std::fs::write(&path, DEFAULT_CONFIG)?;
+        }
+        Self::open(path, cli, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_env(path: PathBuf, cli: &Cli) -> Result<Self> {
+        Self::open(path, cli, false)
+    }
+
+    fn open(path: PathBuf, cli: &Cli, use_process_env: bool) -> Result<Self> {
+        let (good_bytes, raw) = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let parsed = parse_config_bytes(&bytes, &path)?;
+                (Some(bytes), parsed)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, Config::default()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot read config: {}", path.display()));
+            }
+        };
+        let config = finalize_config(raw, cli, use_process_env);
+        Ok(Self {
+            path,
+            use_process_env,
+            state: Mutex::new(LiveConfigState {
+                version: 1,
+                good_bytes,
+                bad_bytes: None,
+                config: Arc::new(config),
+            }),
+        })
+    }
+
+    pub(crate) fn snapshot(&self, cli: &Cli) -> (u64, Arc<Config>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                if state.good_bytes.as_deref() == Some(bytes.as_slice()) {
+                    state.bad_bytes = None;
+                    return (state.version, state.config.clone());
+                }
+                match parse_config_bytes(&bytes, &self.path) {
+                    Ok(parsed) => {
+                        let config = finalize_config(parsed, cli, self.use_process_env);
+                        state.version += 1;
+                        state.good_bytes = Some(bytes);
+                        state.bad_bytes = None;
+                        state.config = Arc::new(config);
+                    }
+                    Err(error) => {
+                        if state.bad_bytes.as_deref() != Some(bytes.as_slice()) {
+                            tracing::warn!(
+                                path = %self.path.display(),
+                                "keeping last valid config: {error:#}"
+                            );
+                            state.bad_bytes = Some(bytes);
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if state.good_bytes.is_none() {
+                    state.bad_bytes = None;
+                    return (state.version, state.config.clone());
+                }
+                let config = finalize_config(Config::default(), cli, self.use_process_env);
+                state.version += 1;
+                state.good_bytes = None;
+                state.bad_bytes = None;
+                state.config = Arc::new(config);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %error,
+                    "could not read config; keeping last valid config"
+                );
+            }
+        }
+        (state.version, state.config.clone())
+    }
+
+    pub(crate) fn version(&self, cli: &Cli) -> u64 {
+        self.snapshot(cli).0
+    }
+
+    pub(crate) fn current(&self, cli: &Cli) -> Arc<Config> {
+        self.snapshot(cli).1
+    }
+}
+
+fn finalize_config(config: Config, cli: &Cli, use_process_env: bool) -> Config {
+    let config = if use_process_env {
+        apply_process_env(config)
+    } else {
+        config
+    };
+    cli.apply_provider_overrides(config)
 }
 
 /// Provider keys set in the environment, keyed by the provider name
@@ -715,5 +816,110 @@ mod tests {
             90
         );
         assert!(toml::from_str::<Config>("[openrouter]\nstream_start_timeout_secs = 0").is_err());
+    }
+
+    #[test]
+    fn live_config_reloads_atomic_renames_preserves_cli_overrides_and_keeps_last_good() {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let atomic_write = |contents: &str| {
+            let tmp = dir.path().join("config.toml.tmp");
+            std::fs::write(&tmp, contents).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+        };
+
+        let cli = Cli::try_parse_from([
+            "flsh",
+            "-e",
+            "trace_tag=1",
+            "--base-url",
+            "https://proxy.example/v1",
+            "--key",
+            "cli-key",
+            "acp",
+        ])
+        .unwrap();
+
+        // Missing file -> default config with CLI overrides applied.
+        let live = LiveConfig::without_env(path.clone(), &cli).unwrap();
+        let (v1, c1) = live.snapshot(&cli);
+        assert_eq!(v1, 1);
+        assert_eq!(c1.endpoint_override.extra_args["trace_tag"], 1);
+        assert_eq!(
+            c1.endpoint_override.url.as_ref().map(|u| u.as_str()),
+            Some("https://proxy.example/v1")
+        );
+        assert_eq!(live.version(&cli), 1);
+
+        // Missing -> present via atomic rename, followed immediately by a same-length replacement.
+        let first_toml = r#"
+[openrouter.model_quantizations]
+"vendor/a" = ["fp16"]
+[autocompact]
+enable = true
+tokens = 50000
+"#;
+        let second_toml = r#"
+[openrouter.model_quantizations]
+"vendor/a" = ["bf16"]
+[autocompact]
+enable = true
+tokens = 60000
+"#;
+        assert_eq!(first_toml.len(), second_toml.len());
+
+        atomic_write(first_toml);
+        let (v2, c2) = live.snapshot(&cli);
+        assert_eq!(v2, 2);
+        assert_eq!(
+            c2.openrouter.model_quantizations["vendor/a"],
+            vec![Quantization::Fp16]
+        );
+        assert_eq!(c2.global_auto_compact().tokens, Some(50_000));
+        assert_eq!(c2.endpoint_override.extra_args["trace_tag"], 1);
+        assert_eq!(
+            c2.endpoint_override.url.as_ref().map(|u| u.as_str()),
+            Some("https://proxy.example/v1")
+        );
+
+        atomic_write(second_toml);
+        let (v3, c3) = live.snapshot(&cli);
+        assert_eq!(v3, 3);
+        assert_eq!(
+            c3.openrouter.model_quantizations["vendor/a"],
+            vec![Quantization::Bf16]
+        );
+        assert_eq!(c3.global_auto_compact().tokens, Some(60_000));
+
+        // Identical rewrite does not bump version.
+        atomic_write(second_toml);
+        assert_eq!(live.version(&cli), 3);
+
+        // Invalid TOML keeps the last good config and version.
+        atomic_write("[openrouter\nbroken = ");
+        let (v_bad, c_bad) = live.snapshot(&cli);
+        assert_eq!(v_bad, 3);
+        assert_eq!(
+            c_bad.openrouter.model_quantizations["vendor/a"],
+            vec![Quantization::Bf16]
+        );
+        assert_eq!(c_bad.global_auto_compact().tokens, Some(60_000));
+
+        // Fixing the file applies the new config and re-applies CLI overrides.
+        atomic_write(
+            r#"
+[openrouter.model_quantizations]
+"vendor/a" = []
+[autocompact]
+enable = false
+"#,
+        );
+        let (v4, c4) = live.snapshot(&cli);
+        assert_eq!(v4, 4);
+        assert!(c4.openrouter.model_quantizations["vendor/a"].is_empty());
+        assert!(!c4.global_auto_compact().enabled);
+        assert_eq!(c4.endpoint_override.extra_args["trace_tag"], 1);
     }
 }
