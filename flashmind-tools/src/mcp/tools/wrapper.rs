@@ -354,11 +354,13 @@ mod tests {
                     },
                     "required": ["query"]
                 }),
+                annotations: Default::default(),
             },
             McpToolDef {
                 name: "send_email".into(),
                 description: None,
                 input_schema: json!({"type": "object"}),
+                annotations: Default::default(),
             },
         ];
 
@@ -388,6 +390,7 @@ mod tests {
             name: "send_email".into(),
             description: Some("Send an email".into()),
             input_schema: json!({"type": "object"}),
+            annotations: Default::default(),
         }];
 
         let wrappers =
@@ -431,6 +434,7 @@ mod tests {
             name: "send_email".into(),
             description: Some("Send an email".into()),
             input_schema: json!({"type": "object"}),
+            annotations: Default::default(),
         }];
 
         let wrappers =

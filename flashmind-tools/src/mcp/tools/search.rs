@@ -200,6 +200,7 @@ mod tests {
                 "properties": { "code": { "type": "string" } },
                 "required": ["code"],
             }),
+            annotations: Default::default(),
         }
     }
 

@@ -16,6 +16,43 @@ pub struct McpToolDef {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: serde_json::Value,
+    /// What the server says about the tool; empty when it says nothing.
+    #[serde(default, skip_serializing_if = "McpToolAnnotations::is_empty")]
+    pub annotations: McpToolAnnotations,
+}
+
+/// The annotations an MCP server lists a tool with. Each is absent unless the
+/// server sent it.
+///
+/// They are the server's own claims, not facts: decide from them only for a
+/// server you trust.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpToolAnnotations {
+    /// A name for the tool to show a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Whether the tool leaves its environment unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    /// Whether a change the tool makes can destroy something, rather than
+    /// only add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
+    /// Whether calling the tool again with the same arguments changes nothing
+    /// more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotent_hint: Option<bool>,
+    /// Whether the tool reaches things outside its own server, such as the
+    /// web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_world_hint: Option<bool>,
+}
+
+impl McpToolAnnotations {
+    /// Whether the server said nothing about the tool.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Result of calling a tool on an MCP server.
@@ -168,10 +205,22 @@ impl fmt::Display for McpAuthRequired {
 impl std::error::Error for McpAuthRequired {}
 
 pub(crate) fn tool_def_from_rmcp(t: &rmcp::model::Tool) -> McpToolDef {
+    let said = t.annotations.as_ref();
     McpToolDef {
         name: t.name.to_string(),
         description: t.description.as_ref().map(|d| d.to_string()),
         input_schema: serde_json::to_value(&*t.input_schema).unwrap_or_default(),
+        annotations: McpToolAnnotations {
+            // The tool's own title is the newer field; the annotation is the older one.
+            title: t
+                .title
+                .clone()
+                .or_else(|| said.and_then(|said| said.title.clone())),
+            read_only_hint: said.and_then(|said| said.read_only_hint),
+            destructive_hint: said.and_then(|said| said.destructive_hint),
+            idempotent_hint: said.and_then(|said| said.idempotent_hint),
+            open_world_hint: said.and_then(|said| said.open_world_hint),
+        },
     }
 }
 
@@ -235,6 +284,100 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// One tool as a server's `tools/list` result carries it.
+    fn listed(tool: serde_json::Value) -> McpToolDef {
+        let tool: rmcp::model::Tool = serde_json::from_value(tool).expect("a listed tool");
+        tool_def_from_rmcp(&tool)
+    }
+
+    #[test]
+    fn a_listed_tool_keeps_its_annotations() {
+        let def = listed(serde_json::json!({
+            "name": "delete_page",
+            "inputSchema": {"type": "object"},
+            "annotations": {
+                "title": "Delete a page",
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }));
+        assert_eq!(
+            def.annotations,
+            McpToolAnnotations {
+                title: Some("Delete a page".into()),
+                read_only_hint: Some(false),
+                destructive_hint: Some(true),
+                idempotent_hint: Some(true),
+                open_world_hint: Some(false),
+            }
+        );
+    }
+
+    #[test]
+    fn annotations_a_server_leaves_out_are_absent() {
+        let bare = listed(serde_json::json!({
+            "name": "search",
+            "inputSchema": {"type": "object"}
+        }));
+        assert!(bare.annotations.is_empty());
+
+        let partial = listed(serde_json::json!({
+            "name": "search",
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": true}
+        }));
+        assert_eq!(
+            partial.annotations,
+            McpToolAnnotations {
+                read_only_hint: Some(true),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_tools_own_title_comes_before_the_annotation() {
+        let def = listed(serde_json::json!({
+            "name": "search",
+            "title": "Search pages",
+            "inputSchema": {"type": "object"},
+            "annotations": {"title": "Search"}
+        }));
+        assert_eq!(def.annotations.title.as_deref(), Some("Search pages"));
+    }
+
+    #[test]
+    fn a_cached_tool_reads_with_or_without_annotations() {
+        let old: McpToolDef = serde_json::from_value(serde_json::json!({
+            "name": "search",
+            "description": null,
+            "input_schema": {"type": "object"}
+        }))
+        .expect("a tool cached before annotations");
+        assert!(old.annotations.is_empty());
+        let cached = serde_json::to_value(&old).expect("it serializes");
+        assert!(cached.get("annotations").is_none());
+
+        let read = McpToolDef {
+            annotations: McpToolAnnotations {
+                read_only_hint: Some(true),
+                ..Default::default()
+            },
+            ..old
+        };
+        let cached = serde_json::to_value(&read).expect("it serializes");
+        assert_eq!(
+            cached["annotations"],
+            serde_json::json!({"read_only_hint": true})
+        );
+        assert_eq!(
+            serde_json::from_value::<McpToolDef>(cached).expect("it reads back"),
+            read
+        );
     }
 
     #[test]

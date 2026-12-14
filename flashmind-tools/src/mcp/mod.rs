@@ -13,6 +13,7 @@
 //! | [`McpServerConfig`] | Configuration for a single MCP server connection |
 //! | [`McpDiskConfig`] | Filesystem-backed config provider (`{base_dir}/{name}.json`) |
 //! | [`McpToolDef`] | Tool definition received from an MCP server |
+//! | [`McpToolAnnotations`] | What a server says about a tool, such as that it only reads |
 //!
 //! # Tools
 //!
@@ -37,5 +38,6 @@ pub use config::{McpConfigProvider, McpDiskConfig, McpServerConfig};
 pub use registry::McpRegistry;
 pub use tools::{McpToolApproval, McpToolWrapper, make_mcp_tool_wrappers};
 pub use types::{
-    MAX_BLOB_BYTES, McpAuthRequired, McpBlob, McpContent, McpToolCallResult, McpToolDef, McpToolOp,
+    MAX_BLOB_BYTES, McpAuthRequired, McpBlob, McpContent, McpToolAnnotations, McpToolCallResult,
+    McpToolDef, McpToolOp,
 };
