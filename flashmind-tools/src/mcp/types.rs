@@ -24,6 +24,10 @@ pub struct McpToolDef {
 /// The annotations an MCP server lists a tool with. Each is absent unless the
 /// server sent it.
 ///
+/// Absent is not false. The MCP spec reads a missing hint as its default,
+/// which each field names: a tool that says nothing may write, destroy and
+/// reach the outside world.
+///
 /// They are the server's own claims, not facts: decide from them only for a
 /// server you trust.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,19 +35,21 @@ pub struct McpToolAnnotations {
     /// A name for the tool to show a person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Whether the tool leaves its environment unchanged.
+    /// Whether the tool leaves its environment unchanged. Absent means it
+    /// may change it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only_hint: Option<bool>,
     /// Whether a change the tool makes can destroy something, rather than
-    /// only add.
+    /// only add. Absent means it can. It means nothing for a tool that only
+    /// reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destructive_hint: Option<bool>,
     /// Whether calling the tool again with the same arguments changes nothing
-    /// more.
+    /// more. Absent means it may. It means nothing for a tool that only reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotent_hint: Option<bool>,
     /// Whether the tool reaches things outside its own server, such as the
-    /// web.
+    /// web. Absent means it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_world_hint: Option<bool>,
 }
