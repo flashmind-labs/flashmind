@@ -1,17 +1,23 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rmcp::ServiceExt;
-use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
-use rmcp::service::{RoleClient, RunningService};
+use rmcp::model::{
+    ClientCapabilities, ClientConfig, Implementation, ProtocolVersion, ServerNotification,
+    ServerRequest,
+};
+use rmcp::service::{
+    NotificationContext, RequestContext, RoleClient, RunningService, Service, ServiceRole,
+};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::{
     AuthClient, AuthorizationManager, CredentialStore, OAuthClientConfig, OAuthState,
     OAuthTokenResponse, StoredCredentials,
 };
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::{ErrorData, ServiceExt};
 use tokio::time::timeout;
 
 use super::auth::{
@@ -22,13 +28,57 @@ use super::types::McpAuthRequired;
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) type McpService = RunningService<RoleClient, ClientConfig>;
+pub(crate) type McpService = RunningService<RoleClient, McpClient>;
 
-pub(crate) fn client_info() -> ClientConfig {
-    ClientConfig::new(
+/// Protocol versions servers answer `initialize` with that rmcp does not list.
+/// Each falls between two known versions and is spoken like the older one,
+/// which still has the `initialize` handshake.
+const EXTRA_PROTOCOL_VERSIONS: &[&str] = &["2026-01-26"];
+
+pub(crate) fn client_info() -> McpClient {
+    McpClient(ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("flashmind", env!("CARGO_PKG_VERSION")),
-    )
+    ))
+}
+
+/// The MCP client: rmcp's default client, but it also accepts a server that
+/// answers with one of [`EXTRA_PROTOCOL_VERSIONS`] instead of refusing it.
+pub(crate) struct McpClient(ClientConfig);
+
+impl Service<RoleClient> for McpClient {
+    async fn handle_request(
+        &self,
+        request: ServerRequest,
+        context: RequestContext<RoleClient>,
+    ) -> Result<<RoleClient as ServiceRole>::Resp, ErrorData> {
+        Service::<RoleClient>::handle_request(&self.0, request, context).await
+    }
+
+    async fn handle_notification(
+        &self,
+        notification: ServerNotification,
+        context: NotificationContext<RoleClient>,
+    ) -> Result<(), ErrorData> {
+        Service::<RoleClient>::handle_notification(&self.0, notification, context).await
+    }
+
+    fn get_info(&self) -> ClientConfig {
+        Service::<RoleClient>::get_info(&self.0)
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        let extras = EXTRA_PROTOCOL_VERSIONS
+            .iter()
+            .filter_map(|version| serde_json::from_value(serde_json::json!(version)).ok());
+        let mut versions: Vec<ProtocolVersion> = ProtocolVersion::KNOWN_VERSIONS
+            .iter()
+            .cloned()
+            .chain(extras)
+            .collect();
+        versions.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        Cow::Owned(versions)
+    }
 }
 
 pub(crate) fn make_credential_store(
@@ -353,6 +403,72 @@ pub(crate) fn resolve_command(command: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::service::ClientInitializeError;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+    /// A server on the other end of `stream` that answers `initialize` with
+    /// `version`, then stays open until the client goes away.
+    fn fake_server(stream: DuplexStream, version: &'static str) {
+        tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(stream);
+            let mut lines = BufReader::new(read).lines();
+            let Ok(Some(line)) = lines.next_line().await else {
+                return;
+            };
+            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let reply = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "serverInfo": {"name": "fake", "version": "0"},
+                },
+            });
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+    }
+
+    #[tokio::test]
+    async fn accepts_server_answering_unlisted_dated_version() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        fake_server(server, "2026-01-26");
+
+        let service = client_info()
+            .serve(tokio::io::split(client))
+            .await
+            .expect("client accepts 2026-01-26");
+
+        let info = service.peer_info().expect("server info");
+        assert_eq!(info.protocol_version.as_str(), "2026-01-26");
+    }
+
+    #[tokio::test]
+    async fn plain_rmcp_client_refuses_unlisted_dated_version() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        fake_server(server, "2026-01-26");
+
+        let result = client_info().0.serve(tokio::io::split(client)).await;
+
+        assert!(matches!(
+            result,
+            Err(ClientInitializeError::NoCompatibleProtocolVersion { .. })
+        ));
+    }
+
+    #[test]
+    fn supported_versions_keep_known_ones_and_add_extras() {
+        let versions = client_info().supported_protocol_versions();
+
+        for known in ProtocolVersion::KNOWN_VERSIONS {
+            assert!(versions.contains(known));
+        }
+        assert!(versions.iter().any(|v| v.as_str() == "2026-01-26"));
+    }
 
     #[test]
     fn test_resolve_command_finds_common_binaries() {
