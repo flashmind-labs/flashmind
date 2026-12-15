@@ -4,6 +4,8 @@
 //! Connections are opened per query and optionally forced read-only via
 //! `SET default_transaction_read_only = on`.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -176,9 +178,12 @@ impl PostgresQueryTool {
             let mut root_store = rustls::RootCertStore::empty();
             root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-            let tls_config = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
+            let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
             let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
 
             let (client, connection) = tokio_postgres::connect(conn_string, tls).await?;

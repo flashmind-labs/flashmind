@@ -838,7 +838,6 @@ mod tests {
             "https://proxy.example/v1",
             "--key",
             "cli-key",
-            "acp",
         ])
         .unwrap();
 

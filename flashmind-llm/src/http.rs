@@ -24,9 +24,15 @@ const RETRY_BUDGET_SECS: u64 = 120;
 fn tls_config() -> rustls::ClientConfig {
     let root_store =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    // The aws-lc-rs default provider has cipher suites and key exchange
+    // groups for both default protocol versions, so this cannot fail.
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("the aws-lc-rs provider supports the default TLS versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
     config.enable_early_data = true;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config
