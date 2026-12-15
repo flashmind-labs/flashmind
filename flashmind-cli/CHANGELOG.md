@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.15 - 2026-12-15
+
+### Added
+
+- `flsh acp` sessions pick up changes to `config.toml` while they run, so a
+  new model, key or MCP server applies without restarting the client.
+
+### Fixed
+
+- MCP servers that answer with protocol version 2026-01-26, such as
+  Fastmail's, connect again instead of failing with "no compatible protocol
+  version".
+
 ## 0.4.14 - 2026-12-14
 
 ### Added
