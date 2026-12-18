@@ -755,7 +755,7 @@ pub(crate) async fn start_session(
         jobs.background_after(std::time::Duration::from_secs(90));
     }
 
-    if let Err(error) = tool_sync
+    let mcp_instructions = match tool_sync
         .connect_servers(
             &config.mcp_servers,
             cwd,
@@ -764,8 +764,9 @@ pub(crate) async fn start_session(
         )
         .await
     {
-        return Err(mcp::explain(error).await);
-    }
+        Ok(instructions) => instructions,
+        Err(error) => return Err(mcp::explain(error).await),
+    };
     if let Some(allowed) = cli.tools.as_deref()
         && !allowed.iter().any(|name| name == "all")
     {
@@ -778,6 +779,8 @@ pub(crate) async fn start_session(
     if !subagent_tools {
         remove_subagent_tools(&mut tools);
     }
+    // The filters above can remove deferred tools or the search itself.
+    flashmind_tools::tool_search::register_tool_search(&mut tools);
     if let Some(path) = &cli.log_all_tools {
         tools.set_gate(Arc::new(tool_log::ToolCallLog::open(path).await?));
     }
@@ -830,6 +833,8 @@ pub(crate) async fn start_session(
     if tools.contains("delegate") {
         system_prompt.push_str(&crate::agents::AgentStore::open()?.instructions(true));
     }
+    system_prompt.push_str(&flashmind_tools::tool_search::deferred_tools_prompt(&tools));
+    system_prompt.push_str(&prompt::mcp_instructions(&mcp_instructions));
     system_prompt.push_str(&always_skills.prompt);
     // Last, so the date and branch do not split the prefix sessions share.
     if with_environment {
@@ -1443,6 +1448,7 @@ mod cli_tests {
         )
         .await
         .unwrap();
+        // A server this small is sent in full, so no search is added.
         assert_eq!(
             startup.agent.tools().list(),
             vec!["mcp__fixture__start_agent"]

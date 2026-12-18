@@ -3462,6 +3462,7 @@ mod tests {
             name: "lookup".into(),
             description: "Look something up.".into(),
             parameters: serde_json::json!({ "type": "object" }),
+            deferred: false,
         }];
         let json = serde_json::to_value(build_api_request(&request, None)).unwrap();
 

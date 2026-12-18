@@ -577,6 +577,10 @@ impl From<&Message> for ApiMessage {
                         },
                     }
                 }
+                ContentPart::ToolReference { tool_name } => ApiContentPart::Text {
+                    text: format!("[Loaded tool: {tool_name}]"),
+                    cache_control: None,
+                },
             }));
             ApiContent::Parts(api_parts)
         } else {

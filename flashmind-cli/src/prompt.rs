@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use chrono::Local;
+use flashmind_tools::mcp::session::ServerInstructions;
 use flashmind_types::tool::ToolRegistry;
 
 pub const USER_UPDATE_REMINDER: &str = "The user has not heard from you in at least five minutes. Give a brief progress update with what you found, what is still uncertain, or what you are checking next.";
@@ -153,6 +154,23 @@ pub fn default_prompt(tools: &ToolRegistry) -> String {
     let mut prompt = String::from(BASE);
     prompt.push_str(&tool_rules(tools));
     prompt
+}
+
+/// A section with what each MCP server says about using its tools, or
+/// nothing when no server sent instructions.
+pub fn mcp_instructions(servers: &[ServerInstructions]) -> String {
+    if servers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n\n# MCP server instructions\n");
+    for server in servers {
+        out.push_str(&format!(
+            "\n## {}\n\n{}\n",
+            server.server,
+            server.text.trim()
+        ));
+    }
+    out
 }
 
 /// Concrete tool rules repeated during long tasks, including with custom prompts.

@@ -64,6 +64,9 @@ impl From<&Message> for NativeMessage {
                     ContentPart::VideoUrl { url } => {
                         text_parts.push(format!("[Video: {}]", url));
                     }
+                    ContentPart::ToolReference { tool_name } => {
+                        text_parts.push(format!("[Loaded tool: {tool_name}]"));
+                    }
                 }
             }
             // Combine msg.content with any text parts from attachments.
@@ -270,6 +273,7 @@ mod tests {
                         "path": {"type": "string"}
                     }
                 }),
+                deferred: false,
             },
             ToolDefinition {
                 name: "bash".into(),
@@ -280,6 +284,7 @@ mod tests {
                         "command": {"type": "string"}
                     }
                 }),
+                deferred: false,
             },
         ];
 

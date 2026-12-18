@@ -22,6 +22,10 @@ use super::transport::{McpService, client_info, connect_http};
 use super::types::call_result_from_rmcp;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Defer MCP tools once a session has more than this many.
+const DEFER_ABOVE_TOOLS: usize = 15;
+/// Defer MCP tools once their definitions take roughly this many tokens.
+const DEFER_ABOVE_TOKENS: usize = 10_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// An MCP server for one session: a local process started with `command`, or
@@ -84,6 +88,14 @@ pub enum SessionTransport<'a> {
 #[derive(Default)]
 pub struct SessionMcp {
     services: Vec<McpService>,
+    instructions: Vec<ServerInstructions>,
+}
+
+/// What a server told its clients at initialization about using its tools.
+#[derive(Clone)]
+pub struct ServerInstructions {
+    pub server: String,
+    pub text: String,
 }
 
 impl SessionMcp {
@@ -110,7 +122,7 @@ impl SessionMcp {
             );
         }
         let mut session = Self::default();
-        let mut wrappers: Vec<Arc<dyn Tool>> = Vec::new();
+        let mut wrappers: Vec<SessionTool> = Vec::new();
         let mut tool_names = HashSet::new();
         let connected: Result<()> = async {
             for server in servers {
@@ -125,6 +137,17 @@ impl SessionMcp {
                         connect_http(credentials, &server.name, url, None, None, false).await?
                     }
                 };
+                if let Some(text) = service
+                    .peer()
+                    .peer_info()
+                    .and_then(|info| info.instructions.clone())
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    session.instructions.push(ServerInstructions {
+                        server: server.name.clone(),
+                        text,
+                    });
+                }
                 session.services.push(service);
                 let service = session.services.last().context("missing MCP connection")?;
                 let discovered = timeout(CONNECT_TIMEOUT, service.list_all_tools())
@@ -141,11 +164,12 @@ impl SessionMcp {
                         tools.get(&name).is_none() && tool_names.insert(name.clone()),
                         "duplicate MCP tool name: {name}"
                     );
-                    wrappers.push(Arc::new(SessionTool {
+                    wrappers.push(SessionTool {
                         name,
                         tool,
                         peer: service.peer().clone(),
-                    }));
+                        deferred: false,
+                    });
                 }
             }
             Ok(())
@@ -155,10 +179,26 @@ impl SessionMcp {
             session.shutdown().await;
             return Err(error);
         }
-        for wrapper in wrappers {
-            tools.register(wrapper);
+        let bytes = wrappers
+            .iter()
+            .map(|tool| {
+                tool.name.len()
+                    + tool.description().len()
+                    + serde_json::to_string(&*tool.tool.input_schema)
+                        .map_or(0, |schema| schema.len())
+            })
+            .sum();
+        let deferred = should_defer(wrappers.len(), bytes);
+        for mut wrapper in wrappers {
+            wrapper.deferred = deferred;
+            tools.register(Arc::new(wrapper));
         }
         Ok(session)
+    }
+
+    /// Instructions from the servers that sent any.
+    pub fn instructions(&self) -> &[ServerInstructions] {
+        &self.instructions
     }
 
     /// Close transports and reap their child processes.
@@ -200,10 +240,19 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Whether `count` tools whose definitions take `bytes` are many or large
+/// enough that loading them on demand saves more than the search call costs.
+fn should_defer(count: usize, bytes: usize) -> bool {
+    // About four bytes per token for JSON and English text.
+    count > DEFER_ABOVE_TOOLS || bytes / 4 > DEFER_ABOVE_TOKENS
+}
+
 struct SessionTool {
     name: String,
     tool: RemoteTool,
     peer: Peer<RoleClient>,
+    /// Set for the whole session: see [`should_defer`].
+    deferred: bool,
 }
 
 #[async_trait]
@@ -216,6 +265,10 @@ impl Tool for SessionTool {
     }
     fn parameters(&self) -> Value {
         Value::Object(self.tool.input_schema.as_ref().clone())
+    }
+
+    fn deferred(&self) -> bool {
+        self.deferred
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
@@ -254,6 +307,13 @@ impl Tool for SessionTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_many_or_large_tool_sets_are_deferred() {
+        assert!(!should_defer(DEFER_ABOVE_TOOLS, 4 * DEFER_ABOVE_TOKENS));
+        assert!(should_defer(DEFER_ABOVE_TOOLS + 1, 0));
+        assert!(should_defer(1, 4 * DEFER_ABOVE_TOKENS + 4));
+    }
     use flashmind_types::ToolCall;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;

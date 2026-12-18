@@ -3,7 +3,7 @@
 #[cfg(feature = "mcp")]
 use crate::mcp::McpConfigProvider;
 #[cfg(feature = "mcp")]
-use crate::mcp::session::{SessionMcp, SessionServerConfig};
+use crate::mcp::session::{ServerInstructions, SessionMcp, SessionServerConfig};
 #[cfg(feature = "mcp")]
 use anyhow::Result;
 #[cfg(feature = "mcp")]
@@ -98,8 +98,9 @@ impl ToolSync {
         }
     }
 
-    /// Connect session-owned servers and expose discovered tools directly.
-    /// Remote servers use the OAuth credentials kept by `credentials`.
+    /// Connect session-owned servers and register their tools, deferred,
+    /// with a `tool_search` to load them. Remote servers use the OAuth
+    /// credentials kept by `credentials`. Returns the servers' instructions.
     #[cfg(feature = "mcp")]
     pub async fn connect_servers(
         &self,
@@ -107,10 +108,12 @@ impl ToolSync {
         cwd: &Path,
         credentials: Option<&Arc<dyn McpConfigProvider>>,
         tools: &mut ToolRegistry,
-    ) -> Result<()> {
+    ) -> Result<Vec<ServerInstructions>> {
         let session = SessionMcp::connect(servers, cwd, credentials, tools).await?;
+        crate::tool_search::register_tool_search(tools);
+        let instructions = session.instructions().to_vec();
         self.session_mcp.lock().await.push(session);
-        Ok(())
+        Ok(instructions)
     }
 
     /// Shut down all MCP server connections (no-op if MCP is not enabled).

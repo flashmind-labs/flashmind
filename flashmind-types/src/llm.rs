@@ -50,6 +50,10 @@ pub struct ToolDefinition {
     pub description: String,
     /// JSON Schema object describing the parameters this tool accepts.
     pub parameters: serde_json::Value,
+    /// Kept out of the model's context until a tool search loads it, on
+    /// providers that support deferred loading. Others send it as usual.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
 }
 
 /// A single completion request sent to an LLM provider.
@@ -1115,6 +1119,7 @@ mod tests {
             name: "file_read".into(),
             description: "Read a file".into(),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
+            deferred: false,
         };
         let json = serde_json::to_string(&def).unwrap();
         let parsed: ToolDefinition = serde_json::from_str(&json).unwrap();

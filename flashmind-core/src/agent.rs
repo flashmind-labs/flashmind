@@ -1911,6 +1911,7 @@ mod tests {
                 name: "changed".into(),
                 description: "New tool".into(),
                 parameters: serde_json::json!({}),
+                deferred: false,
             }],
         );
         assert!(

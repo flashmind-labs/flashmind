@@ -572,8 +572,23 @@ impl ConversationEntry {
             }
             // Histories saved before tools kept file data out of their output.
             EntryKind::Tool {
-                call_id, output, ..
-            } => Message::tool_result(call_id, without_blobs(output)),
+                call_id,
+                output,
+                parts,
+            } => {
+                let mut message = Message::tool_result(call_id, without_blobs(output));
+                // Loaded tools belong to the result itself; media goes in a
+                // separate message (see `to_messages`).
+                let references: Vec<ContentPart> = parts
+                    .iter()
+                    .filter(|part| matches!(part, ContentPart::ToolReference { .. }))
+                    .cloned()
+                    .collect();
+                if !references.is_empty() {
+                    message.parts = Some(references);
+                }
+                message
+            }
         }
     }
 
@@ -1504,7 +1519,12 @@ impl Conversation {
                 parts: tool_parts, ..
             } = &entry.kind
             {
-                parts.extend(tool_parts.iter().cloned());
+                parts.extend(
+                    tool_parts
+                        .iter()
+                        .filter(|part| !matches!(part, ContentPart::ToolReference { .. }))
+                        .cloned(),
+                );
             }
         }
         if !parts.is_empty() {
@@ -2124,7 +2144,7 @@ impl Conversation {
                         } => Some(format!("[Audio: {} ({})]", filename, media_type)),
                         ContentPart::ImageUrl { url } => Some(format!("[Image: {}]", url)),
                         ContentPart::VideoUrl { url } => Some(format!("[Video: {}]", url)),
-                        ContentPart::Text { .. } => None,
+                        ContentPart::Text { .. } | ContentPart::ToolReference { .. } => None,
                     };
 
                     if let Some(text) = replacement {
@@ -2216,6 +2236,37 @@ mod tests {
             &conversation.to_messages()[3].parts.as_ref().unwrap()[0],
             ContentPart::Text { .. }
         ));
+    }
+
+    #[test]
+    fn loaded_tools_stay_on_their_tool_result() {
+        let mut conversation = Conversation::new();
+        conversation.add(ConversationEntry::assistant_with_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "search".into(),
+                name: "tool_search".into(),
+                arguments: serde_json::json!({"query": "docs"}),
+            }],
+            None,
+        ));
+        let entry = ConversationEntry::tool_with_parts(
+            "search",
+            "Loaded these tools",
+            vec![ContentPart::ToolReference {
+                tool_name: "mcp__docs__search".into(),
+            }],
+        );
+        conversation.add(serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap());
+
+        let messages = conversation.to_messages();
+        assert_eq!(messages.len(), 2, "no attachments message");
+        assert_eq!(messages[1].role, Role::Tool);
+        assert!(matches!(
+            messages[1].parts.as_deref(),
+            Some([ContentPart::ToolReference { tool_name }]) if tool_name == "mcp__docs__search"
+        ));
+        assert_eq!(conversation.strip_binary_parts(), 0);
     }
 
     #[test]
@@ -2945,6 +2996,7 @@ mod tests {
                     name: "lookup".into(),
                     description: "Find evidence".into(),
                     parameters: serde_json::json!({"type":"object"}),
+                    deferred: false,
                 }],
             );
             let result = conversation
@@ -3125,6 +3177,7 @@ mod tests {
                     name: "new_tool".into(),
                     description: "Changed tools".into(),
                     parameters: serde_json::json!({}),
+                    deferred: false,
                 }],
             );
             assert_eq!(

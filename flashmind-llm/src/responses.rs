@@ -855,6 +855,7 @@ mod tests {
             name: "search".into(),
             description: "Search".into(),
             parameters: json!({"type":"object"}),
+            deferred: false,
         });
         let body = build_request(&request).unwrap();
         assert_eq!(body["stream"], true);

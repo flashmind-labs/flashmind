@@ -57,25 +57,30 @@ impl CompletedToolCall {
                 payload: self.result.payload().cloned(),
             }
         } else {
-            let media: Vec<ContentPart> = self
+            let parts: Vec<ContentPart> = self
                 .result
                 .content()
                 .iter()
                 .filter(|part| !matches!(part, ContentPart::Text { .. }))
                 .cloned()
                 .collect();
+            let media: Vec<ContentPart> = parts
+                .iter()
+                .filter(|part| !matches!(part, ContentPart::ToolReference { .. }))
+                .cloned()
+                .collect();
             let files = self.result.files().to_vec();
             if !media.is_empty() || !files.is_empty() {
                 events.push(AgentEvent::ToolMedia {
                     id: self.call.id.clone(),
-                    parts: media.clone(),
+                    parts: media,
                     files,
                 });
             }
             conversation.add(ConversationEntry::tool_with_parts(
                 &self.call.id,
                 self.result.output(),
-                media,
+                parts,
             ));
             AgentEvent::ToolResult {
                 id: self.call.id,

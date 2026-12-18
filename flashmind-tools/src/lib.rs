@@ -219,6 +219,9 @@ pub mod mcp_presets;
 // Dynamic tool sync
 pub mod tool_sync;
 
+// On-demand loading of deferred tools
+pub mod tool_search;
+
 // Builder
 pub mod builder;
 pub mod worktree;

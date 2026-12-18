@@ -659,6 +659,13 @@ pub trait Tool: Send + Sync {
         true
     }
 
+    /// Whether the model sees only this tool's name until it loads the
+    /// schema with a tool search. Suits large or rarely used tool sets, such
+    /// as MCP servers.
+    fn deferred(&self) -> bool {
+        false
+    }
+
     /// Whether a running call can continue as a managed background task.
     fn supports_background(&self) -> bool {
         false
@@ -1155,6 +1162,7 @@ impl ToolRegistry {
                 name: t.name().to_string(),
                 description: t.description().to_string(),
                 parameters: t.parameters(),
+                deferred: t.deferred(),
             })
             .collect();
 

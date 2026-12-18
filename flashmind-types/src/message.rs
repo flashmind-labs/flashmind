@@ -108,6 +108,11 @@ pub enum ContentPart {
         filename: String,
         data: String,
     },
+    /// A deferred tool that a tool search loaded. Only meaningful in a tool
+    /// result: providers with deferred loading expand it into the tool's
+    /// definition, and others show the name as text.
+    #[serde(rename = "tool_reference")]
+    ToolReference { tool_name: String },
 }
 
 /// A single message in the LLM API request / response payload.
