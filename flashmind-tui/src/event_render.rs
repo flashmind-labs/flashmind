@@ -654,12 +654,12 @@ impl EventRenderer {
                     .map(|line| tool_body(line, S_DIM)),
             );
         } else if tool.name == "exec" {
-            if !self.compact_commands {
-                lines.extend(command_tail(
-                    tool.progress.iter().flat_map(|line| line.lines()),
-                    S_DIM,
-                ));
-            }
+            // A running command shows its latest lines; only finished output
+            // folds behind its header.
+            lines.extend(command_tail(
+                tool.progress.iter().flat_map(|line| line.lines()),
+                S_DIM,
+            ));
         } else if let Some(last) = tool.last_progress_line() {
             lines.push(tool_body(last, S_DIM));
         }

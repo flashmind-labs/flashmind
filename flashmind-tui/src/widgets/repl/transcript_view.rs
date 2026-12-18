@@ -512,8 +512,7 @@ mod tests {
                 .any(|line| line.to_string().contains("command b"))
         );
         assert!(
-            !repl
-                .live_output
+            repl.live_output
                 .iter()
                 .any(|line| line.to_string().contains("streaming"))
         );

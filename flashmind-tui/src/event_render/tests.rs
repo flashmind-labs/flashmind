@@ -1974,3 +1974,27 @@ fn a_running_tool_keeps_only_the_tail_of_its_progress() {
     assert_eq!(tool.progress.len(), MAX_TOOL_PROGRESS_LINES);
     assert_eq!(tool.progress.last().unwrap(), "output 4999");
 }
+
+#[test]
+fn repl_shows_a_running_command_tail_live() {
+    let mut renderer = EventRenderer::for_repl();
+    renderer.set_width(80);
+    renderer.render(&AgentEvent::ToolStart {
+        name: "exec".into(),
+        id: "1".into(),
+        humanized: "Running `make build`".into(),
+        arguments: Default::default(),
+    });
+    let mut actions = Vec::new();
+    for index in 0..8 {
+        actions = renderer.render(&AgentEvent::ToolProgress {
+            id: "1".into(),
+            line: format!("step {index}"),
+        });
+    }
+    let text = line_text(&actions);
+    assert!(text.contains("make build"), "{text}");
+    assert!(text.contains("step 7"), "{text}");
+    assert!(text.contains("3 earlier lines"), "{text}");
+    assert!(!text.contains("step 2"), "{text}");
+}
