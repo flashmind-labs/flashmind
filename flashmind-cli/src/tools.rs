@@ -153,6 +153,7 @@ async fn build_coding_tools(
         .file_ops(vision_model.clone(), &protected)
         .worktrees(None)
         .subagents_with_instructions(manager.clone(), provider, Some(llm.clone()), instructions)
+        .js()
         // No Brave key: Firecrawl covers search as well as scraping, and one
         // provider with a key is worth more than two with a half-configured one.
         .search(None, config.firecrawl_api_key.clone());
@@ -191,6 +192,7 @@ async fn build_coding_tools(
     for alias in ["bash_exec", "bash", "command"] {
         registry.alias(alias, "exec");
     }
+    registry.alias("codemode", "js");
     registry.register(Arc::new(LspTool::with_manager(lsp.clone())));
     register_file_tools(&mut registry, &protected, Some(lsp));
     registry.register(Arc::new(SkillLoadTool {
@@ -677,6 +679,7 @@ mod tests {
                 "edit",
                 "exec",
                 "find",
+                "js",
                 "list_models",
                 "process",
                 "read",
@@ -882,6 +885,7 @@ mod tests {
             "edit",
             "write",
             "exec",
+            "js",
             "delegate",
             "list_models",
             "attach",
@@ -889,5 +893,38 @@ mod tests {
         ] {
             assert!(prompt.contains(&format!("- `{tool}`:")), "{tool}");
         }
+        assert!(registry.get("codemode").is_some_and(|t| t.name() == "js"));
+    }
+
+    #[tokio::test]
+    async fn coding_tools_js_executes_synced_cli_tools() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "hello from js\n").unwrap();
+
+        let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
+        let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
+        let skills = Arc::new(RwLock::new(
+            DiskSkillProvider::discover(vec![]).await.unwrap(),
+        ));
+        let CodingTools { registry, .. } =
+            build_coding_tools(&Config::default(), provider, llm, skills).await;
+
+        let cancel = flashmind_core::CancellationToken::new();
+        let call = flashmind_types::ToolCall {
+            id: "call-js".into(),
+            name: "codemode".into(),
+            arguments: serde_json::json!({
+                "code": "const r = await tools.read('hello.txt'); return r.output.trim();"
+            }),
+        };
+        let working_dir = dir.path().to_path_buf();
+        let result = registry.execute(&call, Some(&working_dir), &cancel).await;
+        assert!(
+            result.is_success(),
+            "unexpected failure: {}",
+            result.output()
+        );
+        assert!(result.output().contains("hello from js"));
     }
 }

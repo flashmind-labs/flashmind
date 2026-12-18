@@ -43,6 +43,7 @@ full = [
     "slack",
     "composio",
     "lsp",
+    "js",
     "flashmind-types/full",
     "flashmind-llm/full",
     "flashmind-core/full",
@@ -89,6 +90,7 @@ github = ["tools", "flashmind-tools/github"]
 slack = ["tools", "flashmind-tools/slack"]
 composio = ["tools", "flashmind-tools/composio"]
 lsp = ["tools", "flashmind-tools/lsp"]
+js = ["tools", "flashmind-tools/js"]
 
 [dependencies]
 flashmind-types = { workspace = true }

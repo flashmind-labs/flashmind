@@ -34,7 +34,7 @@ request-compression = ["flashmind-llm/request-compression"]
 flashmind-core = { workspace = true }
 flashmind-types = { workspace = true }
 flashmind-llm = { workspace = true, default-features = false }
-flashmind-tools = { workspace = true, features = ["http", "skills", "subagent", "lsp", "mcp"] }
+flashmind-tools = { workspace = true, features = ["http", "skills", "subagent", "lsp", "mcp", "js"] }
 flashmind-memory = { workspace = true, features = ["session"] }
 flashmind-skills = { workspace = true }
 flashmind-tui = { workspace = true, default-features = false }

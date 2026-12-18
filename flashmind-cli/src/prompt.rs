@@ -125,6 +125,10 @@ const TOOL_RULES: &[(&str, &str)] = &[
         "`exec`: for builds, tests, git and other commands. Set timeout_secs for exploratory commands, usually 30 to 60 seconds; allow longer for intentionally long jobs. Use the tool's `head` and/or `tail` arguments to limit returned output, for example `head: 3, tail: 40`. Do not pipe a running command through `tail` or `head` just to shorten output; this hides progress from the user and can mask the command's exit status. The user may need to approve each command, so batch related commands and do not retry a command the user denied. If exec refuses a command as needing confirmation, set `confirmed: true` only when the user explicitly asked for that exact action; otherwise ask them.",
     ),
     (
+        "js",
+        "`js`: run a sandboxed JavaScript async script (Boa, top-level await) that calls other tools via `await tools.<name>(args)` returning `{ ok, output }`. Example: `const r = await tools.read('src/lib.rs'); if (!r.ok) return r.output; return r.output.split('\\n').filter(line => line.includes('TODO'));` Use it to chain dependent steps (edit, build, test) or filter large outputs in one turn with `text(...)` or `return`. `store(key, value)` and `load(key)` keep JSON values across `js` calls.",
+    ),
+    (
         "worktree",
         "`worktree`: list worktrees and changes, create a worktree under .worktrees (an existing branch is checked out), switch the session to one, or remove one (the session moves to the main checkout if it was inside). Switching pins this session's working directory, persists across resume, and is inherited by newly delegated agents. Use list paths when switching; create only when the user asks for a worktree or branch.",
     ),

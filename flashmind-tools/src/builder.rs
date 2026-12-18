@@ -20,7 +20,12 @@ use flashmind_types::model::Model;
 use flashmind_types::tool::{CommandAllowList, ToolRegistry};
 #[cfg(feature = "subagent")]
 use flashmind_types::{AgentLlmConfig, LlmProvider};
-#[cfg(any(feature = "http", feature = "subagent", feature = "skills"))]
+#[cfg(any(
+    feature = "http",
+    feature = "subagent",
+    feature = "skills",
+    feature = "js"
+))]
 use tokio::sync::RwLock;
 
 #[cfg(feature = "subagent")]
@@ -50,6 +55,8 @@ use crate::http::HttpRequestTool;
 use crate::image_edit::ImageEditTool;
 use crate::image_gen::GenerateImageTool;
 use crate::image_read::ImageReadTool;
+#[cfg(feature = "js")]
+use crate::js::JsTool;
 use crate::json_query::JsonQueryTool;
 use crate::list_models::ListModelsTool;
 #[cfg(feature = "lsp")]
@@ -111,6 +118,8 @@ pub struct ToolBuilder {
     pending_tools: PendingTools,
     #[cfg(feature = "subagent")]
     delegate_tools: Option<Arc<RwLock<ToolRegistry>>>,
+    #[cfg(feature = "js")]
+    js_tools: Option<Arc<RwLock<ToolRegistry>>>,
 }
 
 impl Default for ToolBuilder {
@@ -133,6 +142,8 @@ impl ToolBuilder {
             pending_tools: Arc::new(Mutex::new(Vec::new())),
             #[cfg(feature = "subagent")]
             delegate_tools: None,
+            #[cfg(feature = "js")]
+            js_tools: None,
         }
     }
 
@@ -500,6 +511,45 @@ impl ToolBuilder {
         self.registry
             .register(Arc::new(AgentTerminateTool::new(manager)));
         self.delegate_tools = Some(shared_tools);
+        self
+    }
+
+    /// Register sandboxed JavaScript execution (`js`) backed by Boa.
+    ///
+    /// Scripts can chain calls to other registered tools (excluding recursive
+    /// `js` calls) while passing through the registry's `ToolGate`, timeouts,
+    /// and cancellation.
+    #[cfg(feature = "js")]
+    pub fn js(mut self) -> Self {
+        let shared = Arc::new(RwLock::new(ToolRegistry::new()));
+        self.registry
+            .register(Arc::new(JsTool::new(shared.clone())));
+        self.js_tools = Some(shared);
+        self
+    }
+
+    /// Register read-only sandboxed JavaScript execution (`js`).
+    ///
+    /// Restricts nested tool calls to read-only built-in tools.
+    #[cfg(feature = "js")]
+    pub fn js_readonly(mut self) -> Self {
+        let shared = Arc::new(RwLock::new(ToolRegistry::new()));
+        self.registry
+            .register(Arc::new(JsTool::readonly(shared.clone())));
+        self.js_tools = Some(shared);
+        self
+    }
+
+    /// Register sandboxed JavaScript execution (`js`) restricted to an explicit
+    /// set of canonical tool names.
+    #[cfg(feature = "js")]
+    pub fn js_with_allowed_tools(mut self, allowed: impl IntoIterator<Item = String>) -> Self {
+        let shared = Arc::new(RwLock::new(ToolRegistry::new()));
+        self.registry.register(Arc::new(JsTool::with_allowed_tools(
+            shared.clone(),
+            allowed,
+        )));
+        self.js_tools = Some(shared);
         self
     }
 
@@ -1754,6 +1804,8 @@ impl ToolBuilder {
             self.pending_tools,
             #[cfg(feature = "subagent")]
             self.delegate_tools.clone(),
+            #[cfg(feature = "js")]
+            self.js_tools.clone(),
         );
         tool_sync.sync(&mut tools).await;
 
@@ -1767,6 +1819,12 @@ impl ToolBuilder {
 
     /// Build the final tool registry from all registered tools.
     pub fn build(self) -> ToolRegistry {
+        #[cfg(feature = "js")]
+        if let Some(ref js_tools) = self.js_tools
+            && let Ok(mut guard) = js_tools.try_write()
+        {
+            *guard = self.registry.clone();
+        }
         self.registry
     }
 
@@ -1812,5 +1870,54 @@ mod decision_tests {
             .with_offline(true)
             .decision_with_keys(|_| panic!("offline mode must not read keys"));
         assert!(!builder.tool_names().iter().any(|name| name == "decision"));
+    }
+}
+
+#[cfg(all(test, feature = "js"))]
+mod js_tests {
+    use super::*;
+    use flashmind_types::ToolCall;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn builder_js_syncs_and_runs_registered_tools() {
+        let registry = ToolBuilder::new().time().js().build();
+        assert!(registry.contains("js"));
+
+        let cancel = CancellationToken::new();
+        let call = ToolCall {
+            id: "js-1".into(),
+            name: "js".into(),
+            arguments: serde_json::json!({
+                "code": "const t = await tools.get_time({}); return { ok: t.ok, hasTime: t.output.length > 0 };"
+            }),
+        };
+        let res = registry.execute(&call, None, &cancel).await;
+        assert!(res.is_success(), "unexpected failure: {}", res.output());
+        assert!(res.output().contains("\"ok\": true"));
+        assert!(res.output().contains("\"hasTime\": true"));
+    }
+
+    #[tokio::test]
+    async fn builder_js_readonly_blocks_file_writes() {
+        let protected = Arc::new(ProtectedPaths::new(std::path::Path::new("/")));
+        let (registry, _sync) = ToolBuilder::new()
+            .file_ops(None, &protected)
+            .js_readonly()
+            .build_with_sync()
+            .await;
+
+        let cancel = CancellationToken::new();
+        let call = ToolCall {
+            id: "js-ro".into(),
+            name: "js".into(),
+            arguments: serde_json::json!({
+                "code": "return await tools.file_write({ path: 'x.txt', content: 'nope' });"
+            }),
+        };
+        let res = registry.execute(&call, None, &cancel).await;
+        assert!(res.is_success(), "unexpected failure: {}", res.output());
+        assert!(res.output().contains("\"ok\": false"));
+        assert!(res.output().contains("read-only"));
     }
 }

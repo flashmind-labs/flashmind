@@ -18,6 +18,7 @@
 //! | Model discovery | [`list_models`] |
 //! | MCP client | `mcp` (feature `mcp`) |
 //! | Code navigation | `lsp` (feature `lsp`) |
+//! | JS scripting | `js` (feature `js`) |
 //! | Utilities | [`json_query`], [`time`], [`str_diff`] |
 //! | Infrastructure | [`file_diff`], [`protected`], [`search_cache`], [`utils`] |
 //!
@@ -194,6 +195,10 @@ pub mod kubernetes;
 #[cfg(feature = "lsp")]
 pub mod lsp;
 
+// Sandboxed JavaScript execution via Boa
+#[cfg(feature = "js")]
+pub mod js;
+
 // Composio integration (250+ apps via composio.dev)
 #[cfg(feature = "composio")]
 pub mod composio;
@@ -228,6 +233,8 @@ pub use builder::ToolBuilder;
 pub use flashmind_types::tool::{
     FileDiff, ForbiddenCmd, Tool, ToolContext, ToolRegistry, ToolResult, parse_args,
 };
+#[cfg(feature = "js")]
+pub use js::JsTool;
 pub use tool_sync::ToolSync;
 pub use worktree::WorktreeTool;
 

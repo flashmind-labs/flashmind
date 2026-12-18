@@ -24,7 +24,7 @@ full = [
     "subagent", "caldav", "github", "slack",
     "redis", "postgres", "mysql", "clickhouse", "docker",
     "cloudflare", "messaging", "ssh", "kubernetes",
-    "composio", "plot", "sqlite", "lsp", "skills", "http", "http-compression", "http2",
+    "composio", "plot", "sqlite", "lsp", "skills", "js", "http", "http-compression", "http2",
 ]
 http = ["dep:flashmind-llm", "dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:url", "dep:ratelimit"]
 http-compression = ["reqwest?/deflate", "reqwest?/gzip"]
@@ -52,6 +52,7 @@ messaging = ["http", "dep:lettre", "reqwest/form"]
 ssh = ["dep:russh", "dep:dashmap"]
 kubernetes = ["dep:kube", "dep:k8s-openapi", "dep:serde_yaml", "dep:futures-executor"]
 plot = ["dep:plotters"]
+js = ["dep:boa_engine"]
 
 [dependencies]
 flashmind-types = { workspace = true }
@@ -105,6 +106,7 @@ ratelimit = { workspace = true, optional = true }
 rust_decimal = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
+boa_engine = { version = "0.22", features = ["fuzz"], optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

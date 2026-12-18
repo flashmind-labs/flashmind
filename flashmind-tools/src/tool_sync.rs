@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use flashmind_types::{Tool, tool::ToolRegistry};
-#[cfg(feature = "subagent")]
+#[cfg(any(feature = "subagent", feature = "js"))]
 use tokio::sync::RwLock;
 
 #[cfg(feature = "mcp")]
@@ -54,6 +54,8 @@ pub struct ToolSync {
     pending_tools: PendingTools,
     #[cfg(feature = "subagent")]
     delegate_tools: Option<Arc<RwLock<ToolRegistry>>>,
+    #[cfg(feature = "js")]
+    js_tools: Option<Arc<RwLock<ToolRegistry>>>,
 }
 
 impl ToolSync {
@@ -61,6 +63,7 @@ impl ToolSync {
         #[cfg(feature = "mcp")] mcp_registry: Option<crate::mcp::McpRegistry>,
         pending_tools: PendingTools,
         #[cfg(feature = "subagent")] delegate_tools: Option<Arc<RwLock<ToolRegistry>>>,
+        #[cfg(feature = "js")] js_tools: Option<Arc<RwLock<ToolRegistry>>>,
     ) -> Self {
         Self {
             #[cfg(feature = "mcp")]
@@ -70,6 +73,8 @@ impl ToolSync {
             pending_tools,
             #[cfg(feature = "subagent")]
             delegate_tools,
+            #[cfg(feature = "js")]
+            js_tools,
         }
     }
 
@@ -95,6 +100,14 @@ impl ToolSync {
             let count = tools.list().len();
             *delegate_tools.write().await = tools.clone();
             tracing::debug!(tool_count = count, "snapshotted tools for delegate");
+        }
+
+        // Snapshot current registry for sandboxed JS tool calls.
+        #[cfg(feature = "js")]
+        if let Some(ref js_tools) = self.js_tools {
+            let count = tools.list().len();
+            *js_tools.write().await = tools.clone();
+            tracing::debug!(tool_count = count, "snapshotted tools for js");
         }
     }
 
