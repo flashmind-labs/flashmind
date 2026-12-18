@@ -783,9 +783,11 @@ impl<'a> Repl<'a> {
             AgentEvent::ReasoningDelta(_) => Some(PetState::Thinking),
             AgentEvent::TextDelta(_) => Some(PetState::Reading),
             AgentEvent::ToolStart { name, .. } => Some(match name.as_str() {
-                "file_read" | "read_lines" | "glob" | "grep" | "list_models"
-                | "web_search_read" | "web_crawl" | "web_scrape" | "brave_search"
-                | "firecrawl_search" | "sqlite_query" => PetState::Searching,
+                "file_read" | "read_lines" | "glob" | "grep" | "list_models" | "brave_search"
+                | "sqlite_query" => PetState::Searching,
+                _ if name.starts_with("web_") || name.starts_with("firecrawl_") => {
+                    PetState::Searching
+                }
                 "file_write" | "file_delete" | "str_replace" | "str_replace_regex"
                 | "image_gen" | "image_edit" | "video_gen" => PetState::Coding,
                 "exec" => PetState::Running,

@@ -36,7 +36,7 @@ use crate::bash::BashTool;
 use crate::brave::BraveSearchTool;
 use crate::file_ops::{FileDeleteTool, FileListTool, FileReadTool, FileWriteTool, ReadLinesTool};
 #[cfg(feature = "http")]
-use crate::firecrawl::{WebCrawlTool, WebExtractTool, WebMapTool, WebScrapeTool, WebSearchTool};
+use crate::firecrawl;
 use crate::glob::GlobTool;
 #[cfg(any(
     feature = "gmail",
@@ -235,9 +235,13 @@ impl ToolBuilder {
         self
     }
 
-    /// Register web search tools: `brave_search`, `firecrawl_search`, and
-    /// `web_search_read`. Also registers `web_crawl`, `web_scrape`, `web_map`,
-    /// and `web_extract` when Firecrawl is configured. Skipped in offline mode.
+    /// Register web search and Firecrawl v2 tools: `brave_search`,
+    /// `web_search_read`, and the full Firecrawl suite (`firecrawl_search`,
+    /// `firecrawl_developer_search`, `firecrawl_gov_search`,
+    /// `firecrawl_research`, `web_scrape`, `web_batch_scrape`, `web_extract`,
+    /// `web_crawl`, `web_map`, `firecrawl_agent`, `firecrawl_interact`,
+    /// `firecrawl_parse`, `firecrawl_monitor`, `firecrawl_account`).
+    /// Skipped in offline mode.
     #[cfg(feature = "http")]
     pub fn search(
         mut self,
@@ -255,21 +259,11 @@ impl ToolBuilder {
 
         if let Some(api_key) = firecrawl_api_key {
             let search_cache: SearchCacheRef = Arc::new(RwLock::new(SearchResultCache::new()));
-            self.registry.register(Arc::new(WebSearchTool::new(
-                api_key.clone(),
-                search_cache.clone(),
-            )));
             self.registry
                 .register(Arc::new(WebSearchReadTool::new(search_cache.clone())));
-            self.registry.register(Arc::new(WebCrawlTool::new(
-                api_key.clone(),
-                search_cache.clone(),
-            )));
-            self.registry
-                .register(Arc::new(WebScrapeTool::new(api_key.clone())));
-            self.registry
-                .register(Arc::new(WebExtractTool::new(api_key.clone())));
-            self.registry.register(Arc::new(WebMapTool::new(api_key)));
+            for tool in firecrawl::tools(api_key, search_cache) {
+                self.registry.register(tool);
+            }
         }
 
         self

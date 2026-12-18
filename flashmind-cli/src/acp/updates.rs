@@ -317,8 +317,8 @@ fn kind(name: &str) -> ToolKind {
         "edit" | "write" => ToolKind::Edit,
         "exec" | "process" => ToolKind::Execute,
         "find" | "glob" | "grep" | "lsp" => ToolKind::Search,
-        "http_request" | "brave_search" | "firecrawl_search" | "web_search_read" => ToolKind::Fetch,
-        _ if name.starts_with("web_") => ToolKind::Fetch,
+        "http_request" | "brave_search" | "web_search_read" => ToolKind::Fetch,
+        _ if name.starts_with("web_") || name.starts_with("firecrawl_") => ToolKind::Fetch,
         _ => ToolKind::Other,
     }
 }

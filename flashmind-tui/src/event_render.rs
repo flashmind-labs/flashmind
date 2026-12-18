@@ -231,6 +231,9 @@ impl RunningTool {
                 | "web_search"
                 | "brave_search"
                 | "firecrawl_search"
+                | "firecrawl_developer_search"
+                | "firecrawl_gov_search"
+                | "firecrawl_research"
                 | "web_search_read"
         ) {
             return ToolActivity::Search;

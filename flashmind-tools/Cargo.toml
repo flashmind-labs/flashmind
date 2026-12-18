@@ -68,7 +68,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
 anyhow = { workspace = true }
-reqwest = { workspace = true, optional = true, features = ["charset", "json", "query", "rustls-no-provider", "stream"] }
+reqwest = { workspace = true, optional = true, features = ["charset", "json", "multipart", "query", "rustls-no-provider", "stream"] }
 webpki-roots = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 chrono = { workspace = true }
