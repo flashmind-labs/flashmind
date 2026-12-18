@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.16 - 2026-12-18
+
+### Added
+
+- Large MCP tool sets load on demand. When a session's MCP servers bring
+  more than 15 tools or about 10k tokens of schemas, the model sees their
+  names grouped by server and loads the ones it needs with the new
+  `tool_search` tool. On Claude 4.5 and later the unused schemas stay out
+  of context. MCP server instructions are now included in the system prompt.
+- Firecrawl tools follow the v2 API and add the v2 tools that were missing.
+
+### Fixed
+
+- A running command shows its latest output lines in the chat view instead
+  of only its header until it finishes.
+
 ## 0.4.15 - 2026-12-15
 
 ### Added
