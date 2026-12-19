@@ -83,7 +83,7 @@
 //! or `default-features = false, features = ["memory", "sqlite"]`.
 //!
 //! Integration features `mcp`, `gmail`, `google-calendar`, `google-contacts`,
-//! `outlook`, `caldav`, `github`, `slack`, `composio`, and `lsp` also enable
+//! `outlook`, `caldav`, `github`, `slack`, `composio`, `lsp`, and `js` also enable
 //! `tools`. The `full` feature enables all modules and tool integrations,
 //! SQLite memory, and sessions. Enable `memory-postgres` separately for the
 //! PostgreSQL memory backend.
