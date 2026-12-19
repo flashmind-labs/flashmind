@@ -72,6 +72,13 @@ pub trait EmbeddingProvider: Send + Sync {
 
     /// Returns the provider name for logging.
     fn name(&self) -> &str;
+
+    /// The model whose vectors this provider makes. A Postgres store keeps
+    /// each model's vectors apart under this name, so two providers share
+    /// it only when their vectors are comparable. Defaults to `name()`.
+    fn model(&self) -> &str {
+        self.name()
+    }
 }
 
 /// Embedding provider configuration - supports OpenAI, OpenRouter, or Ollama embeddings.

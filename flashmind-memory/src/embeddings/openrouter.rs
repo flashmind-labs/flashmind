@@ -45,6 +45,9 @@ fn model_dimensions(model: &str) -> usize {
         "cohere/embed-english-light-v3.0" => 384,
         "voyage/voyage-large-2" => 1536,
         "voyage/voyage-2" => 1024,
+        "google/gemini-embedding-001" | "google/gemini-embedding-2" => 3072,
+        "qwen/qwen3-embedding-8b" => 4096,
+        "cohere/embed-5-pro" => 2048,
         _ => 1536,
     }
 }
@@ -65,6 +68,10 @@ impl EmbeddingProvider for OpenRouterEmbedding {
 
     fn name(&self) -> &str {
         self.inner.provider_name()
+    }
+
+    fn model(&self) -> &str {
+        self.inner.model()
     }
 }
 

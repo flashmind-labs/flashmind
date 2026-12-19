@@ -65,6 +65,10 @@ impl EmbeddingProvider for OpenAIEmbedding {
     fn name(&self) -> &str {
         self.inner.provider_name()
     }
+
+    fn model(&self) -> &str {
+        self.inner.model()
+    }
 }
 
 #[cfg(test)]

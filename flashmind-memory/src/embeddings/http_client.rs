@@ -62,6 +62,11 @@ impl HttpEmbeddingClient {
         self.provider_name
     }
 
+    /// The model sent in each request.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     /// The vector dimensionality for the configured model.
     pub fn dimensions(&self) -> usize {
         self.dimensions

@@ -4,10 +4,14 @@
 //! ## Tables
 //!
 //! ### `memories`
-//! Content, timestamps, the embedding and its `fts` keyword index.
+//! Content, timestamps and the `fts` keyword index.
 //!
 //! ### `memory_meta`
 //! Arbitrary key-value metadata, as in the SQLite schema.
+//!
+//! ### `memory_vectors`
+//! Each memory's vector per embedding model, so a memory can hold an old
+//! model's vector and a new one's while it moves between them.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -19,9 +23,10 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use crate::error::{FlashmemError, Result};
 use crate::store::{ListQuery, MemoryRecord, MemorySearchResult, MemoryUpdate, NewMemory};
 
-/// Create the extension, tables and indexes if missing. Fails if `memories`
-/// already holds embeddings of another dimension.
-pub(crate) async fn init_schema(pool: &PgPool, embedding_dim: usize) -> Result<()> {
+/// Create the extension, tables and indexes if missing. A table from before
+/// `memory_vectors` keeps its `embedding` column, no longer required, until
+/// [`adopt_legacy_vectors`] moves it.
+pub(crate) async fn init_schema(pool: &PgPool) -> Result<()> {
     let mut tx = pool.begin().await?;
     // Two processes creating the schema at once would race on CREATE ... IF NOT EXISTS.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('flashmind_memory_schema'))")
@@ -38,42 +43,17 @@ pub(crate) async fn init_schema(pool: &PgPool, embedding_dim: usize) -> Result<(
             .await?;
     }
 
-    let exists: bool = sqlx::query_scalar("SELECT to_regclass('memories') IS NOT NULL")
-        .fetch_one(&mut *tx)
-        .await?;
-    if exists {
-        let dim: Option<i32> = sqlx::query_scalar(
-            "SELECT atttypmod FROM pg_attribute
-             WHERE attrelid = to_regclass('memories') AND attname = 'embedding'
-               AND NOT attisdropped",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        match dim {
-            Some(dim) if usize::try_from(dim).ok() == Some(embedding_dim) => {}
-            Some(dim) => {
-                return Err(FlashmemError::Config(format!(
-                    "memories table stores {dim}-dimension embeddings but the embedder \
-                     produces {embedding_dim}"
-                )));
-            }
-            None => {
-                return Err(FlashmemError::Config(
-                    "a memories table exists without an embedding column".into(),
-                ));
-            }
-        }
-    }
-
+    // Vectors live in `memory_vectors`, one row per memory and model, in an
+    // untyped `vector` column so models of different widths sit side by
+    // side. Every scan names one model, so it never compares two widths.
     // No HNSW or IVFFlat index: those post-filter an approximate top k, so
     // metadata-filtered lookups would lose rows. Every vector scan is exact.
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS memories (
             id          TEXT    PRIMARY KEY,
             content     TEXT    NOT NULL,
             created_at  BIGINT  NOT NULL,
             expires_at  BIGINT,
-            embedding   vector({embedding_dim}) NOT NULL,
             fts         tsvector GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED
         );
         CREATE INDEX IF NOT EXISTS memories_created_at_idx ON memories (created_at);
@@ -87,28 +67,112 @@ pub(crate) async fn init_schema(pool: &PgPool, embedding_dim: usize) -> Result<(
             value     TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS memory_meta_memory_id_idx ON memory_meta (memory_id);
-        CREATE INDEX IF NOT EXISTS memory_meta_kv_idx ON memory_meta (key, value);"
-    ))
+        CREATE INDEX IF NOT EXISTS memory_meta_kv_idx ON memory_meta (key, value);
+
+        CREATE TABLE IF NOT EXISTS memory_vectors (
+            memory_id TEXT   NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+            model     TEXT   NOT NULL,
+            embedding vector NOT NULL,
+            PRIMARY KEY (memory_id, model)
+        );
+        CREATE INDEX IF NOT EXISTS memory_vectors_model_idx ON memory_vectors (model);",
+    )
     .execute(&mut *tx)
     .await?;
+
+    if legacy_dimensions(&mut tx).await?.is_some() {
+        sqlx::query("ALTER TABLE memories ALTER COLUMN embedding DROP NOT NULL")
+            .execute(&mut *tx)
+            .await?;
+    }
 
     tx.commit().await?;
     Ok(())
 }
 
-pub(crate) async fn insert(pool: &PgPool, memory: NewMemory) -> Result<String> {
+/// The width of the `embedding` column a table from before `memory_vectors`
+/// still has, `None` when it has none.
+async fn legacy_dimensions(conn: &mut PgConnection) -> Result<Option<i32>> {
+    Ok(sqlx::query_scalar(
+        "SELECT atttypmod FROM pg_attribute
+         WHERE attrelid = to_regclass('memories') AND attname = 'embedding'
+           AND NOT attisdropped",
+    )
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Moves the vectors of the old `embedding` column into `memory_vectors` as
+/// `model`'s, then drops the column. Fails when the column's width is not
+/// `dimensions`. Returns how many moved; 0 once done.
+pub(crate) async fn adopt_legacy_vectors(
+    pool: &PgPool,
+    model: &str,
+    dimensions: usize,
+) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('flashmind_memory_schema'))")
+        .execute(&mut *tx)
+        .await?;
+
+    let Some(width) = legacy_dimensions(&mut tx).await? else {
+        return Ok(0);
+    };
+
+    if usize::try_from(width).ok() != Some(dimensions) {
+        return Err(FlashmemError::Config(format!(
+            "memories holds {width}-dimension embeddings but {model} makes {dimensions}"
+        )));
+    }
+
+    let moved = sqlx::query(
+        "INSERT INTO memory_vectors (memory_id, model, embedding)
+         SELECT id, $1, embedding FROM memories WHERE embedding IS NOT NULL
+         ON CONFLICT (memory_id, model) DO NOTHING",
+    )
+    .bind(model)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query("ALTER TABLE memories DROP COLUMN embedding")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(moved)
+}
+
+/// Sets `model`'s vector of memory `id`.
+async fn put_vector(
+    conn: &mut PgConnection,
+    id: &str,
+    model: &str,
+    embedding: Vec<f32>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO memory_vectors (memory_id, model, embedding) VALUES ($1, $2, $3)
+         ON CONFLICT (memory_id, model) DO UPDATE SET embedding = EXCLUDED.embedding",
+    )
+    .bind(id)
+    .bind(model)
+    .bind(Vector::from(embedding))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn insert(pool: &PgPool, model: &str, memory: NewMemory) -> Result<String> {
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "INSERT INTO memories (id, content, created_at, expires_at, embedding)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO memories (id, content, created_at, expires_at)
+         VALUES ($1, $2, $3, $4)",
     )
     .bind(&memory.id)
     .bind(&memory.content)
     .bind(memory.created_at)
     .bind(memory.expires_at)
-    .bind(Vector::from(memory.embedding))
     .execute(&mut *tx)
     .await?;
+    put_vector(&mut tx, &memory.id, model, memory.embedding).await?;
     insert_meta(&mut tx, &memory.id, &memory.meta).await?;
     tx.commit().await?;
     Ok(memory.id)
@@ -253,7 +317,14 @@ pub(crate) async fn get(pool: &PgPool, id: &str) -> Result<Option<MemoryRecord>>
     Ok(rows_to_records(pool, rows).await?.into_iter().next())
 }
 
-pub(crate) async fn update(pool: &PgPool, prefix: &str, changes: MemoryUpdate) -> Result<String> {
+/// Applies `changes`; new content keeps only `model`'s vector, the others
+/// being of the old text.
+pub(crate) async fn update(
+    pool: &PgPool,
+    model: &str,
+    prefix: &str,
+    changes: MemoryUpdate,
+) -> Result<String> {
     let mut tx = pool.begin().await?;
     let full_id = resolve_memory_id(&mut tx, prefix).await?;
 
@@ -272,11 +343,12 @@ pub(crate) async fn update(pool: &PgPool, prefix: &str, changes: MemoryUpdate) -
             .await?;
     }
     if let Some(embedding) = changes.embedding {
-        sqlx::query("UPDATE memories SET embedding = $1 WHERE id = $2")
-            .bind(Vector::from(embedding))
+        sqlx::query("DELETE FROM memory_vectors WHERE memory_id = $1 AND model <> $2")
             .bind(&full_id)
+            .bind(model)
             .execute(&mut *tx)
             .await?;
+        put_vector(&mut tx, &full_id, model, embedding).await?;
     }
     if let Some(meta) = changes.meta {
         sqlx::query("DELETE FROM memory_meta WHERE memory_id = $1")
@@ -290,13 +362,86 @@ pub(crate) async fn update(pool: &PgPool, prefix: &str, changes: MemoryUpdate) -
     Ok(full_id)
 }
 
-pub(crate) async fn reindex(pool: &PgPool, id: &str, embedding: Vec<f32>) -> Result<()> {
-    sqlx::query("UPDATE memories SET embedding = $1 WHERE id = $2")
-        .bind(Vector::from(embedding))
+pub(crate) async fn reindex(
+    pool: &PgPool,
+    model: &str,
+    id: &str,
+    embedding: Vec<f32>,
+) -> Result<()> {
+    put_vector(&mut *pool.acquire().await?, id, model, embedding).await
+}
+
+/// Sets `model`'s vectors of the memories in `vectors` that still exist.
+pub(crate) async fn put_vectors(
+    pool: &PgPool,
+    model: &str,
+    vectors: Vec<(String, Vec<f32>)>,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+
+    for (id, embedding) in vectors {
+        sqlx::query(
+            "INSERT INTO memory_vectors (memory_id, model, embedding)
+             SELECT id, $2, $3 FROM memories WHERE id = $1
+             ON CONFLICT (memory_id, model) DO UPDATE SET embedding = EXCLUDED.embedding",
+        )
         .bind(id)
-        .execute(pool)
+        .bind(model)
+        .bind(Vector::from(embedding))
+        .execute(&mut *tx)
         .await?;
+    }
+
+    tx.commit().await?;
     Ok(())
+}
+
+/// Up to `limit` memories carrying every pair in `filters` that have no
+/// vector of `model`, as ID and content, by ID.
+pub(crate) async fn missing_vectors(
+    pool: &PgPool,
+    model: &str,
+    filters: &[(String, String)],
+    limit: usize,
+) -> Result<Vec<(String, String)>> {
+    let mut qb = QueryBuilder::new("SELECT m.id, m.content FROM memories m WHERE NOT EXISTS (");
+    qb.push("SELECT 1 FROM memory_vectors v WHERE v.memory_id = m.id AND v.model = ")
+        .push_bind(model.to_owned())
+        .push(")");
+    push_meta_conditions(&mut qb, filters);
+    qb.push(" ORDER BY m.id LIMIT ").push_bind(limit as i64);
+    Ok(qb.build_query_as().fetch_all(pool).await?)
+}
+
+/// How many memories carrying every pair in `filters` have no vector of `model`.
+pub(crate) async fn count_missing_vectors(
+    pool: &PgPool,
+    model: &str,
+    filters: &[(String, String)],
+) -> Result<usize> {
+    let mut qb = QueryBuilder::new("SELECT count(*) FROM memories m WHERE NOT EXISTS (");
+    qb.push("SELECT 1 FROM memory_vectors v WHERE v.memory_id = m.id AND v.model = ")
+        .push_bind(model.to_owned())
+        .push(")");
+    push_meta_conditions(&mut qb, filters);
+    let count: i64 = qb.build_query_scalar().fetch_one(pool).await?;
+    Ok(usize::try_from(count).unwrap_or_default())
+}
+
+/// Deletes the vectors of models other than `keep` of the memories carrying
+/// every pair in `filters`. Returns how many went.
+pub(crate) async fn drop_other_vectors(
+    pool: &PgPool,
+    keep: &str,
+    filters: &[(String, String)],
+) -> Result<usize> {
+    let mut qb = QueryBuilder::new(
+        "DELETE FROM memory_vectors v USING memories m WHERE v.memory_id = m.id AND v.model <> ",
+    );
+    qb.push_bind(keep.to_owned());
+    push_meta_conditions(&mut qb, filters);
+    let done = qb.build().execute(pool).await?;
+    Ok(done.rows_affected() as usize)
 }
 
 pub(crate) async fn list_content_for_reindex(pool: &PgPool) -> Result<Vec<(String, String)>> {
@@ -345,14 +490,17 @@ struct Candidate {
 /// crowded out by other memories.
 async fn nearest(
     pool: &PgPool,
+    model: &str,
     embedding: Vec<f32>,
     k: usize,
     now: i64,
     filters: &[(String, String)],
 ) -> Result<Vec<Candidate>> {
-    let mut qb = QueryBuilder::new("SELECT m.id, (m.embedding <-> ");
+    let mut qb = QueryBuilder::new("SELECT m.id, (v.embedding <-> ");
     qb.push_bind(Vector::from(embedding))
         .push(")::float8 AS distance, m.content, m.created_at, m.expires_at FROM memories m")
+        .push(" JOIN memory_vectors v ON v.memory_id = m.id AND v.model = ")
+        .push_bind(model.to_owned())
         .push(" WHERE (m.expires_at IS NULL OR m.expires_at > ")
         .push_bind(now)
         .push(")");
@@ -422,12 +570,13 @@ async fn finish(
 /// Nearest memories by vector distance alone.
 pub(crate) async fn search_vec(
     pool: &PgPool,
+    model: &str,
     embedding: Vec<f32>,
     limit: usize,
     now: i64,
     filters: &[(String, String)],
 ) -> Result<Vec<MemorySearchResult>> {
-    let candidates = nearest(pool, embedding, limit, now, filters).await?;
+    let candidates = nearest(pool, model, embedding, limit, now, filters).await?;
     finish(pool, candidates, limit, |c| c.vec_score).await
 }
 
@@ -436,6 +585,7 @@ pub(crate) async fn search_vec(
 /// vector score, capped at 1.
 pub(crate) async fn search_hybrid(
     pool: &PgPool,
+    model: &str,
     embedding: Vec<f32>,
     text: &str,
     limit: usize,
@@ -444,7 +594,7 @@ pub(crate) async fn search_hybrid(
 ) -> Result<Vec<MemorySearchResult>> {
     let over_limit = limit * 3;
     let mut candidates: HashMap<String, Candidate> =
-        nearest(pool, embedding, over_limit, now, filters)
+        nearest(pool, model, embedding, over_limit, now, filters)
             .await?
             .into_iter()
             .map(|c| (c.id.clone(), c))

@@ -125,6 +125,15 @@ async fn embedding_dim(embedder: &dyn EmbeddingProvider) -> Result<usize> {
     })
 }
 
+/// `filters` as the owned pairs the backends take.
+#[cfg(feature = "postgres")]
+fn owned_pairs(filters: &[(&str, &str)]) -> Vec<(String, String)> {
+    filters
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
 /// Vector memory store backed by SQLite with sqlite-vec and FTS5, or by
 /// Postgres with pgvector.
 ///
@@ -155,17 +164,18 @@ impl MemoryStore {
 
     /// Use a Postgres pool for the memory store.
     ///
-    /// Creates the `vector` extension and the `memories` and `memory_meta`
-    /// tables if missing, and touches no other tables, so the pool can be
-    /// shared. Fails if `memories` holds embeddings of another dimension.
+    /// Creates the `vector` extension and the `memories`, `memory_meta` and
+    /// `memory_vectors` tables if missing, and touches no other tables, so
+    /// the pool can be shared. The store reads and writes the vectors of
+    /// `embedder.model()` only: several stores over one pool, each with its
+    /// own model, share the memories and keep their vectors apart.
     #[cfg(feature = "postgres")]
     pub async fn connect_postgres(
         pool: PgPool,
         embedder: Arc<dyn EmbeddingProvider>,
     ) -> Result<Self> {
-        let embedding_dim = embedding_dim(embedder.as_ref()).await?;
         tracing::info!("connecting to Postgres memory store");
-        pg::init_schema(&pool, embedding_dim).await?;
+        pg::init_schema(&pool).await?;
         tracing::info!("memory store ready");
 
         Ok(Self {
@@ -187,6 +197,89 @@ impl MemoryStore {
     /// Get a reference to the embedding provider.
     pub fn embedder(&self) -> &Arc<dyn EmbeddingProvider> {
         &self.embedder
+    }
+
+    /// The model whose vectors this store reads and writes.
+    pub fn model(&self) -> &str {
+        self.embedder.model()
+    }
+
+    /// Moves the vectors of a Postgres table made before `memory_vectors`
+    /// into it as this store's model's, then drops the old column. Fails
+    /// when the old vectors are not this model's width. Returns how many
+    /// moved: 0 once done, and always on SQLite.
+    pub async fn adopt_legacy_vectors(&self) -> Result<u64> {
+        match &self.backend {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(_) => Ok(0),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(pool) => {
+                let dimensions = embedding_dim(self.embedder.as_ref()).await?;
+                pg::adopt_legacy_vectors(pool, self.model(), dimensions).await
+            }
+        }
+    }
+
+    /// How many memories carrying every pair in `filters` have no vector of
+    /// this store's model. Always 0 on SQLite, which holds one model.
+    pub async fn count_missing_vectors(&self, filters: &[(&str, &str)]) -> Result<usize> {
+        match &self.backend {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(_) => Ok(0),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(pool) => {
+                pg::count_missing_vectors(pool, self.model(), &owned_pairs(filters)).await
+            }
+        }
+    }
+
+    /// Embeds up to `limit` memories carrying every pair in `filters` that
+    /// have no vector of this store's model, in one batch, and stores their
+    /// vectors. Returns how many it embedded; 0 when none are missing, and
+    /// always on SQLite.
+    pub async fn embed_missing(&self, filters: &[(&str, &str)], limit: usize) -> Result<usize> {
+        match &self.backend {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(_) => Ok(0),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(pool) => {
+                let missing =
+                    pg::missing_vectors(pool, self.model(), &owned_pairs(filters), limit).await?;
+                if missing.is_empty() {
+                    return Ok(0);
+                }
+                let texts: Vec<&str> = missing.iter().map(|(_, text)| text.as_str()).collect();
+                let embeddings = self.embedder.embed_batch(&texts).await?;
+                if embeddings.len() != missing.len() {
+                    return Err(FlashmemError::Memory(format!(
+                        "asked for {} embeddings, got {}",
+                        missing.len(),
+                        embeddings.len()
+                    )));
+                }
+                let count = missing.len();
+                let vectors = missing
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .zip(embeddings)
+                    .collect();
+                pg::put_vectors(pool, self.model(), vectors).await?;
+                Ok(count)
+            }
+        }
+    }
+
+    /// Deletes the vectors of every other model of the memories carrying
+    /// every pair in `filters`. Returns how many went; always 0 on SQLite.
+    pub async fn drop_other_vectors(&self, filters: &[(&str, &str)]) -> Result<usize> {
+        match &self.backend {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(_) => Ok(0),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(pool) => {
+                pg::drop_other_vectors(pool, self.model(), &owned_pairs(filters)).await
+            }
+        }
     }
 
     // -- Builders -------------------------------------------------------------
@@ -359,7 +452,7 @@ impl MemoryStore {
             #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => sqlite::update(conn, id, changes).await,
             #[cfg(feature = "postgres")]
-            Backend::Postgres(pool) => pg::update(pool, id, changes).await,
+            Backend::Postgres(pool) => pg::update(pool, self.model(), id, changes).await,
         }
     }
 
@@ -425,7 +518,7 @@ impl MemoryStore {
             #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => sqlite::reindex(conn, id, embedding).await,
             #[cfg(feature = "postgres")]
-            Backend::Postgres(pool) => pg::reindex(pool, id, embedding).await,
+            Backend::Postgres(pool) => pg::reindex(pool, self.model(), id, embedding).await,
         }
     }
 
@@ -457,7 +550,7 @@ impl MemoryStore {
             }
             #[cfg(feature = "postgres")]
             Backend::Postgres(pool) => {
-                pg::search_vec(pool, query_embedding, limit, now, &filters).await
+                pg::search_vec(pool, self.model(), query_embedding, limit, now, &filters).await
             }
         };
         results.inspect(|_| {
@@ -484,7 +577,17 @@ impl MemoryStore {
             }
             #[cfg(feature = "postgres")]
             Backend::Postgres(pool) => {
-                pg::search_hybrid(pool, query_embedding, query_text, limit, now, filters).await
+                let model = self.model();
+                pg::search_hybrid(
+                    pool,
+                    model,
+                    query_embedding,
+                    query_text,
+                    limit,
+                    now,
+                    filters,
+                )
+                .await
             }
         };
         results.inspect(|results| {
@@ -629,7 +732,7 @@ impl<'a> IntoFuture for StoreBuilder<'a> {
                 #[cfg(feature = "sqlite")]
                 Backend::Sqlite(conn) => sqlite::insert(conn, memory).await,
                 #[cfg(feature = "postgres")]
-                Backend::Postgres(pool) => pg::insert(pool, memory).await,
+                Backend::Postgres(pool) => pg::insert(pool, self.store.model(), memory).await,
             }?;
             metrics::counter!("memory.stores").increment(1);
             metrics::histogram!("memory.store.duration_seconds")
@@ -1245,33 +1348,160 @@ mod tests {
         assert_eq!(hits.len(), 1);
     }
 
+    /// `WordEmbedder`'s words in reverse order and twice as wide, under another model name.
+    #[cfg(feature = "postgres")]
+    struct WideEmbedder;
+
+    #[cfg(feature = "postgres")]
+    #[async_trait]
+    impl EmbeddingProvider for WideEmbedder {
+        async fn embed(&self, text: &str) -> Result<Vec<f32>> {
+            let mut v = WordEmbedder.embed(text).await?;
+            v.reverse();
+            v.extend([0.0; 4]);
+            Ok(v)
+        }
+        fn dimensions(&self) -> usize {
+            8
+        }
+        fn name(&self) -> &str {
+            "wide"
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    fn pool_of(store: &MemoryStore) -> PgPool {
+        let Backend::Postgres(pool) = &store.backend else {
+            unreachable!("with_pg_store gives a Postgres store");
+        };
+        pool.clone()
+    }
+
     #[cfg(feature = "postgres")]
     #[tokio::test]
-    async fn postgres_rejects_a_different_dimension() {
-        struct WideEmbedder;
-
-        #[async_trait]
-        impl EmbeddingProvider for WideEmbedder {
-            async fn embed(&self, _text: &str) -> Result<Vec<f32>> {
-                Ok(vec![0.0; 8])
-            }
-            fn dimensions(&self) -> usize {
-                8
-            }
-            fn name(&self) -> &str {
-                "wide"
-            }
-        }
-
-        with_pg_store(Arc::new(WordEmbedder), |store| async move {
-            let Some(Backend::Postgres(pool)) = Some(store.backend.clone()) else {
-                unreachable!("with_pg_store gives a Postgres store");
-            };
-            let err = MemoryStore::connect_postgres(pool, Arc::new(WideEmbedder))
+    async fn postgres_keeps_each_models_vectors_apart() {
+        with_pg_store(Arc::new(WordEmbedder), |narrow| async move {
+            let wide = MemoryStore::connect_postgres(pool_of(&narrow), Arc::new(WideEmbedder))
                 .await
-                .err()
-                .expect("dimension mismatch is refused");
+                .unwrap();
+            let id = narrow
+                .store("alice likes coffee")
+                .meta("user", "alice")
+                .await
+                .unwrap();
+            narrow
+                .store("bob likes tea")
+                .meta("user", "bob")
+                .await
+                .unwrap();
+
+            assert_eq!(
+                wide.count_missing_vectors(&[("user", "alice")])
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert!(wide.similar("coffee").await.unwrap().is_empty());
+            assert_eq!(
+                wide.embed_missing(&[("user", "alice")], 10).await.unwrap(),
+                1
+            );
+            assert_eq!(
+                wide.count_missing_vectors(&[("user", "alice")])
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(wide.count_missing_vectors(&[]).await.unwrap(), 1);
+            assert_eq!(
+                wide.embed_missing(&[("user", "alice")], 10).await.unwrap(),
+                0
+            );
+
+            let hits = wide.similar("coffee").threshold(0.99).await.unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id.as_deref(), Some(id.as_str()));
+            assert_eq!(
+                narrow
+                    .similar("coffee")
+                    .threshold(0.99)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            // New text keeps only the vector of the store that wrote it.
+            narrow
+                .update(&id, Some("alice likes rust"), None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                wide.count_missing_vectors(&[("user", "alice")])
+                    .await
+                    .unwrap(),
+                1
+            );
+            wide.embed_missing(&[], 10).await.unwrap();
+            assert_eq!(
+                wide.drop_other_vectors(&[("user", "alice")]).await.unwrap(),
+                1
+            );
+            assert_eq!(
+                narrow
+                    .count_missing_vectors(&[("user", "alice")])
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                narrow
+                    .count_missing_vectors(&[("user", "bob")])
+                    .await
+                    .unwrap(),
+                0
+            );
+        })
+        .await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn postgres_adopts_the_old_embedding_column() {
+        with_pg_store(Arc::new(WordEmbedder), |store| async move {
+            let pool = pool_of(&store);
+            sqlx::raw_sql(
+                "DROP TABLE memory_vectors, memory_meta, memories;
+                 CREATE TABLE memories (
+                     id TEXT PRIMARY KEY, content TEXT NOT NULL, created_at BIGINT NOT NULL,
+                     expires_at BIGINT, embedding vector(4) NOT NULL,
+                     fts tsvector GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED
+                 );
+                 INSERT INTO memories (id, content, created_at, embedding)
+                 VALUES ('0123456789', 'old coffee', 1, '[0,0,1,0]');",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let store = MemoryStore::connect_postgres(pool.clone(), Arc::new(WordEmbedder))
+                .await
+                .unwrap();
+            let wide = MemoryStore::connect_postgres(pool.clone(), Arc::new(WideEmbedder))
+                .await
+                .unwrap();
+            let err = wide
+                .adopt_legacy_vectors()
+                .await
+                .expect_err("width is checked");
             assert!(err.to_string().contains("4-dimension"), "{err}");
+            store.store("new tea").await.unwrap();
+
+            assert_eq!(store.adopt_legacy_vectors().await.unwrap(), 1);
+            assert_eq!(store.adopt_legacy_vectors().await.unwrap(), 0);
+            let hits = store.similar("coffee").threshold(0.99).await.unwrap();
+            assert_eq!(hits[0].id.as_deref(), Some("0123456789"));
+            assert_eq!(store.count_missing_vectors(&[]).await.unwrap(), 0);
         })
         .await;
     }
