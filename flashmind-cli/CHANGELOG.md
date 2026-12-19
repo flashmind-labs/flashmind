@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.17 - 2026-12-19
+
+### Added
+
+- Coding agents can use `js` to chain tool calls and filter large results in
+  one turn. Each call uses the existing tool permissions. Scripts run in Boa
+  without Node.js.
+
 ## 0.4.16 - 2026-12-18
 
 ### Added
