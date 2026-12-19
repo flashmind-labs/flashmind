@@ -419,6 +419,10 @@ pub struct TokenUsage {
     pub cache_read_tokens: u32,
     /// Prompt tokens written to the provider's cache.
     pub cache_creation_tokens: u32,
+    /// Output tokens spent on reasoning, already counted in `completion_tokens`.
+    /// Zero when the provider does not report them.
+    #[serde(default)]
+    pub reasoning_tokens: u32,
 }
 
 impl TokenUsage {
@@ -459,6 +463,7 @@ impl From<TurnUsage> for TokenUsage {
             total_tokens: u.prompt_tokens + u.completion_tokens,
             cache_read_tokens: u.cache_read_tokens,
             cache_creation_tokens: u.cache_creation_tokens,
+            reasoning_tokens: 0,
             billed_usd: None,
             response_model: None,
             provider: None,
@@ -916,6 +921,15 @@ pub type ProviderRegistry = Arc<HashMap<Provider, Arc<dyn LlmProvider>>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_usage_without_reasoning_tokens_still_deserializes() {
+        let usage: TokenUsage = serde_json::from_str(
+            r#"{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"cache_read_tokens":0,"cache_creation_tokens":0}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.reasoning_tokens, 0);
+    }
 
     #[test]
     fn catalog_filters_keep_cli_spellings_and_category_aliases() {

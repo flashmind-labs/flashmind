@@ -1354,6 +1354,8 @@ fn process_sse_stream(
                 billed_usd,
                 response_model,
                 provider: None,
+                // Anthropic counts thinking in output_tokens without a breakdown.
+                reasoning_tokens: 0,
             }));
         }
 

@@ -152,6 +152,7 @@ fn usage() -> StreamEvent {
         billed_usd: None,
         response_model: None,
         provider: None,
+        reasoning_tokens: 0,
     })
 }
 

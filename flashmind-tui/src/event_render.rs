@@ -365,6 +365,7 @@ impl TurnTotals {
         self.usage.total_tokens += usage.total_tokens;
         self.usage.cache_read_tokens += usage.cache_read_tokens;
         self.usage.cache_creation_tokens += usage.cache_creation_tokens;
+        self.usage.reasoning_tokens += usage.reasoning_tokens;
         if let Some(cost) = usage
             .billed_usd
             .or_else(|| pricing.and_then(|rates| usage.cost(rates)))

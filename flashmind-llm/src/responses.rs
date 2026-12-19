@@ -460,6 +460,12 @@ fn response_usage(event: &Value) -> Result<Option<TokenUsage>> {
                 .unwrap_or(0),
         )?,
         cache_creation_tokens: 0,
+        reasoning_tokens: u32::try_from(
+            usage
+                .pointer("/output_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        )?,
     }))
 }
 
@@ -598,6 +604,17 @@ mod tests {
     use std::net::Ipv4Addr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn usage_reports_reasoning_tokens() {
+        let event = json!({"response": {"usage": {
+            "input_tokens": 12, "output_tokens": 30, "total_tokens": 42,
+            "output_tokens_details": {"reasoning_tokens": 24}
+        }}});
+        let usage = response_usage(&event).unwrap().unwrap();
+        assert_eq!(usage.completion_tokens, 30);
+        assert_eq!(usage.reasoning_tokens, 24);
+    }
 
     struct TestToken;
 

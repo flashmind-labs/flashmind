@@ -243,6 +243,9 @@ pub struct ApiUsage {
     /// Breakdown of prompt token sources (OpenRouter / OpenAI).
     #[serde(default)]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
+    /// Breakdown of completion tokens (OpenRouter / OpenAI).
+    #[serde(default)]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
     /// DeepSeek reports cache reads directly on usage.
     pub prompt_cache_hit_tokens: Option<u32>,
     /// Some Together models report cache reads directly on usage.
@@ -271,6 +274,14 @@ pub struct PromptTokensDetails {
     pub cache_write_tokens: Option<u32>,
     /// Venice uses this spelling for cache writes.
     pub cache_creation_input_tokens: Option<u32>,
+}
+
+/// Completion token breakdown returned by OpenRouter and OpenAI.
+#[derive(Deserialize)]
+pub struct CompletionTokensDetails {
+    /// Output tokens spent on reasoning.
+    #[serde(default)]
+    pub reasoning_tokens: Option<u32>,
 }
 
 /// An SSE chunk from an OpenAI-compatible streaming response.

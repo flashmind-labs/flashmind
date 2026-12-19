@@ -439,6 +439,7 @@ mod tests {
                     billed_usd: None,
                     response_model: None,
                     provider: None,
+                    reasoning_tokens: 0,
                 })),
                 Ok(StreamEvent::Finished(FinishReason::Stop)),
             ]))

@@ -360,6 +360,11 @@ pub(crate) fn process_chunk(
             total_tokens: u.total_tokens,
             cache_read_tokens: cached,
             cache_creation_tokens: written,
+            reasoning_tokens: u
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)
+                .unwrap_or(0),
             billed_usd: u.cost,
             response_model: chunk.model.clone(),
             provider: chunk.provider.clone(),
@@ -897,6 +902,27 @@ pub(crate) mod tests {
         .unwrap();
         let (events, _) = process_chunk(&chunk, &mut ToolCallTracker::default());
         assert!(matches!(&events[0], StreamEvent::Usage(usage) if usage.cache_read_tokens == 0));
+    }
+
+    #[test]
+    fn completion_reasoning_tokens_are_reported() {
+        use super::{ToolCallTracker, process_chunk};
+        use serde_json::json;
+        let chunk: StreamChunk = serde_json::from_value(json!({"usage": {
+            "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+            "completion_tokens_details": {"reasoning_tokens": 40}
+        }}))
+        .unwrap();
+        let (events, _) = process_chunk(&chunk, &mut ToolCallTracker::default());
+        assert!(matches!(&events[0], StreamEvent::Usage(usage) if usage.reasoning_tokens == 40));
+
+        let chunk: StreamChunk = serde_json::from_value(json!({"usage": {
+            "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150,
+            "completion_tokens_details": {"reasoning_tokens": null}
+        }}))
+        .unwrap();
+        let (events, _) = process_chunk(&chunk, &mut ToolCallTracker::default());
+        assert!(matches!(&events[0], StreamEvent::Usage(usage) if usage.reasoning_tokens == 0));
     }
 
     #[test]

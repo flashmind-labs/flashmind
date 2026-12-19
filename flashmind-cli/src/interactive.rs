@@ -3393,6 +3393,7 @@ mod tests {
             billed_usd: None,
             response_model: None,
             provider: None,
+            reasoning_tokens: 0,
         };
         let events = [
             AgentEvent::Usage(usage.clone()),
