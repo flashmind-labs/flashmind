@@ -30,6 +30,7 @@ use url::Url;
 use yawc::close::CloseCode;
 use yawc::{Frame, HttpRequestBuilder, OpCode, Options, TcpWebSocket, WebSocket};
 
+use crate::http::send_websocket_messages;
 use crate::http::websocket_tls_config;
 
 /// Default sample rate (16 kHz) when [`AudioEncoding::Pcm16000`] is used.
@@ -878,7 +879,7 @@ async fn run_session(
                         vec![commit_chunk(config.sample_rate, &mut config.previous_text)]
                     }
                 };
-                if let Err(error) = send_all(&mut socket, messages).await {
+                if let Err(error) = send_websocket_messages(&mut socket, messages, "sending audio to ElevenLabs realtime transcription").await {
                     break Err(error);
                 }
             }
@@ -946,16 +947,6 @@ async fn run_session(
         let _ = events.send(Err(error)).await;
     }
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
-}
-
-async fn send_all(socket: &mut TcpWebSocket, messages: Vec<String>) -> anyhow::Result<()> {
-    for message in messages {
-        socket
-            .send(Frame::text(message))
-            .await
-            .context("sending audio to ElevenLabs realtime transcription")?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

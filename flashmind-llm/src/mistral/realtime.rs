@@ -28,6 +28,7 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 use yawc::{Frame, HttpRequestBuilder, OpCode, Options, TcpWebSocket, WebSocket};
 
+use crate::http::send_websocket_messages;
 use crate::http::websocket_tls_config;
 
 /// Sample rate of the audio the caller pushes.
@@ -476,7 +477,7 @@ async fn run_session(
                         ]
                     }
                 };
-                if let Err(error) = send_all(&mut socket, messages).await {
+                if let Err(error) = send_websocket_messages(&mut socket, messages, "sending audio to Mistral realtime transcription").await {
                     break Err(error);
                 }
             }
@@ -525,16 +526,6 @@ async fn run_session(
     // A clean close is a courtesy to the server. The connection is dropped
     // either way, so a failed or slow close changes nothing for the caller.
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
-}
-
-async fn send_all(socket: &mut TcpWebSocket, messages: Vec<String>) -> anyhow::Result<()> {
-    for message in messages {
-        socket
-            .send(Frame::text(message))
-            .await
-            .context("sending audio to Mistral realtime transcription")?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

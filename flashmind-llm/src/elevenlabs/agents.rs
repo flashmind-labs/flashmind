@@ -27,6 +27,7 @@ use yawc::close::CloseCode;
 use yawc::{Frame, OpCode, Options, TcpWebSocket, WebSocket};
 
 use super::provider::DEFAULT_BASE_URL;
+use crate::http::send_websocket_messages;
 use crate::http::{http_client_builder, websocket_tls_config};
 use crate::voice::{
     COMMAND_QUEUE, EVENT_QUEUE, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig,
@@ -637,7 +638,8 @@ async fn await_metadata(socket: &mut TcpWebSocket) -> anyhow::Result<Rates> {
 
         let decoded = decode_agent_event(frame.as_str());
         if let Some(reply) = decoded.reply {
-            send_all(socket, vec![reply]).await?;
+            send_websocket_messages(socket, [reply.to_string()], "sending to ElevenLabs Agents")
+                .await?;
         }
         if let Some(rates) = decoded.rates {
             return rates.map_err(|error| anyhow!(error));
@@ -670,7 +672,7 @@ async fn run_session(
                     if matches!(command, VoiceCommand::Close) {
                         break 'session Ok(());
                     }
-                    if let Err(error) = send_all(&mut socket, command_message(command)).await {
+                    if let Err(error) = send_websocket_messages(&mut socket, command_message(command).into_iter().map(|message| message.to_string()), "sending to ElevenLabs Agents").await {
                         break 'session Err(error);
                     }
                 }
@@ -699,7 +701,7 @@ async fn run_session(
 
                     let decoded = decode_agent_event(frame.as_str());
                     if let Some(reply) = decoded.reply
-                        && let Err(error) = send_all(&mut socket, vec![reply]).await
+                        && let Err(error) = send_websocket_messages(&mut socket, [reply.to_string()], "sending to ElevenLabs Agents").await
                     {
                         break 'session Err(error);
                     }
@@ -721,17 +723,6 @@ async fn run_session(
         let _ = events.send(Err(error)).await;
     }
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
-}
-
-async fn send_all(socket: &mut TcpWebSocket, messages: Vec<Value>) -> anyhow::Result<()> {
-    for message in messages {
-        socket
-            .send(Frame::text(message.to_string()))
-            .await
-            .context("sending to ElevenLabs Agents")?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

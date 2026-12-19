@@ -55,6 +55,30 @@ pub(crate) fn websocket_tls_config() -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
+#[cfg(any(
+    feature = "mistral-realtime",
+    feature = "elevenlabs-realtime",
+    feature = "openai-realtime",
+    feature = "gemini-live",
+    feature = "elevenlabs-agents"
+))]
+pub(crate) async fn send_websocket_messages(
+    socket: &mut yawc::TcpWebSocket,
+    messages: impl IntoIterator<Item = String>,
+    error_context: &'static str,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use futures_util::SinkExt;
+
+    for message in messages {
+        socket
+            .send(yawc::Frame::text(message))
+            .await
+            .context(error_context)?;
+    }
+    Ok(())
+}
+
 fn install_crypto_provider() {
     // Fails only when a provider is already installed, which is the goal.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();

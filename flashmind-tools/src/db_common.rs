@@ -7,6 +7,33 @@ use crate::utils::truncate_utf8;
 pub const DEFAULT_LIMIT: usize = 50;
 pub const MAX_LIMIT: usize = 200;
 
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "clickhouse"))]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QueryArgs {
+    pub(crate) query: String,
+    pub(crate) limit: Option<usize>,
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "clickhouse"))]
+pub(crate) fn query_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "SQL query to execute."
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Max rows to return (default: 50, max: 200)."
+            }
+        },
+        "required": ["query"]
+    })
+}
+
 const WRITE_KEYWORDS: &[&str] = &[
     "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "ATTACH", "DETACH", "VACUUM",
     "REINDEX", "REPLACE", "TRUNCATE", "GRANT", "REVOKE",

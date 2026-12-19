@@ -7,8 +7,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use tokio::task::JoinHandle;
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
@@ -28,13 +29,6 @@ pub struct PostgresConfig {
 // ---------------------------------------------------------------------------
 // Args
 // ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PostgresQueryArgs {
-    query: String,
-    limit: Option<usize>,
-}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -104,21 +98,7 @@ impl Tool for PostgresQueryTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "SQL query to execute."
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Max rows to return (default: 50, max: 200)."
-                }
-            },
-            "required": ["query"]
-        })
+        db_common::query_parameters()
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -126,7 +106,7 @@ impl Tool for PostgresQueryTool {
             return Ok(ToolResult::failure(ctx.tool_call_id, "Query cancelled"));
         }
 
-        let args: PostgresQueryArgs = ctx.parse_args(self.name())?;
+        let args: db_common::QueryArgs = ctx.parse_args(self.name())?;
         let limit = db_common::clamp_limit(args.limit);
         let query = args.query.trim().to_string();
 
@@ -250,7 +230,7 @@ mod tests {
     #[test]
     fn postgres_query_args_rejects_unknown_fields() {
         let error =
-            serde_json::from_value::<PostgresQueryArgs>(json!({"unexpected_parameter": true}))
+            serde_json::from_value::<db_common::QueryArgs>(json!({"unexpected_parameter": true}))
                 .err()
                 .unwrap();
         assert!(

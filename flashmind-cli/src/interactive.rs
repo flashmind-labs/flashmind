@@ -1,3 +1,5 @@
+mod display;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
@@ -695,35 +697,27 @@ pub async fn run_resume(
         }
 
         let mut tui = Tui::new();
-        let mut picker = session_picker(
-            &flat,
+        let Some(index) = choose_session(
+            &mut tui,
+            &mut flat,
             "Select a session to resume:",
             None,
             all,
             std::env::current_dir().ok().as_deref(),
-        );
-        loop {
-            match run_choice_action(&mut tui, &mut picker)? {
-                ChoicePickerAction::Select(r) => break r.selected,
-                ChoicePickerAction::Cancel | ChoicePickerAction::Quit => return Ok(()),
-                ChoicePickerAction::Delete(idx) => {
-                    let entry = &flat[idx];
-                    let store = &store_sessions[entry.store_idx].0;
-                    store.delete_session(&entry.summary.chat_key).await?;
-                    flat.remove(idx);
-                    picker.remove(idx);
-                    if flat.is_empty() {
-                        println!("No sessions to resume.");
-                        return Ok(());
-                    }
-                }
+        )
+        .await?
+        else {
+            if flat.is_empty() {
+                println!("No sessions to resume.");
             }
-        }
+            return Ok(());
+        };
+        index
     };
 
     let selected = &flat[selected_index];
-    let session = &selected.summary;
-    let store = &store_sessions[selected.store_idx].0;
+    let session = selected.summary;
+    let store = selected.store;
     let chat_key = session.chat_key.clone();
     let writer = store.claim_writer(&chat_key)?;
     let sessions = store.list_sessions().await?;
@@ -1088,6 +1082,140 @@ fn apply_metadata(
     }
 }
 
+fn list_agents(repl: &mut Repl<'_>, store: &crate::agents::AgentStore) -> io::Result<()> {
+    let defs = store.list();
+    if defs.is_empty() {
+        repl.println(Line::from(
+            "  No agents yet. Create one with /agents-create <name>",
+        ))?;
+    } else {
+        repl.println(Line::default())?;
+        for d in defs {
+            let model = d.model.as_deref().unwrap_or("(current model)");
+            repl.println(Line::from(vec![
+                Span::styled(format!("  /{}", d.name), S_AGENT),
+                Span::styled(format!("  {model}"), S_DIM),
+            ]))?;
+            if let Some(first) = d.system_prompt.lines().next() {
+                let snippet: String = first.chars().take(72).collect();
+                repl.println(Line::from(Span::styled(format!("      {snippet}"), S_DIM)))?;
+            }
+        }
+        repl.println(Line::default())?;
+    }
+    Ok(())
+}
+
+fn delete_agent(
+    repl: &mut Repl<'_>,
+    store: &crate::agents::AgentStore,
+    name: &str,
+) -> Result<bool> {
+    if name.is_empty() {
+        repl.println(Line::from("  Usage: /agents delete <name>"))?;
+    } else if store.delete(name)? {
+        repl.println(Line::from(Span::styled(
+            format!("  Deleted agent '{name}'"),
+            S_AGENT,
+        )))?;
+        return Ok(true);
+    } else if store.get(name).is_some() {
+        repl.println(Line::from(
+            "  Imported Markdown agents must be edited or removed in their source directory.",
+        ))?;
+    } else {
+        repl.println(Line::from(format!("  No agent named '{name}'")))?;
+    }
+    Ok(false)
+}
+
+fn handle_autocompact(
+    args: &str,
+    agent: &mut Agent,
+    config: &mut Config,
+    model: &Model,
+    repl: &mut Repl<'_>,
+) -> Result<()> {
+    match AutoCompactCommand::parse(args) {
+        Some(command) => {
+            command.apply(config, model);
+            crate::autocompact::apply_settings(agent, config);
+            repl.println(Line::from(command.describe(config, model)))?;
+            repl.println(Line::from(Span::styled(
+                crate::autocompact::describe(agent, config),
+                S_AGENT,
+            )))?;
+            if command.should_save()
+                && let Err(error) = crate::config::update_config(|doc| {
+                    command.save(doc, config, model);
+                    Ok(())
+                })
+            {
+                repl.println(Line::from(format!("  Could not save to config: {error}")))?;
+            }
+        }
+        None => repl.println(Line::from(crate::autocompact::USAGE))?,
+    }
+    Ok(())
+}
+
+async fn prepare_retry(
+    args: &str,
+    conversation: &mut Conversation,
+    repl: &mut Repl<'_>,
+    notifications: &Notifications,
+    store: &SessionStore,
+    session_key: &str,
+) -> Result<bool> {
+    let extra = args.trim();
+    // Find the last user message after the latest compaction summary
+    let last_user_msg = restore_conversation_entries(conversation)
+        .iter()
+        .rev()
+        .find(|e| e.is_user())
+        .map(|e| e.content().to_string());
+    if notifications.active_count().await > 0 {
+        repl.println(Line::from(
+            "  Wait for subagents to finish before retrying.",
+        ))?;
+        return Ok(false);
+    }
+    if let Some(original) = last_user_msg {
+        undo_conversation(conversation);
+
+        let retry_msg = if extra.is_empty() {
+            original
+        } else {
+            format!("{original}\n\n{extra}")
+        };
+        append_unsaved(store, session_key, conversation, None).await?;
+        repl.clear_transcript()?;
+        replay_history(repl, store, session_key)?;
+        conversation.add(ConversationEntry::user(&retry_msg));
+
+        Ok(true)
+    } else {
+        repl.println(Line::from(Span::styled("  Nothing to retry", S_DIM)))?;
+        Ok(false)
+    }
+}
+
+async fn compact_conversation(
+    agent: &Agent,
+    conversation: &mut Conversation,
+    repl: &mut Repl<'_>,
+) -> Result<()> {
+    conversation.set_compaction_context(agent.llm(), agent.tools().definitions());
+    let cancel = CancellationToken::new();
+    let stream =
+        cancellable_compaction(conversation, agent.provider(), &agent.llm().model, &cancel);
+    tokio::pin!(stream);
+    repl.set_activity("compacting");
+    repl.stream_events(&cancel, stream).await?;
+    repl.clear_activity();
+    Ok(())
+}
+
 pub async fn run_interactive(
     agent: &mut Agent,
     conversation: &mut Conversation,
@@ -1340,72 +1468,30 @@ pub async fn run_interactive(
                     repl.open_subagents()?;
                     continue;
                 }
-                "agents" => {
+                "agents" | "agents-create" => {
                     let trimmed = args.trim();
-                    let (sub, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+                    let (first, rest) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
                     let rest = rest.trim();
-                    match sub {
+                    let (action, name, draft) = if cmd == "agents-create" {
+                        ("create", first, (!rest.is_empty()).then_some(rest))
+                    } else {
+                        (first, rest, None)
+                    };
+                    let changed = match action {
                         "" | "list" => {
-                            let defs = agent_store.list();
-                            if defs.is_empty() {
-                                repl.println(Line::from(
-                                    "  No agents yet. Create one with /agents-create <name>",
-                                ))?;
-                            } else {
-                                repl.println(Line::default())?;
-                                for d in defs {
-                                    let model = d.model.as_deref().unwrap_or("(current model)");
-                                    repl.println(Line::from(vec![
-                                        Span::styled(format!("  /{}", d.name), S_AGENT),
-                                        Span::styled(format!("  {model}"), S_DIM),
-                                    ]))?;
-                                    if let Some(first) = d.system_prompt.lines().next() {
-                                        let snippet: String = first.chars().take(72).collect();
-                                        repl.println(Line::from(Span::styled(
-                                            format!("      {snippet}"),
-                                            S_DIM,
-                                        )))?;
-                                    }
-                                }
-                                repl.println(Line::default())?;
-                            }
+                            list_agents(&mut repl, &agent_store)?;
+                            false
                         }
-                        "create" => {
-                            let name = (!rest.is_empty()).then_some(rest);
-                            if crate::agents::create_agent_flow(
-                                &mut tui,
-                                agent,
-                                &agent_store,
-                                name,
-                                None,
-                            )
-                            .await?
-                            .is_some()
-                            {
-                                repl.set_available_commands(
-                                    build_available_commands(&state.skill_provider, &agent_store)
-                                        .await,
-                                );
-                            }
-                        }
-                        "delete" | "rm" => {
-                            if rest.is_empty() {
-                                repl.println(Line::from("  Usage: /agents delete <name>"))?;
-                            } else if agent_store.delete(rest)? {
-                                repl.println(Line::from(Span::styled(
-                                    format!("  Deleted agent '{rest}'"),
-                                    S_AGENT,
-                                )))?;
-                                repl.set_available_commands(
-                                    build_available_commands(&state.skill_provider, &agent_store)
-                                        .await,
-                                );
-                            } else if agent_store.get(rest).is_some() {
-                                repl.println(Line::from("  Imported Markdown agents must be edited or removed in their source directory."))?;
-                            } else {
-                                repl.println(Line::from(format!("  No agent named '{rest}'")))?;
-                            }
-                        }
+                        "create" => crate::agents::create_agent_flow(
+                            &mut tui,
+                            agent,
+                            &agent_store,
+                            (!name.is_empty()).then_some(name),
+                            draft,
+                        )
+                        .await?
+                        .is_some(),
+                        "delete" | "rm" => delete_agent(&mut repl, &agent_store, name)?,
                         "reset" => {
                             let Some(choice) = switch_model_interactively(
                                 agent,
@@ -1434,24 +1520,16 @@ pub async fn run_interactive(
                                 "  Reset to default agent",
                                 S_AGENT,
                             )))?;
+                            false
                         }
                         _ => {
                             repl.println(Line::from(
                                 "  Usage: /agents [list|create <name>|delete <name>|reset]",
                             ))?;
+                            false
                         }
-                    }
-                    continue;
-                }
-                "agents-create" => {
-                    let trimmed = args.trim();
-                    let (name, draft) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
-                    let name = (!name.is_empty()).then_some(name);
-                    let draft = (!draft.trim().is_empty()).then(|| draft.trim());
-                    if crate::agents::create_agent_flow(&mut tui, agent, &agent_store, name, draft)
-                        .await?
-                        .is_some()
-                    {
+                    };
+                    if changed {
                         repl.set_available_commands(
                             build_available_commands(&state.skill_provider, &agent_store).await,
                         );
@@ -1517,61 +1595,11 @@ pub async fn run_interactive(
                     continue;
                 }
                 "reasoning" => {
-                    // Toggle or set reasoning-block display: expanded (full
-                    // text) vs collapsed (one-line summary).
-                    let input = args.trim();
-                    let new_val = match input {
-                        "" | "toggle" => Some(!repl.expand_reasoning()),
-                        "show" | "expand" | "on" => Some(true),
-                        "hide" | "collapse" | "off" => Some(false),
-                        _ => {
-                            repl.println(Line::from("  Usage: /reasoning [show|hide|toggle]"))?;
-                            None
-                        }
-                    };
-                    if let Some(v) = new_val {
-                        repl.set_expand_reasoning(v)?;
-                        repl.println(Line::from(Span::styled(
-                            format!(
-                                "  Reasoning display: {}",
-                                if v { "expanded" } else { "collapsed" }
-                            ),
-                            S_AGENT,
-                        )))?;
-                    }
+                    display::reasoning(&mut repl, args)?;
                     continue;
                 }
                 "tools" => {
-                    let input = args.trim();
-                    match input {
-                        "" => {
-                            let names = agent.tools().list();
-                            repl.println(Line::from(Span::styled(
-                                format!("  {} tools registered:", names.len()),
-                                S_AGENT,
-                            )))?;
-                            for name in &names {
-                                repl.println(Line::from(format!("    {name}")))?;
-                            }
-                        }
-                        "expand" | "show" | "on" => {
-                            repl.set_expand_tools(true)?;
-                            repl.println(Line::from(Span::styled(
-                                "  Tool output: expanded",
-                                S_AGENT,
-                            )))?;
-                        }
-                        "collapse" | "hide" | "off" => {
-                            repl.set_expand_tools(false)?;
-                            repl.println(Line::from(Span::styled(
-                                "  Tool output: collapsed",
-                                S_AGENT,
-                            )))?;
-                        }
-                        _ => {
-                            repl.println(Line::from("  Usage: /tools [expand|collapse]"))?;
-                        }
-                    }
+                    display::tools(&mut repl, agent, args)?;
                     continue;
                 }
                 "new" => {
@@ -1635,79 +1663,10 @@ pub async fn run_interactive(
                     continue;
                 }
                 "autocompact" => {
-                    match AutoCompactCommand::parse(args) {
-                        Some(command) => {
-                            command.apply(config, &active.model);
-                            crate::autocompact::apply_settings(agent, config);
-                            repl.println(Line::from(command.describe(config, &active.model)))?;
-                            repl.println(Line::from(Span::styled(
-                                crate::autocompact::describe(agent, config),
-                                S_AGENT,
-                            )))?;
-                            if command.should_save()
-                                && let Err(error) = crate::config::update_config(|doc| {
-                                    command.save(doc, config, &active.model);
-                                    Ok(())
-                                })
-                            {
-                                repl.println(Line::from(format!(
-                                    "  Could not save to config: {error}"
-                                )))?;
-                            }
-                        }
-                        None => repl.println(Line::from(crate::autocompact::USAGE))?,
-                    }
+                    handle_autocompact(args, agent, config, &active.model, &mut repl)?;
                     continue;
                 }
-                "compact" => {
-                    {
-                        conversation
-                            .set_compaction_context(agent.llm(), agent.tools().definitions());
-                        let cancel = CancellationToken::new();
-                        let stream = cancellable_compaction(
-                            conversation,
-                            agent.provider(),
-                            &agent.llm().model,
-                            &cancel,
-                        );
-                        let tapped = stream;
-                        tokio::pin!(tapped);
-                        repl.set_activity("compacting");
-                        repl.stream_events(&cancel, tapped).await?;
-                        repl.clear_activity();
-                    }
-                    append_unsaved(store, &session_key, conversation, None).await?;
 
-                    if steer(&mut repl, conversation)? {
-                        conversation.mark_turn_start();
-                        run_turn_loop(
-                            agent,
-                            conversation,
-                            &mut repl,
-                            UsageAccounting {
-                                total: &mut usage,
-                                pricing: &active.pricing,
-                                model: &active.model,
-                                catalog: &model_completion,
-                                store,
-                                session_key: &session_key,
-                                presence: &presence_updates,
-                            },
-                            &mut notifications,
-                        )
-                        .await?;
-                        tool_sync.sync(agent.tools_mut()).await;
-                        refresh_status(
-                            &mut repl,
-                            &active,
-                            current_reasoning,
-                            usage.total_cost,
-                            agent.working_dir(),
-                        );
-                        append_unsaved(store, &session_key, conversation, None).await?;
-                    }
-                    continue;
-                }
                 "undo" => {
                     if notifications.active_count().await > 0 {
                         repl.println(Line::from("  Wait for subagents to finish before undo."))?;
@@ -1735,32 +1694,23 @@ pub async fn run_interactive(
                     }
                     continue;
                 }
-                "retry" => {
-                    let extra = args.trim();
-                    // Find the last user message after the latest compaction summary
-                    let last_user_msg = restore_conversation_entries(conversation)
-                        .iter()
-                        .rev()
-                        .find(|e| e.is_user())
-                        .map(|e| e.content().to_string());
-                    if notifications.active_count().await > 0 {
-                        repl.println(Line::from(
-                            "  Wait for subagents to finish before retrying.",
-                        ))?;
-                        continue;
-                    }
-                    if let Some(original) = last_user_msg {
-                        undo_conversation(conversation);
-
-                        let retry_msg = if extra.is_empty() {
-                            original
-                        } else {
-                            format!("{original}\n\n{extra}")
-                        };
+                "compact" | "retry" => {
+                    let resume = if cmd == "compact" {
+                        compact_conversation(agent, conversation, &mut repl).await?;
                         append_unsaved(store, &session_key, conversation, None).await?;
-                        repl.clear_transcript()?;
-                        replay_history(&mut repl, store, &session_key)?;
-                        conversation.add(ConversationEntry::user(&retry_msg));
+                        steer(&mut repl, conversation)?
+                    } else {
+                        prepare_retry(
+                            args,
+                            conversation,
+                            &mut repl,
+                            &notifications,
+                            store,
+                            &session_key,
+                        )
+                        .await?
+                    };
+                    if resume {
                         conversation.mark_turn_start();
                         run_turn_loop(
                             agent,
@@ -1768,8 +1718,7 @@ pub async fn run_interactive(
                             &mut repl,
                             UsageAccounting {
                                 total: &mut usage,
-                                pricing: &active.pricing,
-                                model: &active.model,
+                                active: &active,
                                 catalog: &model_completion,
                                 store,
                                 session_key: &session_key,
@@ -1787,8 +1736,6 @@ pub async fn run_interactive(
                             agent.working_dir(),
                         );
                         append_unsaved(store, &session_key, conversation, None).await?;
-                    } else {
-                        repl.println(Line::from(Span::styled("  Nothing to retry", S_DIM)))?;
                     }
                     continue;
                 }
@@ -1811,40 +1758,19 @@ pub async fn run_interactive(
                         repl.println(Line::from("  No sessions saved."))?;
                         continue;
                     }
-                    let mut picker = session_picker(
-                        &flat,
+                    if let Some(index) = choose_session(
+                        &mut tui,
+                        &mut flat,
                         "Switch session:",
                         Some(&session_key),
                         false,
                         agent.working_dir(),
-                    );
-                    let selected = loop {
-                        match run_choice_action(&mut tui, &mut picker)? {
-                            ChoicePickerAction::Select(r) => break Some(r),
-                            ChoicePickerAction::Cancel | ChoicePickerAction::Quit => {
-                                break None;
-                            }
-                            ChoicePickerAction::Delete(idx) => {
-                                let entry = &flat[idx];
-                                if entry.summary.chat_key == session_key {
-                                    continue;
-                                }
-                                store_sessions[entry.store_idx]
-                                    .0
-                                    .delete_session(&entry.summary.chat_key)
-                                    .await?;
-                                flat.remove(idx);
-                                picker.remove(idx);
-                                if flat.is_empty() {
-                                    break None;
-                                }
-                            }
-                        }
-                    };
-                    if let Some(resp) = selected {
-                        let chosen = &flat[resp.selected];
+                    )
+                    .await?
+                    {
+                        let chosen = &flat[index];
                         if chosen.summary.chat_key != session_key {
-                            let new_store = &store_sessions[chosen.store_idx].0;
+                            let new_store = chosen.store;
                             let new_writer = match new_store.claim_writer(&chosen.summary.chat_key)
                             {
                                 Ok(writer) => writer,
@@ -1888,7 +1814,7 @@ pub async fn run_interactive(
                             if let Some(saved) = title.current() {
                                 presence_updates.title(&session_key, saved);
                             }
-                            terminal_title.set(&mut repl, &session_display_name(&chosen.summary));
+                            terminal_title.set(&mut repl, &session_display_name(chosen.summary));
                             turn_count = conversation
                                 .entries()
                                 .iter()
@@ -1898,8 +1824,8 @@ pub async fn run_interactive(
                             // the chosen session so the status bar continues
                             // where that session left off (parity with startup
                             // `flashmind resume`).
-                            usage = summary_totals(&chosen.summary);
-                            if let Some(u) = summary_usage(&chosen.summary) {
+                            usage = summary_totals(chosen.summary);
+                            if let Some(u) = summary_usage(chosen.summary) {
                                 repl.set_usage(u.prompt_tokens, u.completion_tokens);
                             }
                             refresh_status(
@@ -2031,46 +1957,7 @@ pub async fn run_interactive(
                     continue;
                 }
                 "skills" => {
-                    use ratatui::style::{Color, Style};
-                    repl.println(Line::default())?;
-                    match &state.skill_provider {
-                        None => {
-                            repl.println(Line::from(Span::styled(
-                                "  Skills not available in this session.",
-                                Style::default().fg(Color::Yellow),
-                            )))?;
-                        }
-                        Some(provider) => {
-                            let guard = provider.read().await;
-                            let skills = guard.list();
-                            if skills.is_empty() {
-                                let dir = crate::paths::config_dir()
-                                    .map(|d| d.join("skills").display().to_string())
-                                    .unwrap_or_else(|_| "the skills directory".into());
-                                repl.println(Line::from(format!(
-                                    "  No skills installed. Add a SKILL.md in {dir}/.",
-                                )))?;
-                            } else {
-                                repl.println(Line::from(Span::styled(
-                                    format!("  {} skill(s):", skills.len()),
-                                    Style::default().fg(Color::Cyan),
-                                )))?;
-                                for s in &skills {
-                                    let name = &s.meta.name;
-                                    let desc =
-                                        s.meta.description.as_deref().unwrap_or("(no description)");
-                                    repl.println(Line::from(vec![
-                                        Span::styled(
-                                            format!("  /{name:<23} "),
-                                            Style::default().fg(Color::Green),
-                                        ),
-                                        Span::raw(desc.to_string()),
-                                    ]))?;
-                                }
-                            }
-                        }
-                    }
-                    repl.println(Line::default())?;
+                    display::skills(&mut repl, state.skill_provider.as_ref()).await?;
                     continue;
                 }
                 "status" => {
@@ -2092,111 +1979,22 @@ pub async fn run_interactive(
                     if let Some(branch) = current_git_branch(agent.working_dir()) {
                         rows.push(("branch", branch));
                     }
-                    for (k, v) in &rows {
+                    for (label, value) in rows {
                         repl.println(Line::from(vec![
-                            Span::styled(format!("  {k:<10}"), S_DIM),
-                            Span::raw(v.clone()),
+                            Span::styled(format!("  {label:<10}"), S_DIM),
+                            Span::raw(value),
                         ]))?;
                     }
                     repl.println(Line::default())?;
                     continue;
                 }
                 "context" => {
-                    repl.println(Line::default())?;
-                    let entries = conversation.entries();
-                    let total = entries.len();
-                    let mut system = 0usize;
-                    let mut user = 0usize;
-                    let mut assistant = 0usize;
-                    let mut tool = 0usize;
-                    let mut developer = 0usize;
-                    for e in entries {
-                        match &e.kind {
-                            EntryKind::SystemPrompt(_) => system += 1,
-                            EntryKind::User { .. } => user += 1,
-                            EntryKind::Assistant { .. } => assistant += 1,
-                            EntryKind::Tool { .. } => tool += 1,
-                            EntryKind::Developer { .. } => developer += 1,
-                        }
-                    }
-                    let rows: Vec<(&str, String)> = vec![
-                        ("entries", format!("{total}")),
-                        ("  system", format!("{system}")),
-                        ("  user", format!("{user}")),
-                        ("  assistant", format!("{assistant}")),
-                        ("  tool", format!("{tool}")),
-                        ("  developer", format!("{developer}")),
-                    ];
-                    for (k, v) in &rows {
-                        repl.println(Line::from(vec![
-                            Span::styled(format!("  {k:<12}"), S_DIM),
-                            Span::raw(v.clone()),
-                        ]))?;
-                    }
-                    if let Some(u) = repl.last_usage() {
-                        repl.println(Line::from(vec![
-                            Span::styled(format!("  {:<12}", "last tokens"), S_DIM),
-                            Span::raw(format!(
-                                "{}↑ {}↓ {}",
-                                u.prompt_tokens, u.completion_tokens, u.total_tokens
-                            )),
-                        ]))?;
-                    }
-                    if let Some(cw) = active.context_window {
-                        let used = repl.last_usage().map(|u| u.prompt_tokens).unwrap_or(0);
-                        let pct = context_pct(used, cw);
-                        repl.println(Line::from(vec![
-                            Span::styled(format!("  {:<12}", "window"), S_DIM),
-                            Span::raw(format!("{cw} ({pct}% used)")),
-                        ]))?;
-                    }
-                    repl.println(Line::default())?;
+                    display::context(&mut repl, conversation, active.context_window)?;
                     continue;
                 }
                 "quit" => break,
                 "help" => {
-                    let commands = slash_commands();
-                    let mut cmds: Vec<(String, &str)> = commands
-                        .iter()
-                        .map(|c| {
-                            let usage = if c.args_hint.is_empty() {
-                                c.name.clone()
-                            } else {
-                                format!("{} {}", c.name, c.args_hint)
-                            };
-                            (usage, c.description.as_str())
-                        })
-                        .collect();
-                    cmds.extend(
-                        [
-                            ("/<skill> [args]", "Invoke an installed skill"),
-                            ("/<agent> [message]", "Switch to a custom agent"),
-                            ("", ""),
-                            ("@path", "Mention a file; contents attached as context"),
-                            ("!cmd", "Run a shell command; output to transcript"),
-                            ("F1", "Show keyboard shortcuts and session details"),
-                            ("Up (empty input)", "Edit the newest queued follow-up"),
-                            ("Ctrl+O / Ctrl+T", "Toggle tool output / thinking"),
-                            ("Shift+Tab", "Switch between Read and Act modes"),
-                            ("Ctrl+B", "Background the running command"),
-                            ("Ctrl+G", "Open subagents"),
-                            ("Ctrl+V", "Paste image from clipboard"),
-                            ("Ctrl+L", "Redraw screen"),
-                            ("PgUp / PgDn", "Scroll transcript"),
-                            ("Ctrl+Home / Ctrl+End", "Jump to first/latest message"),
-                            ("Alt+Up / Alt+Down", "Jump to previous/next prompt"),
-                            ("Ctrl+F", "Search; Enter/Shift+Enter next/previous"),
-                            ("Mouse wheel / drag", "Scroll / select and copy text"),
-                        ]
-                        .map(|(usage, desc)| (usage.to_string(), desc)),
-                    );
-                    let mut lines = vec![Line::default()];
-                    lines.extend(
-                        cmds.iter()
-                            .map(|(usage, desc)| Line::from(format!("  {usage:<30} {desc}"))),
-                    );
-                    lines.push(Line::default());
-                    repl.print_lines(&lines)?;
+                    display::help(&mut repl)?;
                     continue;
                 }
                 _ => {
@@ -2350,8 +2148,7 @@ pub async fn run_interactive(
             &mut repl,
             UsageAccounting {
                 total: &mut usage,
-                pricing: &active.pricing,
-                model: &active.model,
+                active: &active,
                 catalog: &model_completion,
                 store,
                 session_key: &session_key,
@@ -2696,8 +2493,7 @@ fn sync_workspace_context(agent: &Agent, conversation: &mut Conversation) {
 
 struct UsageAccounting<'a> {
     total: &'a mut SessionUsage,
-    pricing: &'a ModelPricing,
-    model: &'a Model,
+    active: &'a ModelChoice,
     catalog: &'a crate::model_completion::ModelCompletion,
     store: &'a SessionStore,
     session_key: &'a str,
@@ -2714,13 +2510,13 @@ async fn stream_accounted_events(
         if let Some(usage) = event_usage(event) {
             let pricing = event_pricing(
                 event,
-                accounting.model,
-                accounting.pricing,
+                &accounting.active.model,
+                &accounting.active.pricing,
                 accounting.catalog,
             );
             accounting.store.record_request(
                 accounting.session_key,
-                RequestUsage::new(event_model(event, accounting.model), usage),
+                RequestUsage::new(event_model(event, &accounting.active.model), usage),
             );
             accrue_cost(repl, accounting.total, &pricing, usage.clone());
         }
@@ -3046,32 +2842,57 @@ fn always_skill_lines(skills: &AlwaysOnSkills) -> Vec<Line<'static>> {
     lines
 }
 
-/// A saved session and the index of the per-directory store it lives in.
-struct FlatSession {
-    store_idx: usize,
-    summary: SessionSummary,
+struct FlatSession<'a> {
+    store: &'a SessionStore,
+    summary: &'a SessionSummary,
 }
 
-/// Every session across `store_sessions`, newest first.
-fn flatten_sessions(store_sessions: &[(SessionStore, Vec<SessionSummary>)]) -> Vec<FlatSession> {
-    let mut flat: Vec<FlatSession> = Vec::new();
-    for (store_idx, (_, sessions)) in store_sessions.iter().enumerate() {
-        for s in sessions {
-            flat.push(FlatSession {
-                store_idx,
-                summary: s.clone(),
-            });
+fn flatten_sessions(
+    store_sessions: &[(SessionStore, Vec<SessionSummary>)],
+) -> Vec<FlatSession<'_>> {
+    let mut flat = Vec::new();
+    for (store, sessions) in store_sessions {
+        for summary in sessions {
+            flat.push(FlatSession { store, summary });
         }
     }
     flat.sort_by_key(|e| std::cmp::Reverse(e.summary.last_updated));
     flat
 }
 
+async fn choose_session(
+    tui: &mut Tui,
+    sessions: &mut Vec<FlatSession<'_>>,
+    title: &str,
+    current: Option<&str>,
+    force_all: bool,
+    cwd: Option<&Path>,
+) -> Result<Option<usize>> {
+    let mut picker = session_picker(sessions, title, current, force_all, cwd);
+    while !sessions.is_empty() {
+        match run_choice_action(tui, &mut picker)? {
+            ChoicePickerAction::Select(choice) => return Ok(Some(choice.selected)),
+            ChoicePickerAction::Cancel | ChoicePickerAction::Quit => break,
+            ChoicePickerAction::Delete(index) => {
+                let entry = &sessions[index];
+                let key = entry.summary.chat_key.as_str();
+                if current == Some(key) {
+                    continue;
+                }
+                entry.store.delete_session(key).await?;
+                sessions.remove(index);
+                picker.remove(index);
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Session picker with This dir / All / Recent tabs. `current` marks the
 /// active session. The picker opens on This dir when it has sessions, else
 /// Recent; `force_all` opens it on All.
 fn session_picker(
-    flat: &[FlatSession],
+    flat: &[FlatSession<'_>],
     title: &str,
     current: Option<&str>,
     force_all: bool,
@@ -3081,7 +2902,7 @@ fn session_picker(
     let options: Vec<ChoiceOption> = flat
         .iter()
         .map(|e| {
-            let mut opt = session_choice_option(&e.summary);
+            let mut opt = session_choice_option(e.summary);
             if current == Some(e.summary.chat_key.as_str()) {
                 opt.label.push_str(" ◀");
             }
@@ -3090,7 +2911,7 @@ fn session_picker(
         .collect();
     let previews: Vec<String> = flat
         .iter()
-        .map(|e| session_preview(&e.summary, true))
+        .map(|e| session_preview(e.summary, true))
         .collect();
     let this_dir: Vec<usize> = flat
         .iter()
@@ -3892,8 +3713,11 @@ mod tests {
         conversation.add(ConversationEntry::user("Example task"));
         let mut repl = Repl::new(Default::default());
         let mut total = SessionUsage::default();
-        let pricing = ModelPricing::default();
-        let model = agent.llm().model.clone();
+        let active = ModelChoice {
+            pricing: ModelPricing::default(),
+            model: agent.llm().model.clone(),
+            context_window: None,
+        };
         let catalog = crate::model_completion::ModelCompletion::default();
         let mut notifications =
             Notifications::new(Arc::new(flashmind_core::subagent::AgentManager::new(1, 1)));
@@ -3903,8 +3727,7 @@ mod tests {
             &mut repl,
             UsageAccounting {
                 total: &mut total,
-                pricing: &pricing,
-                model: &model,
+                active: &active,
                 catalog: &catalog,
                 store: &store,
                 session_key: key,

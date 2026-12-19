@@ -22,6 +22,7 @@ use url::Url;
 use yawc::close::CloseCode;
 use yawc::{Frame, HttpRequestBuilder, OpCode, Options, TcpWebSocket, WebSocket};
 
+use crate::http::send_websocket_messages;
 use crate::http::websocket_tls_config;
 use crate::voice::{
     COMMAND_QUEUE, EVENT_QUEUE, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig,
@@ -329,7 +330,7 @@ async fn run_session(
                 if matches!(command, VoiceCommand::Close) {
                     break Ok(());
                 }
-                if let Err(error) = send_all(&mut socket, command_message(command, &mut state)).await {
+                if let Err(error) = send_websocket_messages(&mut socket, command_message(command, &mut state).into_iter().map(|message| message.to_string()), "sending to OpenAI realtime").await {
                     break Err(error);
                 }
             }
@@ -380,17 +381,6 @@ async fn run_session(
         let _ = events.send(Err(error)).await;
     }
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
-}
-
-async fn send_all(socket: &mut TcpWebSocket, messages: Vec<Value>) -> anyhow::Result<()> {
-    for message in messages {
-        socket
-            .send(Frame::text(message.to_string()))
-            .await
-            .context("sending to OpenAI realtime")?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

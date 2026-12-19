@@ -246,13 +246,7 @@ impl ConversationEntry {
 
     /// Create a plain-text user message.
     pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            kind: EntryKind::User {
-                content: content.into(),
-                parts: None,
-            },
-            timestamp: Utc::now(),
-        }
+        Self::user_with_parts(content, Vec::new())
     }
 
     /// Create a user message with multimodal attachments (images, documents, etc.).
@@ -268,32 +262,12 @@ impl ConversationEntry {
 
     /// Create a plain assistant response.
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self {
-            kind: EntryKind::Assistant {
-                content: content.into(),
-                tool_calls: None,
-                reasoning: None,
-                reasoning_details: ReasoningDetails::default(),
-                reasoning_model: None,
-                reasoning_prefix: None,
-            },
-            timestamp: Utc::now(),
-        }
+        Self::assistant_with_tool_calls(content, Vec::new(), None)
     }
 
     /// Create an assistant response with optional reasoning trace.
     pub fn assistant_with_reasoning(content: impl Into<String>, reasoning: Option<String>) -> Self {
-        Self {
-            kind: EntryKind::Assistant {
-                content: content.into(),
-                tool_calls: None,
-                reasoning: reasoning.filter(|r| !r.is_empty()),
-                reasoning_details: ReasoningDetails::default(),
-                reasoning_model: None,
-                reasoning_prefix: None,
-            },
-            timestamp: Utc::now(),
-        }
+        Self::assistant_with_tool_calls(content, Vec::new(), reasoning)
     }
 
     /// Create an assistant response that includes tool call requests.
@@ -391,6 +365,15 @@ impl ConversationEntry {
     /// Create a tool execution result, linked to its originating call by `call_id`.
     /// File data printed in `output` is left out.
     pub fn tool(call_id: impl Into<String>, output: impl Into<String>) -> Self {
+        Self::tool_with_parts(call_id, output, Vec::new())
+    }
+
+    /// Create a tool result with multimodal content.
+    pub fn tool_with_parts(
+        call_id: impl Into<String>,
+        output: impl Into<String>,
+        parts: Vec<ContentPart>,
+    ) -> Self {
         let output = output.into();
         let output = match without_blobs(&output) {
             Cow::Borrowed(_) => output,
@@ -400,26 +383,10 @@ impl ConversationEntry {
             kind: EntryKind::Tool {
                 call_id: call_id.into(),
                 output,
-                parts: Vec::new(),
+                parts,
             },
             timestamp: Utc::now(),
         }
-    }
-
-    /// Create a tool result with multimodal content.
-    pub fn tool_with_parts(
-        call_id: impl Into<String>,
-        output: impl Into<String>,
-        parts: Vec<ContentPart>,
-    ) -> Self {
-        let mut entry = Self::tool(call_id, output);
-        if let EntryKind::Tool {
-            parts: entry_parts, ..
-        } = &mut entry.kind
-        {
-            *entry_parts = parts;
-        }
-        entry
     }
 
     /// Create a memory injection entry with search score metadata.

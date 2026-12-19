@@ -10,6 +10,29 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+#[cfg(any(feature = "github", feature = "slack", feature = "outlook"))]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuthArgs {
+    pub(crate) code: Option<String>,
+}
+
+#[cfg(any(feature = "github", feature = "slack", feature = "outlook"))]
+impl AuthArgs {
+    pub(crate) fn parameters() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Authorization code from the OAuth redirect (omit to get the auth URL)"
+                }
+            }
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CachedToken
 // ---------------------------------------------------------------------------

@@ -7,8 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tracing::info;
 
 use flashmind_types::Tool;
@@ -16,7 +15,7 @@ use flashmind_types::tool::{InterruptPayload, ToolContext, ToolResult};
 
 use super::OutlookConfig;
 use super::auth;
-use crate::oauth;
+use crate::oauth::{self, AuthArgs};
 
 #[derive(Debug)]
 struct OAuthInterrupt {
@@ -49,12 +48,6 @@ pub struct OutlookAuthTool {
     pub pending_tools: PendingTools,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthArgs {
-    code: Option<String>,
-}
-
 #[async_trait]
 impl Tool for OutlookAuthTool {
     fn name(&self) -> &str {
@@ -67,16 +60,7 @@ impl Tool for OutlookAuthTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "code": {
-                    "type": "string",
-                    "description": "Authorization code from the OAuth redirect (omit to get the auth URL)"
-                }
-            }
-        })
+        AuthArgs::parameters()
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
