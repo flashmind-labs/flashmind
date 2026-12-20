@@ -65,6 +65,10 @@ pub struct McpServerConfig {
     /// Cached tool definitions from the last successful connection (used at startup).
     #[serde(default)]
     pub cached_tools: Vec<McpToolDef>,
+    /// What the server said about using it, from the `instructions` of its
+    /// last `initialize` result. Text from the server's author, not the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     /// Tool names that require explicit user approval before execution.
     ///
     /// Values are MCP-side tool names (e.g. `"send_email"`), not the
@@ -183,6 +187,7 @@ mod tests {
             credentials: None,
             reauth: None,
             cached_tools: vec![],
+            instructions: None,
             restricted_tools: vec![],
         };
 

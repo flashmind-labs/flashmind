@@ -19,6 +19,8 @@ for line in sys.stdin:
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "fixture", "version": "1"},
         }
+        if os.environ.get("MCP_INSTRUCTIONS"):
+            result["instructions"] = os.environ["MCP_INSTRUCTIONS"]
     elif method == "tools/list":
         if os.environ.get("FAIL_DISCOVERY"):
             response["error"] = {"code": -32603, "message": "discovery failed"}

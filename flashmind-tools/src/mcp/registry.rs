@@ -281,9 +281,15 @@ impl McpRegistry {
     /// as a child process.
     ///
     /// On success, queues an [`McpToolOp::Register`] and caches the tool
-    /// definitions to disk so they're available on next startup.
-    pub async fn connect(&self, config: McpServerConfig) -> Result<Vec<McpToolDef>> {
+    /// definitions and the server's instructions to disk so they're available
+    /// on next startup.
+    pub async fn connect(&self, mut config: McpServerConfig) -> Result<Vec<McpToolDef>> {
         let service = self.open_transport(&config).await?;
+        config.instructions = service
+            .peer()
+            .peer_info()
+            .and_then(|info| info.instructions.clone())
+            .filter(|text| !text.trim().is_empty());
         let tool_defs = Self::list_server_tools(&service).await?;
         let tool_names: Vec<String> = tool_defs.iter().map(|t| t.name.clone()).collect();
 
@@ -615,6 +621,7 @@ impl McpRegistry {
             && let Some(entry) = guard.get_mut(&config.name)
         {
             entry.cached_tools = tool_defs.to_vec();
+            entry.instructions = config.instructions.clone();
         }
     }
 
@@ -950,5 +957,57 @@ mod tests {
         registry.set_restrictions("gmail", second);
         assert!(!registry.is_tool_restricted("gmail", "send_email"));
         assert!(registry.is_tool_restricted("gmail", "delete_email"));
+    }
+    #[tokio::test]
+    async fn test_connect_keeps_and_refreshes_the_servers_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("server.py");
+        tokio::fs::write(&source, include_str!("test_server.py"))
+            .await
+            .unwrap();
+        let provider: Arc<dyn McpConfigProvider> =
+            crate::mcp::McpDiskConfig::new(dir.path().join("configs"));
+        let registry = McpRegistry::new(provider.clone(), None);
+        let config = |instructions: Option<&str>| McpServerConfig {
+            name: "fixture".into(),
+            command: Some("python3".into()),
+            args: vec![source.to_str().unwrap().into()],
+            env: instructions
+                .map(|text| HashMap::from([("MCP_INSTRUCTIONS".into(), text.into())]))
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        registry
+            .add(config(Some("Search before you write.")))
+            .await
+            .unwrap();
+
+        registry
+            .connect(config(Some("Search before you write.")))
+            .await
+            .unwrap();
+        let saved = provider.list_configs().await.unwrap();
+        assert_eq!(
+            saved[0].instructions.as_deref(),
+            Some("Search before you write.")
+        );
+        assert_eq!(
+            registry
+                .get_config("fixture")
+                .await
+                .unwrap()
+                .instructions
+                .as_deref(),
+            Some("Search before you write.")
+        );
+
+        registry.connect(config(None)).await.unwrap();
+        let saved = provider.list_configs().await.unwrap();
+        assert_eq!(saved[0].instructions, None);
+        assert_eq!(
+            registry.get_config("fixture").await.unwrap().instructions,
+            None
+        );
+        registry.shutdown_all().await;
     }
 }
