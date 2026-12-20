@@ -26,9 +26,36 @@ use super::auth::{
 use super::config::McpConfigProvider;
 use super::types::McpAuthRequired;
 
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) type McpService = RunningService<RoleClient, McpClient>;
+
+/// An initialized client for a registry connection supplied by
+/// [`McpConfigProvider::connect_transport`].
+pub struct McpTransport(pub(super) McpService);
+
+impl McpTransport {
+    /// Use the supplied client for all streamable HTTP requests on this connection.
+    /// Configure proxies, basic authentication or custom headers on the client.
+    /// For SOCKS proxies enable the `socks` feature on reqwest.
+    pub async fn http(url: &str, client: reqwest::Client) -> Result<Self> {
+        let config = StreamableHttpClientTransportConfig::with_uri(url);
+        Self::serve(StreamableHttpClientTransport::with_client(client, config)).await
+    }
+
+    /// Initialize an rmcp transport, such as a bridged stdio reader/writer pair.
+    pub async fn serve<T, E, A>(transport: T) -> Result<Self>
+    where
+        T: rmcp::transport::IntoTransport<RoleClient, E, A>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        client_info()
+            .serve(transport)
+            .await
+            .map(Self)
+            .context("MCP initialization failed")
+    }
+}
 
 /// Protocol versions servers answer `initialize` with that rmcp does not list.
 /// Each falls between two known versions and is spoken like the older one,
@@ -434,12 +461,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn supplied_http_client_routes_initialization_through_proxy() -> Result<()> {
+        let proxy = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-test", "custom".parse()?);
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!(
+                "http://{}",
+                proxy.local_addr()?
+            ))?)
+            .default_headers(headers)
+            .build()?;
+
+        let receive = async {
+            let (mut socket, _) = proxy.accept().await?;
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await?.context("missing request")?;
+            assert!(request.starts_with("POST http://example.invalid/mcp "));
+            let mut custom = false;
+
+            while let Some(line) = lines.next_line().await? {
+                if line.is_empty() {
+                    break;
+                }
+                custom |= line.eq_ignore_ascii_case("x-test: custom");
+            }
+
+            assert!(custom);
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let connect = McpTransport::http("http://example.invalid/mcp", client);
+        let (result, received) = timeout(Duration::from_secs(5), async {
+            tokio::join!(connect, receive)
+        })
+        .await?;
+        received?;
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn accepts_server_answering_unlisted_dated_version() {
         let (client, server) = tokio::io::duplex(64 * 1024);
         fake_server(server, "2026-01-26");
 
-        let service = client_info()
-            .serve(tokio::io::split(client))
+        let McpTransport(service) = McpTransport::serve(tokio::io::split(client))
             .await
             .expect("client accepts 2026-01-26");
 

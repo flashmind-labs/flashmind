@@ -626,6 +626,17 @@ impl McpRegistry {
     }
 
     async fn open_transport(&self, config: &McpServerConfig) -> Result<McpService> {
+        let custom = tokio::time::timeout(
+            transport::CONNECTION_TIMEOUT,
+            self.provider.connect_transport(config),
+        )
+        .await
+        .with_context(|| format!("MCP connection timed out for '{}'", config.name))??;
+
+        if let Some(transport) = custom {
+            return Ok(transport.0);
+        }
+
         if let Some(ref url) = config.url {
             transport::connect_http(
                 &self.provider,
@@ -803,6 +814,23 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::mcp::config::McpConfigProvider for InMemoryProvider {
+        async fn connect_transport(
+            &self,
+            config: &McpServerConfig,
+        ) -> Result<Option<crate::mcp::McpTransport>> {
+            match config.name.as_str() {
+                "blocked" => bail!("proxy unavailable"),
+                "bridge" => {
+                    let mut command = tokio::process::Command::new("python3");
+                    command.arg("-c").arg(include_str!("test_server.py"));
+                    let child = rmcp::transport::TokioChildProcess::new(command)?;
+
+                    crate::mcp::McpTransport::serve(child).await.map(Some)
+                }
+                _ => Ok(None),
+            }
+        }
+
         async fn list_configs(&self) -> Result<Vec<McpServerConfig>> {
             Ok(vec![])
         }
@@ -823,6 +851,41 @@ mod tests {
     fn make_registry() -> McpRegistry {
         let provider: Arc<dyn crate::mcp::config::McpConfigProvider> = Arc::new(InMemoryProvider);
         McpRegistry::new(provider, None)
+    }
+
+    #[tokio::test]
+    async fn custom_transport_is_used_for_discovery_calls_and_reconnect() -> Result<()> {
+        let registry = make_registry();
+        registry
+            .add(McpServerConfig {
+                name: "bridge".into(),
+                ..Default::default()
+            })
+            .await?;
+
+        for _ in 0..2 {
+            let tools = registry.reconnect("bridge").await?;
+            assert_eq!(tools.len(), 2);
+            let result = registry
+                .call_tool("bridge", "start_agent", serde_json::json!({}))
+                .await?;
+            assert!(!result.is_error);
+        }
+
+        registry.remove("bridge").await
+    }
+
+    #[tokio::test]
+    async fn custom_transport_error_blocks_default_connection() {
+        let error = make_registry()
+            .connect(McpServerConfig {
+                name: "blocked".into(),
+                command: Some("missing-command".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "proxy unavailable");
     }
 
     #[test]

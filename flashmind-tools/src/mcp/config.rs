@@ -15,6 +15,19 @@ use super::types::McpToolDef;
 /// See [`McpDiskConfig`] for a ready-to-use filesystem-backed implementation.
 #[async_trait]
 pub trait McpConfigProvider: Send + Sync {
+    /// Open a custom connection for this server on each registry connection attempt.
+    ///
+    /// Return `Ok(None)` for the built-in HTTP, OAuth or command transport.
+    /// Errors stop the attempt without falling back. Custom transports own
+    /// authentication, including any token refresh. Keep client settings and
+    /// proxy credentials outside the persisted server configuration.
+    async fn connect_transport(
+        &self,
+        _config: &McpServerConfig,
+    ) -> Result<Option<super::McpTransport>> {
+        Ok(None)
+    }
+
     /// List all saved MCP server configurations.
     async fn list_configs(&self) -> Result<Vec<McpServerConfig>>;
     /// Save or update an MCP server configuration.
