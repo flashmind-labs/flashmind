@@ -106,7 +106,9 @@ ratelimit = { workspace = true, optional = true }
 rust_decimal = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
-boa_engine = { version = "0.22", features = ["fuzz"], optional = true }
+# No Temporal (time zone data), Float16Array or Math.sumPrecise: scripts
+# compute plainly and Date stays.
+boa_engine = { version = "0.22", default-features = false, features = ["fuzz"], optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

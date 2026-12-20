@@ -1357,6 +1357,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn computes_dates_without_temporal() {
+        let tool = JsTool::new(make_registry());
+        let res = run_js(
+            &tool,
+            "const d = new Date(Date.UTC(2024, 1, 29)); \
+             d.setUTCDate(d.getUTCDate() + 1); \
+             return [d.toISOString(), typeof Temporal, JSON.stringify([3, 1, 2].sort())].join(' ');",
+        )
+        .await;
+        assert!(res.is_success(), "{}", res.output());
+        assert!(
+            res.output()
+                .contains("2024-03-01T00:00:00.000Z undefined [1,2,3]"),
+            "{}",
+            res.output()
+        );
+    }
+
+    #[tokio::test]
     async fn disables_imports_and_limits_buffers() {
         let tool = JsTool::new(make_registry());
         let import = run_js(&tool, "await import('./example.js');").await;
