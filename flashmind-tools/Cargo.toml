@@ -87,7 +87,7 @@ libc = "0.2"
 dirs = "7"
 futures-util = { workspace = true }
 futures-executor = { version = "0.3", optional = true }
-rmcp = { version = "3.14", optional = true, default-features = false, features = ["client", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
+rmcp = { version = "3.16", optional = true, default-features = false, features = ["client", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 jsonwebtoken = { version = "12", optional = true, features = ["rust_crypto"] }
 urlencoding = { version = "2", optional = true }
 quick-xml = { version = "0.42", optional = true }
