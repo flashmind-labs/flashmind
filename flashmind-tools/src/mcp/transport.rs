@@ -63,10 +63,14 @@ impl McpTransport {
 const EXTRA_PROTOCOL_VERSIONS: &[&str] = &["2026-01-26"];
 
 pub(crate) fn client_info() -> McpClient {
-    McpClient(ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("flashmind", env!("CARGO_PKG_VERSION")),
-    ))
+    // serve starts with initialize, which newer protocol versions removed.
+    McpClient(
+        ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("flashmind", env!("CARGO_PKG_VERSION")),
+        )
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE),
+    )
 }
 
 /// The MCP client: rmcp's default client, but it also accepts a server that
@@ -527,6 +531,12 @@ mod tests {
             result,
             Err(ClientInitializeError::NoCompatibleProtocolVersion { .. })
         ));
+    }
+
+    #[test]
+    fn initialization_offers_a_version_that_supports_initialize() {
+        let version = client_info().get_info().protocol_version;
+        assert!(version.has_initialize(), "{version} removed initialize");
     }
 
     #[test]
