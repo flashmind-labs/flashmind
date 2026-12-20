@@ -1,6 +1,6 @@
 [package]
 name = "flashmind-llm"
-version = "0.3.12"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "LLM provider implementations for the Flashmind AI agent framework"

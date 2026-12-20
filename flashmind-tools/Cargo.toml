@@ -1,6 +1,6 @@
 [package]
 name = "flashmind-tools"
-version = "0.3.12"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Built-in tool implementations for the Flashmind AI agent framework"
