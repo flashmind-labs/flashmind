@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MPL-2.0"
@@ -31,12 +31,12 @@ flashmind-types = { version = "0.6.0", path = "flashmind-types" }
 flashmind-core = { version = "0.6.0", path = "flashmind-core" }
 flashmind-llm = { version = "0.6.0", path = "flashmind-llm", default-features = false }
 flashmind-tools = { version = "0.6.0", path = "flashmind-tools", default-features = false }
-flashmind-memory = { version = "0.4", path = "flashmind-memory", default-features = false }
-flashmind-prompts = { version = "0.4", path = "flashmind-prompts" }
-flashmind-cron = { version = "0.4", path = "flashmind-cron" }
-flashmind-skills = { version = "0.4", path = "flashmind-skills" }
-flashmind-tailscale = { version = "0.4", path = "flashmind-tailscale" }
-flashmind-tui = { version = "0.4", path = "flashmind-tui", default-features = false }
+flashmind-memory = { version = "0.5", path = "flashmind-memory", default-features = false }
+flashmind-prompts = { version = "0.5", path = "flashmind-prompts" }
+flashmind-cron = { version = "0.5", path = "flashmind-cron" }
+flashmind-skills = { version = "0.5", path = "flashmind-skills" }
+flashmind-tailscale = { version = "0.5", path = "flashmind-tailscale" }
+flashmind-tui = { version = "0.5", path = "flashmind-tui", default-features = false }
 
 # Async runtime
 tokio = { version = "1", default-features = false }
