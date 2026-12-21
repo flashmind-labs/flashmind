@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rmcp::model::CallToolRequestParams;
-use rmcp::transport::auth::{AuthorizationRequest, OAuthState, StoredCredentials};
+use rmcp::transport::auth::{AuthorizationRequest, OAuthState};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::Host;
 use super::auth::{ArcCredentialStore, AuthOutcome, McpAuthHandler};
 use super::config::{McpConfigProvider, McpServerConfig};
-use super::transport::{self, McpService, make_credential_store, now_epoch_secs};
+use super::transport::{self, McpService, make_credential_store};
 use super::types::{
     McpToolCallResult, McpToolDef, McpToolOp, call_result_from_rmcp, tool_def_from_rmcp,
 };
@@ -568,30 +568,21 @@ impl McpRegistry {
             .await
             .map_err(|e| anyhow::anyhow!("OAuth token exchange for '{server_name}': {e}"))?;
 
-        // Persist credentials from the now-authorized state.
-        // We must also update the in-memory config so that `connect` →
-        // `cache_tools_to_config` doesn't overwrite the file without them.
-        match oauth_state.get_credentials().await {
-            Ok((client_id, token_response)) => {
-                let stored = StoredCredentials::new(
-                    client_id,
-                    token_response,
-                    vec![],
-                    Some(now_epoch_secs()),
-                );
-                let value = serde_json::to_value(&stored).context("serialize OAuth credentials")?;
-                self.provider
-                    .save_credentials(server_name, &value)
-                    .await
-                    .unwrap_or_else(|e| {
-                        tracing::warn!(server = %server_name, error = %e, "failed to persist OAuth credentials");
-                    });
+        // `handle_callback_with_issuer` already persisted the complete
+        // `StoredCredentials` (including `issuer` and `granted_scopes`) via
+        // `ProviderCredentialStore`. Mirror them into the in-memory config so
+        // `connect` -> `cache_tools_to_config` keeps them in sync.
+        match self.provider.load_credentials(server_name).await {
+            Ok(Some(value)) => {
                 if let Some(entry) = self.configs.lock().await.get_mut(server_name) {
                     entry.credentials = Some(value);
                 }
             }
+            Ok(None) => {
+                tracing::warn!(server = %server_name, "OAuth credentials missing from provider after token exchange");
+            }
             Err(e) => {
-                tracing::error!(server = %server_name, error = %e, "failed to read credentials from OAuth state after successful token exchange");
+                tracing::warn!(server = %server_name, error = %e, "failed to reload persisted OAuth credentials");
             }
         }
 
@@ -611,6 +602,9 @@ impl McpRegistry {
     async fn cache_tools_to_config(&self, config: &McpServerConfig, tool_defs: &[McpToolDef]) {
         let mut updated = config.clone();
         updated.cached_tools = tool_defs.to_vec();
+        if let Ok(Some(credentials)) = self.provider.load_credentials(&config.name).await {
+            updated.credentials = Some(credentials);
+        }
         if let Err(e) = self.provider.save_config(&updated).await {
             tracing::warn!(server = %config.name, error = %e, "failed to persist cached MCP tools");
         } else {
@@ -622,6 +616,9 @@ impl McpRegistry {
         {
             entry.cached_tools = tool_defs.to_vec();
             entry.instructions = config.instructions.clone();
+            if updated.credentials.is_some() {
+                entry.credentials = updated.credentials;
+            }
         }
     }
 
@@ -1072,5 +1069,223 @@ mod tests {
             None
         );
         registry.shutdown_all().await;
+    }
+
+    async fn spawn_fake_oauth_mcp_server() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server_base = base.clone();
+
+        let handle = tokio::spawn(async move {
+            let mut active_token = "tok-1".to_string();
+
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let mut content_length = 0usize;
+                let mut auth_header = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = trimmed.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        } else if name.eq_ignore_ascii_case("authorization") {
+                            auth_header = Some(value.trim().to_string());
+                        }
+                    }
+                }
+
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
+                    continue;
+                }
+                let body_str = String::from_utf8_lossy(&body);
+
+                let (status, content_type, response_body) = match (method, path) {
+                    ("GET", "/.well-known/oauth-authorization-server") => (
+                        "200 OK",
+                        "application/json",
+                        serde_json::json!({
+                            "issuer": server_base,
+                            "authorization_endpoint": format!("{server_base}/authorize"),
+                            "token_endpoint": format!("{server_base}/token"),
+                            "registration_endpoint": format!("{server_base}/register"),
+                            "response_types_supported": ["code"],
+                            "code_challenge_methods_supported": ["S256"],
+                            "authorization_response_iss_parameter_supported": true,
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/register") => (
+                        "201 Created",
+                        "application/json",
+                        serde_json::json!({
+                            "client_id": "test-client",
+                            "redirect_uris": ["http://127.0.0.1:43210/callback"],
+                            "token_endpoint_auth_method": "none",
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/token") if body_str.contains("grant_type=authorization_code") => (
+                        "200 OK",
+                        "application/json",
+                        serde_json::json!({
+                            "access_token": "tok-1",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "refresh_token": "ref-1",
+                            "scope": "mail",
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/token") if body_str.contains("grant_type=refresh_token") => {
+                        active_token = "tok-2".to_string();
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::json!({
+                                "access_token": "tok-2",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "refresh_token": "ref-2",
+                                "scope": "mail",
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/mcp") => {
+                        let expected = format!("Bearer {active_token}");
+                        if auth_header.as_deref() != Some(expected.as_str()) {
+                            ("401 Unauthorized", "application/json", "{}".to_string())
+                        } else {
+                            let req: serde_json::Value =
+                                serde_json::from_str(&body_str).unwrap_or_default();
+                            match req.get("method").and_then(|m| m.as_str()) {
+                                Some("initialize") => (
+                                    "200 OK",
+                                    "application/json",
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": {
+                                            "protocolVersion": "2025-11-25",
+                                            "capabilities": { "tools": {} },
+                                            "serverInfo": { "name": "fake-oauth", "version": "1.0" },
+                                        },
+                                    })
+                                    .to_string(),
+                                ),
+                                Some("tools/list") => (
+                                    "200 OK",
+                                    "application/json",
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": { "tools": [] },
+                                    })
+                                    .to_string(),
+                                ),
+                                _ => ("202 Accepted", "application/json", String::new()),
+                            }
+                        }
+                    }
+                    ("DELETE", "/mcp") => ("204 No Content", "text/plain", String::new()),
+                    _ => ("404 Not Found", "text/plain", String::new()),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn oauth_completion_and_refresh_preserve_issuer() {
+        let (base, server) = spawn_fake_oauth_mcp_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let provider: Arc<dyn McpConfigProvider> =
+            crate::mcp::McpDiskConfig::new(dir.path().join("configs"));
+        let registry = McpRegistry::new(provider.clone(), None);
+
+        registry
+            .add(McpServerConfig {
+                name: "oauth-test".into(),
+                url: Some(format!("{base}/mcp")),
+                scopes: vec!["mail".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let auth_url = registry
+            .start_auth("oauth-test", "http://127.0.0.1:43210/callback")
+            .await
+            .unwrap();
+        let parsed = url::Url::parse(&auth_url).unwrap();
+        let state = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .expect("state parameter in auth URL");
+
+        registry
+            .complete_auth("oauth-test", "code-1", &state, Some(&base))
+            .await
+            .unwrap();
+
+        let saved = provider
+            .load_credentials("oauth-test")
+            .await
+            .unwrap()
+            .expect("credentials saved after OAuth completion");
+        assert_eq!(saved["issuer"].as_str(), Some(base.as_str()));
+        assert_eq!(saved["token_response"]["access_token"], "tok-1");
+        assert_eq!(saved["granted_scopes"], serde_json::json!(["mail"]));
+
+        // Mark the access token expired and reconnect to exercise pre-connect refresh.
+        let mut expired = saved;
+        expired["token_received_at"] = serde_json::json!(0);
+        provider
+            .save_credentials("oauth-test", &expired)
+            .await
+            .unwrap();
+
+        registry.reconnect("oauth-test").await.unwrap();
+
+        let refreshed = provider
+            .load_credentials("oauth-test")
+            .await
+            .unwrap()
+            .expect("credentials saved after token refresh");
+        assert_eq!(refreshed["issuer"].as_str(), Some(base.as_str()));
+        assert_eq!(refreshed["token_response"]["access_token"], "tok-2");
+        assert_eq!(refreshed["token_response"]["refresh_token"], "ref-2");
+
+        registry.shutdown_all().await;
+        server.abort();
     }
 }

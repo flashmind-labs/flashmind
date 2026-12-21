@@ -14,7 +14,7 @@ use rmcp::service::{
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::{
     AuthClient, AuthorizationManager, CredentialStore, OAuthClientConfig, OAuthState,
-    OAuthTokenResponse, StoredCredentials,
+    OAuthTokenResponse,
 };
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ErrorData, ServiceExt};
@@ -244,17 +244,9 @@ async fn try_connect_with_credentials(
 
         match mgr.refresh_token().await {
             Ok(new_token) => {
+                // `refresh_token` already saved the refreshed `StoredCredentials`
+                // (including `issuer` and `granted_scopes`) via `ArcCredentialStore`.
                 tracing::info!(server = %server_name, "refreshed OAuth token before connect");
-                let now = now_epoch_secs();
-                let stored = StoredCredentials::new(
-                    creds.client_id.clone(),
-                    Some(new_token.clone()),
-                    vec![],
-                    Some(now),
-                );
-                if let Err(e) = store.save(stored).await {
-                    tracing::warn!(server = %server_name, error = %e, "failed to persist refreshed token");
-                }
                 token_response = new_token;
             }
             Err(e) => {
@@ -279,8 +271,8 @@ async fn try_connect_with_credentials(
 
     // Seed-aware store: persist a mid-session refresh (rotated refresh token),
     // but drop a stale process's proactive re-save of the seed token so it can't
-    // clobber fresher credentials written elsewhere. Genuine new tokens are also
-    // persisted explicitly by OAuth completion and the pre-connect refresh above.
+    // clobber fresher credentials written elsewhere. Genuine new tokens are
+    // persisted by rmcp during OAuth completion and pre-connect refresh.
     mgr.set_credential_store(RefreshCapturingStore::new(store, seed_access_token));
     let auth_client = AuthClient::new(reqwest::Client::default(), mgr);
     let config = StreamableHttpClientTransportConfig::with_uri(url);
