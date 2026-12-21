@@ -220,6 +220,7 @@ mod tests {
             model: "openai:test-model".parse().unwrap(),
             max_tokens: Some(100),
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams::default(),
             modalities: vec![],
             audio_config: None,

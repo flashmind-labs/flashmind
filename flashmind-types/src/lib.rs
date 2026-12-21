@@ -80,7 +80,7 @@ pub use memory::{MemoryEntry, MemoryMetadata, MemoryProvider};
 pub use message::{ContentPart, Message, Role, ToolCall, ToolResult};
 pub use model::{
     AgentLlmConfig, AliasedModel, ApiKey, Model, Provider, ProviderPreferences, ProviderSort,
-    Quantization, ReasoningLevel, SamplingParams,
+    Quantization, ReasoningLevel, ReasoningSummary, SamplingParams,
 };
 pub use reasoning::{NativeReasoningFormat, ReasoningDetails};
 pub use session::{RequestUsage, SessionId, SessionIdError, SessionUsage};

@@ -249,6 +249,7 @@ impl AgentBuilder {
             },
             max_tokens: None,
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams {
                 temperature: Some(Decimal::new(7, 1)),
                 ..Default::default()
@@ -1253,6 +1254,7 @@ mod tests {
             model,
             max_tokens: None,
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams {
                 temperature: Some(dec!(0.7)),
                 ..Default::default()
@@ -2784,6 +2786,7 @@ mod tests {
             model: "anthropic:claude-sonnet-4-20250514".parse().unwrap(),
             max_tokens: Some(4096),
             reasoning: ReasoningLevel::Medium,
+            reasoning_summary: None,
             sampling: SamplingParams {
                 temperature: Some(dec!(0.3)),
                 ..Default::default()

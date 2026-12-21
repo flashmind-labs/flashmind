@@ -1250,8 +1250,10 @@ impl LlmProvider for OpenRouterProvider {
     }
 
     fn complete(&self, request: CompletionRequest) -> CompletionStream {
-        if let Some(api) = native::NativeApi::replayed_by(&request) {
-            return self.complete_natively(api, request);
+        match native::NativeApi::for_completion(&request) {
+            Ok(Some(api)) => return self.complete_natively(api, request),
+            Ok(None) => {}
+            Err(error) => return Box::pin(futures_util::stream::once(async { Err(error) })),
         }
         let provider_preferences = model_routing_preferences(
             self.provider_preferences.as_ref(),
@@ -3120,6 +3122,7 @@ mod tests {
             tools: vec![],
             max_tokens: Some(100),
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams::default(),
             modalities: vec![],
             audio_config: None,
@@ -3169,6 +3172,7 @@ mod tests {
             tools: vec![],
             max_tokens: Some(100),
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams::default(),
             modalities: vec![],
             audio_config: None,

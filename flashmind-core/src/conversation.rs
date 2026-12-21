@@ -1919,6 +1919,7 @@ impl Conversation {
             tools: vec![],
             max_tokens: Some(max_output_tokens),
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams {
                 temperature: Some(Decimal::new(3, 1)),
                 ..Default::default()

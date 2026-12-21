@@ -315,6 +315,7 @@ mod tests {
             tools: vec![],
             max_tokens: Some(8192),
             reasoning: ReasoningLevel::Medium,
+            reasoning_summary: None,
             sampling: SamplingParams {
                 temperature: Some(rust_decimal::Decimal::from_str("0.5").unwrap()),
                 ..Default::default()
@@ -347,6 +348,7 @@ mod tests {
             tools: vec![],
             max_tokens: None,
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams {
                 temperature: Some(rust_decimal::Decimal::from_str("0.7").unwrap()),
                 ..Default::default()
@@ -378,6 +380,7 @@ mod tests {
             tools: vec![],
             max_tokens: None,
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams {
                 temperature: Some(rust_decimal::Decimal::from_str("0.7").unwrap()),
                 ..Default::default()

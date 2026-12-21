@@ -71,6 +71,7 @@ async fn describe_image(
         tools: vec![],
         max_tokens: Some(4096),
         reasoning: ReasoningLevel::Off,
+        reasoning_summary: None,
         sampling: SamplingParams {
             temperature: Some(Decimal::new(7, 1)),
             ..Default::default()

@@ -146,6 +146,7 @@ impl Tool for ImageEditTool {
                 tools: vec![],
                 max_tokens: Some(4096),
                 reasoning: flashmind_types::model::ReasoningLevel::Off,
+                reasoning_summary: None,
                 sampling: Default::default(),
                 modalities: vec![Modality::Image, Modality::Text],
                 audio_config: None,

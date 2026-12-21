@@ -111,6 +111,31 @@ impl ReasoningLevel {
     }
 }
 
+/// Reasoning summary style requested from providers that support summary
+/// selection (such as the OpenAI and OpenRouter Responses APIs).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    strum::Display,
+    strum::EnumString,
+    strum::VariantArray,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum ReasoningSummary {
+    /// Let the provider choose the summary format.
+    Auto,
+    /// Short headline summaries.
+    Concise,
+    /// Longer summaries when the model emits them.
+    Detailed,
+}
+
 /// An API key identifier, not a credential value.
 ///
 /// Serialized slugs are a public storage contract. Environment aliases are
@@ -609,6 +634,9 @@ pub struct AgentLlmConfig {
     pub max_tokens: Option<u32>,
     /// Whether reasoning/thinking mode is enabled.
     pub reasoning: ReasoningLevel,
+    /// Reasoning summary style for providers that support summary selection.
+    /// `None` uses the provider default.
+    pub reasoning_summary: Option<ReasoningSummary>,
     /// Extended sampling parameters (temperature, top_p, penalties).
     pub sampling: SamplingParams,
     /// Opaque user identifier for per-user tracking in provider dashboards.
@@ -626,6 +654,7 @@ impl AgentLlmConfig {
             model,
             max_tokens: None,
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams::default(),
             user: None,
             provider_preferences: None,
@@ -642,6 +671,12 @@ impl AgentLlmConfig {
     /// Set the reasoning/thinking effort level.
     pub fn with_reasoning(mut self, level: ReasoningLevel) -> Self {
         self.reasoning = level;
+        self
+    }
+
+    /// Set the reasoning summary style for providers that support summary selection.
+    pub fn with_reasoning_summary(mut self, summary: ReasoningSummary) -> Self {
+        self.reasoning_summary = Some(summary);
         self
     }
 
@@ -663,6 +698,7 @@ impl AgentLlmConfig {
             model,
             max_tokens: self.max_tokens,
             reasoning: self.reasoning,
+            reasoning_summary: self.reasoning_summary,
             sampling: self.sampling.clone(),
             user: self.user.clone(),
             provider_preferences: self.provider_preferences.clone(),
@@ -997,6 +1033,7 @@ mod tests {
             model: "ollama:qwen3:8b".parse().unwrap(),
             max_tokens: None,
             reasoning: ReasoningLevel::Off,
+            reasoning_summary: None,
             sampling: SamplingParams {
                 temperature: Some(dec!(0.7)),
                 top_p: Some(dec!(0.9)),
@@ -1017,6 +1054,7 @@ mod tests {
             model: "ollama:test".parse().unwrap(),
             max_tokens: Some(1000),
             reasoning: ReasoningLevel::Medium,
+            reasoning_summary: Some(ReasoningSummary::Concise),
             sampling: SamplingParams {
                 temperature: Some(dec!(0.5)),
                 ..Default::default()
@@ -1030,6 +1068,7 @@ mod tests {
         assert_eq!(updated.model, new_model);
         assert_eq!(updated.sampling.temperature, Some(dec!(0.5)));
         assert_eq!(updated.max_tokens, Some(1000));
+        assert_eq!(updated.reasoning_summary, Some(ReasoningSummary::Concise));
         assert_eq!(
             updated.session_id.as_ref().map(SessionId::as_str),
             Some("example-session")
@@ -1103,6 +1142,29 @@ mod tests {
         let json = serde_json::to_string(&model).unwrap();
         let deserialized: Model = serde_json::from_str(&json).unwrap();
         assert_eq!(model, deserialized);
+    }
+
+    #[test]
+    fn reasoning_summary_names_round_trip() {
+        use strum::VariantArray;
+
+        let names: Vec<_> = ReasoningSummary::VARIANTS
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(names, ["auto", "concise", "detailed"]);
+        for summary in ReasoningSummary::VARIANTS {
+            let json = serde_json::to_string(summary).unwrap();
+            assert_eq!(json, format!("\"{summary}\""));
+            assert_eq!(
+                summary.to_string().parse::<ReasoningSummary>().unwrap(),
+                *summary
+            );
+            assert_eq!(
+                serde_json::from_str::<ReasoningSummary>(&json).unwrap(),
+                *summary
+            );
+        }
     }
 
     #[test]

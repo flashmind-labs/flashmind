@@ -75,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
         tools: vec![],
         max_tokens: Some(4096),
         reasoning: ReasoningLevel::Off,
+        reasoning_summary: None,
         sampling: Default::default(),
         modalities: vec![Modality::Image, Modality::Text],
         audio_config: None,

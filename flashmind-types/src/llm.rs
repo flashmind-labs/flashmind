@@ -35,7 +35,8 @@ use rust_decimal::Decimal;
 use crate::event::TurnUsage;
 use crate::message::Message;
 use crate::model::{
-    AgentLlmConfig, Model, Provider, ProviderPreferences, ReasoningLevel, SamplingParams,
+    AgentLlmConfig, Model, Provider, ProviderPreferences, ReasoningLevel, ReasoningSummary,
+    SamplingParams,
 };
 use crate::session::SessionId;
 
@@ -72,6 +73,9 @@ pub struct CompletionRequest {
     pub max_tokens: Option<u32>,
     /// Whether reasoning/thinking mode is enabled.
     pub reasoning: ReasoningLevel,
+    /// Reasoning summary style for providers that support summary selection.
+    /// `None` uses the provider default.
+    pub reasoning_summary: Option<ReasoningSummary>,
     /// Sampling parameters (temperature, top_p, top_k, min_p, penalties).
     pub sampling: SamplingParams,
     /// Output modalities (e.g. text+audio, image). Empty means text-only.
@@ -121,6 +125,7 @@ impl CompletionRequest {
             tools: Vec::new(),
             max_tokens: config.max_tokens,
             reasoning: config.reasoning,
+            reasoning_summary: config.reasoning_summary,
             sampling: config.sampling.clone(),
             modalities: Vec::new(),
             audio_config: None,
@@ -134,6 +139,12 @@ impl CompletionRequest {
     /// Use an existing session identity for this request.
     pub fn with_session_id(mut self, session_id: impl Into<SessionId>) -> Self {
         self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// Set the reasoning summary style for providers that support summary selection.
+    pub fn with_reasoning_summary(mut self, summary: ReasoningSummary) -> Self {
+        self.reasoning_summary = Some(summary);
         self
     }
 }
@@ -1052,6 +1063,7 @@ mod tests {
             .with_session_id(uuid)
             .with_user("example-user")
             .with_reasoning(ReasoningLevel::Low)
+            .with_reasoning_summary(ReasoningSummary::Concise)
             .with_provider_preferences(ProviderPreferences {
                 zdr: Some(true),
                 ..Default::default()
@@ -1067,14 +1079,19 @@ mod tests {
         );
         assert_eq!(first.user, config.user);
         assert_eq!(first.reasoning, config.reasoning);
+        assert_eq!(first.reasoning_summary, Some(ReasoningSummary::Concise));
         assert_eq!(first.max_tokens, config.max_tokens);
         assert_eq!(first.sampling.temperature, config.sampling.temperature);
         assert_eq!(first.provider_preferences.unwrap().zdr, Some(true));
 
         let one_off = CompletionRequest::new(config.model.clone(), vec![Message::user("hello")]);
         assert!(one_off.session_id.is_none());
-        let one_off = one_off.with_session_id(uuid);
+        assert!(one_off.reasoning_summary.is_none());
+        let one_off = one_off
+            .with_session_id(uuid)
+            .with_reasoning_summary(ReasoningSummary::Detailed);
         assert_eq!(one_off.session_id, second.session_id);
+        assert_eq!(one_off.reasoning_summary, Some(ReasoningSummary::Detailed));
     }
     use crate::event::TurnUsage;
 

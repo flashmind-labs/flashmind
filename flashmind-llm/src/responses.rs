@@ -11,10 +11,11 @@ use flashmind_types::llm::ImageModelCapabilities;
 use flashmind_types::{
     CompletionRequest, CompletionStream, ContentPart, FinishReason, ImageEditRequest,
     ImageGenRequest, LlmError, LlmErrorKind, LlmProvider, Model, ModelCapabilities, ModelInfo,
-    ModelPricing, NativeCompaction, NativeReasoningFormat, Provider, ReasoningDetails, Role,
-    StreamEvent, SttRequest, TokenUsage, TtsRequest, VideoGenRequest, Voice,
+    ModelPricing, NativeCompaction, NativeReasoningFormat, Provider, ReasoningDetails,
+    ReasoningSummary, Role, StreamEvent, SttRequest, TokenUsage, TtsRequest, VideoGenRequest,
+    Voice,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
@@ -152,12 +153,7 @@ impl LlmProvider for ResponsesProvider {
         if let Some(provider) = &self.api_provider
             && requires_chat_completions(&request)
         {
-            if request.messages.iter().any(|message| {
-                message
-                    .reasoning_details
-                    .native_items(NativeReasoningFormat::Responses)
-                    .is_some_and(|items| items.iter().any(|item| item["type"] == "compaction"))
-            }) {
+            if has_compaction_checkpoint(&request) {
                 return Box::pin(futures_util::stream::once(async {
                     Err(anyhow::anyhow!(
                         "Chat Completions cannot replay a Responses checkpoint; restore the original transcript"
@@ -326,15 +322,109 @@ fn process_response(response: reqwest::Response) -> CompletionStream {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReasoningSegment {
+    output_index: u64,
+    summary: bool,
+    part_index: Option<u64>,
+}
+
+/// Inserts a paragraph break between distinct reasoning summary parts or items
+/// so headline summaries do not glue together while avoiding trailing newlines.
+#[derive(Default)]
+struct ReasoningSegmentTracker {
+    emitted_any: bool,
+    trailing_newlines: u8,
+    current_segment: Option<ReasoningSegment>,
+    need_separator: bool,
+}
+
+impl ReasoningSegmentTracker {
+    fn mark_boundary(&mut self, next_segment: Option<ReasoningSegment>) {
+        if !self.emitted_any {
+            return;
+        }
+        if next_segment.is_none() || next_segment != self.current_segment {
+            self.need_separator = true;
+        }
+    }
+
+    fn push(&mut self, segment: Option<ReasoningSegment>, delta: &str) -> Option<String> {
+        if delta.is_empty() {
+            return None;
+        }
+        if self.emitted_any
+            && segment.is_some()
+            && self.current_segment.is_some()
+            && segment != self.current_segment
+        {
+            self.need_separator = true;
+        }
+        let emitted = if self.need_separator {
+            let leading = delta.bytes().take_while(|&b| b == b'\n').count().min(2) as u8;
+            let needed = 2u8.saturating_sub(self.trailing_newlines.saturating_add(leading));
+            self.need_separator = false;
+            if needed == 0 {
+                delta.to_owned()
+            } else {
+                let mut out = String::with_capacity(delta.len() + needed as usize);
+                for _ in 0..needed {
+                    out.push('\n');
+                }
+                out.push_str(delta);
+                out
+            }
+        } else {
+            delta.to_owned()
+        };
+        self.emitted_any = true;
+        if segment.is_some() {
+            self.current_segment = segment;
+        }
+        let trailing = delta.bytes().rev().take_while(|&b| b == b'\n').count();
+        if trailing == delta.len() {
+            self.trailing_newlines = self
+                .trailing_newlines
+                .saturating_add(trailing.min(2) as u8)
+                .min(2);
+        } else {
+            self.trailing_newlines = trailing.min(2) as u8;
+        }
+        Some(emitted)
+    }
+}
+
 pub(crate) fn process_response_with_timeouts(
     response: reqwest::Response,
     start_timeout: Duration,
     idle_timeout: Duration,
 ) -> CompletionStream {
-    Box::pin(async_stream::try_stream! {
+    Box::pin(async_stream::stream! {
+        let mut generation_id = None;
+        let stream = tracked_response_stream(response, &mut generation_id, start_timeout, idle_timeout);
+        futures_util::pin_mut!(stream);
+        while let Some(event) = stream.next().await {
+            yield event;
+        }
+    })
+}
+
+pub(crate) fn tracked_response_stream<'a>(
+    response: reqwest::Response,
+    generation_id: &'a mut Option<String>,
+    start_timeout: Duration,
+    idle_timeout: Duration,
+) -> impl Stream<Item = Result<StreamEvent>> + 'a {
+    *generation_id = response
+        .headers()
+        .get("x-generation-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    async_stream::try_stream! {
         let stream = response.bytes_stream().eventsource();
         futures_util::pin_mut!(stream);
         let mut watchdog = StreamWatchdog::new(start_timeout, idle_timeout);
+        let mut reasoning = ReasoningSegmentTracker::default();
         let mut complete = false;
         let mut called_tool = false;
         let mut tool_indices = std::collections::HashMap::new();
@@ -342,13 +432,42 @@ pub(crate) fn process_response_with_timeouts(
         while let Some(event) = watchdog.next(&mut stream).await? {
             let event = event.context("OpenAI Responses stream failed")?;
             let event: Value = serde_json::from_str(&event.data).context("invalid Responses event")?;
+            if let Some(id) = event.pointer("/response/id").and_then(Value::as_str)
+                && !id.is_empty()
+            {
+                *generation_id = Some(id.to_owned());
+            }
             match event.get("type").and_then(Value::as_str).unwrap_or("") {
-                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                        if !delta.is_empty() {
-                            watchdog.record_reasoning();
+                "response.reasoning_summary_part.added" => {
+                    let segment = event.get("output_index").and_then(Value::as_u64).map(|output_index| {
+                        ReasoningSegment {
+                            output_index,
+                            summary: true,
+                            part_index: event.get("summary_index").and_then(Value::as_u64),
                         }
-                        yield StreamEvent::ReasoningDelta(delta.to_owned());
+                    });
+                    reasoning.mark_boundary(segment);
+                }
+                "response.reasoning_summary_part.done"
+                | "response.reasoning_summary_text.done"
+                | "response.reasoning_text.done" => {
+                    reasoning.mark_boundary(None);
+                }
+                kind @ ("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+                    if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                        let summary = kind == "response.reasoning_summary_text.delta";
+                        let part_key = if summary { "summary_index" } else { "content_index" };
+                        let segment = event.get("output_index").and_then(Value::as_u64).map(|output_index| {
+                            ReasoningSegment {
+                                output_index,
+                                summary,
+                                part_index: event.get(part_key).and_then(Value::as_u64),
+                            }
+                        });
+                        if let Some(emitted) = reasoning.push(segment, delta) {
+                            watchdog.record_reasoning();
+                            yield StreamEvent::ReasoningDelta(emitted);
+                        }
                     }
                 }
                 "response.output_item.done" => {
@@ -356,6 +475,7 @@ pub(crate) fn process_response_with_timeouts(
                     let item = event.get("item").context("missing completed output item")?;
                     if item.get("type").and_then(Value::as_str) == Some("reasoning") {
                         watchdog.record_reasoning();
+                        reasoning.mark_boundary(None);
                     } else {
                         watchdog.record_answer();
                     }
@@ -411,8 +531,30 @@ pub(crate) fn process_response_with_timeouts(
                     yield StreamEvent::Finished(FinishReason::Length);
                     break;
                 }
+                "response.incomplete" if event.pointer("/response/incomplete_details/reason").and_then(Value::as_str) == Some("content_filter") => {
+                    Err(LlmError::new(
+                        LlmErrorKind::ContentFiltered,
+                        "OpenAI Responses request filtered by content policy",
+                    ))?;
+                }
                 "response.failed" | "response.incomplete" | "error" => {
-                    Err(anyhow::anyhow!("OpenAI Responses request did not complete: {}", event.pointer("/response/error/code").or_else(|| event.get("code")).and_then(Value::as_str).unwrap_or("unknown error")))?;
+                    let code = event
+                        .pointer("/response/error/code")
+                        .or_else(|| event.get("code"))
+                        .or_else(|| event.pointer("/response/incomplete_details/reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    let message = event
+                        .pointer("/response/error/message")
+                        .or_else(|| event.get("message"))
+                        .and_then(Value::as_str);
+                    let detail = match message {
+                        Some(message) if !message.is_empty() => format!("{code}: {message}"),
+                        _ => code.to_owned(),
+                    };
+                    Err(LlmError::classify(format!(
+                        "OpenAI Responses request did not complete: {detail}"
+                    )))?;
                 }
                 _ => {}
             }
@@ -423,7 +565,7 @@ pub(crate) fn process_response_with_timeouts(
                 "OpenAI Responses stream ended before completion",
             ))?;
         }
-    }.inspect(crate::http::renew_on_error))
+    }.inspect(crate::http::renew_on_error)
 }
 
 fn response_usage(event: &Value) -> Result<Option<TokenUsage>> {
@@ -435,31 +577,52 @@ fn response_usage(event: &Value) -> Result<Option<TokenUsage>> {
             usage.get(key).and_then(Value::as_u64).unwrap_or(0),
         )?)
     };
+    let prompt_tokens = count("input_tokens")?;
+    let completion_tokens = count("output_tokens")?;
+    let total_tokens = match usage.get("total_tokens").and_then(Value::as_u64) {
+        Some(total) => u32::try_from(total)?,
+        None => prompt_tokens.saturating_add(completion_tokens),
+    };
+    let provider = event
+        .pointer("/response/provider")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            event
+                .pointer("/response/openrouter_metadata/endpoints/available")
+                .and_then(Value::as_array)?
+                .iter()
+                .find(|entry| entry.get("selected").and_then(Value::as_bool) == Some(true))?
+                .get("provider")
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned);
     Ok(Some(TokenUsage {
         response_model: event
             .pointer("/response/model")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        provider: event
-            .pointer("/response/provider")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        provider,
         billed_usd: usage
             .get("cost")
             .cloned()
             .map(serde_json::from_value)
             .transpose()?
             .flatten(),
-        prompt_tokens: count("input_tokens")?,
-        completion_tokens: count("output_tokens")?,
-        total_tokens: count("total_tokens")?,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
         cache_read_tokens: u32::try_from(
             usage
                 .pointer("/input_tokens_details/cached_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         )?,
-        cache_creation_tokens: 0,
+        cache_creation_tokens: u32::try_from(
+            usage
+                .pointer("/input_tokens_details/cache_write_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        )?,
         reasoning_tokens: u32::try_from(
             usage
                 .pointer("/output_tokens_details/reasoning_tokens")
@@ -473,6 +636,7 @@ fn completed_reasoning(event: &Value, items: &BTreeMap<u64, Value>) -> Option<Re
     let output = event
         .pointer("/response/output")
         .and_then(Value::as_array)
+        .filter(|output| !output.is_empty())
         .cloned()
         .unwrap_or_else(|| items.values().cloned().collect());
     output
@@ -504,8 +668,19 @@ pub(crate) fn apply_api_options(body: &mut Value, request: &CompletionRequest) {
     }
 }
 
+pub(crate) fn has_compaction_checkpoint(request: &CompletionRequest) -> bool {
+    request.messages.iter().any(|message| {
+        message
+            .reasoning_details
+            .native_items(NativeReasoningFormat::Responses)
+            .is_some_and(|items| items.iter().any(|item| item["type"] == "compaction"))
+    })
+}
+
 pub(crate) fn requires_chat_completions(request: &CompletionRequest) -> bool {
     !request.modalities.is_empty()
+        || request.audio_config.is_some()
+        || request.image_config.is_some()
         || request.sampling.top_k.is_some()
         || request.sampling.min_p.is_some()
         || request.sampling.presence_penalty.is_some()
@@ -526,6 +701,15 @@ pub(crate) fn requires_chat_completions(request: &CompletionRequest) -> bool {
 
 /// Convert a completion request to a streaming Responses API request.
 pub fn build_request(request: &CompletionRequest) -> Result<Value> {
+    build_request_with_summary(request, ReasoningSummary::Auto)
+}
+
+/// Convert a completion request to a streaming Responses API request, using
+/// `default_summary` when the request does not set [`CompletionRequest::reasoning_summary`].
+pub(crate) fn build_request_with_summary(
+    request: &CompletionRequest,
+    default_summary: ReasoningSummary,
+) -> Result<Value> {
     let mut input = Vec::new();
     for message in &request.messages {
         if message.role == Role::Assistant
@@ -588,7 +772,11 @@ pub fn build_request(request: &CompletionRequest) -> Result<Value> {
         body["tools"] = json!([{"type":"namespace","name":"flsh","description":"Tools available to the assistant.","tools":tools}]);
     }
     if request.reasoning.is_on() {
-        body["reasoning"] = json!({"effort":request.reasoning.to_string(), "summary":"auto"});
+        let summary = request.reasoning_summary.unwrap_or(default_summary);
+        body["reasoning"] = json!({
+            "effort": request.reasoning.to_string(),
+            "summary": summary.to_string(),
+        });
     }
     // Routes requests that share a prefix to the same cache.
     if let Some(session) = &request.session_id {
@@ -1113,5 +1301,149 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn reasoning_summary_uses_request_override_or_provider_default() {
+        let mut request = CompletionRequest::new(
+            "openai:example-model".parse().unwrap(),
+            vec![Message::user("hello")],
+        );
+        request.reasoning = flashmind_types::ReasoningLevel::High;
+        assert_eq!(
+            build_request(&request).unwrap()["reasoning"],
+            json!({"effort": "high", "summary": "auto"})
+        );
+        assert_eq!(
+            build_request_with_summary(&request, ReasoningSummary::Concise).unwrap()["reasoning"],
+            json!({"effort": "high", "summary": "concise"})
+        );
+
+        let detailed = request.with_reasoning_summary(ReasoningSummary::Detailed);
+        assert_eq!(
+            build_request(&detailed).unwrap()["reasoning"],
+            json!({"effort": "high", "summary": "detailed"})
+        );
+        assert_eq!(
+            build_request_with_summary(&detailed, ReasoningSummary::Concise).unwrap()["reasoning"],
+            json!({"effort": "high", "summary": "detailed"})
+        );
+    }
+
+    #[tokio::test]
+    async fn multiple_reasoning_summary_parts_and_items_separate_without_gluing() {
+        let mut body = String::new();
+        let mut event = |data: Value| body.push_str(&format!("data: {data}\n\n"));
+        event(
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_part.added","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""}}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"**Step "}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"one**"}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_text.done","output_index":0,"summary_index":0,"text":"**Step one**"}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_part.done","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"**Step one**"}}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_part.added","output_index":0,"summary_index":1,"part":{"type":"summary_text","text":""}}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":1,"delta":"**Step two**\n"}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_part.done","output_index":0,"summary_index":1,"part":{"type":"summary_text","text":"**Step two**\n"}}),
+        );
+        event(
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque1"}}),
+        );
+        event(
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"reasoning","id":"rs_2"}}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_part.added","output_index":1,"summary_index":0,"part":{"type":"summary_text","text":""}}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_text.delta","output_index":1,"summary_index":0,"delta":"**Step three**"}),
+        );
+        event(
+            json!({"type":"response.reasoning_summary_part.done","output_index":1,"summary_index":0,"part":{"type":"summary_text","text":"**Step three**"}}),
+        );
+        event(
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"opaque2"}}),
+        );
+        event(json!({"type":"response.completed","response":{"id":"gen-example","output":[]}}));
+
+        let response = crate::sse::tests::response(body, false).await;
+        let mut generation_id = None;
+        let mut reasoning = String::new();
+        {
+            let stream = tracked_response_stream(
+                response,
+                &mut generation_id,
+                crate::sse::DEFAULT_STREAM_START_TIMEOUT,
+                crate::sse::DEFAULT_STREAM_IDLE_TIMEOUT,
+            );
+            futures_util::pin_mut!(stream);
+            while let Some(event) = stream.next().await {
+                if let StreamEvent::ReasoningDelta(delta) = event.unwrap() {
+                    reasoning.push_str(&delta);
+                }
+            }
+        }
+        assert_eq!(reasoning, "**Step one**\n\n**Step two**\n\n**Step three**");
+        assert_eq!(generation_id.as_deref(), Some("gen-example"));
+    }
+
+    #[test]
+    fn usage_reads_openrouter_metadata_provider_cost_and_cache_writes() {
+        let event = json!({"response": {
+            "model": "openai/example-model",
+            "openrouter_metadata": {
+                "endpoints": {
+                    "available": [
+                        {"provider": "Azure", "selected": false},
+                        {"provider": "OpenAI", "selected": true}
+                    ]
+                }
+            },
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 40,
+                "input_tokens_details": {"cached_tokens": 30, "cache_write_tokens": 20},
+                "output_tokens_details": {"reasoning_tokens": 25},
+                "cost": 0.00125
+            }
+        }});
+        let usage = response_usage(&event).unwrap().unwrap();
+        assert_eq!(
+            usage.response_model.as_deref(),
+            Some("openai/example-model")
+        );
+        assert_eq!(usage.provider.as_deref(), Some("OpenAI"));
+        assert_eq!(usage.billed_usd, Some("0.00125".parse().unwrap()));
+        assert_eq!(usage.total_tokens, 140);
+        assert_eq!(usage.cache_read_tokens, 30);
+        assert_eq!(usage.cache_creation_tokens, 20);
+        assert_eq!(usage.reasoning_tokens, 25);
+    }
+
+    #[tokio::test]
+    async fn content_filter_incomplete_maps_to_content_filtered_error() {
+        let body = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n";
+        let response = crate::sse::tests::response(body.into(), false).await;
+        let events = process_response(response).collect::<Vec<_>>().await;
+        let error = events.last().unwrap().as_ref().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<LlmError>().unwrap().kind,
+            LlmErrorKind::ContentFiltered
+        );
     }
 }
