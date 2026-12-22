@@ -445,6 +445,7 @@ impl Server {
             opened,
             updates: Updates::default(),
             held: Held::default(),
+            inbox: Inbox::new(queue),
             _closed: closed,
         };
         let stop_task = stop.clone();
@@ -453,7 +454,7 @@ impl Server {
             tokio::select! {
                 biased;
                 () = stop_task.cancelled() => Ok(()),
-                result = task.run(queue) => result,
+                result = task.run() => result,
             }
         })?;
         self.lock().insert(
@@ -819,6 +820,7 @@ struct Session {
     /// their cards are sent once, so it outlives each turn.
     updates: Updates,
     held: Held,
+    inbox: Inbox,
     /// Dropped after session state and its writer reservation.
     _closed: oneshot::Sender<()>,
 }
@@ -854,7 +856,7 @@ impl Session {
         output.release()
     }
 
-    async fn run(mut self, mut queue: mpsc::Receiver<Prompt>) -> Result<(), Error> {
+    async fn run(mut self) -> Result<(), Error> {
         loop {
             // A job that ends between turns is reported as it ends.
             // A spawned agent's events are forwarded as they come, without
@@ -862,7 +864,7 @@ impl Session {
             let due = self.held.due();
             let prompt = tokio::select! {
                 biased;
-                prompt = queue.recv() => prompt,
+                prompt = self.inbox.next() => prompt,
                 Some(event) = self.tasks.next() => {
                     self.tasks.publish(&self.cx, &self.id, event)?;
                     continue;
@@ -886,9 +888,7 @@ impl Session {
             let text = prompt_text(&prompt.request.prompt);
             let mut words = text.split_whitespace();
             let command = words.next();
-            let command_prompt = matches!(command, Some("/system" | "/thinking"))
-                || text.trim() == COMPACT
-                || command.is_some_and(|command| LOCAL.contains(&command));
+            let command_prompt = is_command(&text);
             let steering = matches!(prompt.owner, Owner::Steering(_));
             let answer = if prompt.cancel.is_cancelled() && (command_prompt || steering) {
                 Ok(StopReason::Cancelled)
@@ -928,15 +928,7 @@ impl Session {
                     Ok(said) => self.say(said).map(|()| StopReason::EndTurn),
                     Err(error) => Err(error),
                 }
-            } else if let Some(skill) = command
-                .and_then(|command| command.strip_prefix('/'))
-                .and_then(|name| {
-                    self.opened
-                        .skills
-                        .iter()
-                        .find(|skill| skill.meta.name == name)
-                })
-            {
+            } else if let Some(skill) = skill(&self.opened.skills, &text) {
                 let name = skill.meta.name.clone();
                 let body = format!("<skill name=\"{name}\">\n{}\n</skill>", skill.body);
                 self.opened
@@ -1014,6 +1006,22 @@ impl Session {
         let request = PromptRequest::new(self.id.clone(), vec![]);
         let answer = self.turn(&request, "", &token, &mut Owner::Wake).await;
         lock(&self.pending).pop_front();
+        // The prompts that joined the turn end with it.
+        let joined = std::mem::take(&mut self.inbox.joined);
+        lock(&self.pending).drain(..std::mem::take(&mut self.inbox.taken));
+        self.inbox.fresh = false;
+        let awaited = !joined.is_empty();
+        let mut answered = Ok(());
+        for responder in joined {
+            answered = answered.and(match &answer {
+                Ok(stop) => responder.respond(PromptResponse::new(*stop)),
+                Err(error) => responder.respond_with_error(error.clone()),
+            });
+        }
+        answered?;
+        if let Some(text) = self.inbox.first.take() {
+            self.start_title(&text)?;
+        }
         if self.async_tasks {
             let state = match &answer {
                 Ok(StopReason::Cancelled) => TaskState::Stopped,
@@ -1028,6 +1036,9 @@ impl Session {
                     summary: None,
                 },
             })?;
+        }
+        if awaited {
+            return Ok(());
         }
         self.report_failure(answer)
     }
@@ -1249,6 +1260,7 @@ impl Session {
             key,
             saved,
             system_instructions,
+            skills,
             ..
         } = &mut self.opened;
         let checkpoint = Transcript {
@@ -1263,6 +1275,13 @@ impl Session {
             sync.sync(agent.tools_mut()).await;
         }
         let cost_before = meter.total().clone();
+        // Only a turn nobody asked for takes over queued prompts.
+        let mut joining = wake.then(|| Joining {
+            inbox: &mut self.inbox,
+            cancel,
+            skills,
+            cwd: &self.cwd,
+        });
         let turn = steering::Turn::begin(self.steering.clone(), cancel.clone());
         self.updates.begin_turn();
         let mut output = TurnUpdates {
@@ -1307,7 +1326,20 @@ impl Session {
                         {
                             checkpoint.save(conversation).await?;
                         }
-                        checkpoint.deliver(&turn, conversation, false).await?;
+                        checkpoint
+                            .deliver(&turn, joining.as_mut(), conversation, false)
+                            .await?;
+                        // An input that joined may follow a model pick.
+                        if joining
+                            .as_mut()
+                            .is_some_and(|joining| std::mem::take(&mut joining.inbox.fresh))
+                            && self
+                                .settings
+                                .apply_to(agent, output.meter, subagents.as_deref())
+                                .await
+                        {
+                            output.size = agent.context_window();
+                        }
                     }
                     Ok(RunBoundary::Checkpoint(Checkpoint::Recovery)) => {
                         // A model picked during the turn takes over the retry.
@@ -1362,7 +1394,11 @@ impl Session {
                         }
                         // Keep acceptance open when delegated results require another
                         // model request. Otherwise delivery and closure share a lock.
-                        if checkpoint.deliver(&turn, conversation, !delivered).await? || delivered {
+                        if checkpoint
+                            .deliver(&turn, joining.as_mut(), conversation, !delivered)
+                            .await?
+                            || delivered
+                        {
                             run.continue_turn();
                         }
                     }
@@ -1565,32 +1601,202 @@ impl Transcript<'_> {
         Ok(())
     }
 
+    /// Adds the input that arrived for the turn: the queued prompts it takes
+    /// over, then the steers. True when there was any.
     async fn deliver(
         &self,
         turn: &steering::Turn,
+        mut joining: Option<&mut Joining<'_>>,
         conversation: &mut Conversation,
         settling: bool,
     ) -> Result<bool, Error> {
-        let pending = turn.take_pending(settling);
-        if pending.is_empty() {
+        let mut queued = Vec::new();
+        if let Some(joining) = joining.as_deref_mut() {
+            joining.take(&mut queued);
+        }
+        let pending = turn.take_pending(settling && queued.is_empty());
+        // A prompt sent before one of these steers is queued by now, and
+        // goes ahead of it.
+        if !pending.is_empty()
+            && let Some(joining) = joining
+        {
+            joining.take(&mut queued);
+        }
+        if queued.is_empty() && pending.is_empty() {
             return Ok(false);
         }
         let entries_before = conversation.entries().len();
+        for joined in &queued {
+            joined.add(conversation);
+        }
         for input in &pending {
             conversation.add(steering::entry(&input.prompt));
         }
-        if let Err(error) = self.save(conversation).await {
+        let saved = self.save(conversation).await;
+        if saved.is_err() {
             conversation.truncate(entries_before);
-            for input in pending {
-                let _ = input.responder.respond_with_error(error.clone());
-            }
-            return Err(error);
+        }
+        let answer = |responder: Responder<SteeringResponse>| match &saved {
+            Ok(()) => responder.respond(SteeringResponse::Injected),
+            Err(error) => responder.respond_with_error(error.clone()),
+        };
+        let mut answered = Ok(());
+        for responder in queued.into_iter().filter_map(Joined::steering) {
+            answered = answered.and(answer(responder));
         }
         for input in pending {
-            input.responder.respond(SteeringResponse::Injected)?;
+            answered = answered.and(answer(input.responder));
         }
+        saved?;
+        answered?;
         Ok(true)
     }
+}
+
+/// The session's queued prompts, and those a wake turn took over.
+struct Inbox {
+    queue: mpsc::Receiver<Prompt>,
+    /// Taken from the queue by a wake turn that could not take it over, so it
+    /// runs next.
+    held: Option<Prompt>,
+    /// The prompts that joined the running wake turn, answered when it ends.
+    joined: Vec<Responder<PromptResponse>>,
+    /// The inputs it took from the queue, each with a token in `pending`.
+    taken: usize,
+    /// One joined since the last model request.
+    fresh: bool,
+    /// The first prompt that joined, which may title the session.
+    first: Option<String>,
+}
+
+impl Inbox {
+    fn new(queue: mpsc::Receiver<Prompt>) -> Self {
+        Self {
+            queue,
+            held: None,
+            joined: Vec::new(),
+            taken: 0,
+            fresh: false,
+            first: None,
+        }
+    }
+
+    async fn next(&mut self) -> Option<Prompt> {
+        match self.held.take() {
+            Some(prompt) => Some(prompt),
+            None => self.queue.recv().await,
+        }
+    }
+}
+
+/// What a wake turn needs to take over queued prompts.
+struct Joining<'a> {
+    inbox: &'a mut Inbox,
+    cancel: &'a CancellationToken,
+    skills: &'a [Skill],
+    cwd: &'a Path,
+}
+
+impl Joining<'_> {
+    /// Moves the queued inputs the turn can take over into `taken`, up to the
+    /// first it cannot, which keeps its place.
+    fn take(&mut self, taken: &mut Vec<Joined>) {
+        while self.inbox.held.is_none() {
+            let Ok(prompt) = self.inbox.queue.try_recv() else {
+                break;
+            };
+            let text = prompt_text(&prompt.request.prompt);
+            // One sent after a `session/cancel` must not join the turn it
+            // stopped, so this is read after the receive.
+            if self.cancel.is_cancelled() || prompt.cancel.is_cancelled() {
+                self.inbox.held = Some(prompt);
+                break;
+            }
+            let joined = match prompt.owner {
+                // A steer that arrived before the turn accepted any.
+                Owner::Steering(responder) => Joined::Steer {
+                    prompt: prompt.request.prompt,
+                    responder,
+                },
+                Owner::Prompt(responder) if !self.runs_itself(&text) => {
+                    self.inbox.joined.push(responder);
+                    self.inbox.first.get_or_insert_with(|| text.clone());
+                    let mut input = prompt_input(self.cwd, text);
+                    if let AgentInput::User { parts, .. } = &mut input {
+                        *parts = prompt_images(&prompt.request.prompt);
+                    }
+                    Joined::Prompt(input)
+                }
+                owner => {
+                    self.inbox.held = Some(Prompt { owner, ..prompt });
+                    break;
+                }
+            };
+            self.inbox.taken += 1;
+            self.inbox.fresh = true;
+            taken.push(joined);
+        }
+    }
+
+    /// Whether flsh answers `text` as a command or a skill, not as input.
+    fn runs_itself(&self, text: &str) -> bool {
+        is_command(text) || skill(self.skills, text).is_some()
+    }
+}
+
+/// An input a wake turn took from the queue.
+enum Joined {
+    Prompt(AgentInput),
+    Steer {
+        prompt: Vec<ContentBlock>,
+        responder: Option<Responder<SteeringResponse>>,
+    },
+}
+
+impl Joined {
+    /// Adds it to `conversation` as its own turn would have.
+    fn add(&self, conversation: &mut Conversation) {
+        match self {
+            Self::Prompt(AgentInput::User {
+                content,
+                context,
+                parts,
+            }) => {
+                if let Some(context) = context {
+                    conversation.add(ConversationEntry::system_message(context.clone()));
+                }
+                conversation.add(match parts {
+                    Some(parts) => {
+                        ConversationEntry::user_with_parts(content.clone(), parts.clone())
+                    }
+                    None => ConversationEntry::user(content.clone()),
+                });
+            }
+            Self::Prompt(AgentInput::Resume) => {}
+            Self::Steer { prompt, .. } => conversation.add(steering::entry(prompt)),
+        }
+    }
+
+    fn steering(self) -> Option<Responder<SteeringResponse>> {
+        match self {
+            Self::Steer { responder, .. } => responder,
+            Self::Prompt(_) => None,
+        }
+    }
+}
+
+/// Whether `text` is a command flsh runs itself.
+fn is_command(text: &str) -> bool {
+    let command = text.split_whitespace().next();
+    matches!(command, Some("/system" | "/thinking"))
+        || text.trim() == COMPACT
+        || command.is_some_and(|command| LOCAL.contains(&command))
+}
+
+/// The skill `text` starts with.
+fn skill<'a>(skills: &'a [Skill], text: &str) -> Option<&'a Skill> {
+    let name = text.split_whitespace().next()?.strip_prefix('/')?;
+    skills.iter().find(|skill| skill.meta.name == name)
 }
 
 /// One prompt's update translator and accounting, shared by its model and tool streams.

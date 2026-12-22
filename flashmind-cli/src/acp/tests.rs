@@ -4301,6 +4301,142 @@ async fn a_finished_subagent_wakes_the_idle_session_and_the_client_sees_a_turn()
 }
 
 #[tokio::test]
+async fn a_prompt_sent_during_a_wake_turn_joins_it_ahead_of_later_steers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let script = Script::new([
+        Reply::Text("One."),
+        Reply::Paused {
+            release: release.clone(),
+        },
+        Reply::Text("Joined."),
+        Reply::Text("Status is not a model request."),
+    ]);
+    let manager = Arc::new(flashmind_core::AgentManager::new(1, 1));
+    let opener = Managed {
+        scripted: Scripted {
+            script: script.clone(),
+            pricing: ModelPricing::default(),
+        },
+        manager: manager.clone(),
+    };
+    connect_raw_opener(opener, true, async |cx, mut updates| {
+        let session = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        let id = session.session_id;
+        cx.send_request(PromptRequest::new(id.clone(), text("First.")))
+            .block_task()
+            .await?;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        manager
+            .spawn(
+                flashmind_core::SpawnBuilder::new("Review it.", Arc::new(GatedModel(gate.clone())))
+                    .name("reviewer"),
+            )
+            .await
+            .expect("the subagent starts");
+        gate.notify_one();
+        let spawned = next_update(&mut updates, "async_task_spawned").await;
+        while next_update(&mut updates, "agent_message_chunk").await["content"]["text"]
+            != "Working."
+        {}
+
+        let answer = cx.send_request(PromptRequest::new(id.clone(), text("Finished?")));
+        let steer = cx.send_request(steering(&id, text("Also this.")));
+        let command = cx.send_request(PromptRequest::new(id.clone(), text("/status")));
+        steering_barrier(&cx, &id).await;
+        release.notify_one();
+
+        assert_eq!(steer.block_task().await?, SteeringResponse::Injected);
+        assert_eq!(answer.block_task().await?.stop_reason, StopReason::EndTurn);
+        assert_eq!(command.block_task().await?.stop_reason, StopReason::EndTurn);
+        let ended = next_update(&mut updates, "async_task_state_update").await;
+        assert_eq!(ended["asyncTaskId"], spawned["asyncTaskId"]);
+        assert_eq!(ended["state"], "completed");
+        Ok(())
+    })
+    .await;
+    let requests = script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let at = |said: &str| {
+        requests[2]
+            .messages
+            .iter()
+            .position(|message| message.content == said)
+    };
+    assert!(at("Finished?").expect("the prompt joined") < at("Also this.").expect("the steer"));
+}
+
+#[tokio::test]
+async fn cancelling_a_wake_turn_cancels_the_prompt_that_joined_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let script = Script::new([
+        Reply::Text("One."),
+        Reply::Paused {
+            release: release.clone(),
+        },
+        Reply::Hang("Still working."),
+        Reply::Text("Next."),
+    ]);
+    let manager = Arc::new(flashmind_core::AgentManager::new(1, 1));
+    let opener = Managed {
+        scripted: Scripted {
+            script: script.clone(),
+            pricing: ModelPricing::default(),
+        },
+        manager: manager.clone(),
+    };
+    connect_raw_opener(opener, true, async |cx, mut updates| {
+        let session = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        let id = session.session_id;
+        cx.send_request(PromptRequest::new(id.clone(), text("First.")))
+            .block_task()
+            .await?;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        manager
+            .spawn(
+                flashmind_core::SpawnBuilder::new("Review it.", Arc::new(GatedModel(gate.clone())))
+                    .name("reviewer"),
+            )
+            .await
+            .expect("the subagent starts");
+        gate.notify_one();
+        while next_update(&mut updates, "agent_message_chunk").await["content"]["text"]
+            != "Working."
+        {}
+
+        let answer = cx.send_request(PromptRequest::new(id.clone(), text("Finished?")));
+        steering_barrier(&cx, &id).await;
+        release.notify_one();
+        while next_update(&mut updates, "agent_message_chunk").await["content"]["text"]
+            != "Still working."
+        {}
+        cx.send_notification(CancelNotification::new(id.clone()))?;
+        assert_eq!(
+            answer.block_task().await?.stop_reason,
+            StopReason::Cancelled
+        );
+
+        // The pending tokens are in step: the next prompt is not cancelled.
+        let next = cx
+            .send_request(PromptRequest::new(id, text("Later.")))
+            .block_task()
+            .await?;
+        assert_eq!(next.stop_reason, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_result_that_finishes_during_a_stopped_turn_waits_for_the_next_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
