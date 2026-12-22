@@ -542,18 +542,21 @@ impl Server {
         })?;
         let bytes = request.validate(handle.settings.images())?;
         let cancellation = responder.cancellation();
+        let (waiting, settled) = oneshot::channel();
         let pending = steering::Pending {
             prompt: request.prompt,
             responder,
             prompt_required,
             bytes,
+            _waiting: waiting,
         };
         let Some(pending) = lock(&handle.steering).enqueue(pending)? else {
             let steering = handle.steering.clone();
-            // Ends with the request too, however it is answered.
             return cx.spawn(async move {
-                cancellation.cancelled().await;
-                lock(&steering).give_back_cancelled();
+                tokio::select! {
+                    () = cancellation.cancelled() => lock(&steering).give_back_cancelled(),
+                    _ = settled => {}
+                }
                 Ok(())
             });
         };

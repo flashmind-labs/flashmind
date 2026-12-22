@@ -16,6 +16,7 @@ use flashmind_core::{CancellationToken, ConversationEntry};
 use flashmind_types::ContentPart;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tokio::sync::oneshot;
 
 use super::server::lock;
 
@@ -112,6 +113,8 @@ pub(super) struct Pending {
     pub responder: Responder<SteeringResponse>,
     pub prompt_required: bool,
     pub bytes: usize,
+    /// Dropped with the input, once it is answered or a turn takes it.
+    pub _waiting: oneshot::Sender<()>,
 }
 
 impl Pending {

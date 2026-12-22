@@ -1373,7 +1373,7 @@ async fn a_prompt_streams_the_reply_and_ends_the_turn() {
         assert_eq!(initialized.agent_info.unwrap().name, "flsh");
         assert_eq!(
             initialized.meta.unwrap()["steering"],
-            json!({"supported": true})
+            json!({"supported": true, "cancel": true})
         );
         let session = cx
             .send_request(NewSessionRequest::new(cwd))
@@ -2020,7 +2020,7 @@ async fn connect_raw_opener(
             }
             let initialized = cx.send_request(initialize).block_task().await?;
             let meta = initialized.meta.unwrap();
-            assert_eq!(meta["steering"], json!({"supported": true}));
+            assert_eq!(meta["steering"], json!({"supported": true, "cancel": true}));
             assert_eq!(meta.contains_key("jetbrains"), air);
             client(cx, updates).await
         })
