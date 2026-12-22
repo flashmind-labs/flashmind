@@ -1,7 +1,9 @@
 //! Pre-standard `_session/steering`, as specified by codex-acp's steering
 //! contract. Idle requests start a normal session-owned turn by default.
 //! `_meta.steering.idleBehavior = "promptRequired"` leaves idle input with
-//! the client instead. Active requests are answered only after insertion.
+//! the client instead. Active requests are answered only after insertion, or
+//! at once when the client cancels one with `$/cancel_request` before that:
+//! `_meta.steering.cancel` in the `initialize` answer says so.
 //! Contract: <https://github.com/agentclientprotocol/codex-acp/blob/main/docs/steering.md>.
 
 use std::collections::VecDeque;
@@ -113,6 +115,10 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    fn cancelled(&self) -> bool {
+        self.responder.cancellation().is_cancelled()
+    }
+
     fn reject(self) {
         let result = if self.prompt_required {
             self.responder.respond(SteeringResponse::idle())
@@ -160,6 +166,27 @@ impl State {
         }
         Ok(None)
     }
+
+    /// Gives back the input whose request the client cancelled. Input a turn
+    /// took already stays with it.
+    pub fn give_back_cancelled(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.reject_cancelled();
+        }
+    }
+}
+
+impl Active {
+    fn reject_cancelled(&mut self) {
+        for pending in std::mem::take(&mut self.pending) {
+            if pending.cancelled() {
+                self.bytes = self.bytes.saturating_sub(pending.bytes);
+                pending.reject();
+            } else {
+                self.pending.push_back(pending);
+            }
+        }
+    }
 }
 
 /// Closes acceptance on every exit path, including transport errors and task
@@ -183,6 +210,7 @@ impl Turn {
         let Some(active) = &mut state.active else {
             return VecDeque::new();
         };
+        active.reject_cancelled();
         if active.cancel.is_cancelled() || (settling && active.pending.is_empty()) {
             let active = state.active.take();
             drop(state);

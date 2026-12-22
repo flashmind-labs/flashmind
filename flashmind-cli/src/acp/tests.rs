@@ -629,6 +629,67 @@ async fn steering_racing_completion_is_either_injected_once_or_left_with_the_cli
 }
 
 #[tokio::test]
+async fn a_cancelled_steer_is_given_back_at_once_and_the_others_are_delivered() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = gate(dir.path());
+    let script = Script::new([
+        Reply::Exec {
+            command: "echo ready; read -r line < gate",
+            background: false,
+        },
+        Reply::Text("Done."),
+    ]);
+    connect(script.clone(), async |cx, mut updates| {
+        let started = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        assert_eq!(started.meta.unwrap()["steering"]["cancel"], true);
+        let id = cx
+            .send_request(NewSessionRequest::new(dir.path().to_path_buf()))
+            .block_task()
+            .await?
+            .session_id;
+        let answer = cx.send_request(PromptRequest::new(id.clone(), text("Work.")));
+        loop {
+            if let Some(SessionUpdate::ToolCallUpdate(update)) = updates.recv().await
+                && update
+                    .fields
+                    .content
+                    .as_ref()
+                    .is_some_and(|content| !content.is_empty())
+            {
+                break;
+            }
+        }
+        let taken = cx.send_request(steering(&id, text("Taken back.")));
+        let kept = cx.send_request(steering(&id, text("Kept.")));
+        steering_barrier(&cx, &id).await;
+
+        taken.cancel()?;
+        // The tool still runs: the answer does not wait for it.
+        assert_eq!(taken.block_task().await?, SteeringResponse::idle());
+
+        gate.write_all(b"go\n").await.unwrap();
+        assert_eq!(kept.block_task().await?, SteeringResponse::Injected);
+        answer.block_task().await?;
+        Ok(())
+    })
+    .await;
+    let requests = script.requests.lock().unwrap();
+    let said = |text: &str| {
+        requests
+            .iter()
+            .flat_map(|request| &request.messages)
+            .any(|message| message.content.contains(text))
+    };
+    assert!(said("Kept."));
+    assert!(!said("Taken back."));
+}
+
+#[tokio::test]
 async fn cancellation_returns_undelivered_steering_without_leaking_into_the_next_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let _gate = gate(dir.path());

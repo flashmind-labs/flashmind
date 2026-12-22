@@ -201,8 +201,8 @@ impl Server {
                 on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: SteeringRequest, responder, _cx| {
-                    steers.steer(request, responder)
+                async move |request: SteeringRequest, responder, cx| {
+                    steers.steer(request, responder, &cx)
                 },
                 on_receive_request!(),
             )
@@ -533,6 +533,7 @@ impl Server {
         &self,
         request: SteeringRequest,
         responder: Responder<SteeringResponse>,
+        cx: &ConnectionTo<Client>,
     ) -> Result<(), Error> {
         let prompt_required = request.prompt_required()?;
         let sessions = self.lock();
@@ -540,6 +541,7 @@ impl Server {
             Error::from(SchemaError::session_not_found(request.session_id.clone()))
         })?;
         let bytes = request.validate(handle.settings.images())?;
+        let cancellation = responder.cancellation();
         let pending = steering::Pending {
             prompt: request.prompt,
             responder,
@@ -547,7 +549,13 @@ impl Server {
             bytes,
         };
         let Some(pending) = lock(&handle.steering).enqueue(pending)? else {
-            return Ok(());
+            let steering = handle.steering.clone();
+            // Ends with the request too, however it is answered.
+            return cx.spawn(async move {
+                cancellation.cancelled().await;
+                lock(&steering).give_back_cancelled();
+                Ok(())
+            });
         };
         if prompt_required {
             return pending.responder.respond(SteeringResponse::idle());
@@ -719,7 +727,7 @@ fn initialized(async_tasks: bool) -> InitializeResponse {
     };
     meta.insert(
         "steering".to_owned(),
-        serde_json::json!({"supported": true}),
+        serde_json::json!({"supported": true, "cancel": true}),
     );
     response.meta(meta)
 }
