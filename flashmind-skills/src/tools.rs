@@ -129,10 +129,14 @@ impl Tool for SkillLoadTool {
         let provider = self.provider.read().await;
 
         match provider.get(&args.name) {
-            Some(skill) => Ok(ToolResult::success(
-                ctx.tool_call_id,
-                format!("Skill folder: `{}`\n\n{}", skill.dir.display(), skill.body),
-            )),
+            Some(skill) => {
+                let content = if skill.dir.as_os_str().is_empty() {
+                    skill.body.clone()
+                } else {
+                    format!("Skill folder: `{}`\n\n{}", skill.dir.display(), skill.body)
+                };
+                Ok(ToolResult::success(ctx.tool_call_id, content))
+            }
             None => Ok(ToolResult::failure(
                 ctx.tool_call_id,
                 not_found(&args.name, &provider.list()),
@@ -440,5 +444,32 @@ mod tests {
             result.output(),
             "Skill not found: report. Available skills: report-writer, alpha, zeta."
         );
+    }
+
+    #[tokio::test]
+    async fn loading_a_builtin_skill_omits_empty_folder_header() {
+        let provider = DiskSkillProvider::discover(vec![])
+            .await
+            .unwrap()
+            .with_builtins(vec![Skill::builtin(
+                "personas",
+                "Manage personas",
+                "# Personas\n\nBody.",
+            )]);
+        let tool = SkillLoadTool {
+            provider: Arc::new(RwLock::new(provider)),
+        };
+        let cancel = CancellationToken::new();
+        let result = tool
+            .execute(ToolContext::new(
+                "call",
+                json!({"name": "personas"}),
+                None,
+                &cancel,
+            ))
+            .await
+            .unwrap();
+        assert!(result.is_success());
+        assert_eq!(result.output(), "# Personas\n\nBody.");
     }
 }

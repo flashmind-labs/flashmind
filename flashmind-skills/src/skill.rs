@@ -29,10 +29,30 @@ pub struct Skill {
     pub meta: SkillMeta,
     /// Markdown body (everything after the YAML frontmatter).
     pub body: String,
-    /// Directory the skill was discovered in.
+    /// Directory the skill was discovered in. Empty for static built-in skills.
     pub dir: PathBuf,
-    /// File containing the skill's instructions.
+    /// File containing the skill's instructions. Empty for static built-in skills.
     pub source_path: PathBuf,
+}
+
+impl Skill {
+    /// Create a static in-memory skill bundled with the binary.
+    pub fn builtin(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            meta: SkillMeta {
+                name: name.into(),
+                description: Some(description.into()),
+                usage: None,
+            },
+            body: body.into(),
+            dir: PathBuf::new(),
+            source_path: PathBuf::new(),
+        }
+    }
 }
 
 /// Read-only access to a collection of skills.

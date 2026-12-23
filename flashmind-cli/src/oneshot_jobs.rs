@@ -113,6 +113,7 @@ mod tests {
             secrets: Vec::new(),
             forbidden_cmds: Vec::new(),
             allowlist: None,
+            env: Default::default(),
         }));
         let mut watch = JobWatch::new(exec.jobs());
         start(&exec, "printf 'example output\\n'; exit 3").await;

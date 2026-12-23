@@ -613,7 +613,17 @@ impl Tool for WorktreeTool {
         },"required":["action"]})
     }
     fn concurrent(&self) -> bool {
-        false
+        true
+    }
+    fn concurrency(
+        &self,
+        args: &Value,
+        _working_dir: Option<&PathBuf>,
+    ) -> flashmind_types::tool::ToolConcurrency {
+        match args.get("action").and_then(Value::as_str) {
+            Some("list" | "status") => flashmind_types::tool::ToolConcurrency::Parallel,
+            _ => flashmind_types::tool::ToolConcurrency::Serial,
+        }
     }
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
         let args = ctx.parse_args(self.name())?;

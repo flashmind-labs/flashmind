@@ -184,6 +184,7 @@ async fn build_coding_tools(
         secrets: vec![],
         forbidden_cmds: vec![],
         allowlist: None,
+        env: Default::default(),
     }));
     let jobs = exec.jobs();
     registry.register(Arc::new(exec.process_tool()));
@@ -198,6 +199,7 @@ async fn build_coding_tools(
     registry.register(Arc::new(SkillLoadTool {
         provider: skill_provider,
     }));
+    registry.alias("load_skill", "skill_load");
     sync.sync(&mut registry).await;
     CodingTools {
         subagents: manager,
@@ -222,7 +224,8 @@ pub async fn build_tools(
                 .await
                 .expect("Skill discovery with no directories cannot fail.")
         }
-    };
+    }
+    .with_builtins(crate::prompt::builtin_skills());
     let skill_provider = Arc::new(RwLock::new(skill_provider));
     let CodingTools {
         subagents,
@@ -689,7 +692,7 @@ mod tests {
                 "write",
             ],
         );
-        assert!(!registry.get("exec").unwrap().concurrent());
+        assert!(registry.get("exec").unwrap().concurrent());
     }
 
     #[tokio::test]
@@ -895,6 +898,29 @@ mod tests {
             assert!(prompt.contains(&format!("- `{tool}`:")), "{tool}");
         }
         assert!(registry.get("codemode").is_some_and(|t| t.name() == "js"));
+        assert!(
+            registry
+                .get("load_skill")
+                .is_some_and(|t| t.name() == "skill_load")
+        );
+    }
+
+    #[tokio::test]
+    async fn static_builtin_skills_load_via_load_skill_alias() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
+        let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
+        let setup = build_tools(&Config::default(), provider, llm, None).await;
+        let cancel = flashmind_core::CancellationToken::new();
+        let call = flashmind_types::ToolCall {
+            id: "call-skill".into(),
+            name: "load_skill".into(),
+            arguments: serde_json::json!({ "name": "personas" }),
+        };
+        let res = setup.registry.execute(&call, None, &cancel).await;
+        assert!(res.is_success(), "unexpected failure: {}", res.output());
+        assert!(res.output().contains("# Persistent agent personalities"));
+        assert!(!res.output().contains("Skill folder:"));
     }
 
     #[tokio::test]

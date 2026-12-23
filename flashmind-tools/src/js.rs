@@ -367,7 +367,7 @@ impl Tool for JsTool {
     }
 
     fn concurrent(&self) -> bool {
-        matches!(self.access, JsAccess::Allowlist(_))
+        true
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {

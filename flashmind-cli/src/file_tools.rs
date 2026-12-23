@@ -1,20 +1,131 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use flashmind_core::CancellationToken;
 use flashmind_tools::file_ops::{
-    DirListing, FileWriteTool, expand_tilde, list_dir, number_lines, read_text_file, select_lines,
+    DirListing, FileWriteTool, expand_tilde, list_dir, number_lines, select_lines,
 };
 use flashmind_tools::glob::GlobTool;
 use flashmind_tools::grep::GrepTool;
 use flashmind_tools::lsp::LspManager;
 use flashmind_tools::protected::ProtectedPaths;
 use flashmind_tools::text_replace::{StrReplaceTool, TextEdit};
-use flashmind_types::tool::{Tool, ToolContext, ToolRegistry, ToolResult};
+use flashmind_types::tool::{Tool, ToolConcurrency, ToolContext, ToolRegistry, ToolResult};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// Tracks file contents seen or written in this session so blind overwrites of
+/// unread files and stale edits after external disk changes are caught.
+#[derive(Default)]
+struct FileReadTracker {
+    seen: Mutex<HashMap<PathBuf, FileStamp>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: usize,
+    hash: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackedState {
+    NotRead,
+    Fresh,
+    Stale,
+}
+
+impl FileStamp {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        // Fast FNV-1a 64-bit hash; immune to coarse filesystem mtime granularity.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        Self {
+            len: bytes.len(),
+            hash,
+        }
+    }
+}
+
+impl FileReadTracker {
+    fn record(&self, path: &Path, bytes: &[u8]) {
+        let key = normalize_file_key(path);
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, FileStamp::from_bytes(bytes));
+    }
+
+    fn verify(&self, path: &Path, current_bytes: &[u8]) -> TrackedState {
+        let key = normalize_file_key(path);
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        match seen.get(&key) {
+            None => TrackedState::NotRead,
+            Some(&stamp) if stamp == FileStamp::from_bytes(current_bytes) => TrackedState::Fresh,
+            Some(_) => TrackedState::Stale,
+        }
+    }
+
+    async fn check_before_mutate(
+        &self,
+        path: &Path,
+        display_path: &str,
+        require_read: bool,
+    ) -> Result<(), String> {
+        let Ok(current_bytes) = tokio::fs::read(path).await else {
+            return Ok(());
+        };
+        match self.verify(path, &current_bytes) {
+            TrackedState::Fresh => Ok(()),
+            TrackedState::NotRead if require_read => Err(format!(
+                "Refusing to overwrite existing file `{display_path}` without reading it first. Call `read` first, or use `edit`."
+            )),
+            TrackedState::NotRead => Ok(()),
+            TrackedState::Stale => {
+                let verb = if require_read {
+                    "overwriting"
+                } else {
+                    "editing"
+                };
+                Err(format!(
+                    "File `{display_path}` changed on disk since you last read it. Call `read` again before {verb}."
+                ))
+            }
+        }
+    }
+}
+
+fn truncate_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        text.to_owned()
+    } else {
+        format!("{}...", &text[..text.floor_char_boundary(max_bytes)])
+    }
+}
+
+/// Normalize a path for tracker and concurrency keys even before the file exists.
+fn normalize_file_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn path_concurrency_key(path: &str, working_dir: Option<&PathBuf>) -> String {
+    let abs = absolute_path(path, working_dir);
+    format!("file:{}", normalize_file_key(&abs).display())
+}
 
 pub fn register_file_tools(
     registry: &mut ToolRegistry,
@@ -35,20 +146,24 @@ pub fn register_file_tools(
     ] {
         registry.remove(name);
     }
+    let tracker = Arc::new(FileReadTracker::default());
     registry.register(Arc::new(ReadTool {
         protected: protected.clone(),
+        tracker: tracker.clone(),
     }));
     registry.register(Arc::new(WriteTool {
         tool: FileWriteTool {
             protected: protected.clone(),
         },
         lsp: lsp.clone(),
+        tracker: tracker.clone(),
     }));
     registry.register(Arc::new(EditTool {
         tool: StrReplaceTool {
             protected: protected.clone(),
         },
         lsp,
+        tracker,
     }));
     registry.register(Arc::new(FindTool {
         files: GlobTool {
@@ -78,23 +193,274 @@ async fn append_diagnostics(
     path: Option<&Path>,
     cwd: Option<&Path>,
     cancel: &CancellationToken,
+    prior_syntax_error: Option<&str>,
 ) {
     if !result.is_success() {
         return;
     }
-    let (Some(lsp), Some(path)) = (lsp, path) else {
+    let Some(path) = path else {
         return;
     };
-    let message = match lsp.diagnostics_after_edit(path, cwd, cancel).await {
-        Ok(Some(message)) => message,
-        Ok(None) => return,
-        Err(error) => format!("Diagnostics unavailable: {error:#}"),
-    };
-    result.append_text(&format!("\n\n{message}"));
+    if let Some(lsp) = lsp {
+        match lsp.diagnostics_after_edit(path, cwd, cancel).await {
+            Ok(Some(message)) => {
+                result.append_text(&format!("\n\n{message}"));
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                result.append_text(&format!("\n\nDiagnostics unavailable: {error:#}"));
+                return;
+            }
+        }
+    }
+    if let Some(error) = syntax_check(path).await
+        && prior_syntax_error != Some(error.as_str())
+    {
+        result.append_text(&format!("\n\nSyntax error:\n{error}"));
+    }
+}
+
+/// Fast local syntax check for common config and script formats when no LSP
+/// server reports diagnostics. Returns `None` when valid or unsupported.
+async fn syntax_check(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "json" => {
+            let content = tokio::fs::read_to_string(path).await.ok()?;
+            serde_json::from_str::<Value>(&content)
+                .err()
+                .map(|e| format!("JSON: {e}"))
+        }
+        "toml" => {
+            let content = tokio::fs::read_to_string(path).await.ok()?;
+            toml::from_str::<toml::Value>(&content)
+                .err()
+                .map(|e| format!("TOML: {e}"))
+        }
+        "py" => {
+            run_syntax_cmd(
+                "python3",
+                &[
+                    "-c",
+                    "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])",
+                    path.to_str()?,
+                ],
+            )
+            .await
+        }
+        "sh" | "bash" => run_syntax_cmd("bash", &["-n", path.to_str()?]).await,
+        _ => None,
+    }
+}
+
+async fn run_syntax_cmd(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if output.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    (!stderr.is_empty()).then_some(stderr)
 }
 
 struct ReadTool {
     protected: Arc<ProtectedPaths>,
+    tracker: Arc<FileReadTracker>,
+}
+
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Read a file for `read`: supports plain UTF-8 text, SQLite databases
+/// (schema, row counts, sample rows), and Jupyter notebooks (`.ipynb`).
+/// Records the raw bytes in `tracker` so `write`/`edit` know the file was seen.
+async fn read_rendered_file(
+    protected: &ProtectedPaths,
+    tracker: &FileReadTracker,
+    path: &str,
+    working_dir: Option<&PathBuf>,
+) -> Result<String, String> {
+    let resolved = absolute_path(path, working_dir);
+    if protected.is_read_protected(&resolved) {
+        return Err(format!("Cannot read protected file: {path}"));
+    }
+    let bytes = tokio::fs::read(&resolved)
+        .await
+        .map_err(|e| format!("Error reading {}: {e}", resolved.display()))?;
+    tracker.record(&resolved, &bytes);
+    if bytes.len() >= SQLITE_MAGIC.len() && &bytes[..SQLITE_MAGIC.len()] == SQLITE_MAGIC {
+        let db_path = resolved.clone();
+        let len = bytes.len();
+        return tokio::task::spawn_blocking(move || inspect_sqlite(&db_path, len))
+            .await
+            .map_err(|e| format!("Error inspecting SQLite database: {e}"))?;
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("Error reading {}: {e}", resolved.display()))?;
+    if resolved
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+        && let Some(rendered) = render_notebook(&text)
+    {
+        return Ok(rendered);
+    }
+    Ok(text)
+}
+
+fn inspect_sqlite(path: &Path, byte_len: usize) -> Result<String, String> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("SQLite open failed for {}: {e}", path.display()))?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master \
+             WHERE name NOT LIKE 'sqlite_%' \
+             ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, name \
+             LIMIT 50",
+        )
+        .map_err(|e| format!("SQLite schema query failed: {e}"))?;
+    let objects: Vec<(String, String, Option<String>)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(|e| format!("SQLite schema read failed: {e}"))?
+        .filter_map(Result::ok)
+        .collect();
+    let mut out = format!(
+        "[SQLite database: {} ({} bytes, {} schema objects)]",
+        path.display(),
+        byte_len,
+        objects.len()
+    );
+    if objects.is_empty() {
+        out.push_str("\n(empty database)");
+        return Ok(out);
+    }
+    for (kind, name, sql) in objects {
+        let escaped = name.replace('"', "\"\"");
+        let count_note = if kind == "table" || kind == "view" {
+            conn.query_row(&format!("SELECT COUNT(*) FROM \"{escaped}\""), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|n| format!(" ({n} rows)"))
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("\n\n-- {kind} {name}{count_note}"));
+        if let Some(ddl) = sql {
+            out.push('\n');
+            out.push_str(ddl.trim());
+        }
+        if (kind == "table" || kind == "view")
+            && let Ok(mut sample) = conn.prepare(&format!("SELECT * FROM \"{escaped}\" LIMIT 5"))
+        {
+            let cols: Vec<String> = sample.column_names().map(str::to_owned).collect();
+            let col_count = cols.len();
+            if let Ok(mut rows) = sample.query([]) {
+                let mut rendered_rows = Vec::new();
+                while let Ok(Some(row)) = rows.next() {
+                    let cells: Vec<String> = (0..col_count)
+                        .map(|idx| format_sqlite_value(row.get_ref_unwrap(idx)))
+                        .collect();
+                    rendered_rows.push(cells.join(" | "));
+                }
+                if !rendered_rows.is_empty() {
+                    out.push_str(&format!("\nSample rows ({}):", cols.join(" | ")));
+                    for line in rendered_rows {
+                        out.push('\n');
+                        out.push_str(&line);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn format_sqlite_value(val: ValueRef<'_>) -> String {
+    match val {
+        ValueRef::Null => "NULL".to_owned(),
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Text(bytes) => truncate_preview(&String::from_utf8_lossy(bytes), 80),
+        ValueRef::Blob(bytes) => format!("<blob {} bytes>", bytes.len()),
+    }
+}
+
+fn render_notebook(raw: &str) -> Option<String> {
+    let doc: Value = serde_json::from_str(raw).ok()?;
+    let cells = doc.get("cells")?.as_array()?;
+    let kernel = doc
+        .pointer("/metadata/kernelspec/display_name")
+        .or_else(|| doc.pointer("/metadata/kernelspec/name"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mut out = format!(
+        "[Jupyter notebook: {} cells, kernel: {kernel}]",
+        cells.len()
+    );
+    for (idx, cell) in cells.iter().enumerate() {
+        let cell_type = cell
+            .get("cell_type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        out.push_str(&format!("\n\n--- cell {} ({cell_type}) ---\n", idx + 1));
+        if let Some(source) = cell.get("source") {
+            match source {
+                Value::String(s) => out.push_str(s.trim_end()),
+                Value::Array(lines) => {
+                    for line in lines.iter().filter_map(Value::as_str) {
+                        out.push_str(line);
+                    }
+                    while out.ends_with('\n') {
+                        out.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(outputs) = cell.get("outputs").and_then(Value::as_array)
+            && !outputs.is_empty()
+        {
+            let mut rendered_out = Vec::new();
+            for item in outputs.iter().take(5) {
+                if let Some(text) = json_text_field(item.get("text")) {
+                    rendered_out.push(text);
+                } else if let Some(text) = json_text_field(item.pointer("/data/text/plain")) {
+                    rendered_out.push(text);
+                } else if let Some(ename) = item.get("ename").and_then(Value::as_str) {
+                    let evalue = item.get("evalue").and_then(Value::as_str).unwrap_or("");
+                    rendered_out.push(format!("{ename}: {evalue}"));
+                }
+            }
+            if !rendered_out.is_empty() {
+                let preview = truncate_preview(&rendered_out.join("\n"), 500);
+                out.push_str(&format!("\n[output]\n{preview}"));
+            }
+        }
+    }
+    Some(out)
+}
+
+fn json_text_field(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::String(s) => Some(s.trim_end().to_owned()),
+        Value::Array(parts) => {
+            let joined: String = parts.iter().filter_map(Value::as_str).collect();
+            (!joined.is_empty()).then(|| joined.trim_end().to_owned())
+        }
+        _ => None,
+    }
 }
 
 /// Most lines one `read` call returns, across all of its ranges.
@@ -270,31 +636,59 @@ fn target_header(target: &ReadTarget, shown: usize) -> String {
 
 #[async_trait]
 impl Tool for ReadTool {
+    fn concurrency(&self, args: &Value, working_dir: Option<&PathBuf>) -> ToolConcurrency {
+        let mut keys = Vec::new();
+        if let Some(path) = args
+            .get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(Value::as_str)
+        {
+            keys.push(path_concurrency_key(path, working_dir));
+        }
+        if let Some(ranges) = args.get("ranges").and_then(Value::as_array) {
+            for range in ranges {
+                if let Some(path) = range
+                    .get("path")
+                    .or_else(|| range.get("file_path"))
+                    .and_then(Value::as_str)
+                {
+                    keys.push(path_concurrency_key(path, working_dir));
+                }
+            }
+        }
+        if keys.is_empty() {
+            ToolConcurrency::Parallel
+        } else {
+            ToolConcurrency::ReadKeys(keys)
+        }
+    }
+
     fn name(&self) -> &str {
         "read"
     }
 
     fn description(&self) -> &str {
-        "Read text files. from_line/to_line read an inclusive line range with line numbers. ranges reads several ranges or files in one call. Accepts ~ and absolute paths."
+        "Read text files, SQLite databases, Jupyter notebooks (.ipynb), line ranges, or multiple ranges in one call. Accepts ~ and absolute paths."
     }
 
     fn parameters(&self) -> Value {
         let range = json!({
-            "from_line": {"type": "integer", "minimum": 1, "description": "First line, 1-indexed. Defaults to 1."},
-            "to_line": {"type": "integer", "minimum": 1, "description": "Last line, inclusive. Defaults to the end of the file."},
+            "from_line": {"type": "integer", "minimum": 1, "description": "1-indexed start line."},
+            "to_line": {"type": "integer", "minimum": 1, "description": "1-indexed end line, inclusive."},
         });
         let mut entry = range.clone();
-        entry["path"] = json!({"type": "string", "description": "File to read. Defaults to the top-level path."});
+        entry["path"] =
+            json!({"type": "string", "description": "File path (defaults to top-level path)."});
         let mut properties = range;
-        properties["path"] = json!({"type": "string", "description": "File to read."});
+        properties["path"] = json!({"type": "string", "description": "File path."});
         properties["show_lines"] = json!({
             "type": "boolean",
-            "description": "Prefix lines with their numbers. Defaults to true for line ranges and false for whole files."
+            "description": "Prefix line numbers (default true for ranges, false for whole files)."
         });
         properties["ranges"] = json!({
             "type": "array",
             "maxItems": READ_MAX_RANGES,
-            "description": "Several reads in one call, each shown under a ==> path:from-to <== header. Use instead of path's from_line/to_line.",
+            "description": "Multiple reads in one call (use instead of top-level from_line/to_line).",
             "items": {"type": "object", "additionalProperties": false, "properties": entry}
         });
         json!({
@@ -312,11 +706,17 @@ impl Tool for ReadTool {
             Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
         };
         if let [target] = targets.as_slice() {
-            let rendered =
-                match read_text_file(&self.protected, &target.path, ctx.working_dir).await {
-                    Ok(content) => render_target(&content, target, show_lines, READ_MAX_LINES),
-                    Err(error) => Err(error),
-                };
+            let rendered = match read_rendered_file(
+                &self.protected,
+                &self.tracker,
+                &target.path,
+                ctx.working_dir,
+            )
+            .await
+            {
+                Ok(content) => render_target(&content, target, show_lines, READ_MAX_LINES),
+                Err(error) => Err(error),
+            };
             return Ok(match rendered {
                 Ok((out, _)) => ToolResult::success(ctx.tool_call_id, out),
                 Err(error) => ToolResult::failure(ctx.tool_call_id, error),
@@ -333,11 +733,17 @@ impl Tool for ReadTool {
                 ));
                 continue;
             }
-            let rendered =
-                match read_text_file(&self.protected, &target.path, ctx.working_dir).await {
-                    Ok(content) => render_target(&content, target, show_lines, budget),
-                    Err(error) => Err(error),
-                };
+            let rendered = match read_rendered_file(
+                &self.protected,
+                &self.tracker,
+                &target.path,
+                ctx.working_dir,
+            )
+            .await
+            {
+                Ok(content) => render_target(&content, target, show_lines, budget),
+                Err(error) => Err(error),
+            };
             sections.push(match rendered {
                 Ok((out, shown)) => {
                     budget -= shown;
@@ -399,12 +805,22 @@ struct WriteArgs {
 struct WriteTool {
     tool: FileWriteTool,
     lsp: Option<Arc<LspManager>>,
+    tracker: Arc<FileReadTracker>,
 }
 
 #[async_trait]
 impl Tool for WriteTool {
     fn concurrent(&self) -> bool {
-        false
+        true
+    }
+
+    fn concurrency(&self, args: &Value, working_dir: Option<&PathBuf>) -> ToolConcurrency {
+        args.get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(Value::as_str)
+            .map_or(ToolConcurrency::Serial, |path| {
+                ToolConcurrency::WriteKeys(vec![path_concurrency_key(path, working_dir)])
+            })
     }
 
     fn name(&self) -> &str {
@@ -412,7 +828,7 @@ impl Tool for WriteTool {
     }
 
     fn description(&self) -> &str {
-        "Create or replace a whole file. Creates parent directories. Use edit for targeted changes."
+        "Create or replace a whole file. Creates parent directories, blocks blind overwrite of unread/changed existing files, verifies bytes on disk, and auto-checks JSON/TOML/Python/shell syntax. Use edit for targeted changes."
     }
 
     fn parameters(&self) -> Value {
@@ -432,17 +848,51 @@ impl Tool for WriteTool {
             ));
         }
         let args: WriteArgs = ctx.parse_args(self.name())?;
-        let path = Some(absolute_path(&args.path, ctx.working_dir));
+        let path = absolute_path(&args.path, ctx.working_dir);
+        if self.tool.protected.is_write_protected(&path) {
+            return Ok(ToolResult::failure(
+                ctx.tool_call_id,
+                format!("Error: Cannot modify write-protected file: {}", args.path),
+            ));
+        }
+        if let Err(msg) = self
+            .tracker
+            .check_before_mutate(&path, &args.path, true)
+            .await
+        {
+            return Ok(ToolResult::failure(ctx.tool_call_id, msg));
+        }
+        let prior_error = if path.is_file() {
+            syntax_check(&path).await
+        } else {
+            None
+        };
+        let content_lines = args.content.lines().count();
+        let content_bytes = args.content.len();
         ctx.args = json!({"path": args.path, "content": args.content});
         let cwd = ctx.working_dir.cloned();
         let cancel = ctx.cancel_token().clone();
         let mut result = self.tool.execute(ctx).await?;
+        if result.is_success() {
+            if let Ok(written_bytes) = tokio::fs::read(&path).await {
+                self.tracker.record(&path, &written_bytes);
+                result.append_text(&format!(
+                    " (verified: {content_lines} lines, {} bytes)",
+                    written_bytes.len()
+                ));
+            } else {
+                result.append_text(&format!(
+                    " (verified: {content_lines} lines, {content_bytes} bytes)"
+                ));
+            }
+        }
         append_diagnostics(
             &mut result,
             self.lsp.as_deref(),
-            path.as_deref(),
+            Some(path.as_path()),
             cwd.as_deref(),
             &cancel,
+            prior_error.as_deref(),
         )
         .await;
         Ok(result)
@@ -490,12 +940,22 @@ impl EditArgs {
 struct EditTool {
     tool: StrReplaceTool,
     lsp: Option<Arc<LspManager>>,
+    tracker: Arc<FileReadTracker>,
 }
 
 #[async_trait]
 impl Tool for EditTool {
     fn concurrent(&self) -> bool {
-        false
+        true
+    }
+
+    fn concurrency(&self, args: &Value, working_dir: Option<&PathBuf>) -> ToolConcurrency {
+        args.get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(Value::as_str)
+            .map_or(ToolConcurrency::Serial, |path| {
+                ToolConcurrency::WriteKeys(vec![path_concurrency_key(path, working_dir)])
+            })
     }
 
     fn name(&self) -> &str {
@@ -503,27 +963,21 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Replace exact text in one file. old_string must match exactly once unless replace_all is set. edits applies several replacements in order and writes nothing if any of them fails."
+        "Replace text in one file (exact match with whitespace/indentation/punctuation fallback; auto-checks JSON/TOML/Python/shell syntax)."
     }
 
     fn parameters(&self) -> Value {
         let replacement = json!({
-            "old_string": {
-                "type": "string", "minLength": 1,
-                "description": "Exact text to replace. Must match exactly once unless replace_all is set."
-            },
+            "old_string": {"type": "string", "minLength": 1, "description": "Text to replace (must be unique unless replace_all)."},
             "new_string": {"type": "string", "description": "Replacement text."},
-            "replace_all": {
-                "type": "boolean",
-                "description": "Replace every occurrence, for example to rename. Default false."
-            },
+            "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."},
         });
         let mut properties = replacement.clone();
-        properties["path"] = json!({"type": "string", "description": "File to edit."});
+        properties["path"] = json!({"type": "string", "description": "File path."});
         properties["edits"] = json!({
             "type": "array",
             "minItems": 1,
-            "description": "Several replacements in this file, applied in order. Use instead of old_string/new_string.",
+            "description": "Multiple atomic replacements in order (use instead of old_string/new_string).",
             "items": {
                 "type": "object",
                 "additionalProperties": false,
@@ -546,16 +1000,32 @@ impl Tool for EditTool {
             Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
         };
         let path = expand_tilde(&args.path).into_owned();
+        let abs_path = absolute_path(&path, ctx.working_dir);
+        if !self.tool.protected.is_write_protected(&abs_path)
+            && let Err(msg) = self
+                .tracker
+                .check_before_mutate(&abs_path, &args.path, false)
+                .await
+        {
+            return Ok(ToolResult::failure(ctx.tool_call_id, msg));
+        }
+        let prior_error = syntax_check(&abs_path).await;
         let mut result = self
             .tool
             .edit_file(ctx.tool_call_id, &path, ctx.working_dir, &edits)
             .await;
+        if result.is_success()
+            && let Ok(updated_bytes) = tokio::fs::read(&abs_path).await
+        {
+            self.tracker.record(&abs_path, &updated_bytes);
+        }
         append_diagnostics(
             &mut result,
             self.lsp.as_deref(),
-            Some(&absolute_path(&path, ctx.working_dir)),
+            Some(&abs_path),
             ctx.working_dir.map(PathBuf::as_path),
             ctx.cancel_token(),
+            prior_error.as_deref(),
         )
         .await;
         Ok(result)
@@ -664,7 +1134,7 @@ impl Tool for FindTool {
     }
 
     fn description(&self) -> &str {
-        "Find files by glob (mode=files, default), search contents by regex (mode=content), or list a directory (mode=dir). path defaults to the working directory. Content results are path:line: text, with context lines as path-line- text."
+        "Find files by glob (mode=files), search contents by regex (mode=content), or list a dir (mode=dir)."
     }
 
     fn parameters(&self) -> Value {
@@ -672,36 +1142,27 @@ impl Tool for FindTool {
         let properties = &mut schema["properties"];
         properties["mode"] = json!({
             "type": "string", "enum": ["files", "content", "dir"], "default": "files",
-            "description": "files: match file paths with a glob, like find -name. content: search file contents with a regex, like grep -rn. dir: list a directory's entries, directories ending in /, like ls."
+            "description": "files (glob), content (regex), or dir (ls)."
         });
-        properties["pattern"]["description"] = json!(
-            "Glob for files mode (e.g. **/*.rs), or regex for content mode. Not used in dir mode."
-        );
-        properties["path"]["description"] = json!(
-            "Directory to search or list, a file, or a glob of files for content mode. Defaults to the working directory."
-        );
+        properties["pattern"]["description"] = json!("Glob (files) or regex (content).");
+        properties["path"]["description"] = json!("Dir, file, or glob. Defaults to cwd.");
         properties["max_results"]["description"] = json!(format!(
-            "Most results: paths in files and dir modes (default {FIND_DEFAULT_PATHS}), matching lines or files in content mode (default {FIND_DEFAULT_MATCHES})."
+            "Result limit (default {FIND_DEFAULT_PATHS} files/dir, {FIND_DEFAULT_MATCHES} content)."
         ));
-        properties["include_ignored"]["description"] = json!(
-            "Content and dir modes: also include hidden and gitignored files (default false)."
-        );
+        properties["include_ignored"]["description"] =
+            json!("Include hidden/gitignored files (content/dir, default false).");
         properties["max_depth"] = json!({
             "type": "integer", "minimum": 1,
-            "description": "Dir mode: how many levels to list, 1 for direct entries only (default 1)."
+            "description": "Dir depth (dir mode, default 1)."
         });
-        for name in [
-            "insensitive",
-            "whole_word",
-            "context",
-            "before",
-            "after",
-            "include",
-            "output",
-        ] {
-            let description = properties[name]["description"].as_str().unwrap_or_default();
-            properties[name]["description"] = json!(format!("Content mode: {description}"));
-        }
+        properties["insensitive"]["description"] = json!("Case-insensitive (content).");
+        properties["whole_word"]["description"] = json!("Whole words only (content).");
+        properties["context"]["description"] = json!("Lines before/after match (content).");
+        properties["before"]["description"] = json!("Lines before match (content).");
+        properties["after"]["description"] = json!("Lines after match (content).");
+        properties["include"]["description"] = json!("Comma-separated file globs (content).");
+        properties["output"]["description"] =
+            json!("matches (default), files, or count (content).");
         schema["required"] = json!([]);
         schema
     }
@@ -935,12 +1396,25 @@ mod tests {
         let write_schema = fixture.registry.get("write").unwrap().parameters();
         assert!(write_schema["properties"].get("from_line").is_none());
         assert!(write_schema["properties"].get("to_line").is_none());
-        for name in ["read", "find"] {
+        for name in ["read", "find", "write", "edit"] {
             assert!(fixture.registry.get(name).unwrap().concurrent());
         }
-        for name in ["write", "edit"] {
-            assert!(!fixture.registry.get(name).unwrap().concurrent());
-        }
+        assert!(matches!(
+            fixture
+                .registry
+                .get("write")
+                .unwrap()
+                .concurrency(&json!({"path": "a.txt", "content": "x"}), None),
+            ToolConcurrency::WriteKeys(_)
+        ));
+        assert!(matches!(
+            fixture
+                .registry
+                .get("edit")
+                .unwrap()
+                .concurrency(&json!({"path": "a.txt"}), None),
+            ToolConcurrency::WriteKeys(_)
+        ));
     }
 
     #[tokio::test]
@@ -1528,6 +2002,157 @@ mod tests {
         assert_eq!(
             fs::read_to_string(fixture.dir.path().join("sample.txt")).unwrap(),
             "unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_report_new_syntax_errors() {
+        let fixture = Fixture::new();
+        let bad = fixture
+            .run("write", json!({"path": "bad.json", "content": "{oops"}))
+            .await;
+        assert!(bad.is_success());
+        assert!(bad.output().contains("Syntax error:"), "{}", bad.output());
+
+        let fixed = fixture
+            .run(
+                "edit",
+                json!({"path": "bad.json", "old_string": "{oops", "new_string": "{\"ok\": true}"}),
+            )
+            .await;
+        assert!(fixed.is_success());
+        assert!(
+            !fixed.output().contains("Syntax error:"),
+            "{}",
+            fixed.output()
+        );
+    }
+
+    #[tokio::test]
+    async fn write_blocks_unread_and_stale_existing_files_and_verifies_bytes() {
+        let fixture = Fixture::new();
+        let path = fixture.dir.path().join("existing.txt");
+        fs::write(&path, "original\n").unwrap();
+
+        // Blind overwrite of unread existing file is blocked.
+        let blocked = fixture
+            .run(
+                "write",
+                json!({"path": "existing.txt", "content": "clobbered\n"}),
+            )
+            .await;
+        assert!(!blocked.is_success());
+        assert!(
+            blocked.output().contains("without reading it first"),
+            "{}",
+            blocked.output()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original\n");
+
+        // Reading unlocks overwrite and returns verified metadata.
+        let read = fixture.run("read", json!({"path": "existing.txt"})).await;
+        assert!(read.is_success());
+        let ok = fixture
+            .run(
+                "write",
+                json!({"path": "existing.txt", "content": "updated\nline2\n"}),
+            )
+            .await;
+        assert!(ok.is_success(), "{}", ok.output());
+        assert!(
+            ok.output().contains("verified: 2 lines, 14 bytes"),
+            "{}",
+            ok.output()
+        );
+
+        // External disk modification makes both write and edit fail as stale.
+        fs::write(&path, "changed externally\n").unwrap();
+        let stale_write = fixture
+            .run(
+                "write",
+                json!({"path": "existing.txt", "content": "overwrite\n"}),
+            )
+            .await;
+        assert!(!stale_write.is_success());
+        assert!(
+            stale_write.output().contains("changed on disk"),
+            "{}",
+            stale_write.output()
+        );
+        let stale_edit = fixture
+            .run(
+                "edit",
+                json!({"path": "existing.txt", "old_string": "changed", "new_string": "x"}),
+            )
+            .await;
+        assert!(!stale_edit.is_success());
+        assert!(
+            stale_edit.output().contains("changed on disk"),
+            "{}",
+            stale_edit.output()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_inspects_sqlite_and_jupyter_notebooks() {
+        let fixture = Fixture::new();
+        let db_path = fixture.dir.path().join("sample.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", [])
+                .unwrap();
+            conn.execute("INSERT INTO items (name) VALUES ('alpha'), ('beta')", [])
+                .unwrap();
+        }
+        let db_out = fixture.run("read", json!({"path": "sample.db"})).await;
+        assert!(db_out.is_success(), "{}", db_out.output());
+        assert!(
+            db_out.output().contains("[SQLite database:"),
+            "{}",
+            db_out.output()
+        );
+        assert!(
+            db_out.output().contains("-- table items (2 rows)"),
+            "{}",
+            db_out.output()
+        );
+        assert!(db_out.output().contains("1 | alpha"), "{}", db_out.output());
+
+        let nb_path = fixture.dir.path().join("demo.ipynb");
+        fs::write(
+            &nb_path,
+            serde_json::to_string(&json!({
+                "metadata": {"kernelspec": {"display_name": "Python 3"}},
+                "cells": [
+                    {"cell_type": "markdown", "source": ["# Title\n"]},
+                    {
+                        "cell_type": "code",
+                        "source": ["print(1 + 1)\n"],
+                        "outputs": [{"output_type": "stream", "text": ["2\n"]}]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let nb_out = fixture.run("read", json!({"path": "demo.ipynb"})).await;
+        assert!(nb_out.is_success(), "{}", nb_out.output());
+        assert!(
+            nb_out
+                .output()
+                .contains("Jupyter notebook: 2 cells, kernel: Python 3"),
+            "{}",
+            nb_out.output()
+        );
+        assert!(
+            nb_out.output().contains("print(1 + 1)"),
+            "{}",
+            nb_out.output()
+        );
+        assert!(
+            nb_out.output().contains("[output]\n2"),
+            "{}",
+            nb_out.output()
         );
     }
 }

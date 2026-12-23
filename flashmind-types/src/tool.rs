@@ -604,6 +604,70 @@ pub fn parse_args<T: DeserializeOwned>(tool_name: &str, args: Value) -> anyhow::
 // Tool trait
 // ---------------------------------------------------------------------------
 
+/// Concurrency declaration for a single tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolConcurrency {
+    /// Runs freely in parallel with any other concurrent call.
+    Parallel,
+    /// Reads the named resource keys; runs in parallel with other reads and
+    /// unrelated writes, and serializes against writes to the same key.
+    ReadKeys(Vec<String>),
+    /// Writes the named resource keys; runs in parallel with calls touching
+    /// distinct keys, and serializes against reads or writes to the same key.
+    WriteKeys(Vec<String>),
+    /// Runs alone in its own batch.
+    Serial,
+}
+
+impl ToolConcurrency {
+    /// Group consecutive items whose concurrency modes do not conflict into
+    /// parallel batches, preserving relative order across conflicts.
+    pub fn partition_batches<T>(
+        items: impl IntoIterator<Item = T>,
+        mut classify: impl FnMut(&T) -> Self,
+    ) -> Vec<Vec<T>> {
+        let mut batches = Vec::new();
+        let mut current = Vec::new();
+        let mut reads = std::collections::HashSet::new();
+        let mut writes = std::collections::HashSet::new();
+        let flush = |batches: &mut Vec<Vec<T>>,
+                     current: &mut Vec<T>,
+                     reads: &mut std::collections::HashSet<String>,
+                     writes: &mut std::collections::HashSet<String>| {
+            if !current.is_empty() {
+                batches.push(std::mem::take(current));
+                reads.clear();
+                writes.clear();
+            }
+        };
+        for item in items {
+            match classify(&item) {
+                Self::Parallel => current.push(item),
+                Self::ReadKeys(keys) => {
+                    if keys.iter().any(|k| writes.contains(k)) {
+                        flush(&mut batches, &mut current, &mut reads, &mut writes);
+                    }
+                    reads.extend(keys);
+                    current.push(item);
+                }
+                Self::WriteKeys(keys) => {
+                    if keys.iter().any(|k| writes.contains(k) || reads.contains(k)) {
+                        flush(&mut batches, &mut current, &mut reads, &mut writes);
+                    }
+                    writes.extend(keys);
+                    current.push(item);
+                }
+                Self::Serial => {
+                    flush(&mut batches, &mut current, &mut reads, &mut writes);
+                    batches.push(vec![item]);
+                }
+            }
+        }
+        flush(&mut batches, &mut current, &mut reads, &mut writes);
+        batches
+    }
+}
+
 /// Trait for tools that can be invoked by the agent.
 ///
 /// Implementations define a name, description, JSON schema parameters, and async execution
@@ -657,6 +721,17 @@ pub trait Tool: Send + Sync {
     /// alone between concurrent batches.
     fn concurrent(&self) -> bool {
         true
+    }
+
+    /// Per-call concurrency classification, allowing tools like file readers
+    /// and writers to run in parallel across distinct resources while
+    /// serializing conflicting accesses to the same resource.
+    fn concurrency(&self, _args: &Value, _working_dir: Option<&PathBuf>) -> ToolConcurrency {
+        if self.concurrent() {
+            ToolConcurrency::Parallel
+        } else {
+            ToolConcurrency::Serial
+        }
     }
 
     /// Whether the model sees only this tool's name until it loads the
@@ -1139,6 +1214,19 @@ impl ToolRegistry {
     pub fn is_concurrent(&self, call: &crate::ToolCall) -> bool {
         self.resolve(&call.name)
             .is_none_or(|tool| tool.concurrent())
+    }
+
+    /// Per-call concurrency classification for `call`. Unknown tools fail at
+    /// once, so they count as parallel.
+    pub fn concurrency(
+        &self,
+        call: &crate::ToolCall,
+        working_dir: Option<&PathBuf>,
+    ) -> ToolConcurrency {
+        self.resolve(&call.name)
+            .map_or(ToolConcurrency::Parallel, |tool| {
+                tool.concurrency(&call.arguments, working_dir)
+            })
     }
 
     pub fn supports_background(&self, call: &crate::ToolCall) -> bool {

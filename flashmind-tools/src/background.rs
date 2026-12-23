@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use flashmind_types::tool::{Tool, ToolContext, ToolResult};
+use flashmind_types::tool::{Tool, ToolConcurrency, ToolContext, ToolResult};
 use flashmind_types::utils::truncate_utf8;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -349,15 +349,10 @@ fn background_result(call_id: &str, id: Uuid) -> ToolResult {
 macro_rules! exec_description {
     ($lifetime:literal) => {
         concat!(
-            "Execute a shell command using bash, or sh if bash is unavailable. Set run_in_background=true for servers, watchers, or other long-running commands. \
-            Background execution returns a process ID immediately; use process to read output or stop it. \
-            Run the command directly, without nohup, setsid, or a trailing &. ",
+            "Run a shell command (bash/sh) in the working directory; top-level cd and exported env vars persist. \
+            Set run_in_background=true for servers/watchers (no nohup/&); inspect or stop them with process. ",
             $lifetime,
-            " Starting a task does not confirm readiness: check its output and verify the service before reporting success. \
-            Foreground commands return stdout and stderr with the exit code and have no timeout by default. \
-            Set timeout_secs for an optional limit (max 1800). \
-            Set head and/or tail to limit returned output (at most 1000 lines total). \
-            Commands already start in your working directory. Do not prefix them with cd to that directory."
+            " Use head/tail instead of piping output; set timeout_secs for an optional limit (max 1800)."
         )
     };
 }
@@ -366,7 +361,7 @@ const EXEC_DESCRIPTION: &str = exec_description!(
     "Background tasks survive turn cancellation and stop when this agent session exits."
 );
 const EXEC_DESCRIPTION_OUTLIVING: &str = exec_description!(
-    "Background tasks survive turn cancellation and keep running after this agent session exits, so a service started this way stays up when you finish."
+    "Background tasks survive turn cancellation and keep running after this agent session exits."
 );
 
 /// `command` with its output sent to `log`, which is followed into the job's
@@ -542,7 +537,7 @@ impl Tool for BackgroundExecTool {
     }
 
     fn concurrent(&self) -> bool {
-        false
+        true
     }
 
     fn supports_background(&self) -> bool {
@@ -561,7 +556,7 @@ impl Tool for BackgroundExecTool {
         let mut schema = self.shell.parameters();
         schema["properties"]["run_in_background"] = json!({
             "type": "boolean",
-            "description": "Start a managed background task and return immediately. Defaults to false."
+            "description": "Run in background and return a process ID (default false)."
         });
         schema
     }
@@ -760,15 +755,26 @@ impl Tool for ProcessTool {
     }
 
     fn concurrent(&self) -> bool {
-        false
+        true
+    }
+
+    fn concurrency(&self, args: &Value, _working_dir: Option<&PathBuf>) -> ToolConcurrency {
+        let key = args
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|id| format!("process:{id}"));
+        match args.get("action").and_then(Value::as_str) {
+            Some("stop") => key.map_or(ToolConcurrency::Serial, |k| {
+                ToolConcurrency::WriteKeys(vec![k])
+            }),
+            _ => key.map_or(ToolConcurrency::Parallel, |k| {
+                ToolConcurrency::ReadKeys(vec![k])
+            }),
+        }
     }
 
     fn description(&self) -> &str {
-        "List background shell tasks, read their latest output and completion status, wait for one to finish, or stop one. \
-        Use the process ID returned by exec. wait returns when the task finishes or after timeout_secs (default 60, max 600), whichever comes first. \
-        The status, wait and stop actions return only output that earlier calls did not return; set all=true for all retained output. \
-        Output retains the last 100 lines. \
-        Up to 32 tasks are retained; completed tasks may be removed when new tasks start."
+        "List, read unread output (status), wait for, or stop background exec tasks by process ID. Retains the last 100 lines and up to 32 tasks."
     }
 
     fn parameters(&self) -> Value {
@@ -777,9 +783,9 @@ impl Tool for ProcessTool {
             "additionalProperties": false,
             "properties": {
                 "action": { "type": "string", "enum": ["list", "status", "wait", "stop"] },
-                "id": { "type": "string", "description": "Process ID, required for status, wait and stop." },
-                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "description": "Longest time wait blocks, in seconds. Defaults to 60." },
-                "all": { "type": "boolean", "description": "Return all retained output, not only what earlier calls did not return. Defaults to false." }
+                "id": { "type": "string", "description": "Process ID (required for status/wait/stop)." },
+                "timeout_secs": { "type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "description": "Max wait seconds (default 60)." },
+                "all": { "type": "boolean", "description": "Return all retained lines instead of unread only (default false)." }
             },
             "required": ["action"]
         })
@@ -956,6 +962,7 @@ mod tests {
             secrets: vec!["example-secret".to_owned()],
             forbidden_cmds: Vec::new(),
             allowlist: None,
+            env: Default::default(),
         }
     }
 

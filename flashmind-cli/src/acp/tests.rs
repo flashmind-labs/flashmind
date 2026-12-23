@@ -324,6 +324,7 @@ impl Opener for Scripted {
             secrets: Vec::new(),
             forbidden_cmds: Vec::new(),
             allowlist: None,
+            env: Default::default(),
         }));
         let jobs = exec.jobs();
         tools.register(Arc::new(exec.process_tool()));

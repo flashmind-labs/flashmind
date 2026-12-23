@@ -106,7 +106,7 @@ impl AgentBuilder {
             compaction_override: None,
             keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
             working_dir: None,
-            allow_parallel_tool_calls: false,
+            allow_parallel_tool_calls: true,
             background_events: None,
             periodic_reminder: None,
             user_update_reminder: None,
@@ -395,7 +395,7 @@ impl Agent {
             compaction_override: None,
             keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
             working_dir: None,
-            allow_parallel_tool_calls: false,
+            allow_parallel_tool_calls: true,
             background_events: None,
             periodic_reminder: None,
             user_update_reminder: None,
@@ -1495,6 +1495,67 @@ mod tests {
 
         assert_eq!(overlap.most.load(Ordering::SeqCst), 1);
         assert_eq!(answered(&conversation), ["a", "b"]);
+    }
+
+    #[test]
+    fn tool_batches_parallelize_distinct_keys_and_serialize_conflicts() {
+        struct KeyedTool {
+            name: &'static str,
+            write: bool,
+        }
+        #[async_trait]
+        impl Tool for KeyedTool {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn description(&self) -> &str {
+                self.name
+            }
+            fn parameters(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn concurrency(
+                &self,
+                args: &serde_json::Value,
+                _working_dir: Option<&PathBuf>,
+            ) -> flashmind_types::tool::ToolConcurrency {
+                let key = args["path"].as_str().unwrap_or("").to_owned();
+                if self.write {
+                    flashmind_types::tool::ToolConcurrency::WriteKeys(vec![key])
+                } else {
+                    flashmind_types::tool::ToolConcurrency::ReadKeys(vec![key])
+                }
+            }
+            async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
+                Ok(ToolResult::success(ctx.tool_call_id, "ok"))
+            }
+        }
+        let mut agent = test_agent(Arc::new(MockProvider::new(Vec::new())));
+        agent.tools_mut().register(Arc::new(KeyedTool {
+            name: "r",
+            write: false,
+        }));
+        agent.tools_mut().register(Arc::new(KeyedTool {
+            name: "w",
+            write: true,
+        }));
+        let call = |id: &str, name: &str, path: &str| flashmind_types::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: serde_json::json!({"path": path}),
+        };
+        // Two reads of same file + write of a different file -> 1 batch;
+        // then write of `a` conflicts with earlier read of `a` -> batch 2;
+        // then second write of `a` conflicts with batch 2 -> batch 3.
+        let calls = vec![
+            call("1", "r", "a"),
+            call("2", "r", "a"),
+            call("3", "w", "b"),
+            call("4", "w", "a"),
+            call("5", "w", "a"),
+        ];
+        let batches = agent.tool_batches(&calls);
+        assert_eq!(batches.len(), 3);
     }
 
     #[tokio::test]

@@ -20,15 +20,23 @@ TASKS = [
 AGENTS = {
     "flashmind": {
         "name": "benchmarks.harbor_agent:FlashmindAgent",
-        "kwargs": {"reasoning": "high"},
+        "kwargs": {"reasoning": "medium"},
+    },
+    "pikachu": {
+        "name": "benchmarks.harbor_agent:PikachuAgent",
+        "kwargs": {"reasoning": "medium"},
     },
     "pi": {
-        "name": "pi",
-        "kwargs": {"version": "1.4.0", "reasoning_effort": "high"},
+        "name": "benchmarks.harbor_agent:PiAgent",
+        "kwargs": {"version": "1.4.0", "reasoning_effort": "medium"},
+    },
+    "hermes": {
+        "name": "benchmarks.harbor_agent:HermesAgent",
+        "kwargs": {},
     },
     "opencode": {
         "name": "opencode",
-        "kwargs": {"version": "1.19.4", "variant": "high"},
+        "kwargs": {"version": "1.19.4", "variant": "medium"},
     },
 }
 
@@ -46,8 +54,22 @@ def comparison_config(args: argparse.Namespace) -> dict:
             "model_name": f"{provider}/{model}",
             "n_concurrent": 2,
         }
+        if args.reasoning is not None:
+            key = {
+                "flashmind": "reasoning",
+                "pikachu": "reasoning",
+                "pi": "reasoning_effort",
+                "opencode": "variant",
+            }.get(name)
+            if key is not None:
+                agent["kwargs"][key] = args.reasoning
         if name == "flashmind" and args.flashmind_tools is not None:
             agent["kwargs"]["tools"] = args.flashmind_tools
+        if (
+            getattr(args, "openrouter_provider", None) is not None
+            and name in {"flashmind", "pi"}
+        ):
+            agent["kwargs"]["openrouter_provider"] = args.openrouter_provider
         agents.append(agent)
     return {
         "job_name": args.job_name,
@@ -68,6 +90,15 @@ def main() -> int:
     parser.add_argument("--agents", nargs="+", choices=AGENTS, default=list(AGENTS))
     parser.add_argument(
         "--flashmind-tools", help="Comma-separated Flashmind tool names"
+    )
+    parser.add_argument(
+        "--reasoning",
+        default="medium",
+        help="Shared reasoning effort (default: medium)",
+    )
+    parser.add_argument(
+        "--openrouter-provider",
+        help="Pin OpenRouter upstream provider tag (e.g. relace/prime) for supported agents",
     )
     parser.add_argument("--attempts", type=int, default=1)
     parser.add_argument("--all-tasks", action="store_true", help="Run all 89 tasks")

@@ -752,7 +752,7 @@ pub(crate) async fn start_session(
         jobs.outlive_session();
         // Nobody can move a long command to the background by hand, so a
         // command that would otherwise hold the turn moves there by itself.
-        jobs.background_after(std::time::Duration::from_secs(90));
+        jobs.background_after(std::time::Duration::from_secs(45));
     }
 
     let mcp_instructions = match tool_sync
@@ -810,7 +810,6 @@ pub(crate) async fn start_session(
             None => (prompt::default_prompt(&tools), true),
         },
     };
-    system_prompt.push_str(prompt::PERSONA_INSTRUCTIONS);
     if cli.prompt.is_some() {
         system_prompt.push_str(prompt::ONESHOT_INSTRUCTIONS);
     }
@@ -842,7 +841,11 @@ pub(crate) async fn start_session(
     }
 
     let auto_compact = config.auto_compact_for(model);
-    let tool_reminder = prompt::tool_reminder(&tools);
+    let tool_reminder = if cli.prompt.is_some() {
+        String::new()
+    } else {
+        prompt::tool_reminder(&tools)
+    };
     let mut agent = Agent::builder(provider.clone())
         .periodic_reminder(tool_reminder)
         // A one-shot run has no user waiting for progress, so it gets time nudges instead.
@@ -1348,9 +1351,7 @@ mod cli_tests {
             }
             assert!(tools.contains(&"exec"));
             assert_eq!(
-                startup
-                    .system_prompt
-                    .contains("`delegate`: hand a self-contained task"),
+                startup.system_prompt.contains("`delegate`:"),
                 subagent_tools
             );
             startup.tool_sync.shutdown().await;

@@ -579,6 +579,8 @@ fn convert_messages(
 
 /// With `deferred` set, tools marked deferred get `defer_loading`. The API
 /// rejects a request whose tools are all deferred, so then none are.
+/// When native `defer_loading` is unsupported and `tool_call` is registered,
+/// deferred tools are omitted so they are invoked through `tool_call`.
 fn convert_tools(
     tools: &[flashmind_types::ToolDefinition],
     deferred: bool,
@@ -586,18 +588,22 @@ fn convert_tools(
     if tools.is_empty() {
         return None;
     }
-    let deferred = deferred && tools.iter().any(|t| !t.deferred);
-    Some(
-        tools
-            .iter()
-            .map(|t| AnthropicTool {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                input_schema: t.parameters.clone(),
-                defer_loading: deferred && t.deferred,
-            })
-            .collect(),
-    )
+    let native_deferred = deferred && tools.iter().any(|t| !t.deferred);
+    let omit_deferred = !native_deferred && crate::wire_types::omit_deferred_tools(tools);
+    let converted: Vec<AnthropicTool> = tools
+        .iter()
+        .filter(|t| !(omit_deferred && t.deferred))
+        .map(|t| AnthropicTool {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            input_schema: t.parameters.clone(),
+            defer_loading: native_deferred && t.deferred,
+        })
+        .collect();
+    if converted.is_empty() {
+        return None;
+    }
+    Some(converted)
 }
 
 /// Whether `model` accepts `defer_loading` and `tool_reference`: Claude 4.5

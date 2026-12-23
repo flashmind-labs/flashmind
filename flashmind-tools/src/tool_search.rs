@@ -1,17 +1,22 @@
 //! Loads deferred tools on demand, so their schemas stay out of context
 //! until the model needs them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use flashmind_types::ContentPart;
-use flashmind_types::tool::{Tool, ToolContext, ToolRegistry, ToolResult};
+use flashmind_types::tool::{Tool, ToolConcurrency, ToolContext, ToolRegistry, ToolResult};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// Name of the tool that loads deferred tools.
+/// Name of the tool that searches deferred tools, returns their schemas, and loads them natively where supported.
 pub const TOOL_SEARCH: &str = "tool_search";
+/// Name of the tool that invokes deferred tools by name on any provider.
+pub const TOOL_CALL: &str = "tool_call";
 
 const DEFAULT_MAX_RESULTS: usize = 5;
 /// Above this many deferred tools, a server is listed by name and count only.
@@ -21,12 +26,18 @@ const MAX_LISTED_PER_SERVER: usize = 40;
 struct Entry {
     name: String,
     description: String,
+    parameters: Value,
 }
 
-/// Finds deferred tools by exact name or keyword and loads them for the
-/// model. Each loaded tool comes back as a [`ContentPart::ToolReference`].
+/// Finds deferred tools by exact name or keyword, returns their schemas, and
+/// emits [`ContentPart::ToolReference`] for providers with native expansion.
 pub struct ToolSearchTool {
     entries: Vec<Entry>,
+}
+
+/// Invokes one or more deferred tools by name with JSON arguments.
+pub struct ToolCallTool {
+    tools: HashMap<String, Arc<dyn Tool>>,
 }
 
 #[derive(Deserialize)]
@@ -36,24 +47,71 @@ struct SearchArgs {
     max_results: Option<usize>,
 }
 
-/// Register [`ToolSearchTool`] over the deferred tools in `tools`, or remove
-/// it when none are left. Call again after the deferred set changes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeferredCallItem {
+    name: String,
+    #[serde(default = "empty_object")]
+    arguments: Value,
+}
+
+fn empty_object() -> Value {
+    json!({})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallArgs {
+    calls: Option<Vec<DeferredCallItem>>,
+    name: Option<String>,
+    arguments: Option<Value>,
+}
+
+impl CallArgs {
+    fn into_calls(self) -> Result<Vec<DeferredCallItem>, String> {
+        match (self.calls, self.name) {
+            (Some(_), Some(_)) => Err("Use either calls or name/arguments, not both.".into()),
+            (Some(calls), None) if calls.is_empty() => Err("calls is empty.".into()),
+            (Some(calls), None) => Ok(calls),
+            (None, Some(name)) => Ok(vec![DeferredCallItem {
+                name,
+                arguments: self.arguments.unwrap_or_else(empty_object),
+            }]),
+            (None, None) => Err("Provide calls or name and arguments.".into()),
+        }
+    }
+}
+
+/// Register [`ToolSearchTool`] and [`ToolCallTool`] over the deferred tools in
+/// `tools`, or remove them when none are left. Call again after the deferred
+/// set changes.
 pub fn register_tool_search(tools: &mut ToolRegistry) {
-    let entries: Vec<Entry> = tools
+    let deferred: Vec<Arc<dyn Tool>> = tools
         .list()
         .into_iter()
-        .filter_map(|name| tools.get(name))
+        .filter_map(|name| tools.get(name).cloned())
         .filter(|tool| tool.deferred())
+        .collect();
+    if deferred.is_empty() {
+        tools.retain(|name| !matches!(name, TOOL_SEARCH | TOOL_CALL));
+        return;
+    }
+    let search_entries: Vec<Entry> = deferred
+        .iter()
         .map(|tool| Entry {
             name: tool.name().to_owned(),
             description: tool.description().to_owned(),
+            parameters: tool.parameters(),
         })
         .collect();
-    if entries.is_empty() {
-        tools.retain(|name| name != TOOL_SEARCH);
-    } else {
-        tools.register(Arc::new(ToolSearchTool { entries }));
-    }
+    let call_map: HashMap<String, Arc<dyn Tool>> = deferred
+        .into_iter()
+        .map(|tool| (tool.name().to_owned(), tool))
+        .collect();
+    tools.register(Arc::new(ToolSearchTool {
+        entries: search_entries,
+    }));
+    tools.register(Arc::new(ToolCallTool { tools: call_map }));
 }
 
 /// A system prompt section naming the deferred tools, or nothing when there
@@ -83,10 +141,8 @@ pub fn deferred_tools_prompt(tools: &ToolRegistry) -> String {
         return String::new();
     }
     let mut out = format!(
-        "\n\n# Deferred tools\n\nThese tools are available, but only their names are loaded. \
-         Call `{TOOL_SEARCH}` to load a tool before calling it, with `select:<name>[,<name>...]` \
-         for exact names or keywords to search names and descriptions. An MCP tool's full name \
-         is `mcp__<server>__<tool>`.\n"
+        "\n\n# Deferred tools\n\nNames only. Call `{TOOL_SEARCH}` (`select:a,b` or keywords) for \
+         schemas, then `{TOOL_CALL}` to invoke. MCP full name: `mcp__<server>__<tool>`.\n"
     );
     for (server, mut names) in servers {
         if names.len() > MAX_LISTED_PER_SERVER {
@@ -161,10 +217,7 @@ impl Tool for ToolSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Load deferred tools so you can call them. Only the names of deferred tools are listed \
-         up front; call this first to load a tool's schema. Query forms: `select:a,b` loads \
-         those exact names, keywords search names and descriptions, and `+word` requires the \
-         word in the name."
+        "Load deferred tool schemas by `select:a,b` or keywords (`+word` requires word in name). Invoke matched tools with `tool_call`."
     }
 
     fn parameters(&self) -> Value {
@@ -174,12 +227,12 @@ impl Tool for ToolSearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "`select:<name>[,<name>...]` for exact names, or keywords"
+                    "description": "`select:a,b` or keywords"
                 },
                 "max_results": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Most tools a keyword search loads (default 5)"
+                    "description": "Max matches (default 5)"
                 }
             },
             "required": ["query"]
@@ -196,23 +249,199 @@ impl Tool for ToolSearchTool {
                 format!("No deferred tools match `{}`.", args.query),
             ));
         }
-        let mut text = String::from("Loaded these tools; call them directly:");
+        let mut text = String::from("Loaded deferred tools (invoke via `tool_call`):");
         for entry in &found {
-            text.push_str(&format!("\n- {}", entry.name));
-            if let Some(line) = entry
-                .description
-                .lines()
-                .find(|line| !line.trim().is_empty())
-            {
-                text.push_str(": ");
-                text.push_str(line.trim());
-            }
+            let schema = serde_json::to_string(&entry.parameters).unwrap_or_default();
+            text.push_str(&format!(
+                "\n- {}: {}\n  parameters: {}",
+                entry.name,
+                entry.description.trim(),
+                schema
+            ));
         }
         let mut content = vec![ContentPart::Text { text }];
         content.extend(found.iter().map(|entry| ContentPart::ToolReference {
             tool_name: entry.name.clone(),
         }));
         Ok(ToolResult::success_with_content(ctx.tool_call_id, content))
+    }
+}
+
+#[async_trait]
+impl Tool for ToolCallTool {
+    fn concurrent(&self) -> bool {
+        true
+    }
+
+    fn concurrency(&self, args: &Value, working_dir: Option<&PathBuf>) -> ToolConcurrency {
+        let Ok(parsed) = serde_json::from_value::<CallArgs>(args.clone()) else {
+            return ToolConcurrency::Parallel;
+        };
+        let Ok(calls) = parsed.into_calls() else {
+            return ToolConcurrency::Parallel;
+        };
+        let mut read_keys = Vec::new();
+        let mut write_keys = Vec::new();
+        for item in calls {
+            let Some(tool) = self.tools.get(&item.name) else {
+                continue;
+            };
+            match tool.concurrency(&item.arguments, working_dir) {
+                ToolConcurrency::Parallel => {}
+                ToolConcurrency::ReadKeys(keys) => read_keys.extend(keys),
+                ToolConcurrency::WriteKeys(keys) => write_keys.extend(keys),
+                ToolConcurrency::Serial => return ToolConcurrency::Serial,
+            }
+        }
+        if !write_keys.is_empty() {
+            write_keys.extend(read_keys);
+            ToolConcurrency::WriteKeys(write_keys)
+        } else if !read_keys.is_empty() {
+            ToolConcurrency::ReadKeys(read_keys)
+        } else {
+            ToolConcurrency::Parallel
+        }
+    }
+
+    fn name(&self) -> &str {
+        TOOL_CALL
+    }
+
+    fn description(&self) -> &str {
+        "Invoke one or more deferred tools by exact name with JSON arguments."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "calls": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "name": {"type": "string"},
+                            "arguments": {"type": "object"}
+                        },
+                        "required": ["name", "arguments"]
+                    },
+                    "description": "Deferred tool calls to run (independent calls run in parallel)."
+                }
+            },
+            "required": ["calls"]
+        })
+    }
+
+    async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
+        let args: CallArgs = ctx.parse_args(TOOL_CALL)?;
+        let calls = match args.into_calls() {
+            Ok(calls) => calls,
+            Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
+        };
+
+        let make_child_ctx = |call_args: Value| {
+            let mut child = ToolContext::new(
+                ctx.tool_call_id,
+                call_args,
+                ctx.working_dir,
+                ctx.cancel_token(),
+            );
+            if let Some(llm) = ctx.llm {
+                child = child.with_llm(llm);
+            }
+            if let Some(provider) = ctx.provider.clone() {
+                child = child.with_provider(provider);
+            }
+            if let Some(progress) = ctx.progress_sender() {
+                child = child.with_progress(progress);
+            }
+            if let Some(bg) = ctx.background_request() {
+                child = child.with_background_request(bg);
+            }
+            child
+        };
+
+        if calls.len() == 1 {
+            let item = calls.into_iter().next().unwrap();
+            let Some(tool) = self.tools.get(&item.name) else {
+                return Ok(ToolResult::failure(
+                    ctx.tool_call_id,
+                    format!("Unknown deferred tool `{}`.", item.name),
+                ));
+            };
+            return tool.execute(make_child_ctx(item.arguments)).await;
+        }
+
+        let batches =
+            ToolConcurrency::partition_batches(calls.into_iter().enumerate(), |(_, item)| {
+                self.tools
+                    .get(&item.name)
+                    .map_or(ToolConcurrency::Parallel, |tool| {
+                        tool.concurrency(&item.arguments, ctx.working_dir)
+                    })
+            });
+
+        let mut outcomes: Vec<(usize, String, Result<ToolResult, String>)> = Vec::new();
+        for batch in batches {
+            let mut running: FuturesUnordered<_> = batch
+                .into_iter()
+                .map(|(idx, item)| {
+                    let tool = self.tools.get(&item.name).cloned();
+                    let child_ctx = make_child_ctx(item.arguments);
+                    let name = item.name;
+                    async move {
+                        let Some(tool) = tool else {
+                            return (idx, name, Err("Unknown deferred tool.".to_owned()));
+                        };
+                        match tool.execute(child_ctx).await {
+                            Ok(result) => (idx, name, Ok(result)),
+                            Err(error) => (idx, name, Err(format!("{error:#}"))),
+                        }
+                    }
+                })
+                .collect();
+            while let Some(done) = running.next().await {
+                outcomes.push(done);
+            }
+        }
+        outcomes.sort_unstable_by_key(|(idx, _, _)| *idx);
+
+        let mut sections = Vec::with_capacity(outcomes.len());
+        let mut diffs = Vec::new();
+        let mut last_working_dir = None;
+        let mut any_failed = false;
+        for (_, name, outcome) in outcomes {
+            match outcome {
+                Ok(result) => {
+                    if !result.is_success() {
+                        any_failed = true;
+                    }
+                    if let Some(wd) = result.working_dir() {
+                        last_working_dir = Some(wd.to_path_buf());
+                    }
+                    diffs.extend(result.diffs().iter().cloned());
+                    sections.push(format!("==> {name} <==\n{}", result.output()));
+                }
+                Err(error) => {
+                    any_failed = true;
+                    sections.push(format!("==> {name} <==\nError: {error}"));
+                }
+            }
+        }
+        let body = sections.join("\n\n");
+        let mut result = if any_failed {
+            ToolResult::failure(ctx.tool_call_id, body)
+        } else if diffs.is_empty() {
+            ToolResult::success(ctx.tool_call_id, body)
+        } else {
+            ToolResult::success_with_diffs(ctx.tool_call_id, body, diffs)
+        };
+        if let Some(wd) = last_working_dir {
+            result = result.with_working_dir(wd);
+        }
+        Ok(result)
     }
 }
 
@@ -335,10 +564,36 @@ mod tests {
     fn search_is_registered_only_with_deferred_tools() {
         let mut tools = registry();
         assert!(!tools.get(TOOL_SEARCH).unwrap().deferred());
+        assert!(!tools.get(TOOL_CALL).unwrap().deferred());
         tools.retain(|name| !name.starts_with("mcp__"));
         register_tool_search(&mut tools);
         assert!(!tools.contains(TOOL_SEARCH));
+        assert!(!tools.contains(TOOL_CALL));
         assert!(deferred_tools_prompt(&tools).is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_returns_schemas_and_call_invokes_deferred_tools() {
+        let tools = registry();
+        let cancel = CancellationToken::new();
+        let desc = search(&tools, json!({"query": "select:mcp__docs__search"})).await;
+        assert!(desc.is_success());
+        assert!(desc.output().contains("Search the documentation"));
+        assert!(desc.output().contains("\"type\":\"object\""));
+
+        let ran = tools
+            .get(TOOL_CALL)
+            .unwrap()
+            .execute(ToolContext::new(
+                "call_run",
+                json!({"calls": [{"name": "mcp__mail__send", "arguments": {}}]}),
+                None,
+                &cancel,
+            ))
+            .await
+            .unwrap();
+        assert!(ran.is_success());
+        assert_eq!(ran.output(), "ran");
     }
 
     #[test]

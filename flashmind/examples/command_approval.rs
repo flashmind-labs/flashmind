@@ -115,6 +115,7 @@ async fn main() {
         secrets: Vec::new(),
         forbidden_cmds: Vec::new(),
         allowlist: Some(allowlist.clone()),
+        env: Default::default(),
     }));
 
     let mut agent = Agent::builder(provider).tools(tools).build().await;

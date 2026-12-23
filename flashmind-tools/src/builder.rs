@@ -239,6 +239,7 @@ impl ToolBuilder {
             secrets,
             forbidden_cmds,
             allowlist: Some(allowlist),
+            env: Default::default(),
         }));
         self.registry.register(Arc::new(exec.process_tool()));
         self.registry.register(Arc::new(exec));

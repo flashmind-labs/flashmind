@@ -764,7 +764,13 @@ pub(crate) fn build_request_with_summary(
             }
         }
     }
-    let tools: Vec<_> = request.tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false})).collect();
+    let omit_deferred = crate::wire_types::omit_deferred_tools(&request.tools);
+    let tools: Vec<_> = request
+        .tools
+        .iter()
+        .filter(|t| !(omit_deferred && t.deferred))
+        .map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false}))
+        .collect();
     let mut body =
         json!({"model":request.model.capability_name(),"input":input,"stream":true,"store":false});
     body["include"] = json!(["reasoning.encrypted_content"]);

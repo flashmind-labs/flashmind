@@ -13,6 +13,7 @@ use crate::skill::{Skill, SkillProvider};
 /// Skill provider that discovers skills from filesystem directories.
 pub struct DiskSkillProvider {
     search_dirs: Vec<PathBuf>,
+    builtins: Vec<Skill>,
     skills: HashMap<String, Skill>,
 }
 
@@ -25,10 +26,23 @@ impl DiskSkillProvider {
     pub async fn discover(search_dirs: Vec<PathBuf>) -> anyhow::Result<Self> {
         let mut provider = Self {
             search_dirs,
+            builtins: Vec::new(),
             skills: HashMap::new(),
         };
         provider.refresh().await?;
         Ok(provider)
+    }
+
+    /// Attach static built-in skills as fallbacks when no disk skill has the
+    /// same name. Preserved across [`refresh`](Self::refresh).
+    pub fn with_builtins(mut self, builtins: Vec<Skill>) -> Self {
+        for skill in builtins {
+            self.skills
+                .entry(skill.meta.name.clone())
+                .or_insert_with(|| skill.clone());
+            self.builtins.push(skill);
+        }
+        self
     }
 
     /// Re-scan all search directories, replacing the current skill set.
@@ -37,6 +51,11 @@ impl DiskSkillProvider {
 
         for dir in &self.search_dirs {
             scan_dir(dir, &mut self.skills).await?;
+        }
+        for skill in &self.builtins {
+            self.skills
+                .entry(skill.meta.name.clone())
+                .or_insert_with(|| skill.clone());
         }
 
         tracing::info!(count = self.skills.len(), "skill discovery complete");
@@ -493,5 +512,38 @@ mod tests {
         let skill = provider.get("deploy").unwrap();
         assert_eq!(skill.meta.description.as_deref(), Some("from subdir"));
         assert_eq!(skill.source_path, skill_dir.join("SKILL.md"));
+    }
+
+    #[tokio::test]
+    async fn builtins_persist_across_refresh_and_yield_to_disk_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let override_dir = tmp.path().join("personas");
+        std::fs::create_dir(&override_dir).unwrap();
+        std::fs::write(
+            override_dir.join("SKILL.md"),
+            "---\nname: personas\ndescription: disk override\n---\nDisk body.",
+        )
+        .unwrap();
+
+        let mut provider = DiskSkillProvider::discover(vec![tmp.path().to_path_buf()])
+            .await
+            .unwrap()
+            .with_builtins(vec![
+                Skill::builtin("personas", "builtin desc", "Builtin personas."),
+                Skill::builtin("worktrees", "builtin worktrees", "Builtin worktrees."),
+            ]);
+
+        assert_eq!(provider.get("personas").unwrap().body, "Disk body.");
+        assert_eq!(
+            provider.get("worktrees").unwrap().body,
+            "Builtin worktrees."
+        );
+
+        provider.refresh().await.unwrap();
+        assert_eq!(provider.get("personas").unwrap().body, "Disk body.");
+        assert_eq!(
+            provider.get("worktrees").unwrap().body,
+            "Builtin worktrees."
+        );
     }
 }

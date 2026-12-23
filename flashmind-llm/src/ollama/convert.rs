@@ -140,22 +140,23 @@ pub(super) fn ensure_object(value: &serde_json::Value) -> serde_json::Value {
 
 /// Convert Flashmind tool definitions to Ollama's native function calling format.
 pub(super) fn convert_tools(tools: Vec<ToolDefinition>) -> Option<Vec<NativeTool>> {
-    if tools.is_empty() {
+    let omit_deferred = crate::wire_types::omit_deferred_tools(&tools);
+    let converted: Vec<NativeTool> = tools
+        .into_iter()
+        .filter(|t| !(omit_deferred && t.deferred))
+        .map(|t| NativeTool {
+            tool_type: "function".into(),
+            function: NativeToolFunction {
+                name: t.name,
+                description: t.description,
+                parameters: t.parameters,
+            },
+        })
+        .collect();
+    if converted.is_empty() {
         return None;
     }
-    Some(
-        tools
-            .into_iter()
-            .map(|t| NativeTool {
-                tool_type: "function".into(),
-                function: NativeToolFunction {
-                    name: t.name,
-                    description: t.description,
-                    parameters: t.parameters,
-                },
-            })
-            .collect(),
-    )
+    Some(converted)
 }
 
 // ============================================================================

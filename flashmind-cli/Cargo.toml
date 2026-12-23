@@ -69,6 +69,7 @@ base64 = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 ignore = { workspace = true }
+rusqlite = { workspace = true }
 nucleo-matcher = { workspace = true, optional = true }
 strum = { workspace = true }
 

@@ -609,13 +609,23 @@ impl From<&Message> for ApiMessage {
     }
 }
 
+/// Whether deferred tool schemas should be omitted from the wire request
+/// because `tool_call` is registered to invoke them on demand.
+pub(crate) fn omit_deferred_tools(tools: &[ToolDefinition]) -> bool {
+    tools.iter().any(|t| t.name == "tool_call")
+}
+
 /// Convert tool definitions to API tool format.
 ///
 /// Wraps each [`ToolDefinition`] in an [`ApiTool`] with `type = "function"`,
 /// which is the format expected by the [OpenAI tools parameter](https://platform.openai.com/docs/api-reference/chat/create#chat-create-tools).
+/// When `tool_call` is registered, deferred tools are omitted so their schemas
+/// stay out of context until requested via `tool_search` / `tool_call`.
 pub fn to_api_tools(tools: Vec<ToolDefinition>) -> Vec<ApiTool> {
+    let omit_deferred = omit_deferred_tools(&tools);
     tools
         .into_iter()
+        .filter(|t| !(omit_deferred && t.deferred))
         .map(|t| ApiTool {
             tool_type: "function".into(),
             function: ApiToolFunction {
@@ -827,5 +837,34 @@ mod tests {
             }
             _ => panic!("expected parts"),
         }
+    }
+
+    #[test]
+    fn to_api_tools_omits_deferred_tools_when_tool_call_is_registered() {
+        let defs = vec![
+            ToolDefinition {
+                name: "read".into(),
+                description: "Read".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                deferred: false,
+            },
+            ToolDefinition {
+                name: "tool_call".into(),
+                description: "Invoke deferred".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                deferred: false,
+            },
+            ToolDefinition {
+                name: "delegate".into(),
+                description: "Delegate".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                deferred: true,
+            },
+        ];
+        let names: Vec<String> = to_api_tools(defs)
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect();
+        assert_eq!(names, vec!["read", "tool_call"]);
     }
 }

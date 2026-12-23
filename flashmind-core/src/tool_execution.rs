@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use flashmind_types::tool::{BackgroundRequest, ToolContext, ToolResult};
+use flashmind_types::tool::{BackgroundRequest, ToolConcurrency, ToolContext, ToolResult};
 use flashmind_types::{AgentEvent, AgentStream, ContentPart, Outcome, ToolCall};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -97,27 +97,23 @@ impl CompletedToolCall {
 }
 
 impl Agent {
-    /// Group consecutive concurrent calls. Serial calls separate batches so
-    /// reads and writes keep the order requested by the model.
+    /// Group consecutive compatible concurrent calls. Serial calls and
+    /// conflicting resource accesses separate batches so same-resource reads
+    /// and writes keep the order requested by the model while independent
+    /// calls run concurrently in `FuturesUnordered`.
     pub fn tool_batches<'a>(&self, calls: &'a [ToolCall]) -> Vec<ToolBatch<'a>> {
-        let mut batches = Vec::new();
-        let mut parallel = Vec::new();
-        for call in calls {
-            if self.allow_parallel_tool_calls && self.tools().is_concurrent(call) {
-                parallel.push(call);
-            } else {
-                if !parallel.is_empty() {
-                    batches.push(ToolBatch {
-                        calls: std::mem::take(&mut parallel),
-                    });
-                }
-                batches.push(ToolBatch { calls: vec![call] });
-            }
+        if !self.allow_parallel_tool_calls {
+            return calls
+                .iter()
+                .map(|call| ToolBatch { calls: vec![call] })
+                .collect();
         }
-        if !parallel.is_empty() {
-            batches.push(ToolBatch { calls: parallel });
-        }
-        batches
+        ToolConcurrency::partition_batches(calls.iter(), |call| {
+            self.tools().concurrency(call, self.working_dir.as_ref())
+        })
+        .into_iter()
+        .map(|calls| ToolBatch { calls })
+        .collect()
     }
 
     /// Execute one batch, streaming starts and progress. Results are returned

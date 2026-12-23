@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from harbor.models.agent.context import AgentContext
-from harbor_agent import FlashmindAgent, model_parts
+from harbor_agent import FlashmindAgent, PikachuAgent, model_parts
 
 
 class HarborAgentTests(unittest.IsolatedAsyncioTestCase):
@@ -172,6 +172,64 @@ class HarborAgentTests(unittest.IsolatedAsyncioTestCase):
         for selector in ["model", "openrouter/", "unsupported/model"]:
             with self.subTest(selector=selector), self.assertRaises(ValueError):
                 model_parts(selector)
+
+
+class PikachuHarborAgentTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        binary = self.root / "pikachu"
+        binary.write_text("test pikachu")
+        self.agent = PikachuAgent(
+            logs_dir=self.root,
+            binary_path=str(binary),
+            model_name="openrouter/deepseek/deepseek-v4.1-flash-1214",
+            reasoning="high",
+            extra_env={"OPENROUTER_API_KEY": "test-key"},
+        )
+
+    async def test_openrouter_models_config_and_credentials_isolation(self):
+        prompt = "Fix 'quotes' and $(false)."
+        self.agent.exec_as_agent = AsyncMock()
+        self.agent._upload_config_text = AsyncMock()
+        context = AgentContext()
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "unrelated-key"}):
+            await self.agent.run(prompt, AsyncMock(), context)
+        call = self.agent.exec_as_agent.call_args.kwargs
+        self.assertEqual(call["env"]["OPENROUTER_API_KEY"], "test-key")
+        self.assertNotIn("ANTHROPIC_API_KEY", call["env"])
+        self.assertEqual(
+            call["env"]["PIKACHU_MODELS_FILE"], "/tmp/pikachu-harness/models.json"
+        )
+        uploads = {
+            upload.kwargs["filename"]: upload.kwargs
+            for upload in self.agent._upload_config_text.call_args_list
+        }
+        models_cfg = json.loads(uploads["models.json"]["content"])
+        or_cfg = models_cfg["providers"]["openrouter"]
+        self.assertEqual(or_cfg["api"], "openai-completions")
+        self.assertEqual(or_cfg["models"][0]["id"], "deepseek/deepseek-v4.1-flash-1214")
+        self.assertTrue(or_cfg["compat"]["reasoningEffort"])
+        self.assertNotIn("test-key", uploads["models.json"]["content"])
+        self.assertEqual(uploads["prompt.md"]["content"], prompt)
+
+    def test_usage_log_populates_tokens_and_cost(self):
+        rows = [
+            {"input": 100, "cache_read": 400, "output": 50, "cost_usd": 0.01},
+            {"input": 20, "cache_read": 500, "output": 30, "cost_usd": 0.02},
+        ]
+        with (self.root / "usage.jsonl").open("w") as stream:
+            for row in rows:
+                stream.write(json.dumps(row) + "\n")
+            stream.write("{broken")
+        context = AgentContext()
+        self.agent.populate_context_post_run(context)
+        self.assertEqual(context.n_input_tokens, 1020)
+        self.assertEqual(context.n_output_tokens, 80)
+        self.assertEqual(context.n_cache_tokens, 900)
+        self.assertAlmostEqual(context.cost_usd, 0.03)
+        self.assertEqual(context.metadata["requests"], 2)
 
 
 if __name__ == "__main__":

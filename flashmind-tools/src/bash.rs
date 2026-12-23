@@ -14,7 +14,7 @@ use metrics;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::{self, Debug, Formatter};
 #[cfg(target_os = "linux")]
 use std::fs::File;
@@ -320,11 +320,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The most bytes of one output line kept; the rest of the line is dropped.
-const MAX_LINE_BYTES: usize = 16 * 1024;
+const MAX_LINE_BYTES: usize = 4 * 1024;
 /// The most bytes kept from the start, and from the end, of one stream.
-const CAPTURE_BYTES: usize = 48 * 1024;
+const CAPTURE_BYTES: usize = 12 * 1024;
 /// The most lines kept from the start, and from the end, of one stream.
-const CAPTURE_LINES: usize = 2_000;
+const CAPTURE_LINES: usize = 100;
 /// The most bytes of a command's complete output kept for the file that
 /// holds it when its result leaves lines out.
 const FULL_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -667,12 +667,121 @@ impl InterruptPayload for CommandApproval {
 // BashTool
 // ---------------------------------------------------------------------------
 
+/// Persistent environment variable deltas across shell commands in one session.
+#[derive(Clone, Default)]
+pub struct ShellEnv {
+    state: Arc<Mutex<ShellEnvState>>,
+}
+
+#[derive(Default)]
+struct ShellEnvState {
+    overrides: BTreeMap<String, String>,
+    unsets: BTreeSet<String>,
+}
+
+const MAX_PERSISTED_ENV_VARS: usize = 256;
+const MAX_PERSISTED_ENV_VALUE_BYTES: usize = 16 * 1024;
+
+impl ShellEnv {
+    /// Snapshot the effective starting environment for a spawned command and
+    /// apply persisted overrides/unsets to `cmd`.
+    fn prepare(&self, cmd: &mut Command, defaults: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut effective: HashMap<String, String> = std::env::vars().collect();
+        for &(key, value) in defaults {
+            cmd.env(key, value);
+            effective.insert(key.to_owned(), value.to_owned());
+        }
+        let state = lock(&self.state);
+        for key in &state.unsets {
+            cmd.env_remove(key);
+            effective.remove(key);
+        }
+        for (key, value) in &state.overrides {
+            cmd.env(key, value);
+            effective.insert(key.clone(), value.clone());
+        }
+        effective
+    }
+
+    /// Update persisted deltas from a NUL-separated `env -0` snapshot captured
+    /// after a successful command.
+    fn apply_snapshot(&self, before: &HashMap<String, String>, raw: &[u8]) {
+        if raw.is_empty() {
+            return;
+        }
+        let mut after: HashMap<String, String> = HashMap::new();
+        for entry in raw.split(|&b| b == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(entry) else {
+                continue;
+            };
+            let Some((key, value)) = text.split_once('=') else {
+                continue;
+            };
+            if is_volatile_env_var(key) || value.len() > MAX_PERSISTED_ENV_VALUE_BYTES {
+                continue;
+            }
+            after.insert(key.to_owned(), value.to_owned());
+        }
+        if after.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        for (key, value) in &after {
+            if before.get(key) != Some(value) {
+                state.unsets.remove(key);
+                if state.overrides.contains_key(key)
+                    || state.overrides.len() < MAX_PERSISTED_ENV_VARS
+                {
+                    state.overrides.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        for key in before.keys() {
+            if !is_volatile_env_var(key) && !after.contains_key(key) {
+                state.overrides.remove(key);
+                if state.unsets.len() < MAX_PERSISTED_ENV_VARS {
+                    state.unsets.insert(key.clone());
+                }
+            }
+        }
+    }
+}
+
+fn is_volatile_env_var(key: &str) -> bool {
+    matches!(
+        key,
+        "_" | "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "RANDOM"
+            | "LINENO"
+            | "SECONDS"
+            | "PPID"
+            | "EUID"
+            | "UID"
+            | "GROUPS"
+            | "BASH_COMMAND"
+            | "BASH_EXECUTION_STRING"
+            | "BASH_LINENO"
+            | "BASH_SOURCE"
+            | "FUNCNAME"
+            | "PIPESTATUS"
+            | "__FLSH_CWD_FILE"
+            | "__FLSH_ENV_FILE"
+            | "__flsh_rc"
+    )
+}
+
 /// Shell command execution tool.
 pub struct BashTool {
     pub protected: Arc<ProtectedPaths>,
     pub secrets: Vec<String>,
     pub forbidden_cmds: Vec<flashmind_types::tool::ForbiddenCmd>,
     pub allowlist: Option<Arc<dyn CommandAllowList>>,
+    pub env: ShellEnv,
 }
 
 fn redact_secrets(output: &str, secrets: &[String]) -> String {
@@ -862,7 +971,7 @@ fn last_top_level_pipe(command: &str) -> Option<usize> {
 #[async_trait]
 impl Tool for BashTool {
     fn concurrent(&self) -> bool {
-        false
+        true
     }
 
     fn name(&self) -> &str {
@@ -870,14 +979,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Execute a shell command using bash, or sh if bash is unavailable. Returns stdout+stderr combined. \
-        Non-zero exit codes report as failure but output is still returned, \
-        check the output to determine actual success. \
-        Stdin is closed. Use noninteractive flags, pipes, or input redirection for commands that need input. \
-        Commands have no timeout by default. Set timeout_secs to limit a command (max 1800). \
-        Set head and/or tail to limit the output returned to you while the user sees live stdout and stderr. \
-        Use these arguments instead of piping a running command through head or tail to shorten its output. \
-        Commands already start in your working directory. Do not prefix them with cd to that directory."
+        "Run a shell command (bash/sh) in the working directory. Top-level cd and exported env vars persist across calls. Use head/tail instead of piping output; set timeout_secs for an optional limit (max 1800)."
     }
 
     fn parameters(&self) -> Value {
@@ -887,27 +989,27 @@ impl Tool for BashTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "The shell command to execute"
+                    "description": "Shell command to run."
                 },
                 "timeout_secs": {
                     "type": "integer",
-                    "description": "Optional limit in seconds (max 1800). Omit for no timeout."
+                    "description": "Optional timeout in seconds (max 1800)."
                 },
                 "tail": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 1000,
-                    "description": "Return the last N combined stdout/stderr lines, plus any requested head and the exit code. Live progress remains visible. Head and tail may total up to 1000 lines."
+                    "description": "Last N combined lines (head + tail <= 1000)."
                 },
                 "head": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 1000,
-                    "description": "Return the first N combined stdout/stderr lines, plus any requested tail and the exit code. The command still runs to completion and live progress remains visible."
+                    "description": "First N combined lines (head + tail <= 1000)."
                 },
                 "confirmed": {
                     "type": "boolean",
-                    "description": "Set true only when the user explicitly asked for this exact destructive action, after exec refused it as needing confirmation (force push, pkill, cloud deletes, recursive deletes outside the working directory). Defaults to false."
+                    "description": "Set true only after exec refuses a destructive command the user explicitly requested."
                 }
             },
             "required": ["command"]
@@ -1027,15 +1129,42 @@ impl BashTool {
             return Ok((result, None));
         }
 
+        #[cfg(unix)]
+        let cwd_tracker = (ctx.working_dir.is_some() && command_may_change_dir(&args.command))
+            .then(|| TempStateFile::new("cwd"));
+        #[cfg(not(unix))]
+        let cwd_tracker: Option<TempStateFile> = None;
+
+        #[cfg(unix)]
+        let env_tracker = command_may_change_env(&args.command).then(|| TempStateFile::new("env"));
+        #[cfg(not(unix))]
+        let env_tracker: Option<TempStateFile> = None;
+
+        let shell_script =
+            wrap_with_exit_trap(&args.command, cwd_tracker.is_some(), env_tracker.is_some());
+
+        const SHELL_DEFAULTS: &[(&str, &str)] = &[
+            ("NO_COLOR", "1"),
+            // Prevent interactive editors from blocking during git commands.
+            ("GIT_EDITOR", "true"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("EDITOR", "true"),
+            ("VISUAL", "true"),
+        ];
+        let mut before_env: Option<HashMap<String, String>> = None;
+
         let child = spawn_shell(|cmd| {
-            cmd.arg("-c")
-                .arg(&args.command)
-                .env("NO_COLOR", "1")
-                // Prevent interactive editors from blocking during git commands.
-                .env("GIT_EDITOR", "true")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("EDITOR", "true")
-                .env("VISUAL", "true");
+            cmd.arg("-c").arg(&shell_script);
+            let effective = self.env.prepare(cmd, SHELL_DEFAULTS);
+            if env_tracker.is_some() {
+                before_env = Some(effective);
+            }
+            if let Some(ref tracker) = cwd_tracker {
+                cmd.env("__FLSH_CWD_FILE", &tracker.path);
+            }
+            if let Some(ref tracker) = env_tracker {
+                cmd.env("__FLSH_ENV_FILE", &tracker.path);
+            }
 
             // No input writer is available, so reads must return EOF immediately.
             cmd.stdout(Stdio::piped())
@@ -1044,11 +1173,16 @@ impl BashTool {
                 .kill_on_drop(true);
 
             #[cfg(unix)]
-            // SAFETY: The child only calls the async-signal-safe setsid before exec.
+            // SAFETY: The child only calls async-signal-safe setsid and signal
+            // resets before exec.
             unsafe {
                 cmd.pre_exec(|| {
                     if libc::setsid() == -1 {
                         return Err(io::Error::last_os_error());
+                    }
+                    // Ensure commands never inherit SIG_IGN from a parent harness.
+                    for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGPIPE, libc::SIGTERM] {
+                        libc::signal(sig, libc::SIG_DFL);
                     }
                     Ok(())
                 });
@@ -1075,26 +1209,54 @@ impl BashTool {
         let child_stderr = child.stderr.take();
 
         let execution = async {
-            tokio::try_join!(
-                capture_output(
-                    child_stdout,
-                    Stream::Stdout,
-                    &ctx,
-                    &self.secrets,
-                    &output,
-                    handler
-                ),
-                capture_output(
-                    child_stderr,
-                    Stream::Stderr,
-                    &ctx,
-                    &self.secrets,
-                    &output,
-                    handler
-                ),
-            )
-            .context("failed to read command output")?;
-            let exit_code = match child.wait().await {
+            let stdout_fut = capture_output(
+                child_stdout,
+                Stream::Stdout,
+                &ctx,
+                &self.secrets,
+                &output,
+                handler,
+            );
+            let stderr_fut = capture_output(
+                child_stderr,
+                Stream::Stderr,
+                &ctx,
+                &self.secrets,
+                &output,
+                handler,
+            );
+            let wait_fut = child.wait();
+            tokio::pin!(stdout_fut, stderr_fut, wait_fut);
+            let mut stdout_done = false;
+            let mut stderr_done = false;
+            let mut exit_status = None;
+            let mut drain_deadline: Option<tokio::time::Instant> = None;
+            while exit_status.is_none() || (!stdout_done || !stderr_done) {
+                let expired = async {
+                    match drain_deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => pending().await,
+                    }
+                };
+                tokio::select! {
+                    res = &mut stdout_fut, if !stdout_done => {
+                        res.context("failed to read command output")?;
+                        stdout_done = true;
+                    }
+                    res = &mut stderr_fut, if !stderr_done => {
+                        res.context("failed to read command output")?;
+                        stderr_done = true;
+                    }
+                    status = &mut wait_fut, if exit_status.is_none() => {
+                        exit_status = Some(status);
+                        // Briefly drain buffered pipe data, but stop waiting if a
+                        // background descendant inherited stdout/stderr.
+                        drain_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(200));
+                    }
+                    () = expired, if drain_deadline.is_some() => break,
+                }
+            }
+            let exit_code = match exit_status.expect("wait_fut resolved before loop exit") {
                 Ok(status) => status.code().unwrap_or(-1),
                 Err(error) => {
                     tracing::warn!(%error, "exec: command execution error");
@@ -1113,15 +1275,27 @@ impl BashTool {
 
             let (combined, full) = lock(&output).take();
             record_exec(start);
-            Ok((
-                self.command_result(
-                    ctx.tool_call_id,
-                    format!("[exit code: {}]\n{}", exit_code, combined.trim()),
-                    full,
-                    exit_code == 0,
-                ),
-                leftovers,
-            ))
+            let next_cwd = if exit_code == 0 {
+                if let (Some(tracker), Some(before)) = (&env_tracker, &before_env)
+                    && let Ok(bytes) = std::fs::read(&tracker.path)
+                {
+                    self.env.apply_snapshot(before, &bytes);
+                }
+                cwd_tracker
+                    .as_ref()
+                    .and_then(|tracker| tracker.changed_dir(working_dir))
+            } else {
+                None
+            };
+            let mut body = format!("[exit code: {}]\n{}", exit_code, combined.trim());
+            if let Some(ref new_dir) = next_cwd {
+                body.push_str(&format!("\n[cwd: {}]", new_dir.display()));
+            }
+            let mut result = self.command_result(ctx.tool_call_id, body, full, exit_code == 0);
+            if let Some(new_dir) = next_cwd {
+                result = result.with_working_dir(new_dir);
+            }
+            Ok((result, leftovers))
         };
         let timeout = async {
             match args.timeout_secs {
@@ -1159,8 +1333,241 @@ impl BashTool {
     }
 }
 
+/// Prefix `command` with an `EXIT` trap that records final `cwd` and/or `env`
+/// on exit code 0 without altering the shell's exit status.
+fn wrap_with_exit_trap(command: &str, track_cwd: bool, track_env: bool) -> String {
+    let mut actions = Vec::new();
+    if track_cwd {
+        actions.push(r#"pwd -P > "${__FLSH_CWD_FILE:-}" 2>/dev/null"#);
+    }
+    if track_env {
+        actions.push(r#"env -0 > "${__FLSH_ENV_FILE:-}" 2>/dev/null"#);
+    }
+    if actions.is_empty() {
+        return command.to_owned();
+    }
+    format!(
+        "trap '__flsh_rc=$?; if [ \"$__flsh_rc\" -eq 0 ]; then {}; fi; exit \"$__flsh_rc\"' EXIT\n{command}",
+        actions.join("; ")
+    )
+}
+
+/// Temporary file path recording shell state (cwd or env) on exit, removed
+/// automatically when dropped.
+struct TempStateFile {
+    path: PathBuf,
+}
+
+impl TempStateFile {
+    #[cfg(unix)]
+    fn new(kind: &str) -> Self {
+        Self {
+            path: std::env::temp_dir().join(format!("flsh-{kind}-{}.tmp", uuid::Uuid::new_v4())),
+        }
+    }
+
+    fn changed_dir(&self, previous: &Path) -> Option<PathBuf> {
+        let raw = std::fs::read_to_string(&self.path).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let next = PathBuf::from(trimmed);
+        if !next.is_dir() {
+            return None;
+        }
+        let prev_canon = std::fs::canonicalize(previous).unwrap_or_else(|_| previous.to_path_buf());
+        let next_canon = std::fs::canonicalize(&next).unwrap_or_else(|_| next.clone());
+        (next_canon != prev_canon).then_some(next)
+    }
+}
+
+impl Drop for TempStateFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Whether `command` may mutate exported environment variables (`export`,
+/// `unset`, `source`, dot-source `. `, or an assignment with `=`).
+#[cfg(unix)]
+fn command_may_change_env(command: &str) -> bool {
+    command.contains('=')
+        || contains_shell_word(command, &[b"export", b"unset", b"source"])
+        || command.starts_with(". ")
+        || command.contains("\n. ")
+        || command.contains("; . ")
+        || command.contains("&& . ")
+        || command.contains("|| . ")
+}
+
+/// Whether `command` contains a shell directory-change word (`cd`, `pushd`, `popd`).
+#[cfg(unix)]
+fn command_may_change_dir(command: &str) -> bool {
+    contains_shell_word(command, &[b"cd", b"pushd", b"popd"])
+}
+
+#[cfg(unix)]
+fn contains_shell_word(command: &str, words: &[&[u8]]) -> bool {
+    let bytes = command.as_bytes();
+    for word in words {
+        let mut from = 0;
+        while from + word.len() <= bytes.len() {
+            if let Some(rel) = bytes[from..].windows(word.len()).position(|w| w == *word) {
+                let start = from + rel;
+                let end = start + word.len();
+                let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+                let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+                if before_ok && after_ok {
+                    return true;
+                }
+                from = start + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'/'
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn top_level_cd_updates_result_working_dir() {
+        let root = tempdir().unwrap();
+        let sub = root.path().join("nested");
+        std::fs::create_dir(&sub).unwrap();
+        let tool = BashTool {
+            protected: Arc::new(ProtectedPaths::new(root.path())),
+            secrets: vec![],
+            forbidden_cmds: vec![],
+            allowlist: None,
+            env: Default::default(),
+        };
+        let cancel = CancellationToken::new();
+        let root_path = root.path().to_path_buf();
+        let ctx = ToolContext::new(
+            "call_cd",
+            json!({"command": "cd nested && pwd"}),
+            Some(&root_path),
+            &cancel,
+        );
+        let result = tool.execute(ctx).await.unwrap();
+        assert!(result.is_success(), "{}", result.output());
+        assert_eq!(
+            result
+                .working_dir()
+                .map(std::fs::canonicalize)
+                .transpose()
+                .unwrap(),
+            Some(std::fs::canonicalize(&sub).unwrap())
+        );
+        assert!(result.output().contains("[cwd:"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exported_env_persists_and_unset_removes_across_calls() {
+        let root = tempdir().unwrap();
+        let tool = BashTool {
+            protected: Arc::new(ProtectedPaths::new(root.path())),
+            secrets: vec![],
+            forbidden_cmds: vec![],
+            allowlist: None,
+            env: Default::default(),
+        };
+        let cancel = CancellationToken::new();
+        let root_path = root.path().to_path_buf();
+
+        let set = tool
+            .execute(ToolContext::new(
+                "call_1",
+                json!({"command": "export FLSH_TEST_PERSIST=hello_world"}),
+                Some(&root_path),
+                &cancel,
+            ))
+            .await
+            .unwrap();
+        assert!(set.is_success(), "{}", set.output());
+
+        let read = tool
+            .execute(ToolContext::new(
+                "call_2",
+                json!({"command": "printf '%s' \"$FLSH_TEST_PERSIST\""}),
+                Some(&root_path),
+                &cancel,
+            ))
+            .await
+            .unwrap();
+        assert!(read.is_success(), "{}", read.output());
+        assert!(read.output().contains("hello_world"), "{}", read.output());
+
+        let unset = tool
+            .execute(ToolContext::new(
+                "call_3",
+                json!({"command": "unset FLSH_TEST_PERSIST"}),
+                Some(&root_path),
+                &cancel,
+            ))
+            .await
+            .unwrap();
+        assert!(unset.is_success(), "{}", unset.output());
+
+        let after = tool
+            .execute(ToolContext::new(
+                "call_4",
+                json!({"command": "printf '%s' \"${FLSH_TEST_PERSIST:-MISSING}\""}),
+                Some(&root_path),
+                &cancel,
+            ))
+            .await
+            .unwrap();
+        assert!(after.is_success(), "{}", after.output());
+        assert!(after.output().contains("MISSING"), "{}", after.output());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_child_holding_stdout_does_not_hang_exec() {
+        let root = tempdir().unwrap();
+        let tool = BashTool {
+            protected: Arc::new(ProtectedPaths::new(root.path())),
+            secrets: vec![],
+            forbidden_cmds: vec![],
+            allowlist: None,
+            env: Default::default(),
+        };
+        let cancel = CancellationToken::new();
+        let root_path = root.path().to_path_buf();
+
+        let started = Instant::now();
+        let (result, group) = tool
+            .execute_with_output(
+                ToolContext::new(
+                    "call_bg_pipe",
+                    json!({"command": "sleep 30 & echo started"}),
+                    Some(&root_path),
+                    &cancel,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        drop(group);
+        assert!(result.is_success(), "{}", result.output());
+        assert!(result.output().contains("started"), "{}", result.output());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
     #[test]
     fn bash_args_rejects_unknown_fields() {
         let error = serde_json::from_value::<BashArgs>(json!({"unexpected_parameter": true}))
@@ -1329,6 +1736,7 @@ mod tests {
             secrets: vec!["supersecretapikey123".to_string()],
             forbidden_cmds: Vec::new(),
             allowlist: None,
+            env: Default::default(),
         };
         let command = format!(
             "printf '%{}s%s\\n' '' supersecretapikey123",
@@ -2013,7 +2421,7 @@ read -r line <&3"#,
             // 1000-byte lines fill the byte limit before the line limit.
             (
                 json!({"command": "seq -f '%01000.0f' 1 200"}),
-                "[102 lines omitted]",
+                "[176 lines omitted]",
             ),
         ] {
             let call = flashmind_types::ToolCall {
@@ -2032,7 +2440,7 @@ read -r line <&3"#,
                 .map(|(_, path)| path.trim_end_matches(']'))
                 .unwrap_or_else(|| panic!("no saved file: {note}"));
             let saved = std::fs::read_to_string(path).unwrap();
-            let expected: String = if marker.contains("102") {
+            let expected: String = if marker.contains("176") {
                 (1..=200).map(|n| format!("{n:01000}\n")).collect()
             } else {
                 (1..=10).map(|n| format!("{n}\n")).collect()
@@ -2056,6 +2464,7 @@ read -r line <&3"#,
             secrets: Vec::new(),
             forbidden_cmds: Vec::new(),
             allowlist: None,
+            env: Default::default(),
         }
     }
 
@@ -2193,6 +2602,7 @@ read -r line <&3"#,
             secrets: vec!["supersecretapikey123".to_string()],
             forbidden_cmds: Vec::new(),
             allowlist: None,
+            env: Default::default(),
         };
         let args = json!({ "command": "echo supersecretapikey123" });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
@@ -2215,6 +2625,7 @@ read -r line <&3"#,
                 reconsider: false,
             }],
             allowlist: None,
+            env: Default::default(),
         };
         let args = json!({ "command": "cat /etc/hosts" });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
@@ -2236,6 +2647,7 @@ read -r line <&3"#,
                 reconsider: false,
             }],
             allowlist: None,
+            env: Default::default(),
         };
         let args = json!({ "command": "echo hello" });
         let result = crate::tests::execute_tool(&tool, "test-id", args)

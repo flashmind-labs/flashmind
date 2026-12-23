@@ -234,6 +234,16 @@ pub fn apply_edits(content: &str, edits: &[TextEdit]) -> Result<AppliedEdits, St
         let starts = overlapping_matches(&current, &edit.old_string);
         match starts.len() {
             0 => {
+                if let Some((next, count)) = fuzzy_replace(
+                    &current,
+                    &edit.old_string,
+                    &edit.new_string,
+                    edit.replace_all,
+                ) {
+                    replacements += count;
+                    current = next;
+                    continue;
+                }
                 return Err(format!(
                     "{label}old_string not found.\n{}",
                     nearest_lines(&current, &edit.old_string)
@@ -265,6 +275,371 @@ pub fn apply_edits(content: &str, edits: &[TextEdit]) -> Result<AppliedEdits, St
         content: current,
         replacements,
     })
+}
+
+/// Safe fallback matching when exact substring replacement finds 0 matches:
+/// 1. CRLF/LF line-ending normalization.
+/// 2. Line-by-line match ignoring trailing whitespace.
+/// 3. Line-by-line match ignoring leading/trailing indentation (unique match
+///    only), preserving the file's indentation on replacement lines.
+/// 4. Unicode punctuation / smart-quote normalization (unique match only).
+/// 5. Collapsed internal whitespace per line (unique match only).
+/// 6. Blank-line-insensitive block match (unique match only, >= 2 non-blank lines).
+/// 7. Double-escaped `\n`/`\t` unescaping when the file has real newlines (unique match only).
+fn fuzzy_replace(
+    content: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<(String, usize)> {
+    // 1. Line-ending normalization (CRLF file vs LF old_string).
+    if content.contains("\r\n") && !old_string.contains("\r\n") && old_string.contains('\n') {
+        let crlf_old = old_string.replace('\n', "\r\n");
+        let crlf_new = new_string.replace('\n', "\r\n");
+        let starts = overlapping_matches(content, &crlf_old);
+        if starts.len() == 1 || (replace_all && !starts.is_empty()) {
+            let count = if replace_all {
+                content.matches(&crlf_old).count()
+            } else {
+                1
+            };
+            let next = if replace_all {
+                content.replace(&crlf_old, &crlf_new)
+            } else {
+                content.replacen(&crlf_old, &crlf_new, 1)
+            };
+            return Some((next, count));
+        }
+    }
+
+    let line_spans = line_byte_spans(content);
+    let old_lines: Vec<&str> = split_match_lines(old_string);
+    if old_lines.is_empty() || old_lines.len() > line_spans.len() {
+        // Still allow escape-normalized fallback if old_string is a single
+        // line with literal `\n` escapes.
+        if !replace_all && let Some(res) = try_escape_normalized(content, old_string, new_string) {
+            return Some(res);
+        }
+        return None;
+    }
+    let old_trailing_nl = old_string.ends_with('\n');
+    let line_ending = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    // 2. Trailing-whitespace-insensitive line match.
+    let mut trimmed_end_hits = Vec::new();
+    for start in 0..=line_spans.len() - old_lines.len() {
+        let all_match = old_lines.iter().enumerate().all(|(offset, wanted)| {
+            let (s, text_end, _) = line_spans[start + offset];
+            content[s..text_end].trim_end() == wanted.trim_end()
+        });
+        if all_match {
+            trimmed_end_hits.push(start);
+        }
+    }
+    if trimmed_end_hits.len() == 1 || (replace_all && !trimmed_end_hits.is_empty()) {
+        // Apply from last to first so earlier byte ranges stay valid.
+        let mut out = content.to_owned();
+        let mut applied = 0usize;
+        let mut prev_start = usize::MAX;
+        for &start in trimmed_end_hits.iter().rev() {
+            if start + old_lines.len() > prev_start {
+                continue;
+            }
+            prev_start = start;
+            let (byte_start, byte_end) =
+                span_bounds(&line_spans, start, old_lines.len(), old_trailing_nl);
+            let replacement = format_replacement(new_string, line_ending, old_trailing_nl);
+            out.replace_range(byte_start..byte_end, &replacement);
+            applied += 1;
+        }
+        if applied > 0 {
+            return Some((out, applied));
+        }
+    }
+
+    // Remaining strategies are unique-match-only and require non-blank content.
+    if replace_all || !old_lines.iter().any(|l| !l.trim().is_empty()) {
+        return None;
+    }
+
+    // 3-5. Unique line-window matches: indentation, unicode punctuation, collapsed whitespace.
+    let line_matchers: [fn(&str, &str) -> bool; 3] = [
+        |a, b| a.trim() == b.trim(),
+        |a, b| normalize_unicode_punct(a.trim()) == normalize_unicode_punct(b.trim()),
+        |a, b| collapse_ws(&normalize_unicode_punct(a)) == collapse_ws(&normalize_unicode_punct(b)),
+    ];
+    for matcher in line_matchers {
+        if let Some(res) = unique_line_window_replace(
+            content,
+            &line_spans,
+            &old_lines,
+            new_string,
+            line_ending,
+            old_trailing_nl,
+            matcher,
+        ) {
+            return Some(res);
+        }
+    }
+
+    // 6. Blank-line-insensitive unique block match (>= 2 non-blank lines).
+    if let Some(res) = blank_line_insensitive_replace(
+        content,
+        &line_spans,
+        &old_lines,
+        new_string,
+        line_ending,
+        old_trailing_nl,
+    ) {
+        return Some(res);
+    }
+
+    // 7. Escape-normalized match (literal `\n` / `\t` in old_string).
+    try_escape_normalized(content, old_string, new_string)
+}
+
+fn unique_line_window_replace(
+    content: &str,
+    line_spans: &[(usize, usize, usize)],
+    old_lines: &[&str],
+    new_string: &str,
+    line_ending: &str,
+    old_trailing_nl: bool,
+    matches_line: impl Fn(&str, &str) -> bool,
+) -> Option<(String, usize)> {
+    let mut hits = Vec::new();
+    for start in 0..=line_spans.len() - old_lines.len() {
+        let all_match = old_lines.iter().enumerate().all(|(offset, wanted)| {
+            let (s, text_end, _) = line_spans[start + offset];
+            matches_line(&content[s..text_end], wanted)
+        });
+        if all_match {
+            hits.push(start);
+            if hits.len() > 1 {
+                return None;
+            }
+        }
+    }
+    let [start] = hits.as_slice() else {
+        return None;
+    };
+    let start = *start;
+    let first_non_empty = old_lines.iter().position(|l| !l.trim().is_empty())?;
+    let old_indent = leading_whitespace(old_lines[first_non_empty]);
+    let (s, text_end, _) = line_spans[start + first_non_empty];
+    let target_indent = leading_whitespace(&content[s..text_end]);
+    let reindented = reindent_block(new_string, old_indent, target_indent);
+    let (byte_start, byte_end) = span_bounds(line_spans, start, old_lines.len(), old_trailing_nl);
+    let replacement = format_replacement(&reindented, line_ending, old_trailing_nl);
+    let mut out = content.to_owned();
+    out.replace_range(byte_start..byte_end, &replacement);
+    Some((out, 1))
+}
+
+fn blank_line_insensitive_replace(
+    content: &str,
+    line_spans: &[(usize, usize, usize)],
+    old_lines: &[&str],
+    new_string: &str,
+    line_ending: &str,
+    old_trailing_nl: bool,
+) -> Option<(String, usize)> {
+    let wanted: Vec<&str> = old_lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if wanted.len() < 2 {
+        return None;
+    }
+    let file_non_blank: Vec<(usize, &str)> = line_spans
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(s, text_end, _))| {
+            let line = &content[s..text_end];
+            (!line.trim().is_empty()).then_some((idx, line))
+        })
+        .collect();
+    if wanted.len() > file_non_blank.len() {
+        return None;
+    }
+    let mut hits = Vec::new();
+    for pos in 0..=file_non_blank.len() - wanted.len() {
+        let all_match = wanted.iter().enumerate().all(|(offset, w)| {
+            normalize_unicode_punct(file_non_blank[pos + offset].1.trim())
+                == normalize_unicode_punct(w.trim())
+        });
+        if all_match {
+            let first_line_idx = file_non_blank[pos].0;
+            let last_line_idx = file_non_blank[pos + wanted.len() - 1].0;
+            hits.push((first_line_idx, last_line_idx));
+            if hits.len() > 1 {
+                return None;
+            }
+        }
+    }
+    let [(first_idx, last_idx)] = hits.as_slice() else {
+        return None;
+    };
+    let old_indent = leading_whitespace(wanted[0]);
+    let (s, text_end, _) = line_spans[*first_idx];
+    let target_indent = leading_whitespace(&content[s..text_end]);
+    let reindented = reindent_block(new_string, old_indent, target_indent);
+    let len = *last_idx - *first_idx + 1;
+    let (byte_start, byte_end) = span_bounds(line_spans, *first_idx, len, old_trailing_nl);
+    let replacement = format_replacement(&reindented, line_ending, old_trailing_nl);
+    let mut out = content.to_owned();
+    out.replace_range(byte_start..byte_end, &replacement);
+    Some((out, 1))
+}
+
+fn try_escape_normalized(
+    content: &str,
+    old_string: &str,
+    new_string: &str,
+) -> Option<(String, usize)> {
+    if !(old_string.contains("\\n") || old_string.contains("\\t")) {
+        return None;
+    }
+    let unescaped_old = old_string.replace("\\n", "\n").replace("\\t", "\t");
+    if unescaped_old == old_string {
+        return None;
+    }
+    let starts = overlapping_matches(content, &unescaped_old);
+    if starts.len() != 1 {
+        return None;
+    }
+    let unescaped_new = new_string.replace("\\n", "\n").replace("\\t", "\t");
+    Some((content.replacen(&unescaped_old, &unescaped_new, 1), 1))
+}
+
+fn normalize_unicode_punct(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => out.push('\''),
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => out.push('"'),
+            '\u{2013}' | '\u{2014}' | '\u{2212}' => out.push('-'),
+            '\u{00A0}' | '\u{2007}' | '\u{202F}' => out.push(' '),
+            '\u{200B}' | '\u{FEFF}' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn collapse_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_ws = false;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
+/// For each line in `content`, returns `(start, end_without_eol, end_with_eol)`.
+fn line_byte_spans(content: &str) -> Vec<(usize, usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let text_end = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            spans.push((start, text_end, i + 1));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        spans.push((start, bytes.len(), bytes.len()));
+    }
+    spans
+}
+
+fn split_match_lines(text: &str) -> Vec<&str> {
+    let stripped = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    stripped
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect()
+}
+
+fn span_bounds(
+    spans: &[(usize, usize, usize)],
+    start: usize,
+    len: usize,
+    include_trailing_nl: bool,
+) -> (usize, usize) {
+    let byte_start = spans[start].0;
+    let last = spans[start + len - 1];
+    let byte_end = if include_trailing_nl { last.2 } else { last.1 };
+    (byte_start, byte_end)
+}
+
+fn format_replacement(text: &str, line_ending: &str, include_trailing_nl: bool) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    let body = if include_trailing_nl {
+        normalized
+    } else {
+        normalized
+            .strip_suffix('\n')
+            .unwrap_or(&normalized)
+            .to_owned()
+    };
+    if line_ending == "\r\n" {
+        body.replace('\n', "\r\n")
+    } else {
+        body
+    }
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    let len = line.len() - line.trim_start().len();
+    &line[..len]
+}
+
+fn reindent_block(text: &str, old_indent: &str, target_indent: &str) -> String {
+    if old_indent == target_indent {
+        return text.to_owned();
+    }
+    let trailing_nl = text.ends_with('\n');
+    let mut lines: Vec<String> = split_match_lines(text)
+        .into_iter()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                let rest = line.strip_prefix(old_indent).unwrap_or(line);
+                format!("{target_indent}{rest}")
+            }
+        })
+        .collect();
+    let mut out = lines.join("\n");
+    if trailing_nl {
+        out.push('\n');
+    }
+    lines.clear();
+    out
 }
 
 /// Byte offsets of every match of `needle`, including overlapping ones, so
@@ -873,5 +1248,119 @@ fn other() {}
                 .output()
                 .contains("     1 | actual file content here")
         );
+    }
+
+    #[test]
+    fn apply_edits_fuzzy_fallback_handles_indentation_trailing_space_and_crlf() {
+        // Indentation mismatch preserves target indentation.
+        let src = "fn main() {\n    let x = 1;\n    let y = 2;\n}\n";
+        let applied = apply_edits(
+            src,
+            &[TextEdit {
+                old_string: "let x = 1;\nlet y = 2;".into(),
+                new_string: "let x = 10;\nlet y = 20;".into(),
+                replace_all: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            applied.content,
+            "fn main() {\n    let x = 10;\n    let y = 20;\n}\n"
+        );
+
+        // Trailing whitespace mismatch succeeds uniquely.
+        let trailing = "alpha   \nbeta\n";
+        let applied = apply_edits(
+            trailing,
+            &[TextEdit {
+                old_string: "alpha\nbeta".into(),
+                new_string: "gamma\nbeta".into(),
+                replace_all: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied.content, "gamma\nbeta\n");
+
+        // CRLF file with LF old_string preserves CRLF.
+        let crlf = "one\r\ntwo\r\nthree\r\n";
+        let applied = apply_edits(
+            crlf,
+            &[TextEdit {
+                old_string: "one\ntwo".into(),
+                new_string: "ONE\nTWO".into(),
+                replace_all: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied.content, "ONE\r\nTWO\r\nthree\r\n");
+
+        // Ambiguous indentation-only match still fails safely.
+        let dup = "    x = 1\n        x = 1\n";
+        assert!(
+            apply_edits(
+                dup,
+                &[TextEdit {
+                    old_string: "x = 1".into(),
+                    new_string: "x = 2".into(),
+                    replace_all: false,
+                }]
+            )
+            .is_err()
+        );
+
+        // Smart quotes / unicode dashes normalize uniquely.
+        let quotes = "let msg = \"hello - world\";\n";
+        let applied = apply_edits(
+            quotes,
+            &[TextEdit {
+                old_string: "let msg = \u{201C}hello \u{2014} world\u{201D};".into(),
+                new_string: "let msg = \"hi\";".into(),
+                replace_all: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied.content, "let msg = \"hi\";\n");
+
+        // Collapsed internal whitespace matches uniquely.
+        let spaced = "    let   value   =   42;\n";
+        let applied = apply_edits(
+            spaced,
+            &[TextEdit {
+                old_string: "let value = 42;".into(),
+                new_string: "let value = 99;".into(),
+                replace_all: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied.content, "    let value = 99;\n");
+
+        // Blank-line-insensitive block match preserves indentation.
+        let blanks = "    fn a() {\n        step1();\n\n        step2();\n    }\n";
+        let applied = apply_edits(
+            blanks,
+            &[TextEdit {
+                old_string: "step1();\nstep2();".into(),
+                new_string: "step1();\nstep3();".into(),
+                replace_all: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            applied.content,
+            "    fn a() {\n        step1();\n        step3();\n    }\n"
+        );
+
+        // Literal escaped `\n` in old_string unescapes when unique.
+        let multi = "first()\nsecond()\n";
+        let applied = apply_edits(
+            multi,
+            &[TextEdit {
+                old_string: "first()\\nsecond()".into(),
+                new_string: "first()\\nthird()".into(),
+                replace_all: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied.content, "first()\nthird()\n");
     }
 }
