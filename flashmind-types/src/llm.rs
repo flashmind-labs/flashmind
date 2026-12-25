@@ -902,6 +902,8 @@ pub trait LlmProvider: Send + Sync {
 
     /// Generate a video. Returns a stream that yields progress updates as
     /// [`StreamEvent::ContentDelta`] and the final video as [`StreamEvent::FileAttachment`].
+    /// A provider that reports the charge yields it as `billed_usd` in a
+    /// [`StreamEvent::Usage`], before the video.
     /// Default implementation returns an error.
     fn generate_video(&self, _request: VideoGenRequest) -> CompletionStream {
         Box::pin(futures_util::stream::once(async move {

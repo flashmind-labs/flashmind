@@ -10,8 +10,11 @@ mod cache;
 mod credits;
 mod native;
 mod transcription;
+mod video;
+mod video_catalog;
 
 pub use transcription::{TimestampGranularity, TranscriptionOptions, TranscriptionResponse};
+pub use video_catalog::{VideoModelInfo, VideoPriceQuery};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +37,6 @@ use crate::http::{
 };
 use crate::request_builder::{OpenAiCompatRequest, RequestConfig, build_openai_compat_request};
 use crate::sse::{completion_request_error, stream_timeouts_for_model, tracked_sse_stream};
-use crate::video_progress::JobProgress;
 use crate::wire_types::{ApiCacheControl, ApiImageUrl};
 use crate::{ContextWindowCache, oss_capabilities};
 use cache::CacheScheme;
@@ -1646,39 +1648,8 @@ impl LlmProvider for OpenRouterProvider {
     }
 
     fn generate_video(&self, request: flashmind_types::VideoGenRequest) -> CompletionStream {
-        self.generate_video_impl(request)
+        self.video_stream(request)
     }
-}
-
-// ============================================================================
-// Video Generation — wire types for the OpenRouter videos API
-// ============================================================================
-
-#[derive(Serialize)]
-struct ApiVideoGenRequest {
-    model: String,
-    #[serde(rename = "prompt")]
-    description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    resolution: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aspect_ratio: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    duration: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    generate_audio: Option<bool>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    frame_images: Vec<ApiFrameImage>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    input_references: Vec<ApiInputReference>,
-}
-
-#[derive(Serialize)]
-struct ApiFrameImage {
-    #[serde(rename = "type")]
-    content_type: String,
-    image_url: ApiImageUrl,
-    frame_type: String,
 }
 
 #[derive(Serialize)]
@@ -1688,274 +1659,7 @@ enum ApiInputReference {
     VideoUrl { video_url: ApiImageUrl },
 }
 
-impl From<flashmind_types::VideoGenRequest> for ApiVideoGenRequest {
-    fn from(r: flashmind_types::VideoGenRequest) -> Self {
-        Self {
-            model: r.model,
-            description: r.description,
-            resolution: r.resolution,
-            aspect_ratio: r.aspect_ratio,
-            duration: r.duration,
-            generate_audio: r.generate_audio,
-            frame_images: r
-                .frame_images
-                .into_iter()
-                .map(|f| ApiFrameImage {
-                    content_type: "image_url".into(),
-                    image_url: ApiImageUrl { url: f.url },
-                    frame_type: f.frame_type,
-                })
-                .collect(),
-            input_references: r
-                .input_references
-                .into_iter()
-                .map(|url| ApiInputReference::ImageUrl {
-                    image_url: ApiImageUrl { url },
-                })
-                .chain(
-                    r.video_references
-                        .into_iter()
-                        .map(|url| ApiInputReference::VideoUrl {
-                            video_url: ApiImageUrl { url },
-                        }),
-                )
-                .collect(),
-        }
-    }
-}
-
-const OPENROUTER_VIDEOS_URL: &str = "https://openrouter.ai/api/v1/videos";
-
-fn video_download_request(
-    client: &Client,
-    api_key: &str,
-    job_id: &str,
-    unsigned_url: Option<&str>,
-) -> anyhow::Result<RequestBuilder> {
-    if let Some(raw) = unsigned_url {
-        let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("invalid video download URL"))?;
-        anyhow::ensure!(url.scheme() == "https", "video download URL must use HTTPS");
-        Ok(client.get(url))
-    } else {
-        let mut url = Url::parse(OPENROUTER_VIDEOS_URL)?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("invalid video API URL"))?
-            .push(job_id)
-            .push("content");
-        Ok(client.get(url).bearer_auth(api_key))
-    }
-}
-
 impl OpenRouterProvider {
-    fn generate_video_impl(&self, request: flashmind_types::VideoGenRequest) -> CompletionStream {
-        let client = self.client.clone();
-        let api_key = self.api_key.clone();
-        let body = ApiVideoGenRequest::from(request);
-        let extra_args = self.extra_args.clone();
-
-        Box::pin(stream! {
-            let body = match serde_json::to_value(body).map_err(anyhow::Error::from)
-                .and_then(|body| crate::http::add_extra_args(body, &extra_args)) {
-                Ok(body) => body,
-                Err(error) => { yield Err(error); return; }
-            };
-
-            yield Ok(StreamEvent::ContentDelta("Submitting video generation job...\n".into()));
-
-            let resp = match client
-                .post(OPENROUTER_VIDEOS_URL)
-                .bearer_auth(&api_key)
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    yield Err(anyhow::anyhow!("Video generation request failed: {e}"));
-                    return;
-                }
-            };
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                yield Err(anyhow::anyhow!("Video generation API error ({status}): {text}"));
-                return;
-            }
-
-            #[derive(Deserialize)]
-            struct SubmitResponse {
-                id: Option<String>,
-                error: Option<serde_json::Value>,
-            }
-
-            let text = resp.text().await.unwrap_or_default();
-            tracing::debug!("Received video submission response");
-            let job: SubmitResponse = match serde_json::from_str(&text) {
-                Ok(j) => j,
-                Err(e) => {
-                    yield Err(anyhow::anyhow!("Failed to parse video job response: {e}\nBody: {text}"));
-                    return;
-                }
-            };
-
-            if let Some(err) = job.error {
-                let msg = err.get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("unknown error");
-                yield Err(anyhow::anyhow!("Video generation API error: {msg}"));
-                return;
-            }
-
-            let job_id = match job.id {
-                Some(id) => id,
-                None => {
-                    yield Err(anyhow::anyhow!("Video generation response missing job ID. Body: {text}"));
-                    return;
-                }
-            };
-
-            yield Ok(StreamEvent::ContentDelta(format!("Video job submitted: {}\n", job_id)));
-
-            let poll_interval = Duration::from_secs(5);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
-            let mut progress = JobProgress::new();
-
-            loop {
-                tokio::time::sleep(poll_interval).await;
-
-                if tokio::time::Instant::now() > deadline {
-                    yield Err(anyhow::anyhow!("Video generation timed out after 10 minutes"));
-                    return;
-                }
-
-                let poll_url = format!("{}/{}", OPENROUTER_VIDEOS_URL, job_id);
-                let poll_resp = match client
-                    .get(&poll_url)
-                    .bearer_auth(&api_key)
-                    .send()
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!("Video poll failed: {e}");
-                        continue;
-                    }
-                };
-
-                if !poll_resp.status().is_success() {
-                    tracing::warn!("Video poll returned status {}", poll_resp.status());
-                    continue;
-                }
-
-                let poll_body = match poll_resp.text().await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        tracing::warn!("Failed to read poll response: {e}");
-                        continue;
-                    }
-                };
-
-                tracing::debug!("Received video status");
-
-                #[derive(Deserialize)]
-                struct PollResponse {
-                    id: String,
-                    status: String,
-                    #[serde(default)]
-                    unsigned_urls: Vec<String>,
-                    #[serde(default)]
-                    error: Option<String>,
-                }
-
-                let poll: PollResponse = match serde_json::from_str(&poll_body) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!("Failed to parse poll response: {e}");
-                        continue;
-                    }
-                };
-
-                match poll.status.as_str() {
-                    "completed" => {
-                        let request = match video_download_request(&client, &api_key, &poll.id, poll.unsigned_urls.first().map(String::as_str)) {
-                            Ok(request) => request,
-                            Err(error) => { yield Err(error); return; }
-                        };
-                        yield Ok(StreamEvent::ContentDelta("Downloading video...\n".to_string()));
-
-                        match request.send().await {
-                            Ok(dl) if dl.status().is_success() => {
-                                let media_type = dl
-                                    .headers()
-                                    .get("content-type")
-                                    .and_then(|v| v.to_str().ok())
-                                    .unwrap_or("video/mp4")
-                                    .to_string();
-                                let ext = media_type.split('/').next_back().unwrap_or("mp4");
-                                match dl.bytes().await {
-                                    Ok(bytes) => {
-                                        yield Ok(StreamEvent::FileAttachment {
-                                            filename: format!("generated_video.{ext}"),
-                                            media_type,
-                                            data: bytes.to_vec(),
-                                        });
-                                    }
-                                    Err(e) => {
-                                        yield Err(anyhow::anyhow!("Failed to download video: {}", e.without_url()));
-                                    }
-                                }
-                            }
-                            Ok(dl) => {
-                                yield Err(anyhow::anyhow!("Video download failed: {}", dl.status()));
-                            }
-                            Err(e) => {
-                                yield Err(anyhow::anyhow!("Video download failed: {}", e.without_url()));
-                            }
-                        }
-                        break;
-                    }
-                    "failed" => {
-                        let err = poll.error.unwrap_or_else(|| "Unknown error".into());
-                        yield Err(anyhow::anyhow!("Video generation failed: {err}"));
-                        return;
-                    }
-                    _ => {
-                        if let Some(line) = progress.line(&poll.status) {
-                            yield Ok(StreamEvent::ContentDelta(format!("{line}\n")));
-                        }
-                    }
-                }
-            }
-
-            yield Ok(StreamEvent::Finished(FinishReason::Stop));
-        })
-    }
-
-    /// Fetch the list of video generation models from OpenRouter.
-    pub async fn list_video_models(&self) -> anyhow::Result<Vec<VideoModelInfo>> {
-        let url = format!("{}/models", self.videos_url());
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.api_key)
-            .timeout(CATALOG_REQUEST_TIMEOUT)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            anyhow::bail!("Video models API error: {}", resp.status());
-        }
-
-        #[derive(Deserialize)]
-        struct ModelsResp {
-            data: Vec<VideoModelInfo>,
-        }
-
-        let parsed: ModelsResp = resp.json().await?;
-        Ok(parsed.data)
-    }
-
     /// Fetch the list of image generation models from OpenRouter.
     pub async fn list_image_models(&self) -> anyhow::Result<Vec<ImageModelInfo>> {
         let resp = self
@@ -2037,27 +1741,6 @@ fn merge_audio_models(
                 image: Default::default(),
             });
         }
-    }
-}
-
-/// Metadata about a video generation model available through OpenRouter.
-#[derive(Debug, Clone, Deserialize)]
-pub struct VideoModelInfo {
-    pub id: String,
-    #[serde(default)]
-    pub created: Option<i64>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub supported_frame_images: Option<Vec<String>>,
-}
-
-impl VideoModelInfo {
-    fn supports_image_to_video(&self) -> bool {
-        self.supported_frame_images
-            .iter()
-            .flatten()
-            .any(|frame| frame == "first_frame")
     }
 }
 
@@ -2161,20 +1844,6 @@ mod tests {
             [ModelCategory::Tts, ModelCategory::Stt]
         );
         assert_eq!(models[1].categories, [ModelCategory::Stt]);
-    }
-
-    #[test]
-    fn video_catalog_detects_first_frame_support() {
-        let supported: VideoModelInfo = serde_json::from_str(
-            r#"{"id":"example","supported_frame_images":["first_frame","last_frame"]}"#,
-        )
-        .unwrap();
-        let unsupported: VideoModelInfo = serde_json::from_str(r#"{"id":"example"}"#).unwrap();
-        let null_frames: VideoModelInfo =
-            serde_json::from_str(r#"{"id":"example","supported_frame_images":null}"#).unwrap();
-        assert!(supported.supports_image_to_video());
-        assert!(!unsupported.supports_image_to_video());
-        assert!(!null_frames.supports_image_to_video());
     }
 
     #[test]
@@ -2711,45 +2380,6 @@ mod tests {
     }
 
     #[test]
-    fn video_download_credentials_stay_with_openrouter() {
-        let client = Client::new();
-        let external = video_download_request(
-            &client,
-            "example-key",
-            "example-job",
-            Some("https://example.com/video.mp4"),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
-        assert!(
-            external
-                .headers()
-                .get(reqwest::header::AUTHORIZATION)
-                .is_none()
-        );
-        let fallback = video_download_request(&client, "example-key", "example-job", None)
-            .unwrap()
-            .build()
-            .unwrap();
-        assert!(
-            fallback
-                .headers()
-                .get(reqwest::header::AUTHORIZATION)
-                .is_some()
-        );
-        assert!(
-            video_download_request(
-                &client,
-                "example-key",
-                "example-job",
-                Some("http://example.com/video.mp4")
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn questions_reject_unknown_fields_instead_of_dropping_them() {
         for mut question in [
             serde_json::json!({"type": "noul", "instructions": "Check"}),
@@ -2761,47 +2391,6 @@ mod tests {
             let error = serde_json::from_value::<JevQuestion>(question).unwrap_err();
             assert!(error.to_string().contains("unexpected"));
         }
-    }
-
-    #[test]
-    fn video_requests_include_image_and_video_references() {
-        let request = flashmind_types::VideoGenRequest {
-            model: "example/model".into(),
-            description: "example".into(),
-            resolution: Some("720p".into()),
-            aspect_ratio: Some("16:9".into()),
-            duration: Some(6),
-            generate_audio: Some(false),
-            frame_images: vec![flashmind_types::FrameImage {
-                url: "https://example.com/frame.png".into(),
-                frame_type: "first_frame".into(),
-            }],
-            input_references: vec!["https://example.com/image.png".into()],
-            video_references: vec!["https://example.com/video.mp4".into()],
-        };
-        let body = serde_json::to_value(ApiVideoGenRequest::from(request)).unwrap();
-        assert_eq!(body["model"], "example/model");
-        assert_eq!(body["prompt"], "example");
-        assert_eq!(body["resolution"], "720p");
-        assert_eq!(body["aspect_ratio"], "16:9");
-        assert_eq!(body["duration"], 6);
-        assert_eq!(body["generate_audio"], false);
-        assert_eq!(body["frame_images"][0]["type"], "image_url");
-        assert_eq!(
-            body["frame_images"][0]["image_url"]["url"],
-            "https://example.com/frame.png"
-        );
-        assert_eq!(body["frame_images"][0]["frame_type"], "first_frame");
-        assert_eq!(body["input_references"][0]["type"], "image_url");
-        assert_eq!(
-            body["input_references"][0]["image_url"]["url"],
-            "https://example.com/image.png"
-        );
-        assert_eq!(body["input_references"][1]["type"], "video_url");
-        assert_eq!(
-            body["input_references"][1]["video_url"]["url"],
-            "https://example.com/video.mp4"
-        );
     }
 
     #[test]

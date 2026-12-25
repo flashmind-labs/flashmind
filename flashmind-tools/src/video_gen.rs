@@ -119,7 +119,9 @@ impl Tool for GenerateVideoTool {
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(600)
+        // Longer than the providers wait for a job, so that they report which one
+        // was still running instead of being cut off.
+        Some(40 * 60)
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
