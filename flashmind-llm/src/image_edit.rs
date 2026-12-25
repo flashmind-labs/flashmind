@@ -653,4 +653,33 @@ mod tests {
             assert_eq!(first, expected, "{id}");
         }
     }
+
+    #[tokio::test]
+    async fn google_lists_only_media_models() {
+        let list = json!({"models": [
+            {"name": "models/gemini-omni-1.2-flash", "displayName": "Omni"},
+            {"name": "models/gemini-3.8-flash", "displayName": "Flash"},
+        ]});
+        let (events, requests) = crate::test_server::run(
+            |base| {
+                let provider = google_image(base);
+                Box::pin(async_stream::try_stream! {
+                    for model in provider.list_models().await.unwrap() {
+                        yield StreamEvent::ContentDelta(model.id);
+                    }
+                })
+            },
+            vec![(200, list.to_string())],
+        )
+        .await;
+        assert!(matches!(
+            events.as_slice(),
+            [Ok(StreamEvent::ContentDelta(id))] if id == "gemini-omni-1.2-flash"
+        ));
+        assert!(
+            requests[0]
+                .headers
+                .starts_with("get /v1beta/models?pagesize=1000 ")
+        );
+    }
 }

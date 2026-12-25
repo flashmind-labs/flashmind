@@ -23,7 +23,7 @@ use url::Url;
 
 use crate::http::http_client;
 use crate::media_download::fetch;
-use crate::video_progress::JobProgress;
+use crate::video_progress::{JobProgress, Poller};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -413,6 +413,7 @@ impl FalQueue {
 
             let deadline = Instant::now() + JOB_TIMEOUT;
             let mut progress = JobProgress::new();
+            let mut poller = Poller::default();
             loop {
                 sleep(self.poll_interval).await;
                 if Instant::now() > deadline {
@@ -423,24 +424,21 @@ impl FalQueue {
                     ))?;
                 }
                 let poll = self.authorized(self.client.get(job.status_url.clone()));
-                let status = json_reply(poll, "status")
-                    .await
-                    .and_then(|status| Ok(serde_json::from_value::<QueueStatus>(status)?));
-                match status {
+                match poller.poll::<QueueStatus>(poll, &job.request_id).await? {
                     // Failed and cancelled jobs are completed too, with an error.
-                    Ok(status) if status.status == "COMPLETED" => {
+                    Some(status) if status.status == "COMPLETED" => {
                         if let Some(error) = status.error.filter(|error| !error.is_null()) {
                             let error = error.as_str().map_or_else(|| error.to_string(), str::to_owned);
                             Err(anyhow::anyhow!("fal job {} failed: {error}", job.request_id))?;
                         }
                         break;
                     }
-                    Ok(status) => {
+                    Some(status) => {
                         if let Some(line) = progress.line(&status.status) {
                             yield StreamEvent::ContentDelta(format!("{line}\n"));
                         }
                     }
-                    Err(error) => tracing::warn!(%error, "fal status poll failed"),
+                    None => {}
                 }
             }
 

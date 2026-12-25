@@ -14,7 +14,7 @@ use url::Url;
 
 use super::{ApiInputReference, OpenRouterProvider};
 use crate::media_download::{DOWNLOAD_RETRY, download};
-use crate::video_progress::JobProgress;
+use crate::video_progress::{JobProgress, Poller};
 use crate::wire_types::{ApiImageUrl, optional_usd};
 
 /// Waits and limits of a video job.
@@ -170,11 +170,6 @@ fn child_url(base: &Url, segment: &str) -> anyhow::Result<Url> {
     Ok(url)
 }
 
-async fn poll(request: RequestBuilder) -> anyhow::Result<PollResponse> {
-    let response = request.send().await?.error_for_status()?;
-    Ok(response.json().await?)
-}
-
 impl OpenRouterProvider {
     pub(super) fn video_stream(&self, request: VideoGenRequest) -> CompletionStream {
         self.video_job(request, JOB_TIMING)
@@ -222,6 +217,7 @@ impl OpenRouterProvider {
 
             let deadline = Instant::now() + timing.limit;
             let mut progress = JobProgress::new();
+            let mut poller = Poller::default();
             let finished = loop {
                 sleep(timing.poll_interval).await;
                 if Instant::now() > deadline {
@@ -231,14 +227,15 @@ impl OpenRouterProvider {
                         timing.limit.as_secs() / 60
                     ))?;
                 }
-                match poll(client.get(job_url.clone()).bearer_auth(&api_key)).await {
-                    Ok(PollResponse { status: JobStatus::Running(status), .. }) => {
+                let request = client.get(job_url.clone()).bearer_auth(&api_key);
+                match poller.poll(request, &job_id).await? {
+                    Some(PollResponse { status: JobStatus::Running(status), .. }) => {
                         if let Some(line) = progress.line(&status) {
                             yield StreamEvent::ContentDelta(format!("{line}\n"));
                         }
                     }
-                    Ok(finished) => break finished,
-                    Err(error) => tracing::warn!(%error, "Video poll failed"),
+                    Some(finished) => break finished,
+                    None => {}
                 }
             };
 
@@ -406,6 +403,29 @@ mod tests {
         let error = last_error(&events);
         assert!(
             error.contains("example-job") && error.contains("charged"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn polls_end_when_the_provider_keeps_refusing_them() {
+        let refused = || (404, String::new());
+        let (events, _) = run(
+            TIMING,
+            vec![
+                submitted(),
+                refused(),
+                refused(),
+                (503, String::new()),
+                refused(),
+                refused(),
+                refused(),
+            ],
+        )
+        .await;
+        let error = last_error(&events);
+        assert!(
+            error.contains("example-job") && error.contains("404"),
             "{error}"
         );
     }

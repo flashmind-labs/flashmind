@@ -15,18 +15,21 @@ use url::Url;
 use crate::http::{http_client, streaming_http_client};
 use crate::image_edit::{endpoint, load_data_uri};
 use crate::media_download::{DOWNLOAD_RETRY, Media, download, fetch};
-use crate::video_progress::JobProgress;
+use crate::video_progress::{JobProgress, Poller};
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Response layout with `steps`, which this module reads.
-const API_REVISION: &str = "2026-05-20";
 
 pub(crate) struct GoogleVideo {
     pub(crate) base: Url,
     pub(crate) key: SecretString,
     pub(crate) extra: Map<String, Value>,
     pub(crate) poll_interval: Duration,
+}
+
+#[derive(Deserialize)]
+struct File {
+    state: String,
 }
 
 #[derive(Deserialize)]
@@ -186,21 +189,6 @@ impl GoogleVideo {
         request.header("x-goog-api-key", self.key.expose_secret())
     }
 
-    async fn file_state(&self, client: &Client, file: &Url) -> Result<String> {
-        #[derive(Deserialize)]
-        struct File {
-            state: String,
-        }
-        let file: File = self
-            .authorized(client.get(file.clone()))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(file.state)
-    }
-
     pub(crate) fn generate(self, request: VideoGenRequest) -> CompletionStream {
         Box::pin(try_stream! {
             let client = http_client();
@@ -211,7 +199,6 @@ impl GoogleVideo {
             // The answer comes when the video is done, so only the deadline limits the wait.
             let create = self
                 .authorized(streaming_http_client().post(endpoint(&self.base, &["v1beta", "interactions"])?))
-                .header("Api-Revision", API_REVISION)
                 .json(&body);
             let (status, text) = timeout_at(deadline, async {
                 let response = create.send().await?;
@@ -239,18 +226,20 @@ impl GoogleVideo {
                 }
                 let file = file_url(&uri)?;
                 let mut progress = JobProgress::new();
+                let mut poller = Poller::default();
                 loop {
-                    match self.file_state(&client, &file).await {
-                        Ok(state) if state == "ACTIVE" => break,
-                        Ok(state) if state == "FAILED" => {
+                    let request = self.authorized(client.get(file.clone()));
+                    match poller.poll::<File>(request, file.path()).await? {
+                        Some(File { state }) if state == "ACTIVE" => break,
+                        Some(File { state }) if state == "FAILED" => {
                             Err(anyhow::anyhow!("Google could not process the video"))?;
                         }
-                        Ok(state) => {
+                        Some(File { state }) => {
                             if let Some(line) = progress.line(&state) {
                                 yield StreamEvent::ContentDelta(format!("{line}\n"));
                             }
                         }
-                        Err(error) => tracing::warn!(%error, "Google file poll failed"),
+                        None => {}
                     }
                     if Instant::now() > deadline {
                         Err(anyhow::anyhow!("Google did not finish the video file in time"))?;
