@@ -110,7 +110,7 @@ impl Tool for GenerateImageTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Image generation model (e.g., 'openai:dall-e-3'). Use list_models with category image_generation to discover models."
+                    "description": "Image generation model (e.g., 'openai:gpt-image-2.6-flare'). Use list_models with category image_generation to discover models."
                 },
                 "size": {
                     "type": "string",
@@ -144,7 +144,7 @@ impl Tool for GenerateImageTool {
         let Some(model) = model else {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,
-                "No image generation model configured. Pass a model argument (e.g., 'openai:dall-e-3').",
+                "No image generation model configured. Pass a model argument (e.g., 'openai:gpt-image-2.6-flare').",
             ));
         };
 

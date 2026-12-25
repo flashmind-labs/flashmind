@@ -9,7 +9,7 @@
 //! cargo run -p flashmind --example video_gen -- \
 //!   --api-key YOUR_KEY \
 //!   --prompt "A cat playing piano" \
-//!   --model openrouter:google/veo-2.0-generate-001 \
+//!   --model openrouter:google/veo-3.1-lite \
 //!   --aspect-ratio 16:9 \
 //!   --duration 8
 //!
@@ -38,8 +38,8 @@ struct Args {
 
     #[arg(
         long,
-        default_value = "openrouter:google/veo-2.0-generate-001",
-        help = "Video model [e.g. openrouter:google/veo-2.0-generate-001, openrouter:minimax/video-01-live]"
+        default_value = "openrouter:google/veo-3.1-lite",
+        help = "Video model [e.g. openrouter:google/veo-3.1-lite, openrouter:minimax/hailuo-3]"
     )]
     model: Model,
 
@@ -65,7 +65,7 @@ struct Args {
     #[arg(long, help = "Aspect ratio [e.g. 16:9, 9:16, 1:1]")]
     aspect_ratio: Option<String>,
 
-    #[arg(long, help = "Duration in seconds [veo-2: 5-8]")]
+    #[arg(long, help = "Duration in seconds [Veo 3.1: 4, 6 or 8]")]
     duration: Option<u32>,
 
     #[arg(long, default_value = "output.mp4")]

@@ -77,7 +77,7 @@ impl Tool for GenerateVideoTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Video generation model (e.g., 'openrouter:google/veo-2.0-generate-001'). Use list_models with category video_generation to discover models."
+                    "description": "Video generation model (e.g., 'openrouter:google/veo-3.1-lite'). Use list_models with category video_generation to discover models."
                 },
                 "resolution": {
                     "type": "string",
@@ -131,7 +131,7 @@ impl Tool for GenerateVideoTool {
         let Some(model) = model else {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,
-                "No video generation model configured. Pass a model argument (e.g., 'openrouter:google/veo-2.0-generate-001').",
+                "No video generation model configured. Pass a model argument (e.g., 'openrouter:google/veo-3.1-lite').",
             ));
         };
 

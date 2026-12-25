@@ -67,7 +67,7 @@ impl Tool for ImageEditTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Image editing model (e.g., 'openrouter:google/gemini-3.1-flash-image-preview'). Uses config default if not specified. Use list_models with category image_editing to discover models."
+                    "description": "Image editing model (e.g., 'openrouter:google/gemini-nano-banana-3'). Uses config default if not specified. Use list_models with category image_editing to discover models."
                 },
                 "aspect_ratio": {
                     "type": "string",
@@ -98,7 +98,7 @@ impl Tool for ImageEditTool {
         let Some(model) = model else {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,
-                "No image generation model configured. Pass a model argument (e.g., 'openrouter:google/gemini-3.1-flash-image-preview').",
+                "No image generation model configured. Pass a model argument (e.g., 'openrouter:google/gemini-nano-banana-3').",
             ));
         };
 

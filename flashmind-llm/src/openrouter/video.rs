@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, ensure};
 use async_stream::try_stream;
 use flashmind_types::{CompletionStream, FinishReason, StreamEvent, TokenUsage, VideoGenRequest};
-use reqwest::{Client, RequestBuilder, Response, StatusCode, header};
+use reqwest::{Client, RequestBuilder};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,6 +13,7 @@ use tokio::time::{Instant, sleep};
 use url::Url;
 
 use super::{ApiInputReference, OpenRouterProvider};
+use crate::media_download::{DOWNLOAD_RETRY, download};
 use crate::video_progress::JobProgress;
 use crate::wire_types::{ApiImageUrl, optional_usd};
 
@@ -29,9 +30,8 @@ struct JobTiming {
 const JOB_TIMING: JobTiming = JobTiming {
     poll_interval: Duration::from_secs(10),
     limit: Duration::from_secs(30 * 60),
-    download_retry: Duration::from_secs(5),
+    download_retry: DOWNLOAD_RETRY,
 };
-const DOWNLOAD_ATTEMPTS: u32 = 5;
 
 #[derive(Serialize)]
 struct ApiVideoGenRequest {
@@ -170,61 +170,6 @@ fn child_url(base: &Url, segment: &str) -> anyhow::Result<Url> {
     Ok(url)
 }
 
-struct Video {
-    media_type: String,
-    data: Vec<u8>,
-}
-
-async fn read_video(response: Response) -> reqwest::Result<Video> {
-    let media_type = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("video/mp4")
-        .to_owned();
-    Ok(Video {
-        media_type,
-        data: response.bytes().await?.to_vec(),
-    })
-}
-
-/// The job is already paid for, so a passing failure is worth more attempts.
-async fn download(request: &RequestBuilder, retry: Duration) -> anyhow::Result<Video> {
-    let mut attempt = 1;
-    loop {
-        let error = match request
-            .try_clone()
-            .context("cannot clone the video download request")?
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => match read_video(response).await {
-                Ok(video) => return Ok(video),
-                Err(error) => anyhow::Error::new(error.without_url()),
-            },
-            Ok(response) => {
-                let status = response.status();
-                let error = anyhow::anyhow!("{status}");
-                // A conflict means that the provider is not ready to serve the video.
-                if !(status.is_server_error()
-                    || status == StatusCode::CONFLICT
-                    || status == StatusCode::TOO_MANY_REQUESTS)
-                {
-                    return Err(error);
-                }
-                error
-            }
-            Err(error) => anyhow::Error::new(error.without_url()),
-        };
-        if attempt == DOWNLOAD_ATTEMPTS {
-            return Err(error);
-        }
-        tracing::warn!(%error, attempt, "Video download failed, trying again");
-        attempt += 1;
-        sleep(retry).await;
-    }
-}
-
 async fn poll(request: RequestBuilder) -> anyhow::Result<PollResponse> {
     let response = request.send().await?.error_for_status()?;
     Ok(response.json().await?)
@@ -319,15 +264,11 @@ impl OpenRouterProvider {
             let video = download(&request, timing.download_retry)
                 .await
                 .with_context(|| format!("Video download failed for finished job {job_id}"))?;
-            let ext = video
-                .media_type
-                .split(';')
-                .next()
-                .and_then(|mime| mime.split('/').next_back())
-                .unwrap_or("mp4");
+            let media_type = video.media_type.unwrap_or_else(|| "video/mp4".into());
+            let ext = media_type.split('/').next_back().unwrap_or("mp4");
             yield StreamEvent::FileAttachment {
                 filename: format!("generated_video.{ext}"),
-                media_type: video.media_type,
+                media_type,
                 data: video.data,
             };
             yield StreamEvent::Finished(FinishReason::Stop);
@@ -337,14 +278,11 @@ impl OpenRouterProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
-    use futures_util::StreamExt;
+    use reqwest::header;
     use serde_json::json;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     use super::*;
+    use crate::test_server::{self, Request, files, last_error};
 
     const TIMING: JobTiming = JobTiming {
         poll_interval: Duration::from_millis(1),
@@ -366,46 +304,17 @@ mod tests {
         }
     }
 
-    /// Runs a job against scripted replies and returns its events and requests.
-    /// `{base}` in a reply becomes the address of the server.
     async fn run(
         timing: JobTiming,
         replies: Vec<(u16, String)>,
-    ) -> (Vec<anyhow::Result<StreamEvent>>, Vec<String>) {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
-        let provider = OpenRouterProvider::new("example-key".to_owned())
-            .with_base_url(Url::parse(&base).unwrap());
-        let mut requests = Vec::new();
-        let serve = async {
-            for (status, body) in replies {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    headers.push(socket.read_u8().await.unwrap());
-                }
-                let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-                let length = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                    .map_or(0, |length| length.parse().unwrap());
-                socket.read_exact(&mut vec![0; length]).await.unwrap();
-                requests.push(headers);
-                let body = body.replace("{base}", &base);
-                let reply = format!(
-                    "HTTP/1.1 {status} Example\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(reply.as_bytes()).await.unwrap();
-            }
+    ) -> (Vec<anyhow::Result<StreamEvent>>, Vec<Request>) {
+        let start = |mut base: Url| {
+            base.set_path("/api/v1");
+            OpenRouterProvider::new("example-key".to_owned())
+                .with_base_url(base)
+                .video_job(request(), timing)
         };
-        let events = tokio::time::timeout(Duration::from_secs(20), async {
-            let job = provider.video_job(request(), timing).collect::<Vec<_>>();
-            tokio::join!(job, serve).0
-        })
-        .await
-        .expect("the job must use every scripted reply and then end");
-        (events, requests)
+        test_server::run(start, replies).await
     }
 
     fn submitted() -> (u16, String) {
@@ -419,7 +328,7 @@ mod tests {
         let body = json!({
             "id": "example-job",
             "status": "completed",
-            "unsigned_urls": ["{base}/videos/example-job/content?index=0"],
+            "unsigned_urls": ["{base}/api/v1/videos/example-job/content?index=0"],
             "usage": {"cost": 0.25, "is_byok": false},
         });
         (200, body.to_string())
@@ -430,10 +339,6 @@ mod tests {
             Ok(StreamEvent::Usage(usage)) => usage.billed_usd,
             _ => None,
         })
-    }
-
-    fn last_error(events: &[anyhow::Result<StreamEvent>]) -> String {
-        format!("{:#}", events.last().unwrap().as_ref().unwrap_err())
     }
 
     #[tokio::test]
@@ -453,14 +358,15 @@ mod tests {
         )
         .await;
         assert_eq!(billed(&events), Some("0.25".parse().unwrap()));
-        assert!(events.iter().any(|event| matches!(
-            event,
-            Ok(StreamEvent::FileAttachment { data, .. }) if data == b"video-data"
-        )));
+        assert_eq!(files(&events), [("video/mp4", b"video-data".as_slice())]);
         assert!(matches!(events.last(), Some(Ok(StreamEvent::Finished(_)))));
-        assert!(requests[0].starts_with("post /api/v1/videos "));
-        assert!(requests[1].starts_with("get /api/v1/videos/example-job "));
-        let download = requests.last().unwrap();
+        assert!(requests[0].headers.starts_with("post /api/v1/videos "));
+        assert!(
+            requests[1]
+                .headers
+                .starts_with("get /api/v1/videos/example-job ")
+        );
+        let download = &requests.last().unwrap().headers;
         assert!(download.starts_with("get /api/v1/videos/example-job/content?index=0 "));
         assert!(download.contains("authorization: bearer example-key"));
     }

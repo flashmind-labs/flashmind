@@ -215,11 +215,24 @@ parts mark the area to edit, and the mask must match the source dimensions.
 Image editing also supports OpenRouter, OpenAI, Google Gemini and fal:
 
 ```sh
-flsh image edit -m openrouter:openai/gpt-image-2 --image reference.webp -o edited.png "Replace the sky with a sunset"
-flsh image edit -m openai:gpt-image-2 --image reference.webp -o edited.png "Replace the sky with a sunset"
-flsh image edit -m google:gemini-nano-banana-2.1 --image reference.webp -o edited.png "Replace the sky with a sunset"
+flsh image edit -m openrouter:openai/gpt-image-2.6-flare --image reference.webp -o edited.png "Replace the sky with a sunset"
+flsh image edit -m openai:gpt-image-2.6-flare --image reference.webp -o edited.png "Replace the sky with a sunset"
+flsh image edit -m google:gemini-nano-banana-3 --image reference.webp -o edited.png "Replace the sky with a sunset"
 flsh image edit -m fal:fal-ai/flux-2/edit --image reference.webp -o edited.png "Replace the sky with a sunset"
 ```
+
+Google and fal also make images and videos:
+
+```sh
+flsh image -m google:gemini-nano-banana-3 --aspect-ratio 16:9 "A lighthouse at dusk"
+flsh video -m google:gemini-omni-1.2-flash --duration 5 "Waves at a lighthouse"
+flsh image -m fal:fal-ai/flux-2 --aspect-ratio 16:9 "A lighthouse at dusk"
+flsh video -m fal:fal-ai/veo3.1/lite --duration 6 "Waves at a lighthouse"
+```
+
+fal has a separate model for each kind of input, such as `.../text-to-video` and
+`.../image-to-video`. An option that the model does not have is an error before
+the job starts.
 
 Google and fal use `GEMINI_API_KEY` and `FAL_KEY`, respectively. For fal FLUX.2,
 use `-e 'image_size="landscape_4_3"'` to select an output size.

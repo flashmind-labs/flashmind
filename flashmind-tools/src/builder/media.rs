@@ -36,6 +36,7 @@ pub(super) fn register(
         ApiKey::OpenAi,
         ApiKey::Mistral,
         ApiKey::Zai,
+        ApiKey::Venice,
         ApiKey::Gemini,
         ApiKey::Fal,
         ApiKey::ElevenLabs,
@@ -56,6 +57,7 @@ pub(super) fn register(
         (ApiKey::OpenAi, Provider::OpenAi),
         (ApiKey::Mistral, Provider::Mistral),
         (ApiKey::Zai, Provider::Custom("zai".into())),
+        (ApiKey::Venice, Provider::Custom("venice".into())),
         (ApiKey::Gemini, Provider::Custom("google".into())),
         (ApiKey::Fal, Provider::Custom("fal".into())),
         (ApiKey::ElevenLabs, Provider::Custom("elevenlabs".into())),
@@ -74,6 +76,11 @@ pub(super) fn register(
             )
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>),
             ApiKey::Zai => OpenAiProvider::builder("https://api.z.ai/api/paas/v4")
+                .provider(provider.clone())
+                .api_key(key.clone())
+                .build()
+                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>),
+            ApiKey::Venice => OpenAiProvider::builder("https://api.venice.ai/api/v1")
                 .provider(provider.clone())
                 .api_key(key.clone())
                 .build()
@@ -158,13 +165,16 @@ fn register_provider_tools(
             .find(|(p, _)| providers.contains_key(p))
             .map(|(p, name)| model(p.clone(), name))
     };
+    let google = || Provider::Custom("google".into());
+    let fal = || Provider::Custom("fal".into());
+    let venice = || Provider::Custom("venice".into());
     if let Some(default) = choose(&[
-        (Provider::OpenAi, "dall-e-3"),
-        (
-            Provider::OpenRouter,
-            "google/gemini-3.1-flash-image-preview",
-        ),
+        (Provider::OpenAi, "gpt-image-2.6-flare"),
+        (Provider::OpenRouter, "google/gemini-nano-banana-3"),
         (Provider::Custom("zai".into()), "glm-image"),
+        (google(), "gemini-nano-banana-3"),
+        (fal(), "fal-ai/flux-2"),
+        (venice(), "flux-3-1-image-fast"),
     ]) {
         builder.registry.register(Arc::new(GenerateImageTool::new(
             Some(default),
@@ -173,13 +183,11 @@ fn register_provider_tools(
         )));
     }
     if let Some(default) = choose(&[
-        (
-            Provider::OpenRouter,
-            "google/gemini-3.1-flash-image-preview",
-        ),
-        (Provider::OpenAi, "gpt-image-2"),
-        (Provider::Custom("google".into()), "gemini-nano-banana-2.1"),
-        (Provider::Custom("fal".into()), "fal-ai/flux-2/edit"),
+        (Provider::OpenRouter, "google/gemini-nano-banana-3"),
+        (Provider::OpenAi, "gpt-image-2.6-flare"),
+        (google(), "gemini-nano-banana-3"),
+        (fal(), "fal-ai/flux-2/edit"),
+        (venice(), "flux-3-1-image-fast-edit"),
     ]) {
         builder.registry.register(Arc::new(ImageEditTool::new(
             Some(default),
@@ -187,7 +195,13 @@ fn register_provider_tools(
             providers.clone(),
         )));
     }
-    if let Some(default) = choose(&[(Provider::OpenRouter, "google/veo-2.0-generate-001")]) {
+    // The cheaper models of each service, because a video costs far more than an image.
+    if let Some(default) = choose(&[
+        (Provider::OpenRouter, "google/veo-3.1-lite"),
+        (google(), "gemini-omni-1.2-flash"),
+        (fal(), "fal-ai/veo3.1/lite"),
+        (venice(), "wan-3-0-text-to-video"),
+    ]) {
         builder.registry.register(Arc::new(GenerateVideoTool::new(
             Some(default),
             output_dir.to_path_buf(),
@@ -254,8 +268,18 @@ mod tests {
             ),
             (ApiKey::OpenAi, image.to_vec()),
             (ApiKey::Mistral, vec!["list_voices", "transcribe", "tts"]),
-            (ApiKey::Gemini, vec!["decision", "image_edit"]),
-            (ApiKey::Fal, vec!["image_edit"]),
+            (
+                ApiKey::Gemini,
+                vec!["decision", "generate_image", "generate_video", "image_edit"],
+            ),
+            (
+                ApiKey::Fal,
+                vec!["generate_image", "generate_video", "image_edit"],
+            ),
+            (
+                ApiKey::Venice,
+                vec!["generate_image", "generate_video", "image_edit"],
+            ),
             (ApiKey::ElevenLabs, vec!["list_voices", "tts"]),
             (
                 ApiKey::Meshy,
@@ -421,7 +445,11 @@ mod tests {
             &self,
             request: flashmind_types::VideoGenRequest,
         ) -> flashmind_types::CompletionStream {
-            assert!(request.model.contains("veo"));
+            assert!(
+                ["veo", "omni"]
+                    .iter()
+                    .any(|name| request.model.contains(name))
+            );
             stream(flashmind_types::StreamEvent::FileAttachment {
                 filename: "test.mp4".into(),
                 media_type: "video/mp4".into(),

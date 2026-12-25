@@ -883,7 +883,7 @@ pub trait LlmProvider: Send + Sync {
         None
     }
 
-    /// Generate an image via a dedicated image API (e.g. DALL-E).
+    /// Generate an image via a dedicated image API (e.g. GPT Image).
     /// Default implementation returns an error.
     fn generate_image(&self, _request: ImageGenRequest) -> CompletionStream {
         Box::pin(futures_util::stream::once(async move {

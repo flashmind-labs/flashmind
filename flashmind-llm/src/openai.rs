@@ -697,7 +697,8 @@ impl LlmProvider for OpenAiProvider {
                 style: Option<String>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 n: Option<u32>,
-                response_format: String,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                response_format: Option<&'static str>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 width: Option<u32>,
                 #[serde(skip_serializing_if = "Option::is_none")]
@@ -726,6 +727,13 @@ impl LlmProvider for OpenAiProvider {
                 } else { (None, None, None) }
             } else { (request.size, None, None) };
 
+            let response_format = match profile {
+                OpenAiCompatProfile::Together => Some("base64"),
+                // GPT image models always return base64 and refuse this parameter.
+                _ if request.model.contains("gpt-image") => None,
+                OpenAiCompatProfile::OpenAi if !request.model.starts_with("dall-e") => None,
+                _ => Some("b64_json"),
+            };
             let api_request = ApiImageGenRequest {
                 model: request.model,
                 prompt: request.prompt,
@@ -737,7 +745,7 @@ impl LlmProvider for OpenAiProvider {
                 quality: request.quality,
                 style: request.style,
                 n: request.n,
-                response_format: if profile == OpenAiCompatProfile::Together { "base64" } else { "b64_json" }.into(),
+                response_format,
             };
 
             let api_request = match serde_json::to_value(api_request).map_err(anyhow::Error::from)
@@ -1518,6 +1526,45 @@ mod tests {
             .expect("The local endpoint should complete the request.");
             let events: Vec<_> = events.into_iter().collect::<Result<_, _>>().unwrap();
             assert!(events.iter().any(|event| matches!(event, StreamEvent::FileAttachment { data, .. } if data == b"hello")));
+        }
+    }
+
+    #[tokio::test]
+    async fn gpt_image_requests_leave_out_the_response_format() {
+        use flashmind_types::ImageGenRequest;
+        use serde_json::json;
+
+        for (model, expected) in [
+            ("gpt-image-2.6-flare", Value::Null),
+            ("openai/gpt-image-2.6-flare", Value::Null),
+            ("example-model", json!("b64_json")),
+        ] {
+            let request = ImageGenRequest {
+                model: model.into(),
+                prompt: "a chair".into(),
+                size: None,
+                aspect_ratio: None,
+                quality: None,
+                style: None,
+                n: None,
+                input_references: vec![],
+                output_format: None,
+            };
+            let (events, requests) = crate::test_server::run(
+                |base| {
+                    OpenAiProvider::builder(base.as_str())
+                        .build()
+                        .unwrap()
+                        .generate_image(request)
+                },
+                vec![(200, json!({"data": [{"b64_json": "YQ=="}]}).to_string())],
+            )
+            .await;
+            assert_eq!(
+                crate::test_server::files(&events),
+                [("image/png", b"a".as_slice())]
+            );
+            assert_eq!(requests[0].body["response_format"], expected, "{model}");
         }
     }
 

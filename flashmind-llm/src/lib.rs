@@ -48,10 +48,13 @@
 pub mod anthropic;
 pub mod decisions;
 pub mod elevenlabs;
+pub(crate) mod fal_media;
 #[cfg(feature = "gemini-live")]
 pub mod gemini_live;
+pub(crate) mod google_video;
 pub mod http;
 pub mod image_edit;
+pub(crate) mod media_download;
 pub mod mistral;
 pub mod ollama;
 pub mod openai;
@@ -63,6 +66,8 @@ pub mod oss_capabilities;
 pub mod request_builder;
 pub mod responses;
 pub mod sse;
+#[cfg(test)]
+pub(crate) mod test_server;
 pub mod three_d;
 pub(crate) mod video_progress;
 #[cfg(any(

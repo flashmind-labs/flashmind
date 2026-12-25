@@ -1,0 +1,924 @@
+//! Image and video generation through the fal queue.
+//!
+//! Every fal model has its own input names and value types, so a request is
+//! fitted to the input schema that fal publishes for the model. An option that
+//! the model does not have is an error before the job is paid for.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use async_stream::try_stream;
+use flashmind_types::{
+    CompletionStream, FinishReason, ImageGenRequest, ModelCapabilities, ModelCategory, ModelInfo,
+    StreamEvent, VideoGenRequest,
+};
+use futures_util::future::join_all;
+use reqwest::{Client, RequestBuilder};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::time::{Instant, sleep};
+use url::Url;
+
+use crate::http::http_client;
+use crate::media_download::fetch;
+use crate::video_progress::JobProgress;
+
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds the catalog, which has several pages of 100 models per category.
+const CATALOG_PAGES: usize = 5;
+
+#[derive(Clone)]
+pub(crate) struct FalQueue {
+    pub(crate) client: Client,
+    pub(crate) key: SecretString,
+    pub(crate) queue_url: Url,
+    pub(crate) schema_url: Url,
+    pub(crate) catalog_url: Url,
+    pub(crate) poll_interval: Duration,
+    pub(crate) extra: Map<String, Value>,
+}
+
+/// Path segments of a fal model ID.
+pub(crate) fn model_segments(model: &str) -> Result<Vec<&str>> {
+    let segments: Vec<_> = model.split('/').collect();
+    ensure!(
+        segments.len() >= 2
+            && segments.iter().all(|segment| !segment.is_empty()
+                && !segment.chars().all(|c| c == '.')
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))),
+        "invalid fal model ID"
+    );
+    Ok(segments)
+}
+
+/// The model's input schema and the request body under construction.
+struct Input<'a> {
+    model: &'a str,
+    schema: &'a Value,
+    properties: &'a Map<String, Value>,
+    body: Map<String, Value>,
+}
+
+fn resolve<'a>(schema: &'a Value, mut node: &'a Value) -> &'a Value {
+    // Bounded, so that a reference loop ends.
+    for _ in 0..8 {
+        let Some(target) = node
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| schema.pointer(reference.trim_start_matches('#')))
+        else {
+            break;
+        };
+        node = target;
+    }
+    node
+}
+
+/// The types an input accepts, with `anyOf` and similar lists opened.
+fn accepted<'a>(schema: &'a Value, node: &'a Value) -> Vec<&'a Value> {
+    let node = resolve(schema, node);
+    let nested = ["anyOf", "oneOf", "allOf"]
+        .iter()
+        .filter_map(|key| node.get(key)?.as_array())
+        .flatten();
+    let mut types: Vec<_> = nested.map(|node| resolve(schema, node)).collect();
+    types.push(node);
+    types
+}
+
+/// Whether an enum value stands for `wanted`: `8` also matches `"8s"`.
+fn same_value(value: &Value, wanted: &str) -> bool {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    text.eq_ignore_ascii_case(wanted)
+        || wanted.bytes().all(|byte| byte.is_ascii_digit())
+            && text.strip_suffix('s').is_some_and(|text| text == wanted)
+}
+
+impl<'a> Input<'a> {
+    fn new(model: &'a str, schema: &'a Value, prompt: String) -> Result<Self> {
+        let properties = schema
+            .get("paths")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(Map::values)
+            .find_map(|path| {
+                path.pointer("/post/requestBody/content")?
+                    .get("application/json")?
+                    .get("schema")
+            })
+            .map(|input| resolve(schema, input))
+            .and_then(|input| input.get("properties")?.as_object())
+            .with_context(|| format!("fal publishes no input schema for {model}"))?;
+        let mut input = Self {
+            model,
+            schema,
+            properties,
+            body: Map::new(),
+        };
+        input.scalar("prompt", &["prompt"], &prompt)?;
+        Ok(input)
+    }
+
+    fn types(&self, name: &str) -> Vec<&'a Value> {
+        self.properties
+            .get(name)
+            .map(|node| accepted(self.schema, node))
+            .unwrap_or_default()
+    }
+
+    fn has_type(&self, name: &str, wanted: &str) -> bool {
+        self.types(name)
+            .iter()
+            .any(|node| node.get("type").and_then(Value::as_str) == Some(wanted))
+    }
+
+    fn unsupported<T>(&self, option: &str) -> Result<T> {
+        let mut names: Vec<_> = self.properties.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        bail!(
+            "fal model {} does not support {option}. Its inputs are: {}",
+            self.model,
+            names.join(", ")
+        )
+    }
+
+    /// Set the first of `names` that the model has, as the type it asks for.
+    fn scalar(&mut self, option: &str, names: &[&str], wanted: &str) -> Result<()> {
+        let Some(name) = names
+            .iter()
+            .find(|name| self.properties.contains_key(**name))
+        else {
+            return self.unsupported(option);
+        };
+        let types = self.types(name);
+        let choices: Vec<_> = types
+            .iter()
+            .filter_map(|node| node.get("enum")?.as_array())
+            .flatten()
+            .collect();
+        let value = if let Some(choice) = choices.iter().find(|choice| same_value(choice, wanted)) {
+            (*choice).clone()
+        } else if !choices.is_empty() {
+            let choices: Vec<_> = choices.iter().map(ToString::to_string).collect();
+            bail!(
+                "fal model {} does not support {option} {wanted}. It accepts: {}",
+                self.model,
+                choices.join(", ")
+            );
+        } else if self.has_type(name, "integer") || self.has_type(name, "number") {
+            json!(
+                wanted
+                    .parse::<u32>()
+                    .with_context(|| format!("{option} must be a whole number"))?
+            )
+        } else if self.has_type(name, "string") {
+            json!(wanted)
+        } else {
+            return self.unsupported(option);
+        };
+        self.body.insert((*name).to_owned(), value);
+        Ok(())
+    }
+
+    fn optional(&mut self, option: &str, names: &[&str], wanted: Option<&str>) -> Result<()> {
+        wanted.map_or(Ok(()), |wanted| self.scalar(option, names, wanted))
+    }
+
+    fn typed(&mut self, option: &str, names: &[&str], kind: &str, value: Value) -> Result<()> {
+        match names.iter().find(|name| self.has_type(name, kind)) {
+            Some(name) => {
+                self.body.insert((*name).to_owned(), value);
+                Ok(())
+            }
+            None => self.unsupported(option),
+        }
+    }
+
+    fn list(&mut self, option: &str, names: &[&str], values: Vec<String>) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        self.typed(option, names, "array", json!(values))
+    }
+
+    /// fal sizes images in one of three ways: pixels or a named size in
+    /// `image_size`, a tier in `resolution`, or a ratio in `aspect_ratio`.
+    fn image_size(&mut self, size: Option<&str>, ratio: Option<&str>) -> Result<()> {
+        if let Some(size) = size {
+            let pixels = size
+                .split_once(['x', 'X'])
+                .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)));
+            match pixels {
+                Some::<(u32, u32)>((width, height)) => self.typed(
+                    "a size in pixels",
+                    &["image_size"],
+                    "object",
+                    json!({"width": width, "height": height}),
+                )?,
+                None => self.scalar("size", &["resolution", "image_size"], size)?,
+            }
+        }
+        let Some(ratio) = ratio else { return Ok(()) };
+        if self.properties.contains_key("aspect_ratio") {
+            return self.scalar("aspect ratio", &["aspect_ratio"], ratio);
+        }
+        ensure!(
+            !self.body.contains_key("image_size"),
+            "fal model {} takes a size or an aspect ratio, not both",
+            self.model
+        );
+        let named = match ratio {
+            "1:1" => "square_hd",
+            "4:3" => "landscape_4_3",
+            "16:9" => "landscape_16_9",
+            "3:4" => "portrait_4_3",
+            "9:16" => "portrait_16_9",
+            other => other,
+        };
+        self.scalar("aspect ratio", &["image_size"], named)
+    }
+
+    fn into_body(self, extra: &Map<String, Value>) -> Result<Value> {
+        crate::http::add_extra_args(Value::Object(self.body), extra)
+    }
+}
+
+fn image_body(
+    request: ImageGenRequest,
+    schema: &Value,
+    extra: &Map<String, Value>,
+) -> Result<Value> {
+    let mut input = Input::new(&request.model, schema, request.prompt)?;
+    input.image_size(request.size.as_deref(), request.aspect_ratio.as_deref())?;
+    input.optional("quality", &["quality"], request.quality.as_deref())?;
+    input.optional("style", &["style"], request.style.as_deref())?;
+    let count = request.n.map(|n| n.to_string());
+    input.optional("the number of images", &["num_images"], count.as_deref())?;
+    let format = request.output_format.map(|format| format.to_string());
+    input.optional("output format", &["output_format"], format.as_deref())?;
+    input.list(
+        "reference images",
+        &["image_urls", "reference_image_urls"],
+        request.input_references,
+    )?;
+    input.into_body(extra)
+}
+
+fn video_body(
+    request: VideoGenRequest,
+    schema: &Value,
+    extra: &Map<String, Value>,
+) -> Result<Value> {
+    let mut input = Input::new(&request.model, schema, request.description)?;
+    input.optional("resolution", &["resolution"], request.resolution.as_deref())?;
+    input.optional(
+        "aspect ratio",
+        &["aspect_ratio"],
+        request.aspect_ratio.as_deref(),
+    )?;
+    let duration = request.duration.map(|seconds| seconds.to_string());
+    input.optional("duration", &["duration"], duration.as_deref())?;
+    if let Some(audio) = request.generate_audio {
+        input.typed(
+            "turning sound on or off",
+            &["generate_audio", "audio", "generate_audio_switch"],
+            "boolean",
+            json!(audio),
+        )?;
+    }
+    for frame in request.frame_images {
+        match frame.frame_type.as_str() {
+            "first_frame" => input.typed(
+                "a first frame",
+                &["start_image_url", "first_frame_url", "image_url"],
+                "string",
+                json!(frame.url),
+            )?,
+            "last_frame" => input.typed(
+                "a last frame",
+                &["end_image_url", "last_frame_url", "tail_image_url"],
+                "string",
+                json!(frame.url),
+            )?,
+            other => bail!("unknown frame type {other}"),
+        }
+    }
+    input.list(
+        "reference images",
+        &["reference_image_urls", "image_urls"],
+        request.input_references,
+    )?;
+    input.list(
+        "reference videos",
+        &["reference_video_urls", "video_urls"],
+        request.video_references,
+    )?;
+    input.into_body(extra)
+}
+
+#[derive(Deserialize)]
+struct Submitted {
+    request_id: String,
+    status_url: Url,
+    response_url: Url,
+}
+
+#[derive(Deserialize)]
+struct QueueStatus {
+    status: String,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Output {
+    #[serde(default)]
+    images: Vec<File>,
+    #[serde(default)]
+    video: Option<File>,
+}
+
+#[derive(Deserialize)]
+struct File {
+    url: String,
+    #[serde(default)]
+    content_type: Option<String>,
+}
+
+async fn json_reply(request: RequestBuilder, action: &str) -> Result<Value> {
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("fal {action} request failed"))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .with_context(|| format!("cannot read the fal {action} response"))?;
+    ensure!(
+        status.is_success(),
+        "fal {action} failed ({status}): {body}"
+    );
+    serde_json::from_str(&body).with_context(|| format!("invalid fal {action} response"))
+}
+
+impl FalQueue {
+    fn authorized(&self, request: RequestBuilder) -> RequestBuilder {
+        request.header("Authorization", format!("Key {}", self.key.expose_secret()))
+    }
+
+    async fn schema(&self, model: &str) -> Result<Value> {
+        let request = self
+            .client
+            .get(self.schema_url.clone())
+            .query(&[("endpoint_id", model)]);
+        json_reply(request, "model schema").await
+    }
+
+    /// Results go away soon after the job ends, so a job is polled to its end
+    /// and downloaded in one go.
+    fn run(
+        self,
+        model: String,
+        media_type: &'static str,
+        body: impl FnOnce(&Value) -> Result<Value> + Send + 'static,
+    ) -> CompletionStream {
+        Box::pin(try_stream! {
+            let mut submit_url = self.queue_url.clone();
+            submit_url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("invalid fal queue URL"))?
+                .pop_if_empty()
+                .extend(model_segments(&model)?);
+            let body = body(&self.schema(&model).await?)?;
+
+            let submit = self.authorized(self.client.post(submit_url)).json(&body);
+            let job: Submitted = serde_json::from_value(json_reply(submit, "submit").await?)
+                .context("invalid fal submit response")?;
+            for url in [&job.status_url, &job.response_url] {
+                if url.origin() != self.queue_url.origin() {
+                    Err(anyhow::anyhow!("fal returned a job URL on another host"))?;
+                }
+            }
+            yield StreamEvent::ContentDelta(format!("fal job submitted: {}\n", job.request_id));
+
+            let deadline = Instant::now() + JOB_TIMEOUT;
+            let mut progress = JobProgress::new();
+            loop {
+                sleep(self.poll_interval).await;
+                if Instant::now() > deadline {
+                    Err(anyhow::anyhow!(
+                        "Stopped waiting for fal job {} after {} minutes. It can still finish and be charged",
+                        job.request_id,
+                        JOB_TIMEOUT.as_secs() / 60
+                    ))?;
+                }
+                let poll = self.authorized(self.client.get(job.status_url.clone()));
+                let status = json_reply(poll, "status")
+                    .await
+                    .and_then(|status| Ok(serde_json::from_value::<QueueStatus>(status)?));
+                match status {
+                    // Failed and cancelled jobs are completed too, with an error.
+                    Ok(status) if status.status == "COMPLETED" => {
+                        if let Some(error) = status.error.filter(|error| !error.is_null()) {
+                            let error = error.as_str().map_or_else(|| error.to_string(), str::to_owned);
+                            Err(anyhow::anyhow!("fal job {} failed: {error}", job.request_id))?;
+                        }
+                        break;
+                    }
+                    Ok(status) => {
+                        if let Some(line) = progress.line(&status.status) {
+                            yield StreamEvent::ContentDelta(format!("{line}\n"));
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "fal status poll failed"),
+                }
+            }
+
+            let result = self.authorized(self.client.get(job.response_url.clone()));
+            let output: Output = serde_json::from_value(json_reply(result, "result").await?)
+                .context("invalid fal result")?;
+            let files: Vec<_> = output.images.into_iter().chain(output.video).collect();
+            if files.is_empty() {
+                Err(anyhow::anyhow!("fal job {} returned no file", job.request_id))?;
+            }
+            for file in files {
+                let media = fetch(&self.client, &file.url)
+                    .await
+                    .with_context(|| format!("download failed for finished fal job {}", job.request_id))?;
+                yield StreamEvent::FileAttachment {
+                    filename: String::new(),
+                    media_type: file
+                        .content_type
+                        .or(media.media_type)
+                        .unwrap_or_else(|| media_type.to_owned()),
+                    data: media.data,
+                };
+            }
+            yield StreamEvent::Finished(FinishReason::Stop);
+        })
+    }
+
+    pub(crate) fn generate_image(self, request: ImageGenRequest) -> CompletionStream {
+        let extra = self.extra.clone();
+        self.run(request.model.clone(), "image/png", move |schema| {
+            image_body(request, schema, &extra)
+        })
+    }
+
+    pub(crate) fn generate_video(self, request: VideoGenRequest) -> CompletionStream {
+        let extra = self.extra.clone();
+        self.run(request.model.clone(), "video/mp4", move |schema| {
+            video_body(request, schema, &extra)
+        })
+    }
+
+    async fn category_page(&self, category: &str, cursor: Option<String>) -> Result<CatalogPage> {
+        let mut request = self.client.get(self.catalog_url.clone()).query(&[
+            ("category", category),
+            ("status", "active"),
+            ("limit", "100"),
+        ]);
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        let request = self.authorized(request).timeout(CATALOG_TIMEOUT);
+        Ok(serde_json::from_value(
+            json_reply(request, "model list").await?,
+        )?)
+    }
+
+    async fn category_models(&self, category: &str) -> Result<Vec<CatalogModel>> {
+        let mut models = Vec::new();
+        let mut cursor = None;
+        for _ in 0..CATALOG_PAGES {
+            let page = match self.category_page(category, cursor).await {
+                Ok(page) => page,
+                Err(error) if models.is_empty() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, category, "Could not read every page of the fal catalog");
+                    break;
+                }
+            };
+            models.extend(page.models);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(models)
+    }
+
+    pub(crate) async fn list_models(&self) -> Option<Vec<ModelInfo>> {
+        let categories = [
+            ("text-to-image", ModelCategory::ImageGeneration),
+            ("image-to-image", ModelCategory::ImageEditing),
+            ("text-to-video", ModelCategory::VideoGeneration),
+            ("image-to-video", ModelCategory::ImageToVideo),
+        ];
+        let lists = join_all(categories.map(|(name, _)| self.category_models(name))).await;
+        let mut seen = HashSet::new();
+        let mut result = None;
+        for (list, (_, category)) in lists.into_iter().zip(categories) {
+            match list {
+                Ok(models) => result.get_or_insert_with(Vec::new).extend(
+                    models
+                        .into_iter()
+                        .filter(|model| seen.insert(model.endpoint_id.clone()))
+                        .map(|model| model.info(category)),
+                ),
+                Err(error) => tracing::warn!(%category, %error, "Could not list fal models"),
+            }
+        }
+        result
+    }
+}
+
+#[derive(Deserialize)]
+struct CatalogPage {
+    models: Vec<CatalogModel>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CatalogModel {
+    endpoint_id: String,
+    metadata: CatalogMetadata,
+}
+
+#[derive(Deserialize)]
+struct CatalogMetadata {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+}
+
+impl CatalogModel {
+    fn info(self, category: ModelCategory) -> ModelInfo {
+        let video = matches!(
+            category,
+            ModelCategory::VideoGeneration | ModelCategory::ImageToVideo
+        );
+        let mut categories = vec![category];
+        if category == ModelCategory::ImageToVideo {
+            categories.push(ModelCategory::VideoGeneration);
+        }
+        let mut info = media_model(self.endpoint_id, self.metadata.display_name, categories);
+        info.created_at = self
+            .metadata
+            .date
+            .and_then(|date| Some(chrono::DateTime::parse_from_rfc3339(&date).ok()?.to_utc()));
+        info.capabilities.video_generation = video;
+        info
+    }
+}
+
+/// Catalog entry for a model that only makes or edits media.
+pub(crate) fn media_model(
+    id: String,
+    name: Option<String>,
+    categories: Vec<ModelCategory>,
+) -> ModelInfo {
+    let editing = categories.contains(&ModelCategory::ImageEditing);
+    ModelInfo {
+        id,
+        name,
+        created_at: None,
+        context_length: None,
+        max_completion_tokens: None,
+        capabilities: ModelCapabilities {
+            image_generation: categories.contains(&ModelCategory::ImageGeneration),
+            video_generation: categories.contains(&ModelCategory::VideoGeneration),
+            ..Default::default()
+        },
+        categories,
+        pricing: Default::default(),
+        image: flashmind_types::llm::ImageModelCapabilities {
+            editing,
+            ..Default::default()
+        },
+    }
+}
+
+impl FalQueue {
+    pub(crate) fn new(
+        key: SecretString,
+        queue_url: Option<Url>,
+        extra: Map<String, Value>,
+    ) -> Result<Self> {
+        Ok(Self {
+            client: http_client(),
+            key,
+            queue_url: match queue_url {
+                Some(url) => url,
+                None => Url::parse("https://queue.fal.run/")?,
+            },
+            schema_url: Url::parse("https://fal.ai/api/openapi/queue/openapi.json")?,
+            catalog_url: Url::parse("https://api.fal.ai/v1/models")?,
+            poll_interval: POLL_INTERVAL,
+            extra,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_server::{files, last_error, run};
+    use flashmind_types::FrameImage;
+
+    fn schema(properties: Value) -> Value {
+        json!({
+            "paths": {
+                "/example/model/requests/{request_id}/status": {"get": {}},
+                "/example/model": {"post": {"requestBody": {"content": {"application/json": {
+                    "schema": {"$ref": "#/components/schemas/Input"}
+                }}}}},
+            },
+            "components": {"schemas": {
+                "Input": {"properties": properties},
+                "Size": {"type": "object"},
+            }},
+        })
+    }
+
+    fn video(duration: Option<u32>) -> VideoGenRequest {
+        VideoGenRequest {
+            model: "example/model".into(),
+            description: "a chair".into(),
+            resolution: None,
+            aspect_ratio: None,
+            duration,
+            generate_audio: None,
+            frame_images: vec![],
+            input_references: vec![],
+            video_references: vec![],
+        }
+    }
+
+    fn image() -> ImageGenRequest {
+        ImageGenRequest {
+            model: "example/model".into(),
+            prompt: "a chair".into(),
+            size: None,
+            aspect_ratio: None,
+            quality: None,
+            style: None,
+            n: None,
+            input_references: vec![],
+            output_format: None,
+        }
+    }
+
+    fn queue(base: Url) -> FalQueue {
+        FalQueue {
+            schema_url: base.join("schema").unwrap(),
+            catalog_url: base.join("models").unwrap(),
+            poll_interval: Duration::from_millis(1),
+            ..FalQueue::new("example-key".into(), Some(base), Map::new()).unwrap()
+        }
+    }
+
+    #[test]
+    fn duration_takes_the_form_each_model_asks_for() {
+        for (duration, expected) in [
+            (json!({"type": "integer"}), json!(8)),
+            (json!({"type": "string"}), json!("8")),
+            (json!({"type": "string", "enum": ["4s", "8s"]}), json!("8s")),
+            (json!({"type": "string", "enum": ["auto", "8"]}), json!("8")),
+            (
+                json!({"anyOf": [{"type": "integer"}, {"type": "null"}]}),
+                json!(8),
+            ),
+            (json!({"enum": ["auto", 5, 8]}), json!(8)),
+        ] {
+            let schema = schema(json!({"prompt": {"type": "string"}, "duration": duration}));
+            let body = video_body(video(Some(8)), &schema, &Map::new()).unwrap();
+            assert_eq!(body, json!({"prompt": "a chair", "duration": expected}));
+        }
+    }
+
+    #[test]
+    fn frames_references_and_sound_use_the_model_names() {
+        let schema = schema(json!({
+            "prompt": {"type": "string"},
+            "image_url": {"type": "string"},
+            "end_image_url": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "image_urls": {"type": "array"},
+            "audio": {"type": "boolean"},
+            "resolution": {"type": "string", "enum": ["720p", "4k"]},
+        }));
+        let frame = |frame_type: &str| FrameImage {
+            url: format!("https://example.com/{frame_type}.png"),
+            frame_type: frame_type.into(),
+        };
+        let request = VideoGenRequest {
+            resolution: Some("4K".into()),
+            generate_audio: Some(false),
+            frame_images: vec![frame("first_frame"), frame("last_frame")],
+            input_references: vec!["https://example.com/style.png".into()],
+            ..video(None)
+        };
+        assert_eq!(
+            video_body(request, &schema, &Map::new()).unwrap(),
+            json!({
+                "prompt": "a chair",
+                "image_url": "https://example.com/first_frame.png",
+                "end_image_url": "https://example.com/last_frame.png",
+                "image_urls": ["https://example.com/style.png"],
+                "audio": false,
+                "resolution": "4k",
+            })
+        );
+    }
+
+    #[test]
+    fn image_sizes_become_pixels_a_tier_or_a_named_size() {
+        let named = schema(json!({
+            "prompt": {"type": "string"},
+            "num_images": {"type": "integer"},
+            "image_size": {"anyOf": [
+                {"$ref": "#/components/schemas/Size"},
+                {"type": "string", "enum": ["square_hd", "landscape_16_9"]},
+            ]},
+        }));
+        let tiered = schema(json!({
+            "prompt": {"type": "string"},
+            "resolution": {"type": "string", "enum": ["1K", "2K"]},
+            "aspect_ratio": {"type": "string", "enum": ["16:9"]},
+        }));
+        let sized = |size: Option<&str>, ratio: Option<&str>| ImageGenRequest {
+            size: size.map(str::to_owned),
+            aspect_ratio: ratio.map(str::to_owned),
+            ..image()
+        };
+        let body = |request, schema: &Value| image_body(request, schema, &Map::new());
+        assert_eq!(
+            body(sized(Some("1024x768"), None), &named).unwrap()["image_size"],
+            json!({"width": 1024, "height": 768})
+        );
+        assert_eq!(
+            body(sized(None, Some("16:9")), &named).unwrap()["image_size"],
+            "landscape_16_9"
+        );
+        assert_eq!(
+            body(sized(Some("2k"), Some("16:9")), &tiered).unwrap(),
+            json!({"prompt": "a chair", "resolution": "2K", "aspect_ratio": "16:9"})
+        );
+        assert!(body(sized(Some("1024x768"), Some("16:9")), &named).is_err());
+        assert!(body(sized(Some("1024x768"), None), &tiered).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_option_the_model_lacks_fails_before_the_job_is_submitted() {
+        let schema = schema(json!({
+            "prompt": {"type": "string"},
+            "duration": {"type": "string", "enum": ["4s", "6s"]},
+        }));
+        // One reply: a submit would wait for a second one.
+        let (events, _) = run(
+            |base| queue(base).generate_video(video(Some(5))),
+            vec![(200, schema.to_string())],
+        )
+        .await;
+        let error = last_error(&events);
+        assert!(
+            error.contains("duration 5") && error.contains("4s"),
+            "{error}"
+        );
+        let sound = VideoGenRequest {
+            generate_audio: Some(true),
+            ..video(None)
+        };
+        let error = video_body(sound, &schema, &Map::new()).unwrap_err();
+        assert!(error.to_string().contains("sound"), "{error}");
+    }
+
+    fn submitted() -> (u16, String) {
+        let job = json!({
+            "request_id": "example-job",
+            "status_url": "{base}/example/model/requests/example-job/status",
+            "response_url": "{base}/example/model/requests/example-job",
+        });
+        (200, job.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_queued_job_is_polled_and_its_files_are_returned() {
+        let prompt = schema(json!({"prompt": {"type": "string"}}));
+        let (events, requests) = run(
+            |base| queue(base).generate_video(video(None)),
+            vec![
+                (200, prompt.to_string()),
+                submitted(),
+                (202, json!({"status": "IN_QUEUE"}).to_string()),
+                (200, json!({"status": "COMPLETED"}).to_string()),
+                (
+                    200,
+                    json!({"video": {"url": "data:video/mp4;base64,YQ=="}}).to_string(),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(files(&events), [("video/mp4", b"a".as_slice())]);
+        assert!(matches!(events.last(), Some(Ok(StreamEvent::Finished(_)))));
+        assert!(
+            requests[0]
+                .headers
+                .starts_with("get /schema?endpoint_id=example%2fmodel ")
+        );
+        assert!(!requests[0].headers.contains("authorization"));
+        assert!(requests[1].headers.starts_with("post /example/model "));
+        for request in &requests[1..] {
+            assert!(request.headers.contains("authorization: key example-key"));
+        }
+        assert_eq!(requests[1].body, json!({"prompt": "a chair"}));
+
+        let (events, _) = run(
+            |base| queue(base).generate_image(image()),
+            vec![
+                (200, prompt.to_string()),
+                submitted(),
+                (200, json!({"status": "COMPLETED"}).to_string()),
+                (
+                    200,
+                    json!({"images": [
+                        {"url": "data:image/webp;base64,YQ=="},
+                        {"url": "data:image/webp;base64,Yg=="},
+                    ]})
+                    .to_string(),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(
+            files(&events),
+            [
+                ("image/webp", b"a".as_slice()),
+                ("image/webp", b"b".as_slice())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_ends_with_its_reason() {
+        let prompt = schema(json!({"prompt": {"type": "string"}}));
+        let failed = json!({"status": "COMPLETED", "error": "example reason"});
+        let (events, _) = run(
+            |base| queue(base).generate_video(video(None)),
+            vec![
+                (200, prompt.to_string()),
+                submitted(),
+                (200, failed.to_string()),
+            ],
+        )
+        .await;
+        assert!(last_error(&events).contains("example reason"));
+        let (events, _) = run(
+            |base| queue(base).generate_video(video(None)),
+            vec![
+                (200, prompt.to_string()),
+                submitted(),
+                (200, json!({"status": "COMPLETED"}).to_string()),
+                (422, json!({"detail": "example detail"}).to_string()),
+            ],
+        )
+        .await;
+        assert!(last_error(&events).contains("example detail"));
+    }
+
+    #[tokio::test]
+    async fn the_key_stays_on_the_queue_host() {
+        let prompt = schema(json!({"prompt": {"type": "string"}}));
+        let job = json!({
+            "request_id": "example-job",
+            "status_url": "https://example.com/status",
+            "response_url": "https://example.com/result",
+        });
+        let (events, _) = run(
+            |base| queue(base).generate_video(video(None)),
+            vec![(200, prompt.to_string()), (200, job.to_string())],
+        )
+        .await;
+        assert!(last_error(&events).contains("another host"));
+    }
+
+    #[test]
+    fn model_ids_cannot_leave_their_path() {
+        for model in ["example", "example/", "example/../other", "example/a?b"] {
+            assert!(model_segments(model).is_err(), "{model}");
+        }
+        assert!(model_segments("example/v1.2/model").is_ok());
+    }
+}

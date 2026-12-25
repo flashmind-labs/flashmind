@@ -1,4 +1,4 @@
-//! Generate images via a dedicated image API (e.g. DALL-E).
+//! Generate images via a dedicated image API (e.g. GPT Image).
 //!
 //! ```sh
 //! cargo run -p flashmind --example image_gen -- \
@@ -9,8 +9,8 @@
 //! cargo run -p flashmind --example image_gen -- \
 //!   --api-key YOUR_KEY \
 //!   --prompt "A cat wearing a top hat" \
-//!   --model openai:dall-e-3 \
-//!   --quality hd
+//!   --model openai:gpt-image-2.6-flare \
+//!   --quality high
 //! ```
 
 use std::sync::Arc;
@@ -29,8 +29,8 @@ struct Args {
 
     #[arg(
         long,
-        default_value = "openrouter:openai/dall-e-3",
-        help = "Image model [e.g. openrouter:openai/dall-e-3, openai:dall-e-2, openai:gpt-image-1]"
+        default_value = "openrouter:google/gemini-nano-banana-3",
+        help = "Image model [e.g. openrouter:google/gemini-nano-banana-3, openai:gpt-image-2.6-flare]"
     )]
     model: Model,
 
@@ -39,23 +39,17 @@ struct Args {
 
     #[arg(
         long,
-        help = "Image dimensions [dall-e-3: 1024x1024, 1792x1024, 1024x1792] [dall-e-2: 256x256, 512x512, 1024x1024] [gpt-image-1: 1024x1024, 1536x1024, 1024x1536, auto]"
+        help = "Image dimensions [GPT Image: 1024x1024, 1536x1024, 1024x1536, auto]"
     )]
     size: Option<String>,
 
-    #[arg(
-        long,
-        help = "Image quality [dall-e-3: standard, hd] [gpt-image-1: low, medium, high]"
-    )]
+    #[arg(long, help = "Image quality [GPT Image: low, medium, high]")]
     quality: Option<String>,
 
-    #[arg(long, help = "Image style [dall-e-3 only: natural, vivid]")]
+    #[arg(long, help = "Image style, for models that have one")]
     style: Option<String>,
 
-    #[arg(
-        long,
-        help = "Number of images to generate [dall-e-2: 1-10, dall-e-3/gpt-image-1: 1]"
-    )]
+    #[arg(long, help = "Number of images to generate [GPT Image: 1-10]")]
     n: Option<u32>,
 
     #[arg(long, default_value = "output.png")]
