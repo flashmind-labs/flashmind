@@ -70,11 +70,11 @@ pub use event::{
 };
 pub use interaction_mode::InteractionMode;
 pub use llm::{
-    AudioFormat, AudioOutputConfig, CompletionRequest, CompletionResponse, CompletionStream,
-    FinishReason, FrameImage, ImageEditRequest, ImageGenConfig, ImageGenRequest, ImageOutputFormat,
-    LlmProvider, Modality, ModelCapabilities, ModelCategory, ModelInfo, ModelPricing,
-    NativeCompaction, ProviderRegistry, StreamEvent, SttRequest, TokenUsage, ToolDefinition,
-    TtsRequest, VideoGenRequest, Voice, mime_from_extension,
+    AudioFormat, AudioInputFormat, AudioOutputConfig, CompletionRequest, CompletionResponse,
+    CompletionStream, FinishReason, FrameImage, ImageEditRequest, ImageGenConfig, ImageGenRequest,
+    ImageOutputFormat, LlmProvider, Modality, ModelCapabilities, ModelCategory, ModelInfo,
+    ModelPricing, NativeCompaction, ProviderRegistry, StreamEvent, SttRequest, TokenUsage,
+    ToolDefinition, TtsRequest, VideoGenRequest, Voice, mime_from_extension,
 };
 pub use memory::{MemoryEntry, MemoryMetadata, MemoryProvider};
 pub use message::{ContentPart, Message, Role, ToolCall, ToolResult};

@@ -29,7 +29,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, Serializer};
 
 use flashmind_types::message::{ContentPart, Message};
-use flashmind_types::{NativeReasoningFormat, ToolDefinition};
+use flashmind_types::{AudioInputFormat, NativeReasoningFormat, ToolDefinition};
 
 // ============================================================================
 // Request Wire Types
@@ -574,11 +574,13 @@ impl From<&Message> for ApiMessage {
                     video_url: ApiVideoUrl { url: url.clone() },
                 },
                 ContentPart::Audio {
-                    media_type, data, ..
+                    media_type,
+                    filename,
+                    data,
                 } => {
-                    let format = match media_type.as_str() {
-                        "audio/mpeg" => "mp3",
-                        _ => media_type.split('/').next_back().unwrap_or("wav"),
+                    let format = match AudioInputFormat::of_file(media_type, filename) {
+                        Some(format) => format.wire_name(),
+                        None => media_type.split('/').next_back().unwrap_or("wav"),
                     }
                     .to_string();
                     ApiContentPart::InputAudio {
@@ -737,6 +739,28 @@ impl Default for StreamOptions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audio_goes_out_under_the_format_name_providers_take() {
+        for (media_type, filename, format) in [
+            ("audio/mpeg", "a.mp3", "mp3"),
+            ("audio/mp4", "a.m4a", "m4a"),
+            ("audio/x-m4a", "a.m4a", "m4a"),
+            ("audio/webm", "a.webm", "webm"),
+            ("audio/pcm16", "a", "pcm16"),
+        ] {
+            let message = Message::user_with_parts(
+                "listen",
+                vec![ContentPart::Audio {
+                    media_type: media_type.into(),
+                    filename: filename.into(),
+                    data: "YWJj".into(),
+                }],
+            );
+            let sent = serde_json::to_value(ApiMessage::from(&message)).unwrap();
+            assert_eq!(sent["content"][1]["input_audio"]["format"], format);
+        }
+    }
+
     #[test]
     fn sampling_values_are_written_as_their_short_decimals() {
         let params = ApiSamplingParams {

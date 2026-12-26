@@ -17,9 +17,8 @@ pub use transcription::{TimestampGranularity, TranscriptionOptions, Transcriptio
 pub use video_catalog::{VideoModelInfo, VideoPriceQuery};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_stream::stream;
@@ -104,6 +103,89 @@ pub const JEV_LATEST_MODEL: &str = "jev-latest";
 /// Default rate limit for OpenRouter (requests per minute).
 const DEFAULT_RPM: u32 = 60;
 
+/// How long fetched capabilities are used before they are fetched again.
+const CAPABILITIES_FOR: Duration = Duration::from_secs(60 * 60);
+/// How long to wait after a failed fetch before trying again.
+const CAPABILITIES_RETRY: Duration = Duration::from_secs(30);
+
+/// Capabilities by model ID, and when to fetch them next: at once when `None`.
+#[derive(Default)]
+struct CachedCapabilities {
+    models: HashMap<String, ModelCapabilities>,
+    refresh_at: Option<Instant>,
+}
+
+/// Looks up what OpenRouter says a model can do.
+#[derive(Clone)]
+struct CapabilityLookup {
+    client: Client,
+    url: String,
+    cached: Arc<tokio::sync::Mutex<CachedCapabilities>>,
+    ctx_cache: Arc<ContextWindowCache>,
+}
+
+impl CapabilityLookup {
+    /// What `model` can do, or `None` when OpenRouter does not list it or cannot be reached.
+    /// A failed refresh keeps the last list.
+    async fn get(&self, model: &str) -> Option<ModelCapabilities> {
+        let mut cached = self.cached.lock().await;
+
+        if cached.refresh_at.is_none_or(|at| Instant::now() >= at) {
+            let next = match fetch_entries(&self.client, &self.url).await {
+                Some(entries) => {
+                    for entry in &entries {
+                        if let Some(length) = entry.context_length {
+                            self.ctx_cache.set(&entry.id, length);
+                        }
+                    }
+
+                    cached.models = entries
+                        .iter()
+                        .map(|entry| {
+                            let capabilities = OpenRouterProvider::entry_capabilities(entry);
+                            (entry.id.clone(), capabilities)
+                        })
+                        .collect();
+                    CAPABILITIES_FOR
+                }
+                None => CAPABILITIES_RETRY,
+            };
+            cached.refresh_at = Some(Instant::now() + next);
+        }
+
+        cached.models.get(model).copied()
+    }
+}
+
+/// The models OpenRouter lists, or `None` when it cannot be reached.
+async fn fetch_entries(client: &Client, url: &str) -> Option<Vec<ModelEntry>> {
+    let resp = match client
+        .get(url)
+        .timeout(CATALOG_REQUEST_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("Failed to fetch OpenRouter models: {}", e);
+            return None;
+        }
+    };
+
+    if !resp.status().is_success() {
+        tracing::warn!("OpenRouter models API returned status {}", resp.status());
+        return None;
+    }
+
+    match resp.json::<ModelsResponse>().await {
+        Ok(m) => Some(m.data),
+        Err(e) => {
+            tracing::warn!("Failed to parse OpenRouter models response: {}", e);
+            None
+        }
+    }
+}
+
 /// OpenRouter API provider. Routes requests to various LLM backends
 /// (OpenAI, Anthropic, Google, etc.) via a unified API.
 ///
@@ -119,12 +201,10 @@ pub struct OpenRouterProvider {
     client: Client,
     api_key: String,
     ctx_cache: Arc<ContextWindowCache>,
-    /// Cached per-model capabilities from /api/v1/models.
-    model_caps: Arc<Mutex<HashMap<String, ModelCapabilities>>>,
+    /// Per-model capabilities from /api/v1/models.
+    model_caps: Arc<tokio::sync::Mutex<CachedCapabilities>>,
     /// Models whose OpenRouter endpoint rejects `reasoning: { enabled: false }`.
     mandatory_reasoning: Arc<Mutex<HashSet<String>>>,
-    /// Whether we've fetched model data yet.
-    models_fetched: Arc<AtomicBool>,
     /// Request rate limiter.
     rate_limiter: Arc<Ratelimiter>,
     /// App attribution headers for OpenRouter rankings.
@@ -310,9 +390,8 @@ impl OpenRouterProvider {
             client,
             api_key,
             ctx_cache: Arc::new(ContextWindowCache::new()),
-            model_caps: Arc::new(Mutex::new(HashMap::new())),
+            model_caps: Arc::default(),
             mandatory_reasoning: Arc::new(Mutex::new(HashSet::new())),
-            models_fetched: Arc::new(AtomicBool::new(false)),
             rate_limiter: crate::http::create_rate_limiter(rpm),
             app: AppAttribution::default(),
             system_one_url: OPENROUTER_SYSTEM_ONE_URL.into(),
@@ -683,32 +762,7 @@ impl OpenRouterProvider {
 
     /// Fetch all model entries from the OpenRouter models API.
     async fn fetch_model_entries(&self) -> Option<Vec<ModelEntry>> {
-        let resp = match self
-            .client
-            .get(self.models_url())
-            .timeout(CATALOG_REQUEST_TIMEOUT)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("Failed to fetch OpenRouter models: {}", e);
-                return None;
-            }
-        };
-
-        if !resp.status().is_success() {
-            tracing::warn!("OpenRouter models API returned status {}", resp.status());
-            return None;
-        }
-
-        match resp.json::<ModelsResponse>().await {
-            Ok(m) => Some(m.data),
-            Err(e) => {
-                tracing::warn!("Failed to parse OpenRouter models response: {}", e);
-                None
-            }
-        }
+        fetch_entries(&self.client, &self.models_url()).await
     }
 
     /// Build capabilities for a model entry.
@@ -761,23 +815,13 @@ impl OpenRouterProvider {
         categories
     }
 
-    /// Fetch model capabilities from the OpenRouter models API.
-    /// Returns a map of model ID to capabilities. On error, returns empty map.
-    async fn fetch_model_capabilities(&self) -> HashMap<String, ModelCapabilities> {
-        let Some(entries) = self.fetch_model_entries().await else {
-            return HashMap::new();
-        };
-
-        let mut caps = HashMap::new();
-        for entry in &entries {
-            caps.insert(entry.id.clone(), Self::entry_capabilities(entry));
-
-            if let Some(ctx_len) = entry.context_length {
-                self.ctx_cache.set(&entry.id, ctx_len);
-            }
+    fn capability_lookup(&self) -> CapabilityLookup {
+        CapabilityLookup {
+            client: self.client.clone(),
+            url: self.models_url(),
+            cached: self.model_caps.clone(),
+            ctx_cache: self.ctx_cache.clone(),
         }
-
-        caps
     }
 }
 
@@ -1060,19 +1104,9 @@ impl LlmProvider for OpenRouterProvider {
         // Use real_name for capability lookups if alias is set
         let lookup_name = model.capability_name();
 
-        // Lazy-fetch on first call
-        if !self.models_fetched.load(Ordering::Relaxed) {
-            let caps = self.fetch_model_capabilities().await;
-            let mut cache = self.model_caps.lock().expect("model capabilities lock");
-            *cache = caps;
-            self.models_fetched.store(true, Ordering::Relaxed);
-        }
-
-        let cache = self.model_caps.lock().expect("model capabilities lock");
-
-        cache
+        self.capability_lookup()
             .get(lookup_name)
-            .copied()
+            .await
             .or_else(|| oss_capabilities::get_oss_capabilities(lookup_name))
             .unwrap_or(ModelCapabilities {
                 tool_calling: true,
@@ -1251,7 +1285,7 @@ impl LlmProvider for OpenRouterProvider {
         self.compact_natively(request, instructions).await
     }
 
-    fn complete(&self, request: CompletionRequest) -> CompletionStream {
+    fn complete(&self, mut request: CompletionRequest) -> CompletionStream {
         match native::NativeApi::for_completion(&request) {
             Ok(Some(api)) => return self.complete_natively(api, request),
             Ok(None) => {}
@@ -1273,8 +1307,17 @@ impl LlmProvider for OpenRouterProvider {
         let api_url = self.api_url();
         let generation_url = self.generation_url();
         let mandatory_reasoning = Arc::clone(&self.mandatory_reasoning);
+        let capabilities = self.capability_lookup();
 
         Box::pin(stream! {
+            // OpenRouter refuses the whole request when the model takes no audio.
+            if request.has_audio()
+                && let Some(known) = capabilities.get(request.model.capability_name()).await
+                && !known.audio
+            {
+                request.leave_out_audio();
+            }
+
             let start = std::time::Instant::now();
             let request_id = format!("{:08x}", Uuid::new_v4().as_fields().0);
             tracing::debug!(
@@ -1785,6 +1828,110 @@ pub struct AudioModelInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers each connection with the next of `answers` and returns the requests.
+    async fn answering(
+        answers: Vec<(u16, serde_json::Value)>,
+    ) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0; 4096];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request).to_lowercase();
+                    let Some((head, sent)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .map_or(0, |length| length.parse::<usize>().unwrap());
+                    if sent.len() >= length {
+                        break;
+                    }
+                }
+                requests.push(String::from_utf8(request).unwrap());
+                let body = body.to_string();
+                let answer = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        (url.parse().unwrap(), served)
+    }
+
+    fn catalog(input: &[&str]) -> serde_json::Value {
+        serde_json::json!({ "data": [{
+            "id": "example/model",
+            "architecture": { "input_modalities": input, "output_modalities": ["text"] }
+        }]})
+    }
+
+    #[tokio::test]
+    async fn capabilities_recover_from_a_failed_fetch_and_are_refreshed() {
+        let (url, served) = answering(vec![
+            (500, serde_json::json!({})),
+            (200, catalog(&["text", "audio"])),
+            (500, serde_json::json!({})),
+        ])
+        .await;
+        let provider = OpenRouterProvider::new("key".into()).with_base_url(url);
+        let model: Model = "openrouter:example/model".parse().unwrap();
+        let due = || async { provider.model_caps.lock().await.refresh_at = None };
+
+        assert!(!provider.capabilities(&model).await.audio);
+        assert!(!provider.capabilities(&model).await.audio, "no retry yet");
+        due().await;
+        assert!(provider.capabilities(&model).await.audio);
+        due().await;
+        assert!(
+            provider.capabilities(&model).await.audio,
+            "the old list stays"
+        );
+        assert_eq!(served.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn audio_is_left_out_only_for_a_model_known_to_refuse_it() {
+        use flashmind_types::{ContentPart, Message};
+        use futures_util::StreamExt;
+
+        for (models, sent_as_audio) in [
+            ((200, catalog(&["text"])), false),
+            ((200, catalog(&["text", "audio"])), true),
+            ((500, serde_json::json!({})), true),
+        ] {
+            let refused = (400, serde_json::json!({ "error": { "message": "stop" } }));
+            let (url, served) = answering(vec![models, refused]).await;
+            let provider = OpenRouterProvider::new("key".into()).with_base_url(url);
+            let audio = ContentPart::Audio {
+                media_type: "audio/wav".into(),
+                filename: "memo.wav".into(),
+                data: "YWJj".into(),
+            };
+            let request = CompletionRequest::new(
+                "openrouter:example/model".parse().unwrap(),
+                vec![Message::user_with_parts("listen", vec![audio])],
+            );
+            let _ = provider.complete(request).next().await;
+
+            let requests = served.await.unwrap();
+            assert_eq!(requests[1].contains("input_audio"), sent_as_audio);
+            assert_eq!(requests[1].contains("does not take audio"), !sent_as_audio);
+        }
+    }
 
     #[tokio::test]
     async fn an_interrupted_generation_keeps_its_invoiced_model_cost_and_cache_reads() {

@@ -33,7 +33,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use rust_decimal::Decimal;
 
 use crate::event::TurnUsage;
-use crate::message::Message;
+use crate::message::{ContentPart, Message};
 use crate::model::{
     AgentLlmConfig, Model, Provider, ProviderPreferences, ReasoningLevel, ReasoningSummary,
     SamplingParams,
@@ -101,6 +101,30 @@ pub struct NativeCompaction {
 }
 
 impl CompletionRequest {
+    /// Whether any message carries audio.
+    pub fn has_audio(&self) -> bool {
+        self.messages
+            .iter()
+            .flat_map(|message| message.parts.iter().flatten())
+            .any(|part| matches!(part, ContentPart::Audio { .. }))
+    }
+
+    /// Replace audio with a note, for a model that refuses requests carrying any.
+    pub fn leave_out_audio(&mut self) {
+        let parts = self
+            .messages
+            .iter_mut()
+            .flat_map(|message| message.parts.iter_mut().flatten());
+
+        for part in parts {
+            if let ContentPart::Audio { filename, .. } = part {
+                *part = ContentPart::Text {
+                    text: format!("[Audio file {filename}: this model does not take audio.]"),
+                };
+            }
+        }
+    }
+
     /// Build a request with default settings and the supplied messages.
     pub fn new(model: Model, messages: Vec<Message>) -> Self {
         Self::from_config(&AgentLlmConfig::new(model), messages)
@@ -588,6 +612,102 @@ pub enum AudioFormat {
     Flac,
 }
 
+/// Format of an audio file given to a model, from its MIME type or file extension.
+///
+/// ```
+/// use flashmind_types::AudioInputFormat;
+///
+/// let format = AudioInputFormat::of_file("audio/x-m4a", "memo.m4a");
+/// assert_eq!(format, Some(AudioInputFormat::M4a));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::IntoStaticStr)]
+#[strum(ascii_case_insensitive)]
+pub enum AudioInputFormat {
+    /// WAV.
+    #[strum(
+        to_string = "wav",
+        serialize = "audio/wav",
+        serialize = "audio/x-wav",
+        serialize = "audio/wave",
+        serialize = "audio/vnd.wave"
+    )]
+    Wav,
+    /// MP3.
+    #[strum(to_string = "mp3", serialize = "audio/mpeg", serialize = "audio/mp3")]
+    Mp3,
+    /// AAC in an MP4 container.
+    #[strum(
+        to_string = "m4a",
+        serialize = "audio/mp4",
+        serialize = "audio/m4a",
+        serialize = "audio/x-m4a"
+    )]
+    M4a,
+    /// Ogg, usually holding Opus.
+    #[strum(
+        to_string = "ogg",
+        serialize = "oga",
+        serialize = "opus",
+        serialize = "audio/ogg",
+        serialize = "audio/opus"
+    )]
+    Ogg,
+    /// WebM. Its extension is left out: a `.webm` file is usually a video.
+    #[strum(to_string = "audio/webm")]
+    Webm,
+    /// Bare AAC.
+    #[strum(to_string = "aac", serialize = "audio/aac", serialize = "audio/x-aac")]
+    Aac,
+    /// FLAC.
+    #[strum(
+        to_string = "flac",
+        serialize = "audio/flac",
+        serialize = "audio/x-flac"
+    )]
+    Flac,
+}
+
+impl AudioInputFormat {
+    /// The format of a file by its MIME type, or by its name's extension when the type is
+    /// empty or generic. `None` when it is not a known audio format.
+    pub fn of_file(media_type: &str, name: &str) -> Option<Self> {
+        let media_type = media_type.split(';').next().unwrap_or_default().trim();
+
+        if media_type.is_empty() || media_type == "application/octet-stream" {
+            return name.rsplit_once('.')?.1.parse().ok();
+        }
+
+        media_type.parse().ok()
+    }
+
+    /// MIME type corresponding to the format.
+    pub fn media_type(self) -> &'static str {
+        match self {
+            Self::Wav => "audio/wav",
+            Self::Mp3 => "audio/mpeg",
+            Self::M4a => "audio/mp4",
+            Self::Ogg => "audio/ogg",
+            Self::Webm => "audio/webm",
+            Self::Aac => "audio/aac",
+            Self::Flac => "audio/flac",
+        }
+    }
+
+    /// Name of the format in an OpenAI-compatible `input_audio` part.
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Webm => "webm",
+            other => other.into(),
+        }
+    }
+
+    /// Whether every major model that takes audio takes this format. OpenAI models refuse
+    /// AAC and FLAC, and no catalog lists formats.
+    pub fn widely_accepted(self) -> bool {
+        !matches!(self, Self::Aac | Self::Flac)
+    }
+}
+
 /// Output modality requested in a completion.
 ///
 /// Multiple modalities can be requested simultaneously (e.g., text + audio).
@@ -934,6 +1054,29 @@ pub type ProviderRegistry = Arc<HashMap<Provider, Arc<dyn LlmProvider>>>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_input_format_reads_types_then_names() {
+        use AudioInputFormat::{Flac, M4a, Mp3, Ogg, Wav, Webm};
+
+        for (media_type, name, format) in [
+            ("audio/mpeg", "a", Some(Mp3)),
+            ("audio/mp4", "a", Some(M4a)),
+            ("audio/ogg; codecs=opus", "a", Some(Ogg)),
+            ("audio/webm", "a.webm", Some(Webm)),
+            ("", "A.WAV", Some(Wav)),
+            ("application/octet-stream", "a.flac", Some(Flac)),
+            ("", "a.webm", None),
+            ("", "mp3", None),
+            ("text/plain", "a.mp3", None),
+        ] {
+            assert_eq!(AudioInputFormat::of_file(media_type, name), format);
+        }
+
+        assert_eq!(M4a.wire_name(), "m4a");
+        assert_eq!(Webm.wire_name(), "webm");
+        assert!(M4a.widely_accepted() && !Flac.widely_accepted());
+    }
 
     #[test]
     fn token_usage_without_reasoning_tokens_still_deserializes() {

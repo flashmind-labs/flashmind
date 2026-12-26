@@ -149,7 +149,7 @@ impl LlmProvider for ResponsesProvider {
         self.api_provider.is_none() || !requires_chat_completions(request)
     }
 
-    fn complete(&self, request: CompletionRequest) -> CompletionStream {
+    fn complete(&self, mut request: CompletionRequest) -> CompletionStream {
         if let Some(provider) = &self.api_provider
             && requires_chat_completions(&request)
         {
@@ -162,6 +162,8 @@ impl LlmProvider for ResponsesProvider {
             }
             return provider.complete(request);
         }
+        // Responses takes no audio.
+        request.leave_out_audio();
         let client = crate::http::streaming_http_client();
         let (start_timeout, idle_timeout) = stream_timeouts_for_model(&request.model, None, None);
         let tokens = self.tokens.clone();
