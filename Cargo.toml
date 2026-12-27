@@ -41,7 +41,7 @@ flashmind-tui = { version = "0.6", path = "flashmind-tui", default-features = fa
 # Async runtime
 tokio = { version = "1", default-features = false }
 tokio-util = "0.7"
-tokio-rusqlite = "0.9"
+tokio-rusqlite = "0.11"
 async-stream = "0.3"
 async-trait = "0.1"
 futures = { version = "0.3", default-features = false, features = ["std"] }
@@ -63,7 +63,7 @@ thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
-metrics = "0.24"
+metrics = "0.25"
 
 # HTTP & TLS
 reqwest = { version = "0.13", default-features = false }
@@ -95,7 +95,7 @@ strum = { version = "0.28", default-features = false, features = ["derive"] }
 ratelimit = "2"
 
 # Database
-rusqlite = { version = "0.42", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 sqlite-vec = "0.1"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 # 0.4.2 also takes sqlx 0.9, which Cargo then picks for it beside our 0.8. Lift with sqlx.
