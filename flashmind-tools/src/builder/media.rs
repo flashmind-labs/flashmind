@@ -302,6 +302,7 @@ mod tests {
                     "creative_lab_3d",
                     "animation_library_3d",
                     "meshy_account",
+                    "fetch_3d",
                 ],
             ),
             (ApiKey::Tripo, vec!["generate_3d"]),
@@ -347,7 +348,7 @@ mod tests {
         let registry = ToolBuilder::new()
             .media(|_| Some("fake-key".into()), PathBuf::new())
             .build();
-        assert_eq!(registry.list().len(), 26);
+        assert_eq!(registry.list().len(), 27);
     }
 
     #[tokio::test]

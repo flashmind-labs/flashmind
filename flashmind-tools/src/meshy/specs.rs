@@ -12,113 +12,125 @@ pub(super) static TASKS: &[TaskSpec] = &[
     TaskSpec {
         name: "retexture_3d",
         description: "Re-texture a 3D model with Meshy from a text style prompt, a style image, or 1 to 4 view images. Give the model as input_task_id (a succeeded Meshy task) or model_url. Saves GLB unless target_formats says otherwise and reports the task ID. Paid Meshy plan required.",
-        route: Route::Fixed("openapi/v1/retexture"),
+        route: Route::V2("retexture"),
         schema: retexture,
         files: &[
             ("model_url", Model),
-            ("image_style_url", Image),
+            ("texture_image_url", Image),
             ("multiview_image_urls", Image),
         ],
         default_glb: true,
+        defaults: &[("texture_model", "meshy-7")],
         extras: &[],
     },
     TaskSpec {
         name: "remesh_3d",
         description: "Remesh a 3D model with Meshy to a target triangle or quad count. Give the model as input_task_id or model_url. Saves GLB unless target_formats says otherwise and reports the task ID.",
-        route: Route::Fixed("openapi/v1/remesh"),
+        route: Route::V2("remesh"),
         schema: remesh,
         files: &[("model_url", Model)],
         default_glb: false,
+        defaults: &[],
         extras: &[],
     },
     TaskSpec {
         name: "convert_3d",
         description: "Convert a 3D model to other formats (GLB, FBX, OBJ, USDZ, Blender, STL, 3MF) with Meshy for 1 credit. Give the model as input_task_id or model_url.",
-        route: Route::Fixed("openapi/v1/convert"),
+        route: Route::V2("convert"),
         schema: convert,
         files: &[("model_url", Model)],
         default_glb: false,
+        defaults: &[],
         extras: &[],
     },
     TaskSpec {
         name: "resize_3d",
         description: "Scale a 3D model to a real-world size with Meshy for 1 credit: set resize_height, resize_longest_side (meters) or auto_size, and exactly one of them. Saves GLB.",
-        route: Route::Fixed("openapi/v1/resize"),
+        route: Route::V2("resize"),
         schema: resize,
         files: &[("model_url", Model)],
         default_glb: false,
+        defaults: &[],
         extras: &[],
     },
     TaskSpec {
         name: "uv_unwrap_3d",
         description: "Generate clean UVs for a GLB with Meshy for 5 credits. The mesh may have at most 40,000 faces. Give the model as input_task_id or a GLB model_url. Saves GLB.",
-        route: Route::Fixed("openapi/v1/uv-unwrap"),
+        route: Route::V2("uv-unwrap"),
         schema: uv_unwrap,
         files: &[("model_url", Model)],
         default_glb: false,
+        defaults: &[],
         extras: &[],
     },
     TaskSpec {
         name: "meshy_text_to_image",
         description: "Generate an image from text with Meshy, optionally in a T or A pose or from several angles, as a reference for 3D generation. Saves the images and reports the task ID, which meshy_image_to_image accepts.",
-        route: Route::Fixed("openapi/v1/text-to-image"),
+        route: Route::V2("text-to-image"),
         schema: text_to_image,
         files: &[],
         default_glb: false,
+        defaults: &[],
         extras: &[],
     },
     TaskSpec {
         name: "meshy_image_to_image",
         description: "Edit or transform images with Meshy from a prompt. Give 1 to 5 reference_image_urls (URLs or local images) or the input_task_id of an earlier Meshy image task. Saves the images and reports the task ID.",
-        route: Route::Fixed("openapi/v1/image-to-image"),
+        route: Route::V2("image-to-image"),
         schema: image_to_image,
         files: &[("reference_image_urls", Image)],
         default_glb: false,
+        defaults: &[],
         extras: &[],
     },
     TaskSpec {
         name: "print_multicolor_3d",
         description: "Turn a textured model into a multi-color 3MF for a color 3D printer with Meshy. Give the model as input_task_id or a GLB or FBX model_url. Saves the 3MF.",
-        route: Route::Fixed("openapi/v1/print/multi-color"),
+        route: Route::V2("print/multi-color"),
         schema: multicolor,
         files: &[("model_url", Model)],
         default_glb: false,
+        defaults: &[],
         extras: &[],
     },
     TaskSpec {
         name: "analyze_printability_3d",
         description: "Check whether a 3D model can be printed with Meshy, for free: watertightness, holes, non-manifold edges and, if printer_type or a print size is given, thin walls. Reports the printability report.",
-        route: Route::Fixed("openapi/v1/print/analyze"),
+        route: Route::V2("print/analyze"),
         schema: analyze,
         files: &[("model_url", Model)],
         default_glb: false,
+        defaults: &[],
         extras: &["printability"],
     },
     TaskSpec {
         name: "repair_printability_3d",
         description: "Repair a 3D model so it prints, with Meshy for 10 credits: closes holes and fixes topology, and thickens thin walls when printer_type is given. Saves the repaired model and reports the repair report.",
-        route: Route::Fixed("openapi/v1/print/repair"),
+        route: Route::V2("print/repair"),
         schema: repair,
         files: &[("model_url", Model)],
         default_glb: false,
+        defaults: &[],
         extras: &["print_repair_report", "intended_print"],
     },
     TaskSpec {
         name: "split_3d",
         description: "Split a Meshy-generated model into printable parts with Meshy for 10 credits, automatically, by named parts, or by color, optionally with connectors. input_task_id must be a Meshy 6 or 7 task. Saves GLB unless target_formats says otherwise.",
-        route: Route::Fixed("openapi/v1/print/split"),
+        route: Route::V2("print/split"),
         schema: split,
         files: &[],
         default_glb: false,
+        defaults: &[],
         extras: &["part_count", "prompt_ignored"],
     },
     TaskSpec {
         name: "relief_3d",
-        description: "Turn an image into a relief model (a plaque or engraving) with Meshy for 20 credits. Saves GLB, STL and the depth map. Set should_generate_model false for the depth map only.",
-        route: Route::Fixed("openapi/v1/relief"),
+        description: "Turn an image into a relief model (a plaque or engraving) with Meshy for 20 credits. Saves GLB and the depth map, and other target_formats such as stl. Set should_generate_model false for the depth map only.",
+        route: Route::V2("relief"),
         schema: relief,
         files: &[("image_url", Image)],
         default_glb: false,
+        defaults: &[],
         extras: &[],
     },
     TaskSpec {
@@ -128,6 +140,7 @@ pub(super) static TASKS: &[TaskSpec] = &[
         schema: creative_lab,
         files: &[("image_url", Image)],
         default_glb: false,
+        defaults: &[],
         extras: &["candidate_ids", "name_text"],
     },
 ];
@@ -135,7 +148,7 @@ pub(super) static TASKS: &[TaskSpec] = &[
 pub(super) static QUERIES: &[QuerySpec] = &[
     QuerySpec {
         name: "animation_library_3d",
-        description: "List Meshy's preset character animations for free, as `action_id name [category/sub_category]`. Pass action_ids from here to animate_3d. Categories: WalkAndRun, BodyMovements, DailyActions, Fighting, Dancing.",
+        description: "List Meshy's preset character animations for free, as `action_id name [category/sub_category] clip`, where clip is the animation's name in the file. An animal's motions have the animal as category. Pass action_ids from here to animate_3d. Categories: WalkAndRun, BodyMovements, DailyActions, Fighting, Dancing.",
         query: Query::AnimationLibrary,
         schema: animation_library,
     },
@@ -182,14 +195,13 @@ fn retexture() -> Value {
         vec![
             model_input(ANY_MODEL),
             json!({
-                "text_style_prompt": {"type": "string", "maxLength": 800, "description": "Describes the new texture. Use this, image_style_url or multiview_image_urls."},
-                "image_style_url": {"type": "string", "description": "Style reference image: URL or local path (JPG, PNG or WebP, up to 20 MB)"},
-                "multiview_image_urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4, "description": "1 to 4 images of the object, front view first. Needs ai_model meshy-7 or meshy-n1."},
-                "ai_model": {"type": "string", "enum": ["meshy-6-lite", "meshy-6", "meshy-7", "meshy-n1", "latest"], "default": "latest"},
-                "enable_original_uv": {"type": "boolean", "default": false, "description": "Keep the model's UV layout"},
+                "texture_prompt": {"type": "string", "maxLength": 800, "description": "Describes the new texture. Use exactly one of this, texture_image_url and multiview_image_urls."},
+                "texture_image_url": {"type": "string", "description": "Image whose style the texture follows: URL or local path (JPG, PNG or WebP, up to 20 MB)"},
+                "multiview_image_urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4, "description": "1 to 4 images of the object, front view first"},
+                "texture_model": {"type": "string", "enum": ["meshy-7", "meshy-n1", "meshy-6-lite"], "default": "meshy-7", "description": "meshy-n1 paints clean, stylized color from images only"},
+                "uv_mode": {"type": "string", "enum": ["auto", "preserve", "regenerate"], "default": "auto", "description": "auto keeps the model's UV layout when it is usable"},
                 "enable_pbr": {"type": "boolean", "default": false, "description": "Also generate metallic, roughness and normal maps"},
-                "texture_resolution": {"type": "string", "enum": ["2k", "4k", "8k"], "default": "2k", "description": "4k and 8k need meshy-6, meshy-7 or latest"},
-                "remove_lighting": {"type": "boolean", "default": true, "description": "Remove baked highlights and shadows (meshy-6 only)"}
+                "texture_resolution": {"type": "string", "enum": ["2k", "4k", "8k"], "default": "2k", "description": "4k and 8k need meshy-7"},
             }),
             formats("glb"),
         ],
@@ -244,12 +256,12 @@ fn uv_unwrap() -> Value {
 fn text_to_image() -> Value {
     object(
         vec![json!({
-            "ai_model": {"type": "string", "enum": ["nano-banana", "nano-banana-2", "nano-banana-2-lite", "nano-banana-2-1", "nano-banana-pro", "gpt-image-2", "gpt-image-2-5-flare", "gpt-image-2-5-sunburst", "gpt-image-2-6-flare", "gpt-image-2-6-sunburst"], "description": "nano-banana-pro needs a Pro plan"},
+            "ai_model": {"type": "string", "enum": ["nano-banana", "nano-banana-2", "nano-banana-2-lite", "nano-banana-2-1", "nano-banana-3", "nano-banana-pro", "gpt-image-2", "gpt-image-2-5-flare", "gpt-image-2-5-sunburst", "gpt-image-2-6-flare", "gpt-image-2-6-sunburst"], "description": "nano-banana-pro needs a Pro plan"},
             "prompt": {"type": "string", "minLength": 1},
             "generate_multi_view": {"type": "boolean", "default": false, "description": "Several angles of the subject; cannot combine with aspect_ratio"},
             "pose_mode": {"type": "string", "enum": ["a-pose", "t-pose"], "description": "Fixes the output to 3:4 on nano-banana models"},
             "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"], "default": "1:1", "description": "3:2 and 2:3 only on gpt-image models"},
-            "remove_background": {"type": "boolean", "default": false}
+            "background": {"type": "string", "enum": ["transparent", "opaque"], "default": "transparent"}
         })],
         &["ai_model", "prompt"],
     )
@@ -258,13 +270,13 @@ fn text_to_image() -> Value {
 fn image_to_image() -> Value {
     object(
         vec![json!({
-            "ai_model": {"type": "string", "enum": ["nano-banana", "nano-banana-2", "nano-banana-2-lite", "nano-banana-2-1", "nano-banana-pro", "gpt-image-2", "gpt-image-2-5-flare", "gpt-image-2-5-sunburst", "gpt-image-2-6-flare", "gpt-image-2-6-sunburst"], "description": "nano-banana-pro needs a Pro plan"},
+            "ai_model": {"type": "string", "enum": ["nano-banana", "nano-banana-2", "nano-banana-2-lite", "nano-banana-2-1", "nano-banana-3", "nano-banana-pro", "gpt-image-2", "gpt-image-2-5-flare", "gpt-image-2-5-sunburst", "gpt-image-2-6-flare", "gpt-image-2-6-sunburst"], "description": "nano-banana-pro needs a Pro plan"},
             "prompt": {"type": "string", "minLength": 1, "description": "The edit or transformation to apply"},
             "reference_image_urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 5, "description": "1 to 5 images: URLs or local paths (JPG, PNG or WebP, up to 20 MB each)"},
             "input_task_id": {"type": "string", "minLength": 1, "description": "A succeeded Meshy text-to-image or image-to-image task; takes precedence over reference_image_urls"},
             "generate_multi_view": {"type": "boolean", "default": false},
             "aspect_ratio": {"type": "string", "enum": ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"], "default": "1:1"},
-            "remove_background": {"type": "boolean", "default": false}
+            "background": {"type": "string", "enum": ["transparent", "opaque"], "default": "transparent"}
         })],
         &["ai_model", "prompt"],
     )
@@ -322,21 +334,24 @@ fn split() -> Value {
 
 fn relief() -> Value {
     object(
-        vec![json!({
-            "image_url": {"type": "string", "minLength": 1, "description": "The image: URL or local path (JPG, PNG or WebP, up to 20 MB)"},
-            "variant": {"type": "string", "enum": ["high", "low"], "default": "low", "description": "high is deep, for printing; low is shallow, for engraving or CNC"},
-            "should_generate_model": {"type": "boolean", "default": true, "description": "false returns only the depth map"},
-            "size_mm": {"type": "number", "minimum": 20, "maximum": 250, "default": 60, "description": "Length of the longer side"},
-            "carving_mode": {"type": "string", "enum": ["emboss", "engrave"], "default": "emboss"},
-            "carving_depth_mm": {"type": "number", "minimum": 0, "maximum": 60, "description": "Default 6 for high, 3 for low"},
-            "remove_base": {"type": "boolean", "default": false, "description": "Cut away the background and build no base plate"},
-            "removal_threshold": {"type": "number", "minimum": 0.01, "maximum": 1, "default": 0.01, "description": "Only with remove_base"},
-            "base_thickness_mm": {"type": "number", "minimum": 0.1, "maximum": 10, "default": 1},
-            "bend_mode": {"type": "string", "enum": ["off", "convex", "concave"], "default": "off"},
-            "bend_axis": {"type": "string", "enum": ["xz", "yz"], "default": "xz"},
-            "bend_angle": {"type": "number", "minimum": 0, "maximum": 360, "default": 60},
-            "mesh_resolution": {"type": "integer", "minimum": 512, "maximum": 2048, "default": 1024}
-        })],
+        vec![
+            json!({
+                "image_url": {"type": "string", "minLength": 1, "description": "The image: URL or local path (JPG, PNG or WebP, up to 20 MB)"},
+                "variant": {"type": "string", "enum": ["high", "low"], "default": "low", "description": "high is deep, for printing; low is shallow, for engraving or CNC"},
+                "should_generate_model": {"type": "boolean", "default": true, "description": "false returns only the depth map"},
+                "size_mm": {"type": "number", "minimum": 20, "maximum": 250, "default": 60, "description": "Length of the longer side"},
+                "carving_mode": {"type": "string", "enum": ["emboss", "engrave"], "default": "emboss"},
+                "carving_depth_mm": {"type": "number", "minimum": 0, "maximum": 60, "description": "Default 6 for high, 3 for low"},
+                "remove_base": {"type": "boolean", "default": false, "description": "Cut away the background and build no base plate"},
+                "removal_threshold": {"type": "number", "minimum": 0.01, "maximum": 1, "default": 0.01, "description": "Only with remove_base"},
+                "base_thickness_mm": {"type": "number", "minimum": 0.1, "maximum": 10, "default": 1},
+                "bend_mode": {"type": "string", "enum": ["off", "convex", "concave"], "default": "off"},
+                "bend_axis": {"type": "string", "enum": ["xz", "yz"], "default": "xz"},
+                "bend_angle": {"type": "number", "minimum": 0, "maximum": 360, "default": 60},
+                "mesh_resolution": {"type": "integer", "minimum": 512, "maximum": 2048, "default": 1024}
+            }),
+            formats("glb"),
+        ],
         &["image_url"],
     )
 }
@@ -365,7 +380,7 @@ fn animation_library() -> Value {
     object(
         vec![json!({
             "search": {"type": "string", "description": "Case-insensitive match on name or key"},
-            "category": {"type": "string", "enum": ["WalkAndRun", "BodyMovements", "DailyActions", "Fighting", "Dancing"]},
+            "category": {"type": "string", "description": "Such as WalkAndRun, or an animal such as dog or horse"},
             "sub_category": {"type": "string"},
             "action_ids": {"type": "array", "items": {"type": "integer"}, "maxItems": 200}
         })],

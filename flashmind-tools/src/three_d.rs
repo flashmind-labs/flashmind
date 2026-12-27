@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use flashmind_llm::three_d::{
-    AnimationTarget, Motion, MotionMode, MotionRequest, RigInput, ThreeDClient, ThreeDImage,
-    ThreeDInput, ThreeDProvider, ThreeDRequest,
+    AnimationTarget, Motion, MotionMode, MotionRequest, RigBody, RigInput, RigOptions,
+    ThreeDClient, ThreeDImage, ThreeDInput, ThreeDOutput, ThreeDProvider, ThreeDRequest,
 };
 use flashmind_types::{
     ApiKey, CompletionRequest, CompletionStream, LlmProvider, Model, ModelCategory, ModelInfo,
@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use crate::meshy::paid::{PAID_SECS, Started, recover, settle, summary};
 use crate::{Tool, ToolContext, ToolResult};
 
 // Tripo documents version IDs, not a native `latest` alias:
@@ -48,7 +49,7 @@ impl LlmProvider for ThreeDModelCatalog {
         let ids: &[&str] = match self.0 {
             // Standard geometry models accepted by the text and image endpoints:
             // https://docs.meshy.ai/en/api/models
-            ThreeDProvider::Meshy => &["latest", "meshy-7.1", "meshy-6", "meshy-6-lite"],
+            ThreeDProvider::Meshy => &["latest", "meshy-7.5", "meshy-7.1", "meshy-6-lite"],
             ThreeDProvider::Tripo => &["latest", TRIPO_LATEST, "v3.0-20250812", "v2.5-20250123"],
         };
         Some(
@@ -92,9 +93,19 @@ struct GenerateThreeDArgs {
 pub struct GenerateThreeDTool {
     clients: Vec<(Model, ThreeDClient)>,
     output_dir: PathBuf,
+    links: bool,
 }
 
 impl GenerateThreeDTool {
+    /// For a host that takes the result's files itself, so it names no paths.
+    pub(crate) fn hosted(client: ThreeDClient, output_dir: PathBuf) -> anyhow::Result<Self> {
+        Ok(Self {
+            clients: vec![("meshy:latest".parse()?, client)],
+            output_dir,
+            links: false,
+        })
+    }
+
     /// Configure Meshy and Tripo from supplied keys, preferring Meshy by default.
     pub fn from_keys(
         keys: impl Fn(ApiKey) -> Option<String>,
@@ -112,6 +123,7 @@ impl GenerateThreeDTool {
         Ok((!clients.is_empty()).then_some(Self {
             clients,
             output_dir,
+            links: true,
         }))
     }
 
@@ -165,7 +177,7 @@ impl Tool for GenerateThreeDTool {
     }
 
     fn description(&self) -> &str {
-        "Generate a GLB 3D model from text or one to four reference images with Meshy or Tripo. Returns a saved file path and file marker. Tripo images use front, left, back, right order. Set polycount to request fewer faces for smaller files and faster loading (Meshy uses an approximate target). Other arguments pass through to the provider, such as topology or symmetry_mode; command fields cannot be overridden."
+        "Generate a GLB 3D model of one object or character from text or one to four reference images of it, with Meshy or Tripo. It invents the shape, so never use it for real data or an exact part. Tripo images use front, left, back, right order. Set polycount to request fewer faces for smaller files and faster loading (Meshy uses an approximate target). For a character to rig, ask for one figure and pass pose_mode a-pose or t-pose. Other arguments pass through to the provider, such as topology or geometry_resolution; command fields cannot be overridden."
     }
 
     fn parameters(&self) -> Value {
@@ -175,7 +187,7 @@ impl Tool for GenerateThreeDTool {
                 "prompt": {"type": "string", "minLength": 1, "description": "Text description, mutually exclusive with images"},
                 "images": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string"}, "description": "HTTP(S) URLs or local paths relative to the working directory"},
                 "model": {"type": "string", "description": "meshy:model or tripo:model. Defaults to meshy:latest, then tripo:v3.1-20260211, according to configured keys. Use list_models with category 3d to discover models. tripo:latest maps to the latest known H series version"},
-                "texture": {"type": "boolean", "default": false, "description": "Generate textures (Meshy text generation adds a refine task)"},
+                "texture": {"type": "boolean", "default": false, "description": "Generate textures. With Meshy, 30 credits with and 20 without"},
                 "polycount": {"type": "integer", "minimum": 1, "description": "Maximum faces (triangles, or quads with quad topology). A lower count gives a smaller file that loads faster; it does not lower the credits charged. Ranges: Meshy 100 to 300000, an approximate target (meshy-t2 up to 15000, meshy-t2.5 up to 30000); Tripo v3.1 up to 1500000, v3.0 up to 1000000, v2.5 up to 500000, 500 to 20000 with smart_low_poly, P1 50 to 20000, P2 48 to 50000. Out-of-range values and conflicting options are rejected with the valid range"}
             },
             "additionalProperties": true,
@@ -187,42 +199,75 @@ impl Tool for GenerateThreeDTool {
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(1920)
+        Some(PAID_SECS)
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let (client, request) = self.request(&ctx)?;
-        // The caller may cancel polling, but providers can still charge for submitted jobs.
-        let url = tokio::select! {
-            biased;
-            _ = ctx.cancel_token().cancelled() => bail!("3D generation cancelled"),
-            result = client.generate(request, |id| ctx.progress(&format!("3D task: {id}"))) => result?,
-        };
-        save(&ctx, client, &url, &self.output_dir).await
+        let started = Started::new();
+        let work = client.generate_with_usage(request, |id| started.set(&ctx, id));
+        let made = settle(&ctx, client, &started, work).await?;
+        save(&ctx, client, &made, &started, &self.output_dir, self.links).await
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RigThreeDArgs {
-    glb: String,
+    glb: Option<String>,
+    input_task_id: Option<String>,
     #[serde(default)]
     remesh: bool,
-    #[serde(default = "default_height")]
-    height_meters: f64,
+    height_meters: Option<f64>,
+    #[serde(default)]
+    body: Body,
 }
 
-fn default_height() -> f64 {
-    1.7
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Body {
+    #[default]
+    Biped,
+    Quadruped,
+}
+
+/// The character's height when the call names none: a person's, and an animal's own.
+fn usual_height(body: Body) -> Option<f64> {
+    match body {
+        Body::Biped => Some(1.7),
+        Body::Quadruped => None,
+    }
+}
+
+fn character(
+    glb: Option<&str>,
+    task: Option<String>,
+    ctx: &ToolContext<'_>,
+) -> anyhow::Result<RigInput> {
+    match (glb, task) {
+        (Some(glb), None) => locate(glb, ctx.working_dir, RigInput::Url, RigInput::File),
+        (None, Some(id)) => Ok(RigInput::Task(id)),
+        _ => bail!("provide exactly one of glb or input_task_id"),
+    }
 }
 
 /// Rigging of a textured humanoid GLB with Meshy.
 pub struct RigThreeDTool {
     client: ThreeDClient,
     output_dir: PathBuf,
+    links: bool,
 }
 
 impl RigThreeDTool {
+    /// For a host that takes the result's files itself, so it names no paths.
+    pub(crate) fn hosted(client: ThreeDClient, output_dir: PathBuf) -> Self {
+        Self {
+            client,
+            output_dir,
+            links: false,
+        }
+    }
+
     /// Configure Meshy from the supplied keys; `None` without a Meshy key.
     pub fn from_keys(
         keys: impl Fn(ApiKey) -> Option<String>,
@@ -234,6 +279,7 @@ impl RigThreeDTool {
                 Ok(Self {
                     client: ThreeDClient::new(ThreeDProvider::Meshy, key)?,
                     output_dir,
+                    links: true,
                 })
             })
             .transpose()
@@ -247,49 +293,54 @@ impl Tool for RigThreeDTool {
     }
 
     fn description(&self) -> &str {
-        "Rig a textured humanoid GLB with Meshy so it can be animated, such as a model from generate_3d with texture. Optionally remesh it to about 300,000 triangles first. Returns the rigged GLB's saved file path and file marker."
+        "Give a 3D character a skeleton with Meshy (5 credits) so animate_3d can move it: one whole textured figure that faces forward with its limbs apart, on two legs or four. Give it as input_task_id (the Meshy task that made it) or glb. Meshy rigs up to 380,000 triangles; remesh first when it has more (5 credits). The result's task ID is the rig_task_id for animate_3d, for 3 days."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "glb": {"type": "string", "minLength": 1, "description": "The GLB to rig: an HTTP(S) URL, or a local path relative to the working directory (up to 100 MB)"},
+                "glb": {"type": "string", "minLength": 1, "description": "The GLB to rig: an HTTP(S) URL, or a local path relative to the working directory (up to 100 MB). Use this or input_task_id"},
+                "input_task_id": {"type": "string", "minLength": 1, "description": "ID of the succeeded Meshy task that made the model. Use this or glb"},
+                "body": {"type": "string", "enum": ["biped", "quadruped"], "default": "biped", "description": "A humanoid, or an animal on four legs"},
                 "remesh": {"type": "boolean", "default": false, "description": "Remesh to about 300,000 triangles before rigging"},
-                "height_meters": {"type": "number", "exclusiveMinimum": 0, "default": 1.7, "description": "The character's height in meters"}
+                "height_meters": {"type": "number", "exclusiveMinimum": 0, "description": "The character's height in meters. Default: 1.7 for a biped, its own size for a quadruped"}
             },
-            "required": ["glb"],
             "additionalProperties": false
         })
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(1920)
+        Some(PAID_SECS)
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: RigThreeDArgs = ctx.parse_args(self.name())?;
-        let input = locate(&args.glb, ctx.working_dir, RigInput::Url, RigInput::File)?;
-
-        // The caller may cancel polling, but Meshy can still charge for submitted jobs.
-        // Remeshing submits first, so the rigging task is the last one reported.
-        let mut rig_task_id = None;
-        let rigged = tokio::select! {
-            biased;
-            _ = ctx.cancel_token().cancelled() => bail!("3D rigging cancelled"),
-            result = self.client.rig(input, args.remesh, args.height_meters, |id| {
-                ctx.progress(&format!("3D task: {id}"));
-                rig_task_id = Some(id.to_owned());
-            }) => result?,
+        let input = character(args.glb.as_deref(), args.input_task_id, &ctx)?;
+        let options = RigOptions {
+            remesh: args.remesh,
+            height_meters: args.height_meters.or(usual_height(args.body)),
+            body: match args.body {
+                Body::Biped => RigBody::Biped,
+                Body::Quadruped => RigBody::Quadruped,
+            },
         };
 
-        let mut result = save(&ctx, &self.client, &rigged, &self.output_dir).await?;
-        if let Some(id) = rig_task_id {
-            result.append_text(&format!(
-                " Rig task ID: {id} (pass it as rig_task_id to animate_3d to skip rigging again)."
-            ));
-        }
-        Ok(result)
+        // Remeshing starts first, so the rigging task is the newest one.
+        let started = Started::new();
+        let work = self
+            .client
+            .rig_model(input, options, |id| started.set(&ctx, id));
+        let rigged = settle(&ctx, &self.client, &started, work).await?;
+        save(
+            &ctx,
+            &self.client,
+            &rigged,
+            &started,
+            &self.output_dir,
+            self.links,
+        )
+        .await
     }
 }
 
@@ -306,8 +357,7 @@ struct AnimateThreeDArgs {
     quality: MotionQuality,
     #[serde(default)]
     remesh: bool,
-    #[serde(default = "default_height")]
-    height_meters: f64,
+    height_meters: Option<f64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -326,9 +376,19 @@ fn default_duration() -> f64 {
 pub struct AnimateThreeDTool {
     client: ThreeDClient,
     output_dir: PathBuf,
+    links: bool,
 }
 
 impl AnimateThreeDTool {
+    /// For a host that takes the result's files itself, so it names no paths.
+    pub(crate) fn hosted(client: ThreeDClient, output_dir: PathBuf) -> Self {
+        Self {
+            client,
+            output_dir,
+            links: false,
+        }
+    }
+
     /// Configure Meshy from the supplied keys; `None` without a Meshy key.
     pub fn from_keys(
         keys: impl Fn(ApiKey) -> Option<String>,
@@ -340,6 +400,7 @@ impl AnimateThreeDTool {
                 Ok(Self {
                     client: ThreeDClient::new(ThreeDProvider::Meshy, key)?,
                     output_dir,
+                    links: true,
                 })
             })
             .transpose()
@@ -353,7 +414,7 @@ impl Tool for AnimateThreeDTool {
     }
 
     fn description(&self) -> &str {
-        "Animate a humanoid with Meshy and return the animated GLB. Give the character as glb (an unrigged textured humanoid, which is rigged first) or rig_task_id (a finished rig, such as the one rig_3d reports; saves the rigging credits). Give the motion as prompt (text to motion, 10 credits prime or 3 swift) or action_ids (1 to 10 preset actions from animation_library_3d, merged as separate clips)."
+        "Animate a humanoid with Meshy and return the animated GLB. Give the character as glb (an unrigged textured humanoid, which is rigged first) or rig_task_id (a finished rig, such as the one rig_3d reports; saves the rigging credits). An animal needs rig_3d first and action_ids. Give the motion as prompt (text to motion, 10 credits prime or 3 swift, and 3 to apply it) or action_ids (1 to 10 preset actions from animation_library_3d, 3 credits each, merged as separate clips)."
     }
 
     fn parameters(&self) -> Value {
@@ -374,7 +435,7 @@ impl Tool for AnimateThreeDTool {
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(1920)
+        Some(PAID_SECS)
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -383,7 +444,7 @@ impl Tool for AnimateThreeDTool {
             (Some(glb), None) => AnimationTarget::Model {
                 input: locate(&glb, ctx.working_dir, RigInput::Url, RigInput::File)?,
                 remesh: args.remesh,
-                height_meters: args.height_meters,
+                height_meters: args.height_meters.unwrap_or(1.7),
             },
             (None, Some(rig_task_id)) => AnimationTarget::Rigged { rig_task_id },
             _ => bail!("provide exactly one of glb or rig_task_id"),
@@ -401,14 +462,20 @@ impl Tool for AnimateThreeDTool {
             _ => bail!("provide exactly one of prompt or action_ids"),
         };
 
-        // The caller may cancel polling, but Meshy can still charge for submitted jobs.
-        let animated = tokio::select! {
-            biased;
-            _ = ctx.cancel_token().cancelled() => bail!("3D animation cancelled"),
-            result = self.client.animate(target, motion, |id| ctx.progress(&format!("3D task: {id}"))) => result?,
-        };
-
-        save(&ctx, &self.client, &animated.url, &self.output_dir).await
+        let started = Started::new();
+        let work = self
+            .client
+            .animate(target, motion, |id| started.set(&ctx, id));
+        let animated = settle(&ctx, &self.client, &started, work).await?;
+        save(
+            &ctx,
+            &self.client,
+            &animated,
+            &started,
+            &self.output_dir,
+            self.links,
+        )
+        .await
     }
 }
 
@@ -429,33 +496,52 @@ fn locate<T>(
     }
 }
 
-/// Downloads the asset at `url` into a new GLB under `output_dir`.
+/// Downloads what a task made into a new GLB under `output_dir`.
 async fn save(
     ctx: &ToolContext<'_>,
     client: &ThreeDClient,
-    url: &Url,
+    made: &ThreeDOutput,
+    started: &Started,
     output_dir: &Path,
+    links: bool,
 ) -> anyhow::Result<ToolResult> {
     let output_dir = ctx
         .working_dir
         .map_or_else(|| output_dir.to_path_buf(), |dir| dir.join(output_dir));
     tokio::fs::create_dir_all(&output_dir).await?;
     let path = output_dir.join(format!("model_{}.glb", uuid::Uuid::new_v4()));
-    download(ctx, client, url, &path).await?;
+    let task = started
+        .id()
+        .filter(|_| matches!(client.provider(), ThreeDProvider::Meshy));
+    if let Err(error) = download(ctx, client, &made.url, &path).await {
+        return Err(match &task {
+            Some(id) => error.context(format!(
+                "It was made and charged, but its file did not arrive. Do not make it again: {}",
+                recover(id)
+            )),
+            None => error,
+        });
+    }
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("model.glb");
-    Ok(ToolResult::success(
-        ctx.tool_call_id,
-        format!(
-            "3D model saved to {}. Include [{filename}]({}) in your response to send it.",
+    let mut text = task.map_or_else(
+        || "3D model made.".to_owned(),
+        |id| summary(&id, made.consumed_credits),
+    );
+    if links {
+        text.push_str(&format!(
+            " Saved to {}. Include [{filename}]({}) in your response to send it.",
             path.display(),
             path.display()
-        ),
-    )
-    .with_files(vec![path]))
+        ));
+    }
+    Ok(ToolResult::success(ctx.tool_call_id, text).with_files(vec![path]))
 }
+
+/// How often a finished file is asked for: it is paid for by then.
+const DOWNLOAD_TRIES: u32 = 3;
 
 /// Streams `url` to `path`, which must not exist. A failed or cancelled
 /// download leaves no file behind.
@@ -468,17 +554,23 @@ pub(crate) async fn download(
     let mut partial = path.as_os_str().to_owned();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&partial)
-        .await?;
-    let result = tokio::select! {
-        biased;
-        _ = ctx.cancel_token().cancelled() => Err(anyhow::anyhow!("3D download cancelled")),
-        result = client.save(url, &mut file) => result,
+    let mut tries = 1;
+    let result = loop {
+        let mut file = tokio::fs::File::create(&partial).await?;
+        let result = tokio::select! {
+            biased;
+            _ = ctx.cancel_token().cancelled() => break Err(anyhow::anyhow!("3D download cancelled")),
+            result = client.save(url, &mut file) => result,
+        };
+        match result {
+            Err(error) if tries < DOWNLOAD_TRIES && url.scheme() == "https" => {
+                tracing::warn!(%error, tries, "3D download failed");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tries += 1;
+            }
+            result => break result,
+        }
     };
-    drop(file);
     if let Err(error) = result {
         let _ = tokio::fs::remove_file(&partial).await;
         return Err(error);
@@ -650,7 +742,7 @@ mod tests {
             ))
             .await
             .unwrap_err();
-        assert_eq!(error.to_string(), "3D generation cancelled");
+        assert_eq!(error.to_string(), "Stopped before anything was sent");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -663,8 +755,8 @@ mod tests {
                 ThreeDProvider::Meshy,
                 "meshy:latest",
                 [
-                    json!({"result": "task"}),
-                    json!({"status": "SUCCEEDED", "model_urls": {"glb": "http://example.com/model.glb"}}),
+                    json!({"id": "task"}),
+                    json!({"status": "SUCCEEDED", "output": {"model_urls": {"glb": "http://example.com/model.glb"}}}),
                 ],
             ),
             (
@@ -688,6 +780,7 @@ mod tests {
                         .with_base_url(base),
                 )],
                 output_dir: "output".into(),
+                links: true,
             };
             let server = async {
                 for (index, response) in responses.into_iter().enumerate() {
@@ -755,10 +848,10 @@ mod tests {
                 )),
                 server,
             );
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "3D asset URL must use HTTPS"
-            );
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("3D asset URL must use HTTPS"), "{error}");
+            let meshy = matches!(provider, ThreeDProvider::Meshy);
+            assert_eq!(error.contains("fetch_3d with task_id task"), meshy);
             assert_eq!(
                 std::fs::read_dir(dir.path().join("output"))
                     .unwrap()
@@ -787,6 +880,7 @@ mod tests {
                         .with_base_url(base),
                 )],
                 output_dir: PathBuf::new(),
+                links: true,
             };
             let server = async {
                 let (socket, _) = listener.accept().await.unwrap();
@@ -876,13 +970,14 @@ mod tests {
                 .unwrap()
                 .with_base_url(base),
             output_dir: "output".into(),
+            links: true,
         };
         let server = async {
             for (request_line, response) in [
-                ("POST /openapi/v1/rigging ", json!({"result": "task"})),
+                ("POST /openapi/v2/rigging ", json!({"id": "task"})),
                 (
-                    "GET /openapi/v1/rigging/task ",
-                    json!({"status": "SUCCEEDED", "result": {"rigged_character_glb_url": "http://example.com/rigged.glb"}}),
+                    "GET /openapi/v2/tasks/task ",
+                    json!({"status": "SUCCEEDED", "output": {"rigged_character_glb_url": "http://example.com/rigged.glb"}}),
                 ),
             ] {
                 let (socket, _) = listener.accept().await.unwrap();
@@ -908,7 +1003,8 @@ mod tests {
                     assert_eq!(
                         body,
                         json!({
-                            "model_url": format!("data:application/octet-stream;base64,{}", STANDARD.encode(b"glTF")),
+                            "model_url": format!("data:model/gltf-binary;base64,{}", STANDARD.encode(b"glTF")),
+                            "animation_type": "biped",
                             "height_meters": 1.2
                         })
                     );
@@ -930,10 +1026,8 @@ mod tests {
             server,
         );
 
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "3D asset URL must use HTTPS"
-        );
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("3D asset URL must use HTTPS"), "{error}");
         assert_eq!(
             std::fs::read_dir(working_dir.join("output"))
                 .unwrap()

@@ -25,7 +25,16 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_MODEL_BYTES: u64 = 500 * 1024 * 1024;
-const MAX_RIG_INPUT_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_RIG_INPUT_BYTES: u64 = 100_000_000;
+/// Options of Meshy that only apply to a textured model.
+const MESHY_TEXTURE_ARGS: [&str; 6] = [
+    "enable_pbr",
+    "texture_resolution",
+    "texture_prompt",
+    "texture_image_url",
+    "texture_image_urls",
+    "texture_model",
+];
 
 /// 3D generation service.
 #[derive(Clone, Copy, Debug)]
@@ -46,10 +55,42 @@ pub enum ThreeDImage {
     File(PathBuf),
 }
 
-/// A GLB to rig, supplied as a public URL or local file.
+/// A GLB to rig, supplied as a public URL, a local file or an earlier Meshy task.
+#[non_exhaustive]
 pub enum RigInput {
     Url(Url),
     File(PathBuf),
+    /// The ID of a succeeded Meshy task that made a model.
+    Task(String),
+}
+
+/// How [`ThreeDClient::rig_model`] rigs a character.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RigOptions {
+    /// Remesh to about 300,000 triangles first; Meshy rigs at most 380,000.
+    pub remesh: bool,
+    /// The character's height in meters. Its own size when left out.
+    pub height_meters: Option<f64>,
+    pub body: RigBody,
+}
+
+/// The kind of character to rig.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RigBody {
+    /// A humanoid.
+    #[default]
+    Biped,
+    /// A four-legged animal.
+    Quadruped,
+}
+
+impl RigBody {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Biped => "biped",
+            Self::Quadruped => "quadruped",
+        }
+    }
 }
 
 /// Quality tier of a Meshy text-to-motion clip.
@@ -220,6 +261,18 @@ pub struct ThreeDOutput {
     pub consumed_credits: Option<u64>,
 }
 
+impl ThreeDOutput {
+    /// The model `task` made, with the credits spent on the tasks `before` it.
+    fn meshy(task: &MeshyV2Task, before: Option<u64>) -> Result<Self> {
+        Ok(Self {
+            url: task.glb()?,
+            consumed_credits: before
+                .zip(task.consumed_credits)
+                .and_then(|(a, b)| a.checked_add(b)),
+        })
+    }
+}
+
 /// Client for asynchronous 3D generation tasks.
 #[derive(Clone)]
 pub struct ThreeDClient {
@@ -255,6 +308,11 @@ impl ThreeDClient {
         self
     }
 
+    /// The service this client uses.
+    pub fn provider(&self) -> ThreeDProvider {
+        self.provider
+    }
+
     fn endpoint(&self, path: &str) -> Url {
         let mut url = self.base_url.clone();
         let prefix = url.path().trim_end_matches('/');
@@ -278,7 +336,7 @@ impl ThreeDClient {
             balance: u64,
         }
         let response = self
-            .authed(Method::GET, self.endpoint("openapi/v1/balance"))
+            .authed(Method::GET, self.endpoint("openapi/v2/balance"))
             .timeout(Duration::from_secs(5))
             .send()
             .await
@@ -354,13 +412,15 @@ impl ThreeDClient {
         {
             bail!("provide between one and four input images");
         }
-        let deadline = Instant::now() + JOB_TIMEOUT;
         match self.provider {
-            ThreeDProvider::Meshy => self.meshy(request, deadline, &mut on_task).await,
-            ThreeDProvider::Tripo => Ok(ThreeDOutput {
-                url: self.tripo(request, deadline, &mut on_task).await?,
-                consumed_credits: None,
-            }),
+            ThreeDProvider::Meshy => self.meshy(request, &mut on_task).await,
+            ThreeDProvider::Tripo => {
+                let deadline = Instant::now() + JOB_TIMEOUT;
+                Ok(ThreeDOutput {
+                    url: self.tripo(request, deadline, &mut on_task).await?,
+                    consumed_credits: None,
+                })
+            }
         }
     }
 
@@ -384,20 +444,39 @@ impl ThreeDClient {
         input: RigInput,
         remesh: bool,
         height_meters: f64,
+        on_task: impl FnMut(&str),
+    ) -> Result<ThreeDOutput> {
+        let options = RigOptions {
+            remesh,
+            height_meters: Some(height_meters),
+            body: RigBody::Biped,
+        };
+        self.rig_model(input, options, on_task).await
+    }
+
+    /// Rig a humanoid or an animal and include charges for optional remeshing.
+    pub async fn rig_model(
+        &self,
+        input: RigInput,
+        options: RigOptions,
         mut on_task: impl FnMut(&str),
     ) -> Result<ThreeDOutput> {
         if !matches!(self.provider, ThreeDProvider::Meshy) {
             bail!("rigging is only supported for Meshy models");
         }
-        if !height_meters.is_finite() || height_meters <= 0.0 {
+        if options
+            .height_meters
+            .is_some_and(|height| !height.is_finite() || height <= 0.0)
+        {
             bail!("character height must be a positive number of meters");
         }
-        let mut model_url = match input {
+        let (mut key, mut source) = match input {
+            RigInput::Task(id) => ("input_task_id", id),
             RigInput::Url(url) => {
                 if !matches!(url.scheme(), "http" | "https") {
                     bail!("model URL must use HTTP or HTTPS");
                 }
-                url.to_string()
+                ("model_url", url.to_string())
             }
             RigInput::File(path) => {
                 if !path
@@ -421,35 +500,23 @@ impl ThreeDClient {
                 if bytes.is_empty() {
                     bail!("rigging input is empty");
                 }
-                format!(
-                    "data:application/octet-stream;base64,{}",
-                    STANDARD.encode(bytes)
-                )
+                let data = STANDARD.encode(bytes);
+                ("model_url", format!("data:model/gltf-binary;base64,{data}"))
             }
         };
-        let deadline = Instant::now() + JOB_TIMEOUT;
         let mut consumed = Some(0_u64);
-        if remesh {
-            let path = "openapi/v1/remesh";
-            let id = self.meshy_submit(path, json!({"model_url": model_url, "topology": "triangle", "target_polycount": 300000, "target_formats": ["glb"]})).await?;
-            on_task(&id);
-            let output = self.meshy_poll(path, &id, deadline).await?;
-            consumed = output.consumed_credits;
-            model_url = output.url.to_string();
+        if options.remesh {
+            let body = json!({key: source, "topology": "triangle", "target_polycount": 300000, "target_formats": ["glb"]});
+            let task = self.meshy_run("remesh", body, &mut on_task).await?;
+            consumed = task.consumed_credits;
+            (key, source) = ("input_task_id", task.id);
         }
-        let path = "openapi/v1/rigging";
-        let id = self
-            .meshy_submit(
-                path,
-                json!({"model_url": model_url, "height_meters": height_meters}),
-            )
-            .await?;
-        on_task(&id);
-        let mut output = self.meshy_poll(path, &id, deadline).await?;
-        output.consumed_credits = consumed
-            .zip(output.consumed_credits)
-            .and_then(|(a, b)| a.checked_add(b));
-        Ok(output)
+        let mut body = json!({key: source, "animation_type": options.body.as_str()});
+        if let Some(height) = options.height_meters {
+            body["height_meters"] = json!(height);
+        }
+        let task = self.meshy_run("rigging", body, &mut on_task).await?;
+        ThreeDOutput::meshy(&task, consumed)
     }
 
     /// Apply a motion to a rigged character and return the animated GLB.
@@ -501,73 +568,54 @@ impl ThreeDClient {
                 rig_task_id.context("Meshy did not report a rigging task")?
             }
         };
-        let deadline = Instant::now() + JOB_TIMEOUT;
-
         let mut body = json!({"rig_task_id": rig_task_id});
         match motion {
             Motion::Text(request) => {
-                let path = "openapi/v1/text-to-motion";
-                let id = self
-                    .meshy_submit(
-                        path,
-                        json!({
-                            "prompt": request.prompt,
-                            "duration": request.duration_seconds,
-                            "mode": request.mode.as_str(),
-                        }),
-                    )
-                    .await?;
-                on_task(&id);
-                let clip = self.meshy_wait(path, &id, deadline).await?;
+                let clip = json!({
+                    "prompt": request.prompt,
+                    "duration": request.duration_seconds,
+                    "mode": request.mode.as_str(),
+                });
+                let clip = self.meshy_run("text-to-motion", clip, &mut on_task).await?;
                 consumed = consumed
                     .zip(clip.consumed_credits)
                     .and_then(|(a, b)| a.checked_add(b));
-                body["motion_task_id"] = json!(id);
+                body["motion_task_id"] = json!(clip.id);
             }
             Motion::Presets(ids) if ids.len() == 1 => body["action_id"] = json!(ids[0]),
             Motion::Presets(ids) => body["action_ids"] = json!(ids),
         }
 
-        let path = "openapi/v1/animations";
-        let id = self.meshy_submit(path, body).await?;
-        on_task(&id);
-        let mut output = self.meshy_poll(path, &id, deadline).await?;
-        output.consumed_credits = consumed
-            .zip(output.consumed_credits)
-            .and_then(|(a, b)| a.checked_add(b));
-        Ok(output)
+        let task = self.meshy_run("animations", body, &mut on_task).await?;
+        ThreeDOutput::meshy(&task, consumed)
     }
 
     async fn meshy(
         &self,
-        mut request: ThreeDRequest,
-        deadline: Instant,
+        request: ThreeDRequest,
         on_task: &mut impl FnMut(&str),
     ) -> Result<ThreeDOutput> {
-        let is_text = matches!(&request.input, ThreeDInput::Text(_));
-        let mut refine_args = Map::new();
-        if is_text {
-            // These options apply only to texturing, never to the preview geometry.
-            for key in [
-                "enable_pbr",
-                "texture_resolution",
-                "hd_texture",
-                "texture_prompt",
-                "texture_image_url",
-            ] {
-                if let Some(value) = request.extra_args.remove(key) {
-                    if !request.texture {
-                        bail!("Meshy {key} requires texture: true");
-                    }
-                    refine_args.insert(key.into(), value);
-                }
-            }
+        if !request.texture
+            && let Some(key) = MESHY_TEXTURE_ARGS
+                .iter()
+                .find(|key| request.extra_args.contains_key(**key))
+        {
+            bail!("Meshy {key} requires texture: true");
         }
-        let (path, body) = match request.input {
-            ThreeDInput::Text(prompt) => (
-                "openapi/v2/text-to-3d",
-                json!({"mode":"preview", "prompt":prompt, "ai_model":request.model.capability_name(), "target_formats":["glb"]}),
-            ),
+
+        let mut body = json!({
+            "ai_model": request.model.capability_name(),
+            "should_texture": request.texture,
+            "target_formats": ["glb"],
+        });
+        if request.texture && !request.extra_args.contains_key("texture_model") {
+            body["texture_model"] = json!("meshy-7");
+        }
+        let endpoint = match request.input {
+            ThreeDInput::Text(prompt) => {
+                body["prompt"] = json!(prompt);
+                "text-to-3d"
+            }
             ThreeDInput::Images(images) => {
                 let mut inputs = Vec::with_capacity(images.len());
                 for image in images {
@@ -583,36 +631,18 @@ impl ThreeDClient {
                         }
                     });
                 }
-                if inputs.len() == 1 {
-                    (
-                        "openapi/v1/image-to-3d",
-                        json!({"image_url":inputs[0], "ai_model":request.model.capability_name(), "should_texture":request.texture, "target_formats":["glb"]}),
-                    )
+                if let [image] = inputs.as_slice() {
+                    body["image_url"] = json!(image);
+                    "image-to-3d"
                 } else {
-                    (
-                        "openapi/v1/multi-image-to-3d",
-                        json!({"image_urls":inputs, "ai_model":request.model.capability_name(), "should_texture":request.texture, "target_formats":["glb"]}),
-                    )
+                    body["image_urls"] = json!(inputs);
+                    "multi-image-to-3d"
                 }
             }
         };
         let body = add_extra_args(body, &request.extra_args)?;
-        let id = self.meshy_submit(path, body).await?;
-        on_task(&id);
-        let mut asset = self.meshy_poll(path, &id, deadline).await?;
-        if is_text && request.texture {
-            let body = json!({"mode":"refine", "preview_task_id":id, "target_formats":["glb"]});
-            let body = add_extra_args(body, &refine_args)?;
-            let id = self.meshy_submit(path, body).await?;
-            on_task(&id);
-            let mut refined = self.meshy_poll(path, &id, deadline).await?;
-            refined.consumed_credits = asset
-                .consumed_credits
-                .zip(refined.consumed_credits)
-                .and_then(|(a, b)| a.checked_add(b));
-            asset = refined;
-        }
-        Ok(asset)
+        let task = self.meshy_run(endpoint, body, on_task).await?;
+        ThreeDOutput::meshy(&task, Some(0))
     }
 
     async fn meshy_submit(&self, path: &str, body: Value) -> Result<String> {
@@ -624,34 +654,6 @@ impl ThreeDClient {
             .context("Meshy task submission failed")?;
         let created: MeshyCreated = response_json(response, "Meshy task submission").await?;
         Ok(created.result)
-    }
-
-    async fn meshy_poll(&self, path: &str, id: &str, deadline: Instant) -> Result<ThreeDOutput> {
-        let task = self.meshy_wait(path, id, deadline).await?;
-        let model_url = task
-            .model_urls
-            .and_then(|urls| urls.glb)
-            .filter(|url| !url.is_empty())
-            .or_else(|| {
-                task.result.and_then(|result| {
-                    result
-                        .rigged_character_glb_url
-                        .filter(|url| !url.is_empty())
-                        .or(result.animation_glb_url)
-                })
-            })
-            .filter(|url| !url.is_empty())
-            .context("Meshy task did not provide a GLB model")?;
-        Ok(ThreeDOutput {
-            url: Url::parse(&model_url).context("Meshy task provided an invalid GLB URL")?,
-            consumed_credits: task.consumed_credits,
-        })
-    }
-
-    /// Poll a Meshy task until it succeeds, and return the finished task.
-    async fn meshy_wait(&self, path: &str, id: &str, deadline: Instant) -> Result<MeshyTask> {
-        let task = self.meshy_wait_json(path, id, deadline).await?;
-        serde_json::from_value(task).context("invalid Meshy task response")
     }
 
     /// Poll a Meshy task until it succeeds, and return its full JSON.
@@ -680,7 +682,7 @@ impl ThreeDClient {
                 Some("PENDING" | "IN_PROGRESS") => {}
                 other => bail!("unknown Meshy task status: {}", other.unwrap_or("missing")),
             }
-            timeout_at(deadline, sleep(POLL_INTERVAL))
+            timeout_at(deadline, sleep(self.poll_interval))
                 .await
                 .context("Meshy task timed out")?;
         }
@@ -775,7 +777,7 @@ impl ThreeDClient {
                 "queued" | "running" | "unknown" => {}
                 other => bail!("unknown Tripo task status: {other}"),
             }
-            timeout_at(deadline, sleep(POLL_INTERVAL))
+            timeout_at(deadline, sleep(self.poll_interval))
                 .await
                 .context("Tripo task timed out")?;
         }
@@ -906,21 +908,6 @@ async fn response_json<T: serde::de::DeserializeOwned>(
 #[derive(Deserialize)]
 struct MeshyCreated {
     result: String,
-}
-#[derive(Deserialize)]
-struct MeshyTask {
-    consumed_credits: Option<u64>,
-    model_urls: Option<MeshyUrls>,
-    result: Option<MeshyRigResult>,
-}
-#[derive(Deserialize)]
-struct MeshyRigResult {
-    rigged_character_glb_url: Option<String>,
-    animation_glb_url: Option<String>,
-}
-#[derive(Deserialize)]
-struct MeshyUrls {
-    glb: Option<String>,
 }
 #[derive(Deserialize)]
 struct TripoResponse<T> {

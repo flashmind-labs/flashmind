@@ -12,12 +12,15 @@ use thiserror::Error;
 use tokio::time::{Instant, sleep, timeout_at};
 use url::Url;
 
-use super::{JOB_TIMEOUT, ThreeDClient};
+use super::ThreeDClient;
 use crate::video_progress::Poller;
 
 const TASKS: &str = "openapi/v2/tasks";
 /// A request can carry a model of 100 MB, and one cut short may still be charged.
 const START_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Meshy asks for at least an hour: in busy periods a task can succeed late.
+/// <https://docs.meshy.ai/api/task-lifecycle#how-long-to-wait>
+const TASK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// A Meshy API v2 task that succeeded.
 #[derive(Debug)]
@@ -28,6 +31,23 @@ pub struct MeshyV2Task {
     pub consumed_credits: Option<u64>,
     /// The task's `output`, including download URLs.
     pub output: Value,
+}
+
+impl MeshyV2Task {
+    /// The GLB the task made: a model, a rigged character or an animated one.
+    pub fn glb(&self) -> Result<Url> {
+        [
+            "/model_urls/glb",
+            "/rigged_character_glb_url",
+            "/animation_glb_url",
+        ]
+        .into_iter()
+        .filter_map(|file| self.output.pointer(file)?.as_str())
+        .find(|url| !url.is_empty())
+        .with_context(|| format!("Meshy task {} did not provide a GLB model", self.id))?
+        .parse()
+        .context("Meshy task provided an invalid GLB URL")
+    }
 }
 
 /// Meshy refused a request.
@@ -79,7 +99,23 @@ struct TaskError {
     message: String,
 }
 
+/// Said when a request may have reached Meshy without a clear answer.
+const UNSURE: &str = "Meshy gave no clear answer, so the task may have been made and charged. \
+                      Check the API usage at meshy.ai before you make it again";
+
 impl ThreeDClient {
+    /// Start a task on a v2 endpoint and wait for it. `on_task` receives its ID.
+    pub async fn meshy_run(
+        &self,
+        endpoint: &str,
+        body: Value,
+        on_task: &mut impl FnMut(&str),
+    ) -> Result<MeshyV2Task> {
+        let id = self.meshy_start(endpoint, body).await?;
+        on_task(&id);
+        self.meshy_finish(&id, |_| {}).await
+    }
+
     /// Start a task and return its ID. `endpoint` is a v2 name such as `text-to-3d`.
     /// Never retried, because every accepted request is charged.
     pub async fn meshy_start(&self, endpoint: &str, body: Value) -> Result<String> {
@@ -93,14 +129,27 @@ impl ThreeDClient {
             .json(&body)
             .send()
             .await
-            .map_err(reqwest::Error::without_url)
-            .context("Meshy task submission failed")?;
-        let created: Created = accepted(response)
-            .await?
+            .map_err(|error| {
+                let unsent = error.is_connect() || error.is_builder();
+                let error = anyhow::Error::new(error.without_url());
+                if unsent {
+                    error.context("cannot reach Meshy")
+                } else {
+                    error.context(UNSURE)
+                }
+            })?;
+        let failed = response.status().is_server_error();
+        let response = accepted(response).await;
+        let response = if failed {
+            response.context(UNSURE)?
+        } else {
+            response?
+        };
+        let created: Created = response
             .json()
             .await
             .map_err(reqwest::Error::without_url)
-            .context("invalid Meshy task submission response")?;
+            .context(UNSURE)?;
         Ok(created.id)
     }
 
@@ -113,7 +162,7 @@ impl ThreeDClient {
     ) -> Result<MeshyV2Task> {
         self.require_meshy()?;
         let url = self.meshy_v2_task_url(id)?;
-        let deadline = Instant::now() + JOB_TIMEOUT;
+        let deadline = Instant::now() + TASK_TIMEOUT;
         let late = || format!("Meshy task {id} timed out. It can still finish and be charged");
         let mut poller = Poller::default();
         let mut shown = 0;
@@ -134,7 +183,7 @@ impl ThreeDClient {
                         });
                     }
                     Status::Failed | Status::Canceled => bail!(
-                        "Meshy task {id} failed: {}",
+                        "Meshy task {id} failed and was refunded: {}",
                         task.task_error
                             .map_or_else(|| "no reason given".to_owned(), |error| error.message)
                     ),
@@ -224,9 +273,17 @@ pub(super) async fn accepted(response: Response) -> Result<Response> {
     }
 
     let body = response.text().await.unwrap_or_default();
-    let Refusal { code, message } = serde_json::from_str(&body).unwrap_or(Refusal {
-        code: String::new(),
-        message: body,
+    let Refusal { code, message } = serde_json::from_str(&body).unwrap_or_else(|_| {
+        // A proxy may answer with a page.
+        let readable = !body.trim().is_empty() && body.len() < 300 && !body.contains('<');
+        Refusal {
+            code: String::new(),
+            message: if readable {
+                body
+            } else {
+                "it gave no reason".to_owned()
+            },
+        }
     });
     Err(MeshyError {
         status: status.as_u16(),
