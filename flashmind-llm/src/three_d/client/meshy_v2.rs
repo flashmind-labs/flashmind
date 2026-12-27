@@ -71,7 +71,9 @@ struct Refusal {
 
 #[derive(Deserialize)]
 struct Created {
-    id: String,
+    id: Option<String>,
+    /// The ID on endpoints that are not on v2, such as Creative Lab.
+    result: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -82,16 +84,27 @@ enum Status {
     Succeeded,
     Failed,
     Canceled,
+    /// Creative Lab also has `EXPIRED`.
+    #[serde(other)]
+    Other,
+}
+
+/// What [`ThreeDClient::meshy_cancel`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// It had not started, and was refunded.
+    Refunded,
+    /// It is being worked on, and is charged unless it fails.
+    Running,
+    /// It had ended already.
+    Ended,
 }
 
 #[derive(Deserialize)]
 struct Task {
     status: Status,
     progress: Option<u8>,
-    consumed_credits: Option<u64>,
     task_error: Option<TaskError>,
-    #[serde(default)]
-    output: Value,
 }
 
 #[derive(Deserialize)]
@@ -119,12 +132,13 @@ impl ThreeDClient {
     /// Start a task and return its ID. `endpoint` is a v2 name such as `text-to-3d`.
     /// Never retried, because every accepted request is charged.
     pub async fn meshy_start(&self, endpoint: &str, body: Value) -> Result<String> {
+        self.start_at(&format!("openapi/v2/{endpoint}"), body).await
+    }
+
+    pub(super) async fn start_at(&self, path: &str, body: Value) -> Result<String> {
         self.require_meshy()?;
         let response = self
-            .authed(
-                Method::POST,
-                self.endpoint(&format!("openapi/v2/{endpoint}")),
-            )
+            .authed(Method::POST, self.endpoint(path))
             .timeout(START_TIMEOUT)
             .json(&body)
             .send()
@@ -150,18 +164,29 @@ impl ThreeDClient {
             .await
             .map_err(reqwest::Error::without_url)
             .context(UNSURE)?;
-        Ok(created.id)
+        created.id.or(created.result).context(UNSURE)
     }
 
     /// Wait for a task to succeed. `on_progress` gets each new percentage.
     /// Passing network and server failures do not end the wait.
-    pub async fn meshy_finish(
+    pub async fn meshy_finish(&self, id: &str, on_progress: impl FnMut(u8)) -> Result<MeshyV2Task> {
+        self.require_meshy()?;
+        let mut task = self.wait_at(TASKS, id, on_progress).await?;
+        Ok(MeshyV2Task {
+            id: id.to_owned(),
+            consumed_credits: task["consumed_credits"].as_u64(),
+            output: task["output"].take(),
+        })
+    }
+
+    /// Wait for the task `id` read under `path` to succeed, and return its full JSON.
+    pub(super) async fn wait_at(
         &self,
+        path: &str,
         id: &str,
         mut on_progress: impl FnMut(u8),
-    ) -> Result<MeshyV2Task> {
-        self.require_meshy()?;
-        let url = self.meshy_v2_task_url(id)?;
+    ) -> Result<Value> {
+        let url = self.task_url(path, id)?;
         let deadline = Instant::now() + TASK_TIMEOUT;
         let late = || format!("Meshy task {id} timed out. It can still finish and be charged");
         let mut poller = Poller::default();
@@ -169,20 +194,16 @@ impl ThreeDClient {
 
         loop {
             let request = self.authed(Method::GET, url.clone());
-            let task = timeout_at(deadline, poller.poll::<Task>(request, id))
+            let task = timeout_at(deadline, poller.poll::<Value>(request, id))
                 .await
                 .with_context(late)??;
 
-            if let Some(task) = task {
+            if let Some(json) = task {
+                let task = Task::deserialize(&json).context("invalid Meshy task response")?;
+
                 match task.status {
-                    Status::Succeeded => {
-                        return Ok(MeshyV2Task {
-                            id: id.to_owned(),
-                            consumed_credits: task.consumed_credits,
-                            output: task.output,
-                        });
-                    }
-                    Status::Failed | Status::Canceled => bail!(
+                    Status::Succeeded => return Ok(json),
+                    Status::Failed | Status::Canceled | Status::Other => bail!(
                         "Meshy task {id} failed and was refunded: {}",
                         task.task_error
                             .map_or_else(|| "no reason given".to_owned(), |error| error.message)
@@ -202,11 +223,11 @@ impl ThreeDClient {
         }
     }
 
-    /// Stop a task that has not started, which refunds it. Returns whether it was
-    /// stopped. A finished task is left alone: deleting it would destroy its files.
-    pub async fn meshy_cancel(&self, id: &str) -> Result<bool> {
+    /// Stop a task that has not started, which refunds it. A finished task is left
+    /// alone: deleting it would destroy its files.
+    pub async fn meshy_cancel(&self, id: &str) -> Result<Stopped> {
         self.require_meshy()?;
-        let url = self.meshy_v2_task_url(id)?;
+        let url = self.task_url(TASKS, id)?;
         let send = async |method: Method| {
             self.authed(method, url.clone())
                 .send()
@@ -221,8 +242,10 @@ impl ThreeDClient {
             .map_err(reqwest::Error::without_url)
             .context("invalid Meshy task response")?;
 
-        if task.status != Status::Pending {
-            return Ok(false);
+        match task.status {
+            Status::Pending => {}
+            Status::InProgress => return Ok(Stopped::Running),
+            _ => return Ok(Stopped::Ended),
         }
 
         let response = send(Method::DELETE).await?;
@@ -231,11 +254,11 @@ impl ThreeDClient {
             response.status(),
             StatusCode::CONFLICT | StatusCode::NOT_FOUND
         ) {
-            return Ok(false);
+            return Ok(Stopped::Running);
         }
 
         accepted(response).await?;
-        Ok(true)
+        Ok(Stopped::Refunded)
     }
 
     /// Download a task's file of at most `max` bytes, without sending the API key.
@@ -255,8 +278,8 @@ impl ThreeDClient {
         read_limited(response, max).await
     }
 
-    fn meshy_v2_task_url(&self, id: &str) -> Result<Url> {
-        let mut url = self.endpoint(TASKS);
+    fn task_url(&self, path: &str, id: &str) -> Result<Url> {
+        let mut url = self.endpoint(path);
         url.path_segments_mut()
             .map_err(|()| anyhow::anyhow!("invalid Meshy task URL"))?
             .push(id);

@@ -58,6 +58,15 @@ pub fn credits(tool: &str, args: &Value) -> Option<u64> {
             model if model.starts_with("gpt-image") => 9 + extra(tool == "meshy_image_to_image", 3),
             _ => return None,
         },
+        "creative_lab_3d" => match (text("product")?, text("stage")) {
+            ("fidget-collapsible", _) | ("lamp", Some("build")) => 6,
+            ("lamp", Some("prototype")) => 30,
+            ("keycap", Some("prototype")) => 12,
+            ("keycap", Some("build")) => 50,
+            (_, Some("prototype")) => 6,
+            (_, Some("build")) => 30,
+            _ => return None,
+        },
         "analyze_printability_3d" | "animation_library_3d" | "meshy_account" | "fetch_3d" => 0,
         _ => return None,
     })
@@ -97,6 +106,11 @@ mod tests {
                 Some(12),
             ),
             ("creative_lab_3d", json!({"product": "lamp"}), None),
+            (
+                "creative_lab_3d",
+                json!({"product": "keycap", "stage": "build"}),
+                Some(50),
+            ),
             ("fetch_3d", json!({}), Some(0)),
         ] {
             assert_eq!(credits(tool, &args), price, "{tool} {args}");

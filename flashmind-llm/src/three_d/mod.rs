@@ -4,6 +4,6 @@ mod client;
 
 pub use client::{
     AnimationTarget, MeshyError, MeshyTaskOutput, MeshyV2Task, Motion, MotionMode, MotionRequest,
-    RigBody, RigInput, RigOptions, ThreeDClient, ThreeDImage, ThreeDInput, ThreeDOutput,
-    ThreeDProvider, ThreeDRequest,
+    RigBody, RigInput, RigOptions, RigSource, Stopped, ThreeDClient, ThreeDImage, ThreeDInput,
+    ThreeDOutput, ThreeDProvider, ThreeDRequest,
 };

@@ -522,7 +522,7 @@ async fn an_earlier_task_of_an_animal_is_rigged_at_its_own_size() {
         ..RigOptions::default()
     };
     let (rigged, ()) = tokio::join!(
-        client.rig_model(RigInput::Task("dog-id".into()), options, |_| {}),
+        client.rig_model(RigSource::Task("dog-id".into()), options, |_| {}),
         server
     );
     assert_eq!(rigged.unwrap().url.as_str(), "https://example.com/dog.glb");
@@ -1062,12 +1062,15 @@ mod meshy_v2 {
     #[tokio::test]
     async fn cancelling_deletes_only_a_task_that_waits() {
         let pending = ("200 OK", r#"{"status":"PENDING"}"#);
-        let cases: [(&[(&str, &str)], bool); 4] = [
-            (&[pending, ("200 OK", "")], true),
-            (&[pending, ("409 Conflict", "{}")], false),
-            (&[("200 OK", r#"{"status":"IN_PROGRESS"}"#)], false),
+        let cases: [(&[(&str, &str)], Stopped); 4] = [
+            (&[pending, ("200 OK", "")], Stopped::Refunded),
+            (&[pending, ("409 Conflict", "{}")], Stopped::Running),
+            (
+                &[("200 OK", r#"{"status":"IN_PROGRESS"}"#)],
+                Stopped::Running,
+            ),
             // Deleting a finished task would destroy what was paid for.
-            (&[("200 OK", r#"{"status":"SUCCEEDED"}"#)], false),
+            (&[("200 OK", r#"{"status":"SUCCEEDED"}"#)], Stopped::Ended),
         ];
         for (answers, stopped) in cases {
             let (client, listener) = setup().await;

@@ -3,9 +3,8 @@
 use anyhow::{Context, Result, bail};
 use reqwest::Method;
 use serde_json::Value;
-use tokio::time::Instant;
 
-use super::{JOB_TIMEOUT, ThreeDClient, ThreeDProvider, meshy_v2::accepted};
+use super::{ThreeDClient, ThreeDProvider, meshy_v2::accepted};
 
 /// A finished Meshy task.
 #[derive(Debug)]
@@ -28,15 +27,20 @@ impl ThreeDClient {
         mut on_task: impl FnMut(&str),
     ) -> Result<MeshyTaskOutput> {
         self.require_meshy()?;
-        let deadline = Instant::now() + JOB_TIMEOUT;
-        let id = self.meshy_submit(path, body).await?;
+        let id = self.start_at(path, body).await?;
         on_task(&id);
-        let task = self.meshy_wait_json(path, &id, deadline).await?;
+        let task = self.meshy_task_result(path, &id).await?;
         Ok(MeshyTaskOutput {
             consumed_credits: task["consumed_credits"].as_u64(),
             id,
             task,
         })
+    }
+
+    /// Wait for the task `id` submitted to `path`, and return its full JSON.
+    pub async fn meshy_task_result(&self, path: &str, id: &str) -> Result<Value> {
+        self.require_meshy()?;
+        self.wait_at(path, id, |_| {}).await
     }
 
     /// GET a Meshy path that returns JSON immediately, such as a catalog or balance.
