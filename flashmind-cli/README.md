@@ -3,7 +3,7 @@
 Terminal chat and coding agent built with Flashmind.
 
 ```sh
-cargo install flashmind-cli
+curl -fsSL https://releases.flashmind.com/flashmind/cli/install.sh | sh
 flsh
 ```
 

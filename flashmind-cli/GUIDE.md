@@ -6,10 +6,19 @@ model you choose.
 
 ## Install and set up
 
+On macOS or Linux:
+
 ```sh
-cargo install flashmind-cli
-flsh setup
+curl -fsSL https://releases.flashmind.com/flashmind/cli/install.sh | sh
 ```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://releases.flashmind.com/flashmind/cli/install.ps1 | iex
+```
+
+Then run `flsh setup`.
 
 Setup lets you choose a provider and model. You can also supply credentials
 through environment variables, such as `OPENROUTER_API_KEY`, `MESHY_API_KEY`,
@@ -19,6 +28,68 @@ out of source control.
 
 Run `flsh models` to browse models, or `flsh models openrouter` to filter by
 provider. Select a model for a command with `-m provider:model`.
+
+### Docker
+
+In a container, shell commands only see the mounted project:
+
+```sh
+docker run -it --rm -v "$PWD:/work" -v flsh:/data -e ANTHROPIC_API_KEY ghcr.io/flashmind-labs/flsh
+```
+
+Config, sessions and logs live in the `flsh` volume. The container runs as
+UID 1000. Add `--user "$(id -u):$(id -g)"` if yours differs, and use the same
+UID every time with a given volume. Use `docker pull` instead of `flsh update`.
+
+## Providers and keys
+
+Set the key, then select a model with `-m prefix:model`.
+
+| Provider | Prefix | Environment variable |
+|---|---|---|
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` |
+| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` |
+| OpenAI | `openai` | `OPENAI_API_KEY` |
+| Ollama | `ollama` | none |
+| Mistral | `mistral` | `MISTRAL_API_KEY` |
+| Moonshot | `moonshot` | `MOONSHOT_API_KEY` |
+| Kimi Code | `kimi-code` | `KIMI_CODE_API_KEY` |
+| Z.ai | `zai` | `ZAI_API_KEY` |
+| DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` |
+| Groq | `groq` | `GROQ_API_KEY` |
+| Together | `together` | `TOGETHER_API_KEY` |
+| Fireworks | `fireworks` | `FIREWORKS_API_KEY` |
+| Venice | `venice` | `VENICE_API_KEY` |
+| Boundless | `boundless` | `BOUNDLESS_API_KEY` |
+| SubQ | `subq` | `SUBQ_API_KEY` |
+| Google Gemini (images, video, decisions) | `google` | `GEMINI_API_KEY` |
+| fal (images, video) | `fal` | `FAL_KEY` |
+| ElevenLabs (speech) | `elevenlabs` | `ELEVENLABS_API_KEY` |
+| Meshy (3D) | `meshy` | `MESHY_API_KEY` |
+| Tripo (3D) | `tripo` | `TRIPO_API_KEY` |
+
+Kimi Code uses your subscription quota, separate from the Moonshot API: create
+a Kimi Code API key and run `flsh -m kimi-code:k3`. For SubQ, use
+`subq:subq-savant-1.4` or `subq:subq-savant-latest` to chat and
+`flsh decide -m subq:subq-snap-1.2` for decisions.
+
+When a provider does not report token prices, flsh can show matching OpenRouter
+catalog prices as a labeled reference. They are not used to calculate charges.
+
+### Use a ChatGPT plan
+
+Run `flsh login openai` and open the sign-in link on the same machine. Then
+select a model with `flsh -m openai:<model>`. Chat uses the plan while
+`[providers.openai.chat_auth]` is present in `config.toml`; the OpenAI API key
+remains available for embeddings.
+
+Credentials are stored in `chatgpt.json` in the flsh config directory. To use
+another file, change `file` under `[providers.openai.chat_auth]`. Relative paths
+resolve from the config directory. Existing inline credentials move to the file
+when they are next used.
+
+OpenAI chat uses the Responses API over HTTP streaming when supported.
+OpenAI-compatible endpoints and unsupported request options use Chat Completions.
 
 ## Chat and coding
 
@@ -46,6 +117,10 @@ Use `/model` to switch models, `/status` to inspect the session, and
 `/compact` to compress conversation context. `/new` starts a session,
 `/resume` switches to an earlier one, and `/export` writes a conversation to
 Markdown. Use `/skills` and `/agents` to list available skills and agents.
+
+Set `FLASHMIND_AUTOCOMPACT` to fix auto-compaction for one process: `off`, a
+percent of the context window such as `70%`, or a token count such as `300000`.
+It overrides the config file and per-model rules, and subagents inherit it.
 
 ### Use flsh from an editor or another agent (ACP)
 
@@ -121,7 +196,18 @@ flsh image edit -m 'openrouter:<model>' --image fox.png --image hat.png -o fox-h
 Repeat `--image` for multiple inputs, with the base image first. Inputs can be
 local paths or URLs. `--resolution`, `--aspect-ratio`, `--quality` and
 `--format` depend on the model. OpenAI image editing also supports `--mask`
-with a PNG: transparent areas mark the parts to edit.
+with a PNG: transparent areas mark the parts to edit. The mask must match the
+source dimensions.
+
+Editing works with OpenRouter, OpenAI, Google Gemini, fal and Venice:
+
+```sh
+flsh image edit -m openrouter:openai/gpt-image-2.6-flare --image reference.webp -o edited.png "Replace the sky with a sunset"
+flsh image edit -m openai:gpt-image-2.6-flare --image reference.webp -o edited.png "Replace the sky with a sunset"
+flsh image edit -m google:gemini-nano-banana-3 --image reference.webp -o edited.png "Replace the sky with a sunset"
+flsh image edit -m fal:fal-ai/flux-2/edit --image reference.webp -o edited.png "Replace the sky with a sunset"
+flsh image edit -m venice:qwen-image-2-pro-edit --image reference.webp -o edited.png "Replace the sky with a sunset"
+```
 
 ### Generate a video
 
@@ -146,6 +232,22 @@ sends the clip as a reference to a video generation model; results depend on
 the model. `flsh` does not have a separate video editor for operations such as
 trimming clips or changing a timeline.
 
+### Image and video models by provider
+
+```sh
+flsh image gen -m zai:glm-image "A lighthouse at dusk"
+flsh image -m google:gemini-nano-banana-3 --aspect-ratio 16:9 "A lighthouse at dusk"
+flsh image -m fal:fal-ai/flux-2 --aspect-ratio 16:9 "A lighthouse at dusk"
+flsh video -m google:gemini-omni-1.2-flash --duration 5 "Waves at a lighthouse"
+flsh video -m fal:fal-ai/veo3.1/lite --duration 6 "Waves at a lighthouse"
+flsh video -m openrouter:bytedance/seedance-2.5 --duration 5 --resolution 720p "Waves at dusk"
+```
+
+fal has a separate model for each kind of input, such as `.../text-to-video` and
+`.../image-to-video`. An option that the model does not have is an error before
+the job starts. For fal FLUX.2, use `-e 'image_size="landscape_4_3"'` to select
+an output size.
+
 ### Speech, transcription and OCR
 
 ```sh
@@ -153,6 +255,11 @@ flsh voices openrouter
 flsh speech -m 'openrouter:<model>' --voice '<voice>' -o speech.mp3 "Hello"
 flsh transcribe -m 'openrouter:<model>' --language en audio.mp3
 flsh ocr document.pdf
+```
+
+```sh
+flsh speech -m mistral:voxtral-mini-tts-3-0 --voice voice_478 -o speech.mp3 "Hello"
+flsh speech -m 'elevenlabs:<model>' --voice '<voice-id>' -o speech.mp3 "Hello"
 ```
 
 `voices` lists a provider's available voices. `speech` accepts `--format` for
@@ -165,7 +272,24 @@ Image, video and speech commands choose a new output file when `-o` is omitted.
 Use `--overwrite` to replace an existing file or `-o -` to write to standard
 output. When a text, image, video or speech prompt is omitted, it is read from
 standard input. Use `-e 'key=JSON_VALUE'` for a provider-specific request
-field; repeat the option for multiple fields.
+field; repeat the option for multiple fields:
+
+```sh
+flsh image -m 'venice:<model>' -e 'lora_strength=50' -e 'negative_prompt="clouds,rain"' "A landscape"
+flsh ocr -e 'table_format="html"' document.pdf
+```
+
+### Find a model
+
+`flsh models` prints model IDs, one per line. Filter by provider and feature:
+
+```sh
+flsh models openrouter
+flsh models -p openrouter -f image-to-video
+```
+
+Other features include `chat`, `tools`, `vision`, `image`, `video`, `speech` and
+`transcribe`. Results depend on the provider's catalog metadata.
 
 ## Generate 3D models
 
@@ -225,7 +349,8 @@ may continue running on Meshy.
 
 ## Shell completion
 
-Run `flsh completions install` to configure your login shell. Start a new shell
+Run `flsh completions install` to configure your login shell. Add
+`--shell zsh`, `bash` or `fish` to configure another shell. Start a new shell
 or source its startup file to activate completion. To generate a script
 instead, use `flsh completions bash`, `zsh`, or `fish`.
 
@@ -243,4 +368,16 @@ flsh update
 `resume --all` includes sessions from other directories; pass a session ID to
 open one directly. `logs` shows agent logs, with `--follow` for new output.
 `clean` removes expired logs and sessions; use `--dry-run` to preview removal. `update`
-installs the latest version from the Git repository.
+installs the latest published binary.
+
+`flsh --ephemeral` keeps the conversation and prompt history in memory. The
+session cannot be resumed. Model providers and tools may still store data.
+
+### Session files
+
+Sessions are JSONL files with conversation metadata and usage. Message records
+use `type`, `uuid`, `parentUuid`, `sessionId`, `timestamp` and `message`,
+following Claude Code's envelope structure. A separate `session_metadata` record
+stores settings and usage. The message payload is provider independent, so these
+files are not interchangeable with Claude Code transcripts. Earlier JSONL files
+remain readable and upgrade when changed.

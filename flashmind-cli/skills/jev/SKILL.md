@@ -9,7 +9,7 @@ Run `flsh decide` with one JSON request on stdin. It calls OpenRouter's System O
 and returns JSON on stdout. The user installs the binary with:
 
 ```sh
-cargo install flashmind-cli
+curl -fsSL https://releases.flashmind.com/flashmind/cli/install.sh | sh
 ```
 
 Set `OPENROUTER_API_KEY` or configure the OpenRouter key in `flsh`.
