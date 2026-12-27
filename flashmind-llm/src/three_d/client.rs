@@ -227,6 +227,7 @@ pub struct ThreeDClient {
     api_key: SecretString,
     base_url: Url,
     http: Client,
+    poll_interval: Duration,
 }
 
 impl ThreeDClient {
@@ -244,6 +245,7 @@ impl ThreeDClient {
                 .connect_timeout(Duration::from_secs(30))
                 .timeout(Duration::from_secs(120))
                 .build()?,
+            poll_interval: POLL_INTERVAL,
         })
     }
 
@@ -958,7 +960,9 @@ struct TripoOutput {
 }
 
 mod meshy;
+mod meshy_v2;
 pub use meshy::MeshyTaskOutput;
+pub use meshy_v2::{MeshyError, MeshyV2Task};
 
 #[cfg(test)]
 mod tests;

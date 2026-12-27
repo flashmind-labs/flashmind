@@ -5,7 +5,7 @@ use reqwest::Method;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::{JOB_TIMEOUT, ThreeDClient, ThreeDProvider, response_json};
+use super::{JOB_TIMEOUT, ThreeDClient, ThreeDProvider, meshy_v2::accepted};
 
 /// A finished Meshy task.
 #[derive(Debug)]
@@ -40,6 +40,7 @@ impl ThreeDClient {
     }
 
     /// GET a Meshy path that returns JSON immediately, such as a catalog or balance.
+    /// A refusal is a [`MeshyError`](super::MeshyError).
     pub async fn meshy_get(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
         self.require_meshy()?;
         let mut url = self.endpoint(path);
@@ -53,10 +54,15 @@ impl ThreeDClient {
             .await
             .map_err(reqwest::Error::without_url)
             .context("Meshy request failed")?;
-        response_json(response, "Meshy request").await
+        accepted(response)
+            .await?
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("invalid Meshy response")
     }
 
-    fn require_meshy(&self) -> Result<()> {
+    pub(super) fn require_meshy(&self) -> Result<()> {
         if !matches!(self.provider, ThreeDProvider::Meshy) {
             bail!("this operation is only supported for Meshy");
         }

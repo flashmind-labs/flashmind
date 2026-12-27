@@ -1,0 +1,259 @@
+//! Meshy API v2, where every endpoint makes a task that is read in one place.
+//! <https://docs.meshy.ai/api/v2/tasks>
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use reqwest::{Method, Response, StatusCode};
+use serde::Deserialize;
+use serde_json::Value;
+use thiserror::Error;
+use tokio::time::{Instant, sleep, timeout_at};
+use url::Url;
+
+use super::{JOB_TIMEOUT, ThreeDClient};
+use crate::video_progress::Poller;
+
+const TASKS: &str = "openapi/v2/tasks";
+/// A request can carry a model of 100 MB, and one cut short may still be charged.
+const START_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// A Meshy API v2 task that succeeded.
+#[derive(Debug)]
+pub struct MeshyV2Task {
+    /// Task ID, usable as `input_task_id` or `rig_task_id` in later requests.
+    pub id: String,
+    /// Credits charged, when reported.
+    pub consumed_credits: Option<u64>,
+    /// The task's `output`, including download URLs.
+    pub output: Value,
+}
+
+/// Meshy refused a request.
+#[derive(Debug, Error)]
+#[error("Meshy refused the request ({status}): {message}")]
+pub struct MeshyError {
+    /// HTTP status.
+    pub status: u16,
+    /// Meshy's stable name for the problem, or empty when it gave none.
+    pub code: String,
+    /// Meshy's description, meant for people.
+    pub message: String,
+}
+
+#[derive(Deserialize)]
+struct Refusal {
+    #[serde(default)]
+    code: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct Created {
+    id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum Status {
+    Pending,
+    InProgress,
+    Succeeded,
+    Failed,
+    Canceled,
+}
+
+#[derive(Deserialize)]
+struct Task {
+    status: Status,
+    progress: Option<u8>,
+    consumed_credits: Option<u64>,
+    task_error: Option<TaskError>,
+    #[serde(default)]
+    output: Value,
+}
+
+#[derive(Deserialize)]
+struct TaskError {
+    message: String,
+}
+
+impl ThreeDClient {
+    /// Start a task and return its ID. `endpoint` is a v2 name such as `text-to-3d`.
+    /// Never retried, because every accepted request is charged.
+    pub async fn meshy_start(&self, endpoint: &str, body: Value) -> Result<String> {
+        self.require_meshy()?;
+        let response = self
+            .authed(
+                Method::POST,
+                self.endpoint(&format!("openapi/v2/{endpoint}")),
+            )
+            .timeout(START_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Meshy task submission failed")?;
+        let created: Created = accepted(response)
+            .await?
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("invalid Meshy task submission response")?;
+        Ok(created.id)
+    }
+
+    /// Wait for a task to succeed. `on_progress` gets each new percentage.
+    /// Passing network and server failures do not end the wait.
+    pub async fn meshy_finish(
+        &self,
+        id: &str,
+        mut on_progress: impl FnMut(u8),
+    ) -> Result<MeshyV2Task> {
+        self.require_meshy()?;
+        let url = self.meshy_v2_task_url(id)?;
+        let deadline = Instant::now() + JOB_TIMEOUT;
+        let late = || format!("Meshy task {id} timed out. It can still finish and be charged");
+        let mut poller = Poller::default();
+        let mut shown = 0;
+
+        loop {
+            let request = self.authed(Method::GET, url.clone());
+            let task = timeout_at(deadline, poller.poll::<Task>(request, id))
+                .await
+                .with_context(late)??;
+
+            if let Some(task) = task {
+                match task.status {
+                    Status::Succeeded => {
+                        return Ok(MeshyV2Task {
+                            id: id.to_owned(),
+                            consumed_credits: task.consumed_credits,
+                            output: task.output,
+                        });
+                    }
+                    Status::Failed | Status::Canceled => bail!(
+                        "Meshy task {id} failed: {}",
+                        task.task_error
+                            .map_or_else(|| "no reason given".to_owned(), |error| error.message)
+                    ),
+                    Status::Pending | Status::InProgress => {}
+                }
+
+                if let Some(percent) = task.progress.filter(|percent| *percent != shown) {
+                    shown = percent;
+                    on_progress(percent);
+                }
+            }
+
+            timeout_at(deadline, sleep(self.poll_interval))
+                .await
+                .with_context(late)?;
+        }
+    }
+
+    /// Stop a task that has not started, which refunds it. Returns whether it was
+    /// stopped. A finished task is left alone: deleting it would destroy its files.
+    pub async fn meshy_cancel(&self, id: &str) -> Result<bool> {
+        self.require_meshy()?;
+        let url = self.meshy_v2_task_url(id)?;
+        let send = async |method: Method| {
+            self.authed(method, url.clone())
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)
+                .context("Meshy task request failed")
+        };
+        let task: Task = accepted(send(Method::GET).await?)
+            .await?
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("invalid Meshy task response")?;
+
+        if task.status != Status::Pending {
+            return Ok(false);
+        }
+
+        let response = send(Method::DELETE).await?;
+
+        if matches!(
+            response.status(),
+            StatusCode::CONFLICT | StatusCode::NOT_FOUND
+        ) {
+            return Ok(false);
+        }
+
+        accepted(response).await?;
+        Ok(true)
+    }
+
+    /// Download a task's file of at most `max` bytes, without sending the API key.
+    pub async fn meshy_download(&self, url: &Url, max: u64) -> Result<Vec<u8>> {
+        if url.scheme() != "https" {
+            bail!("Meshy file URL must use HTTPS");
+        }
+
+        let response = self
+            .http
+            .get(url.clone())
+            .send()
+            .await
+            .and_then(Response::error_for_status)
+            .map_err(reqwest::Error::without_url)
+            .context("Meshy file download failed")?;
+        read_limited(response, max).await
+    }
+
+    fn meshy_v2_task_url(&self, id: &str) -> Result<Url> {
+        let mut url = self.endpoint(TASKS);
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("invalid Meshy task URL"))?
+            .push(id);
+        Ok(url)
+    }
+}
+
+/// `response`, or the [`MeshyError`] it carries.
+pub(super) async fn accepted(response: Response) -> Result<Response> {
+    let status = response.status();
+
+    if status.is_success() {
+        return Ok(response);
+    }
+
+    let body = response.text().await.unwrap_or_default();
+    let Refusal { code, message } = serde_json::from_str(&body).unwrap_or(Refusal {
+        code: String::new(),
+        message: body,
+    });
+    Err(MeshyError {
+        status: status.as_u16(),
+        code,
+        message,
+    }
+    .into())
+}
+
+pub(super) async fn read_limited(response: Response, max: u64) -> Result<Vec<u8>> {
+    let mut stream = response.bytes_stream();
+    let mut data = Vec::new();
+
+    while let Some(bytes) = stream.next().await {
+        let bytes = bytes
+            .map_err(reqwest::Error::without_url)
+            .context("Meshy file download failed")?;
+        data.extend_from_slice(&bytes);
+
+        if u64::try_from(data.len())? > max {
+            bail!("the Meshy file is larger than {max} bytes");
+        }
+    }
+
+    if data.is_empty() {
+        bail!("Meshy sent an empty file");
+    }
+
+    Ok(data)
+}
