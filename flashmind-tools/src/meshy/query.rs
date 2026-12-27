@@ -45,7 +45,7 @@ impl MeshyQueryTool {
         let query = query_pairs(args, &["search", "category", "sub_category", "action_ids"]);
         let library = self
             .client
-            .meshy_get("openapi/v1/animations/library", &query)
+            .meshy_get("openapi/v2/animations/library", &query)
             .await?;
         let entries = library.as_array().cloned().unwrap_or_default();
         if entries.is_empty() {
@@ -55,11 +55,12 @@ impl MeshyQueryTool {
         for entry in entries.iter().take(MAX_LIBRARY_LINES) {
             let _ = writeln!(
                 text,
-                "{} {} [{}/{}]",
+                "{} {} [{}/{}] clip {}",
                 entry["action_id"],
                 entry["name"].as_str().unwrap_or_default(),
                 entry["category"].as_str().unwrap_or_default(),
                 entry["sub_category"].as_str().unwrap_or_default(),
+                clip_name(entry["key"].as_str().unwrap_or_default()),
             );
         }
         if entries.len() > MAX_LIBRARY_LINES {
@@ -75,7 +76,7 @@ impl MeshyQueryTool {
     async fn account(&self, args: &Map<String, Value>) -> anyhow::Result<String> {
         match args.get("kind").and_then(Value::as_str) {
             Some("balance") => {
-                let balance = self.client.meshy_get("openapi/v1/balance", &[]).await?;
+                let balance = self.client.meshy_get("openapi/v2/balance", &[]).await?;
                 Ok(format!("Meshy credit balance: {}", balance["balance"]))
             }
             Some("usage") => {
@@ -93,9 +94,9 @@ impl MeshyQueryTool {
                 );
                 let usage = self
                     .client
-                    .meshy_get("openapi/v1/usage/tasks", &query)
+                    .meshy_get("openapi/v2/usage/tasks", &query)
                     .await?;
-                let records = usage.as_array().cloned().unwrap_or_default();
+                let records = usage["data"].as_array().cloned().unwrap_or_default();
                 if records.is_empty() {
                     return Ok("No tasks match.".into());
                 }
@@ -155,6 +156,19 @@ impl Tool for MeshyQueryTool {
             } => text?,
         };
         Ok(ToolResult::success(ctx.tool_call_id, text))
+    }
+}
+
+/// The name Meshy gives a motion's clip in the file.
+fn clip_name(key: &str) -> String {
+    let clip: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if clip.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{clip}")
+    } else {
+        clip
     }
 }
 
@@ -228,7 +242,7 @@ mod tests {
         };
         let server = async {
             for reply in [
-                r#"[{"action_id":7,"name":"Walk","category":"WalkAndRun","sub_category":"Walking"}]"#,
+                r#"[{"action_id":7,"name":"Walk","key":"360 Walk","category":"WalkAndRun","sub_category":"Walking"}]"#,
                 r#"{"balance":42}"#,
             ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -277,7 +291,7 @@ mod tests {
             ToolResult::Success { content, .. } => format!("{content:?}"),
             other => panic!("{other:?}"),
         };
-        assert!(text(&library).contains("7 Walk [WalkAndRun/Walking]"));
+        assert!(text(&library).contains("7 Walk [WalkAndRun/Walking] clip _360_Walk"));
         assert!(text(&account).contains("Meshy credit balance: 42"));
     }
 }

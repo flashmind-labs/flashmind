@@ -8,12 +8,12 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value};
 use tokio::io::AsyncReadExt;
 
-const MAX_MODEL_BYTES: u64 = 100 * 1024 * 1024;
-const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_MODEL_BYTES: u64 = 100_000_000;
+const MAX_IMAGE_BYTES: u64 = 20_000_000;
 
 /// What a local file argument must contain.
-#[derive(Clone, Copy)]
-pub(super) enum FileKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
     Model,
     Image,
 }
@@ -69,7 +69,7 @@ async fn inline_one(
         bail!(
             "{} exceeds the {} MB limit for local files; use a URL instead",
             path.display(),
-            limit / (1024 * 1024)
+            limit / 1_000_000
         );
     }
     if bytes.is_empty() {
@@ -87,9 +87,10 @@ fn extension(path: &Path) -> String {
 
 fn model_mime(path: &Path) -> anyhow::Result<&'static str> {
     match extension(path).as_str() {
-        "glb" | "gltf" | "obj" | "fbx" | "stl" => Ok("application/octet-stream"),
+        "glb" => Ok("model/gltf-binary"),
+        "gltf" => Ok("model/gltf+json"),
         _ => bail!(
-            "{} must be a GLB, glTF, OBJ, FBX or STL file",
+            "{} must be a GLB or glTF file; give other formats as a URL",
             path.display()
         ),
     }
@@ -131,10 +132,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            args["model_url"],
-            "data:application/octet-stream;base64,Z2xURg=="
-        );
+        assert_eq!(args["model_url"], "data:model/gltf-binary;base64,Z2xURg==");
         assert_eq!(
             args["images"],
             json!([

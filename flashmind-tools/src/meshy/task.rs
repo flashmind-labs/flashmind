@@ -5,19 +5,28 @@ use std::path::PathBuf;
 
 use anyhow::bail;
 use async_trait::async_trait;
-use flashmind_llm::three_d::{MeshyTaskOutput, ThreeDClient};
+use flashmind_llm::three_d::ThreeDClient;
 use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::files::{FileKind, inline_local_files};
+use super::paid::{FETCH, PAID_SECS, Started, recover, settle, summary};
 use crate::three_d::download;
 use crate::{Tool, ToolContext, ToolResult};
 
 /// Where a tool sends its task.
 pub(super) enum Route {
-    Fixed(&'static str),
-    /// `product` and `stage` arguments pick the Creative Lab endpoint.
+    /// An API v2 endpoint.
+    V2(&'static str),
+    /// `product` and `stage` arguments pick the Creative Lab endpoint, which has its own API.
     CreativeLab,
+}
+
+/// A finished task: its files and other results are fields of `output`.
+struct Finished {
+    id: String,
+    credits: Option<u64>,
+    output: Value,
 }
 
 /// Static description of one Meshy task tool.
@@ -31,6 +40,8 @@ pub(super) struct TaskSpec {
     /// Request GLB only unless the caller asks for formats, since Meshy
     /// otherwise returns every format.
     pub default_glb: bool,
+    /// Arguments Meshy requires, with the value for a call that leaves them out.
+    pub defaults: &'static [(&'static str, &'static str)],
     /// Task fields worth reporting besides files, such as printability reports.
     pub extras: &'static [&'static str],
 }
@@ -54,6 +65,7 @@ pub struct MeshyTaskTool {
     output_dir: PathBuf,
     spec: &'static TaskSpec,
     schema: Value,
+    links: bool,
 }
 
 impl MeshyTaskTool {
@@ -63,60 +75,107 @@ impl MeshyTaskTool {
             output_dir,
             spec,
             schema: (spec.schema)(),
+            links: true,
         }
     }
 
-    fn resolve(&self, args: &mut Map<String, Value>) -> anyhow::Result<String> {
-        match self.spec.route {
-            Route::Fixed(path) => Ok(path.to_owned()),
-            Route::CreativeLab => creative_lab_path(args),
-        }
+    /// Leave out the saved paths, for a host that takes the result's files itself.
+    pub(super) fn without_links(mut self) -> Self {
+        self.links = false;
+        self
     }
 
-    /// Download every result file and describe the outcome.
-    async fn report(
+    async fn run(
         &self,
-        ctx: &ToolContext<'_>,
-        output: &MeshyTaskOutput,
-    ) -> anyhow::Result<ToolResult> {
+        mut args: Map<String, Value>,
+        started: impl Fn(&str),
+    ) -> anyhow::Result<Finished> {
+        match self.spec.route {
+            Route::V2(endpoint) => {
+                let task = self
+                    .client
+                    .meshy_run(endpoint, Value::Object(args), &mut |id| started(id))
+                    .await?;
+                Ok(Finished {
+                    id: task.id,
+                    credits: task.consumed_credits,
+                    output: task.output,
+                })
+            }
+            Route::CreativeLab => {
+                let path = creative_lab_path(&mut args)?;
+                let task = self
+                    .client
+                    .meshy_task(&path, Value::Object(args), |id| started(id))
+                    .await?;
+                Ok(Finished {
+                    id: task.id,
+                    credits: task.consumed_credits,
+                    output: task.task,
+                })
+            }
+        }
+    }
+}
+
+/// Where a task's files go.
+struct Target<'a> {
+    client: &'a ThreeDClient,
+    output_dir: &'a PathBuf,
+    /// The start of each file's name.
+    name: &'a str,
+    /// Result fields worth reporting besides files.
+    extras: &'a [&'a str],
+    links: bool,
+}
+
+impl Target<'_> {
+    /// Download every result file and describe the outcome.
+    async fn report(&self, ctx: &ToolContext<'_>, output: &Finished) -> anyhow::Result<ToolResult> {
         let dir = ctx
             .working_dir
-            .map_or_else(|| self.output_dir.clone(), |dir| dir.join(&self.output_dir));
-        let found = result_files(&output.task);
+            .map_or_else(|| self.output_dir.clone(), |dir| dir.join(self.output_dir));
+        let found = result_files(&output.output);
         if !found.is_empty() {
             tokio::fs::create_dir_all(&dir).await?;
         }
         let stem = format!(
             "{}_{}",
-            self.spec.name,
+            self.name,
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         );
-        let mut text = format!("Meshy task {} succeeded", output.id);
-        if let Some(credits) = output.consumed_credits {
-            let _ = write!(text, " ({credits} credits)");
-        }
-        text.push_str(".\n");
+        let mut text = summary(&output.id, output.credits);
+        text.push('\n');
+        let mut lost = false;
         let mut saved = Vec::new();
         for (label, url) in found {
             let path = dir.join(format!("{stem}_{label}.{}", extension(&url)));
-            match download(ctx, &self.client, &url, &path).await {
+            match download(ctx, self.client, &url, &path).await {
                 Ok(()) => {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-                    let _ = writeln!(text, "- {label}: [{name}]({})", path.display());
+                    if self.links {
+                        let _ = writeln!(text, "- {label}: [{name}]({})", path.display());
+                    }
                     saved.push(path);
                 }
-                Err(error) if ctx.cancel_token().is_cancelled() => return Err(error),
+                Err(error) if ctx.cancel_token().is_cancelled() => {
+                    return Err(error.context(recover(&output.id)));
+                }
                 Err(error) => {
+                    lost = true;
                     let _ = writeln!(text, "- {label}: download failed: {error}");
                 }
             }
         }
-        for key in self.spec.extras {
-            if let Some(value) = output.task.get(*key).filter(|value| !value.is_null()) {
+        if lost {
+            let _ = writeln!(text, "{}.", recover(&output.id));
+        }
+        for key in self.extras {
+            if let Some(value) = output.output.get(*key).filter(|value| !value.is_null()) {
                 let _ = writeln!(text, "{key}: {value}");
             }
         }
-        if !saved.is_empty() {
+        if self.links && !saved.is_empty() {
             text.push_str("Include a file's link in your response to send it.");
         }
         Ok(ToolResult::success(ctx.tool_call_id, text.trim_end()).with_files(saved))
@@ -138,7 +197,7 @@ impl Tool for MeshyTaskTool {
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(1920)
+        Some(PAID_SECS)
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -146,19 +205,96 @@ impl Tool for MeshyTaskTool {
             bail!("Tool '{}': arguments must be an object", self.name());
         };
         check_arguments(self.name(), &self.schema, &args)?;
-        let path = self.resolve(&mut args)?;
+        if matches!(self.spec.route, Route::CreativeLab) {
+            creative_lab_path(&mut args.clone())?;
+        }
         if self.spec.default_glb && !args.contains_key("target_formats") {
             args.insert("target_formats".into(), json!(["glb"]));
         }
+        for (key, value) in self.spec.defaults {
+            args.entry(*key).or_insert_with(|| json!(value));
+        }
         inline_local_files(&mut args, self.spec.files, ctx.working_dir).await?;
 
-        // The caller may cancel polling, but Meshy can still charge for submitted jobs.
-        let output = tokio::select! {
-            biased;
-            _ = ctx.cancel_token().cancelled() => bail!("{} cancelled", self.name()),
-            result = self.client.meshy_task(&path, Value::Object(args), |id| ctx.progress(&format!("Meshy task: {id}"))) => result?,
+        let started = Started::new();
+        let work = self.run(args, |id| started.set(&ctx, id));
+        let output = settle(&ctx, &self.client, &started, work).await?;
+        let target = Target {
+            client: &self.client,
+            output_dir: &self.output_dir,
+            name: self.spec.name,
+            extras: self.spec.extras,
+            links: self.links,
         };
-        self.report(&ctx, &output).await
+        target.report(&ctx, &output).await
+    }
+}
+
+/// Gets the files of a Meshy task started earlier, which costs nothing.
+pub struct MeshyFetchTool {
+    client: ThreeDClient,
+    output_dir: PathBuf,
+    links: bool,
+}
+
+impl MeshyFetchTool {
+    pub(super) fn new(client: ThreeDClient, output_dir: PathBuf, links: bool) -> Self {
+        Self {
+            client,
+            output_dir,
+            links,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for MeshyFetchTool {
+    fn name(&self) -> &str {
+        FETCH
+    }
+
+    fn description(&self) -> &str {
+        "Get the files of a Meshy task that was started earlier, by its task ID, such as after a stop or a failed download. Free, and waits while Meshy still works on it. Files last 3 days. Not for Creative Lab tasks."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {"task_id": {"type": "string", "minLength": 1}},
+            "required": ["task_id"],
+            "additionalProperties": false
+        })
+    }
+
+    fn timeout_secs(&self) -> Option<u64> {
+        Some(PAID_SECS)
+    }
+
+    async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            task_id: String,
+        }
+        let args: Args = ctx.parse_args(self.name())?;
+        let task = tokio::select! {
+            biased;
+            () = ctx.cancel_token().cancelled() => bail!("{} cancelled", self.name()),
+            task = self.client.meshy_finish(&args.task_id, |percent| ctx.progress(&format!("Meshy: {percent}%"))) => task?,
+        };
+        let finished = Finished {
+            id: task.id,
+            credits: task.consumed_credits,
+            output: task.output,
+        };
+        let target = Target {
+            client: &self.client,
+            output_dir: &self.output_dir,
+            name: "model",
+            extras: &[],
+            links: self.links,
+        };
+        target.report(&ctx, &finished).await
     }
 }
 
@@ -228,6 +364,8 @@ fn result_files(task: &Value) -> Vec<(String, Url)> {
         add(format!("image{}", index + 1), value);
     }
     add("depth_map".into(), &task["depth_map_url"]);
+    add("rigged".into(), &task["rigged_character_glb_url"]);
+    add("animated".into(), &task["animation_glb_url"]);
     found
 }
 
@@ -340,6 +478,13 @@ mod tests {
         listener: tokio::net::TcpListener,
         replies: Vec<(&'static str, Value)>,
     ) -> Vec<Value> {
+        serve_some(&listener, replies).await
+    }
+
+    async fn serve_some(
+        listener: &tokio::net::TcpListener,
+        replies: Vec<(&'static str, Value)>,
+    ) -> Vec<Value> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let mut bodies = Vec::new();
         for (request_line, reply) in replies {
@@ -418,10 +563,10 @@ mod tests {
         let server = serve(
             listener,
             vec![
-                ("POST /openapi/v1/retexture ", json!({"result": "task-1"})),
+                ("POST /openapi/v2/retexture ", json!({"id": "task-1"})),
                 (
-                    "GET /openapi/v1/retexture/task-1 ",
-                    json!({"status": "SUCCEEDED", "consumed_credits": 10, "model_urls": {"glb": "http://example.com/a.glb"}}),
+                    "GET /openapi/v2/tasks/task-1 ",
+                    json!({"status": "SUCCEEDED", "consumed_credits": 10, "output": {"model_urls": {"glb": "http://example.com/a.glb"}}}),
                 ),
             ],
         );
@@ -429,7 +574,7 @@ mod tests {
         let (result, bodies) = tokio::join!(
             tool.execute(ToolContext::new(
                 "call",
-                json!({"model_url": "hero.glb", "text_style_prompt": "rusty"}),
+                json!({"model_url": "hero.glb", "texture_prompt": "rusty"}),
                 Some(&working_dir),
                 &cancel,
             )),
@@ -441,11 +586,13 @@ mod tests {
             "{result}"
         );
         assert!(result.contains("glb: download failed"), "{result}");
+        assert!(result.contains("fetch_3d with task_id task-1"), "{result}");
         assert_eq!(
             bodies[0],
             json!({
-                "model_url": "data:application/octet-stream;base64,Z2xURg==",
-                "text_style_prompt": "rusty",
+                "model_url": "data:model/gltf-binary;base64,Z2xURg==",
+                "texture_prompt": "rusty",
+                "texture_model": "meshy-7",
                 "target_formats": ["glb"],
             })
         );
@@ -465,10 +612,10 @@ mod tests {
         let server = serve(
             listener,
             vec![
-                ("POST /openapi/v1/print/analyze ", json!({"result": "a"})),
+                ("POST /openapi/v2/print/analyze ", json!({"id": "a"})),
                 (
-                    "GET /openapi/v1/print/analyze/a ",
-                    json!({"status": "SUCCEEDED", "consumed_credits": 0, "printability": {"status": "healthy"}}),
+                    "GET /openapi/v2/tasks/a ",
+                    json!({"status": "SUCCEEDED", "consumed_credits": 0, "output": {"printability": {"status": "healthy"}}}),
                 ),
             ],
         );
@@ -536,6 +683,106 @@ mod tests {
         ] {
             let ctx = ToolContext::new("call", args, None, &cancel);
             assert!(tool.execute(ctx).await.is_err());
+        }
+    }
+
+    /// Stops a call while its task has `status`; Meshy answers a delete with 200.
+    async fn stopped_while(status: &str) -> (String, usize) {
+        use crate::ToolRegistry;
+        use tokio_util::sync::CancellationToken;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tool = tool_for("remesh_3d", &listener).await;
+        let cancel = CancellationToken::new();
+        let task = json!({"status": status});
+        let mut replies = vec![
+            ("POST /openapi/v2/remesh ", json!({"id": "t-1"})),
+            ("GET /openapi/v2/tasks/t-1 ", task.clone()),
+            ("GET /openapi/v2/tasks/t-1 ", task),
+        ];
+        if status == "PENDING" {
+            replies.push(("DELETE /openapi/v2/tasks/t-1 ", json!({})));
+        }
+        let mut registry = ToolRegistry::new();
+        registry.register(std::sync::Arc::new(tool));
+        let ctx = ToolContext::new("call", json!({"input_task_id": "src"}), None, &cancel);
+        let tool = registry.get("remesh_3d").unwrap();
+        let server = async {
+            let first = replies.drain(..2).collect();
+            serve_some(&listener, first).await;
+            cancel.cancel();
+            let rest = replies.len();
+            serve_some(&listener, replies).await;
+            rest
+        };
+        let (result, asked) = tokio::join!(tool.execute(ctx), server);
+        (result.unwrap_err().to_string(), asked)
+    }
+
+    #[tokio::test]
+    async fn a_stop_cancels_a_waiting_task_and_names_one_that_began() {
+        let (told, asked) = stopped_while("PENDING").await;
+        assert_eq!(told, "Stopped before Meshy began, so it was not charged");
+        assert_eq!(asked, 2);
+
+        let (told, asked) = stopped_while("IN_PROGRESS").await;
+        assert!(told.contains("fetch_3d with task_id t-1"), "{told}");
+        assert_eq!(asked, 1, "a task that began is not deleted");
+    }
+
+    #[test]
+    fn every_task_argument_is_one_meshy_takes() {
+        // From https://docs.meshy.ai/api/v2/openapi.json, which refuses unknown ones.
+        for (tool, known) in [
+            (
+                "retexture_3d",
+                "input_task_id model_url texture_prompt texture_image_url multiview_image_urls texture_model uv_mode enable_pbr texture_resolution remove_lighting target_formats",
+            ),
+            (
+                "remesh_3d",
+                "input_task_id model_url topology target_polycount decimation_mode target_formats",
+            ),
+            ("convert_3d", "input_task_id model_url target_formats"),
+            (
+                "resize_3d",
+                "input_task_id model_url resize_height resize_longest_side auto_size origin_at",
+            ),
+            ("uv_unwrap_3d", "input_task_id model_url"),
+            (
+                "meshy_text_to_image",
+                "ai_model prompt aspect_ratio background generate_multi_view pose_mode",
+            ),
+            (
+                "meshy_image_to_image",
+                "reference_image_urls input_task_id ai_model prompt aspect_ratio background generate_multi_view",
+            ),
+            (
+                "print_multicolor_3d",
+                "input_task_id model_url max_colors style max_depth printer_brand",
+            ),
+            (
+                "analyze_printability_3d",
+                "input_task_id model_url printer_type intended_print_height_mm intended_print_longest_side_mm",
+            ),
+            (
+                "repair_printability_3d",
+                "input_task_id model_url printer_type intended_print_height_mm intended_print_longest_side_mm",
+            ),
+            (
+                "split_3d",
+                "input_task_id mode prompt target_formats layout keep_texture connectors connector_type connector_size connector_height",
+            ),
+            (
+                "relief_3d",
+                "image_url variant should_generate_model size_mm carving_mode carving_depth_mm remove_base removal_threshold base_thickness_mm bend_mode bend_axis bend_angle mesh_resolution target_formats",
+            ),
+        ] {
+            let spec = super::super::specs::TASKS
+                .iter()
+                .find(|spec| spec.name == tool)
+                .unwrap();
+            for key in (spec.schema)()["properties"].as_object().unwrap().keys() {
+                assert!(known.split(' ').any(|known| known == key), "{tool}: {key}");
+            }
         }
     }
 }
