@@ -222,6 +222,7 @@ impl MemoryStore {
 
     /// How many memories carrying every pair in `filters` have no vector of
     /// this store's model. Always 0 on SQLite, which holds one model.
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
     pub async fn count_missing_vectors(&self, filters: &[(&str, &str)]) -> Result<usize> {
         match &self.backend {
             #[cfg(feature = "sqlite")]
@@ -237,6 +238,7 @@ impl MemoryStore {
     /// have no vector of this store's model, in one batch, and stores their
     /// vectors. Returns how many it embedded; 0 when none are missing, and
     /// always on SQLite.
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
     pub async fn embed_missing(&self, filters: &[(&str, &str)], limit: usize) -> Result<usize> {
         match &self.backend {
             #[cfg(feature = "sqlite")]
@@ -271,6 +273,7 @@ impl MemoryStore {
 
     /// Deletes the vectors of every other model of the memories carrying
     /// every pair in `filters`. Returns how many went; always 0 on SQLite.
+    #[cfg_attr(not(feature = "postgres"), allow(unused_variables))]
     pub async fn drop_other_vectors(&self, filters: &[(&str, &str)]) -> Result<usize> {
         match &self.backend {
             #[cfg(feature = "sqlite")]
