@@ -950,3 +950,221 @@ fn polycount_ranges_and_conflicts() {
         assert!(request.with_polycount(5000).is_err());
     }
 }
+
+mod meshy_v2 {
+    use super::super::meshy_v2::read_limited;
+    use super::*;
+
+    const FAST: Duration = Duration::from_millis(1);
+    const TASK: &str = "0199a8f6-3d27-7c2e-9b41-6e0c5d2f8a13";
+
+    /// Answers one request per entry with its status line and body, then returns the
+    /// requests. An empty status drops the connection.
+    async fn serve(listener: TcpListener, answers: &[(&str, &str)]) -> Vec<Request> {
+        let mut seen = Vec::new();
+        for (status, body) in answers {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            seen.push(read_request(&mut socket).await);
+            if status.is_empty() {
+                continue;
+            }
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        seen
+    }
+
+    async fn setup() -> (ThreeDClient, TcpListener) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut client = client(ThreeDProvider::Meshy, &listener);
+        client.poll_interval = FAST;
+        (client, listener)
+    }
+
+    #[tokio::test]
+    async fn starting_posts_the_body_and_reads_the_id() {
+        let (client, listener) = setup().await;
+        let body = json!({"prompt": "a chest"});
+        let created = format!(r#"{{"result":"{TASK}","id":"{TASK}","status":"PENDING"}}"#);
+        let answers = [("202 Accepted", created.as_str())];
+        let (id, seen) = tokio::join!(
+            client.meshy_start("text-to-3d", body.clone()),
+            serve(listener, &answers)
+        );
+        assert_eq!(id.unwrap(), TASK);
+        assert_eq!(seen[0].line, "post /gateway/openapi/v2/text-to-3d http/1.1");
+        assert!(
+            seen[0]
+                .headers
+                .contains("authorization: bearer example-key\r\n")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&seen[0].body).unwrap(),
+            body
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_reports_new_progress_once_and_returns_the_output() {
+        let (client, listener) = setup().await;
+        let half = r#"{"status":"IN_PROGRESS","progress":40}"#;
+        let answers = [
+            ("200 OK", r#"{"status":"PENDING","progress":0}"#),
+            ("200 OK", half),
+            ("200 OK", half),
+            (
+                "200 OK",
+                r#"{"status":"SUCCEEDED","progress":100,"consumed_credits":30,"output":{"model_urls":{"glb":"https://example.com/a.glb"}}}"#,
+            ),
+        ];
+        let mut progress = Vec::new();
+        let (task, seen) = tokio::join!(
+            client.meshy_finish(TASK, |percent| progress.push(percent)),
+            serve(listener, &answers)
+        );
+        let task = task.unwrap();
+        assert_eq!(
+            seen[0].line,
+            format!("get /gateway/openapi/v2/tasks/{TASK} http/1.1")
+        );
+        assert_eq!(progress, [40]);
+        assert_eq!((task.id.as_str(), task.consumed_credits), (TASK, Some(30)));
+        assert_eq!(
+            task.output["model_urls"]["glb"],
+            "https://example.com/a.glb"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_outlives_passing_failures() {
+        let (client, listener) = setup().await;
+        let answers = [
+            ("", ""),
+            ("503 Service Unavailable", "{}"),
+            ("429 Too Many Requests", "{}"),
+            ("200 OK", "not json"),
+            (
+                "200 OK",
+                r#"{"status":"SUCCEEDED","consumed_credits":null,"output":{}}"#,
+            ),
+        ];
+        let (task, _) = tokio::join!(client.meshy_finish(TASK, |_| {}), serve(listener, &answers));
+        assert_eq!(task.unwrap().consumed_credits, None);
+    }
+
+    #[tokio::test]
+    async fn waiting_ends_when_meshy_keeps_refusing_and_names_the_task() {
+        let (client, listener) = setup().await;
+        let gone = ("404 Not Found", "{}");
+        let answers = [gone; 3];
+        let (task, _) = tokio::join!(client.meshy_finish(TASK, |_| {}), serve(listener, &answers));
+        assert!(task.unwrap_err().to_string().contains(TASK));
+    }
+
+    #[tokio::test]
+    async fn a_failed_task_gives_its_reason() {
+        let (client, listener) = setup().await;
+        let answers = [(
+            "200 OK",
+            r#"{"status":"FAILED","task_error":{"type":"invalid_input","code":"x","message":"No character found.","doc_url":null}}"#,
+        )];
+        let (task, _) = tokio::join!(client.meshy_finish(TASK, |_| {}), serve(listener, &answers));
+        assert!(
+            task.unwrap_err()
+                .to_string()
+                .contains("No character found.")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_deletes_only_a_task_that_waits() {
+        let pending = ("200 OK", r#"{"status":"PENDING"}"#);
+        let cases: [(&[(&str, &str)], bool); 4] = [
+            (&[pending, ("200 OK", "")], true),
+            (&[pending, ("409 Conflict", "{}")], false),
+            (&[("200 OK", r#"{"status":"IN_PROGRESS"}"#)], false),
+            // Deleting a finished task would destroy what was paid for.
+            (&[("200 OK", r#"{"status":"SUCCEEDED"}"#)], false),
+        ];
+        for (answers, stopped) in cases {
+            let (client, listener) = setup().await;
+            let (cancelled, seen) =
+                tokio::join!(client.meshy_cancel(TASK), serve(listener, answers));
+            assert_eq!(cancelled.unwrap(), stopped);
+            assert_eq!(seen[0].line.split(' ').next(), Some("get"));
+            if let Some(delete) = seen.get(1) {
+                assert_eq!(
+                    delete.line,
+                    format!("delete /gateway/openapi/v2/tasks/{TASK} http/1.1")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_keeps_its_status_code_and_message() {
+        for (body, code, message) in [
+            (
+                r#"{"type":"billing","code":"insufficient_credits","message":"Not enough credits.","doc_url":null}"#,
+                "insufficient_credits",
+                "Not enough credits.",
+            ),
+            // Text to 3D answers this way before it reads the key.
+            (r#"{"message":"Invalid API key"}"#, "", "Invalid API key"),
+            ("<html>", "", "<html>"),
+        ] {
+            let (client, listener) = setup().await;
+            let answers = [("402 Payment Required", body)];
+            let (started, _) = tokio::join!(
+                client.meshy_start("remesh", json!({})),
+                serve(listener, &answers)
+            );
+            let error = started.unwrap_err();
+            let refused = error.downcast_ref::<MeshyError>().unwrap();
+            assert_eq!(
+                (refused.status, &*refused.code, &*refused.message),
+                (402, code, message)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_get_that_is_refused_is_a_meshy_error_too() {
+        let (client, listener) = setup().await;
+        let answers = [("401 Unauthorized", r#"{"message":"Invalid API key"}"#)];
+        let (balance, _) = tokio::join!(
+            client.meshy_get("openapi/v2/balance", &[]),
+            serve(listener, &answers)
+        );
+        let error = balance.unwrap_err();
+        assert_eq!(error.downcast_ref::<MeshyError>().unwrap().status, 401);
+    }
+
+    #[tokio::test]
+    async fn downloads_use_https_send_no_key_and_stop_at_the_limit() {
+        let (client, listener) = setup().await;
+        let url: Url = format!("http://{}/a.glb", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        assert!(client.meshy_download(&url, 10).await.is_err());
+        for (max, whole) in [(5, true), (4, false)] {
+            let answers = [("200 OK", "model")];
+            let (client, listener) = setup().await;
+            let url = format!("http://{}/a.glb", listener.local_addr().unwrap());
+            let (read, seen) = tokio::join!(
+                async { read_limited(client.http.get(url).send().await.unwrap(), max).await },
+                serve(listener, &answers)
+            );
+            assert_eq!(read.ok(), whole.then(|| b"model".to_vec()));
+            assert!(!seen[0].headers.contains("authorization:"));
+        }
+    }
+}

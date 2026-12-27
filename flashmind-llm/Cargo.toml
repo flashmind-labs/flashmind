@@ -73,6 +73,7 @@ metrics = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true }
 anyhow = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
