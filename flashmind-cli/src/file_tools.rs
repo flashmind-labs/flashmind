@@ -14,7 +14,6 @@ use flashmind_tools::lsp::LspManager;
 use flashmind_tools::protected::ProtectedPaths;
 use flashmind_tools::text_replace::{StrReplaceTool, TextEdit};
 use flashmind_types::tool::{Tool, ToolConcurrency, ToolContext, ToolRegistry, ToolResult};
-use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -279,8 +278,8 @@ struct ReadTool {
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
-/// Read a file for `read`: supports plain UTF-8 text, SQLite databases
-/// (schema, row counts, sample rows), and Jupyter notebooks (`.ipynb`).
+/// Read a file for `read`: supports plain UTF-8 text and Jupyter notebooks
+/// (`.ipynb`). SQLite databases get an error that points to the shell.
 /// Records the raw bytes in `tracker` so `write`/`edit` know the file was seen.
 async fn read_rendered_file(
     protected: &ProtectedPaths,
@@ -297,11 +296,10 @@ async fn read_rendered_file(
         .map_err(|e| format!("Error reading {}: {e}", resolved.display()))?;
     tracker.record(&resolved, &bytes);
     if bytes.len() >= SQLITE_MAGIC.len() && &bytes[..SQLITE_MAGIC.len()] == SQLITE_MAGIC {
-        let db_path = resolved.clone();
-        let len = bytes.len();
-        return tokio::task::spawn_blocking(move || inspect_sqlite(&db_path, len))
-            .await
-            .map_err(|e| format!("Error inspecting SQLite database: {e}"))?;
+        return Err(format!(
+            "Error reading {}: SQLite databases are not text. Use a shell command such as sqlite3.",
+            resolved.display()
+        ));
     }
     let text = String::from_utf8(bytes)
         .map_err(|e| format!("Error reading {}: {e}", resolved.display()))?;
@@ -314,87 +312,6 @@ async fn read_rendered_file(
         return Ok(rendered);
     }
     Ok(text)
-}
-
-fn inspect_sqlite(path: &Path, byte_len: usize) -> Result<String, String> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| format!("SQLite open failed for {}: {e}", path.display()))?;
-    let mut stmt = conn
-        .prepare(
-            "SELECT type, name, sql FROM sqlite_master \
-             WHERE name NOT LIKE 'sqlite_%' \
-             ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, name \
-             LIMIT 50",
-        )
-        .map_err(|e| format!("SQLite schema query failed: {e}"))?;
-    let objects: Vec<(String, String, Option<String>)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .map_err(|e| format!("SQLite schema read failed: {e}"))?
-        .filter_map(Result::ok)
-        .collect();
-    let mut out = format!(
-        "[SQLite database: {} ({} bytes, {} schema objects)]",
-        path.display(),
-        byte_len,
-        objects.len()
-    );
-    if objects.is_empty() {
-        out.push_str("\n(empty database)");
-        return Ok(out);
-    }
-    for (kind, name, sql) in objects {
-        let escaped = name.replace('"', "\"\"");
-        let count_note = if kind == "table" || kind == "view" {
-            conn.query_row(&format!("SELECT COUNT(*) FROM \"{escaped}\""), [], |r| {
-                r.get::<_, i64>(0)
-            })
-            .map(|n| format!(" ({n} rows)"))
-            .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        out.push_str(&format!("\n\n-- {kind} {name}{count_note}"));
-        if let Some(ddl) = sql {
-            out.push('\n');
-            out.push_str(ddl.trim());
-        }
-        if (kind == "table" || kind == "view")
-            && let Ok(mut sample) = conn.prepare(&format!("SELECT * FROM \"{escaped}\" LIMIT 5"))
-        {
-            let cols: Vec<String> = sample.column_names().map(str::to_owned).collect();
-            let col_count = cols.len();
-            if let Ok(mut rows) = sample.query([]) {
-                let mut rendered_rows = Vec::new();
-                while let Ok(Some(row)) = rows.next() {
-                    let cells: Vec<String> = (0..col_count)
-                        .map(|idx| format_sqlite_value(row.get_ref_unwrap(idx)))
-                        .collect();
-                    rendered_rows.push(cells.join(" | "));
-                }
-                if !rendered_rows.is_empty() {
-                    out.push_str(&format!("\nSample rows ({}):", cols.join(" | ")));
-                    for line in rendered_rows {
-                        out.push('\n');
-                        out.push_str(&line);
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn format_sqlite_value(val: ValueRef<'_>) -> String {
-    match val {
-        ValueRef::Null => "NULL".to_owned(),
-        ValueRef::Integer(i) => i.to_string(),
-        ValueRef::Real(f) => f.to_string(),
-        ValueRef::Text(bytes) => truncate_preview(&String::from_utf8_lossy(bytes), 80),
-        ValueRef::Blob(bytes) => format!("<blob {} bytes>", bytes.len()),
-    }
 }
 
 fn render_notebook(raw: &str) -> Option<String> {
@@ -668,7 +585,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read text files, SQLite databases, Jupyter notebooks (.ipynb), line ranges, or multiple ranges in one call. Accepts ~ and absolute paths."
+        "Read text files, Jupyter notebooks (.ipynb), line ranges, or multiple ranges in one call. Accepts ~ and absolute paths."
     }
 
     fn parameters(&self) -> Value {
@@ -2094,29 +2011,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_inspects_sqlite_and_jupyter_notebooks() {
+    async fn read_rejects_sqlite_and_renders_jupyter_notebooks() {
         let fixture = Fixture::new();
-        let db_path = fixture.dir.path().join("sample.db");
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)", [])
-                .unwrap();
-            conn.execute("INSERT INTO items (name) VALUES ('alpha'), ('beta')", [])
-                .unwrap();
-        }
+        fs::write(fixture.dir.path().join("sample.db"), SQLITE_MAGIC).unwrap();
         let db_out = fixture.run("read", json!({"path": "sample.db"})).await;
-        assert!(db_out.is_success(), "{}", db_out.output());
+        assert!(!db_out.is_success());
         assert!(
-            db_out.output().contains("[SQLite database:"),
+            db_out.output().contains("SQLite databases are not text"),
             "{}",
             db_out.output()
         );
-        assert!(
-            db_out.output().contains("-- table items (2 rows)"),
-            "{}",
-            db_out.output()
-        );
-        assert!(db_out.output().contains("1 | alpha"), "{}", db_out.output());
 
         let nb_path = fixture.dir.path().join("demo.ipynb");
         fs::write(
