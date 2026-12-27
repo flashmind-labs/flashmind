@@ -55,11 +55,15 @@ pub enum ThreeDImage {
     File(PathBuf),
 }
 
-/// A GLB to rig, supplied as a public URL, a local file or an earlier Meshy task.
-#[non_exhaustive]
+/// A GLB to rig, supplied as a public URL or local file.
 pub enum RigInput {
     Url(Url),
     File(PathBuf),
+}
+
+/// The character [`ThreeDClient::rig_model`] rigs.
+pub enum RigSource {
+    Model(RigInput),
     /// The ID of a succeeded Meshy task that made a model.
     Task(String),
 }
@@ -451,13 +455,14 @@ impl ThreeDClient {
             height_meters: Some(height_meters),
             body: RigBody::Biped,
         };
-        self.rig_model(input, options, on_task).await
+        self.rig_model(RigSource::Model(input), options, on_task)
+            .await
     }
 
     /// Rig a humanoid or an animal and include charges for optional remeshing.
     pub async fn rig_model(
         &self,
-        input: RigInput,
+        input: RigSource,
         options: RigOptions,
         mut on_task: impl FnMut(&str),
     ) -> Result<ThreeDOutput> {
@@ -471,14 +476,14 @@ impl ThreeDClient {
             bail!("character height must be a positive number of meters");
         }
         let (mut key, mut source) = match input {
-            RigInput::Task(id) => ("input_task_id", id),
-            RigInput::Url(url) => {
+            RigSource::Task(id) => ("input_task_id", id),
+            RigSource::Model(RigInput::Url(url)) => {
                 if !matches!(url.scheme(), "http" | "https") {
                     bail!("model URL must use HTTP or HTTPS");
                 }
                 ("model_url", url.to_string())
             }
-            RigInput::File(path) => {
+            RigSource::Model(RigInput::File(path)) => {
                 if !path
                     .extension()
                     .and_then(|ext| ext.to_str())
@@ -643,49 +648,6 @@ impl ThreeDClient {
         let body = add_extra_args(body, &request.extra_args)?;
         let task = self.meshy_run(endpoint, body, on_task).await?;
         ThreeDOutput::meshy(&task, Some(0))
-    }
-
-    async fn meshy_submit(&self, path: &str, body: Value) -> Result<String> {
-        let response = self
-            .authed(Method::POST, self.endpoint(path))
-            .json(&body)
-            .send()
-            .await
-            .context("Meshy task submission failed")?;
-        let created: MeshyCreated = response_json(response, "Meshy task submission").await?;
-        Ok(created.result)
-    }
-
-    /// Poll a Meshy task until it succeeds, and return its full JSON.
-    async fn meshy_wait_json(&self, path: &str, id: &str, deadline: Instant) -> Result<Value> {
-        let mut url = self.endpoint(path);
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("invalid Meshy task URL"))?
-            .push(id);
-        loop {
-            let response = timeout_at(deadline, self.authed(Method::GET, url.clone()).send())
-                .await
-                .context("Meshy task timed out")?
-                .context("Meshy task request failed")?;
-            let task: Value = timeout_at(deadline, response_json(response, "Meshy task status"))
-                .await
-                .context("Meshy task timed out")??;
-            match task["status"].as_str() {
-                Some("SUCCEEDED") => return Ok(task),
-                Some(status @ ("FAILED" | "CANCELED" | "EXPIRED")) => bail!(
-                    "Meshy task {id} ended with status {status}{}",
-                    task["task_error"]["message"]
-                        .as_str()
-                        .map(|message| format!(": {message}"))
-                        .unwrap_or_default()
-                ),
-                Some("PENDING" | "IN_PROGRESS") => {}
-                other => bail!("unknown Meshy task status: {}", other.unwrap_or("missing")),
-            }
-            timeout_at(deadline, sleep(self.poll_interval))
-                .await
-                .context("Meshy task timed out")?;
-        }
     }
 
     async fn tripo(
@@ -906,10 +868,6 @@ async fn response_json<T: serde::de::DeserializeOwned>(
 }
 
 #[derive(Deserialize)]
-struct MeshyCreated {
-    result: String,
-}
-#[derive(Deserialize)]
 struct TripoResponse<T> {
     code: i64,
     data: Option<T>,
@@ -949,7 +907,7 @@ struct TripoOutput {
 mod meshy;
 mod meshy_v2;
 pub use meshy::MeshyTaskOutput;
-pub use meshy_v2::{MeshyError, MeshyV2Task};
+pub use meshy_v2::{MeshyError, MeshyV2Task, Stopped};
 
 #[cfg(test)]
 mod tests;

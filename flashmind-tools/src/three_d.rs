@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use flashmind_llm::three_d::{
-    AnimationTarget, Motion, MotionMode, MotionRequest, RigBody, RigInput, RigOptions,
+    AnimationTarget, Motion, MotionMode, MotionRequest, RigBody, RigInput, RigOptions, RigSource,
     ThreeDClient, ThreeDImage, ThreeDInput, ThreeDOutput, ThreeDProvider, ThreeDRequest,
 };
 use flashmind_types::{
@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::meshy::paid::{PAID_SECS, Started, recover, settle, summary};
+use crate::meshy::paid::{Started, paid_secs, settle, summary};
+use crate::meshy::report_all;
 use crate::{Tool, ToolContext, ToolResult};
 
 // Tripo documents version IDs, not a native `latest` alias:
@@ -177,6 +178,9 @@ impl Tool for GenerateThreeDTool {
     }
 
     fn description(&self) -> &str {
+        if !self.links {
+            return "Generate a GLB 3D model of one object or character from text, or from one to four pictures of it, with Meshy. It invents the shape, so never use it for real data or an exact part. Set polycount for fewer faces and a smaller file. For a character to rig, ask for one figure and pass pose_mode a-pose or t-pose. Other arguments pass through to Meshy, such as topology, geometry_resolution or add_low_poly.";
+        }
         "Generate a GLB 3D model of one object or character from text or one to four reference images of it, with Meshy or Tripo. It invents the shape, so never use it for real data or an exact part. Tripo images use front, left, back, right order. Set polycount to request fewer faces for smaller files and faster loading (Meshy uses an approximate target). For a character to rig, ask for one figure and pass pose_mode a-pose or t-pose. Other arguments pass through to the provider, such as topology or geometry_resolution; command fields cannot be overridden."
     }
 
@@ -199,14 +203,18 @@ impl Tool for GenerateThreeDTool {
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(PAID_SECS)
+        Some(paid_secs(1))
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let (client, request) = self.request(&ctx)?;
+        let low_poly = request.extra_args.get("add_low_poly") == Some(&json!(true));
         let started = Started::new();
-        let work = client.generate_with_usage(request, |id| started.set(&ctx, id));
+        let work = client.generate_with_usage(request, |id| started.add(&ctx, id));
         let made = settle(&ctx, client, &started, work).await?;
+        if low_poly && let Some(id) = started.last() {
+            return report_all(&ctx, client, &started, &id, &self.output_dir, self.links).await;
+        }
         save(&ctx, client, &made, &started, &self.output_dir, self.links).await
     }
 }
@@ -243,10 +251,15 @@ fn character(
     glb: Option<&str>,
     task: Option<String>,
     ctx: &ToolContext<'_>,
-) -> anyhow::Result<RigInput> {
+) -> anyhow::Result<RigSource> {
     match (glb, task) {
-        (Some(glb), None) => locate(glb, ctx.working_dir, RigInput::Url, RigInput::File),
-        (None, Some(id)) => Ok(RigInput::Task(id)),
+        (Some(glb), None) => Ok(RigSource::Model(locate(
+            glb,
+            ctx.working_dir,
+            RigInput::Url,
+            RigInput::File,
+        )?)),
+        (None, Some(id)) => Ok(RigSource::Task(id)),
         _ => bail!("provide exactly one of glb or input_task_id"),
     }
 }
@@ -311,7 +324,7 @@ impl Tool for RigThreeDTool {
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(PAID_SECS)
+        Some(paid_secs(2))
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -330,7 +343,7 @@ impl Tool for RigThreeDTool {
         let started = Started::new();
         let work = self
             .client
-            .rig_model(input, options, |id| started.set(&ctx, id));
+            .rig_model(input, options, |id| started.add(&ctx, id));
         let rigged = settle(&ctx, &self.client, &started, work).await?;
         save(
             &ctx,
@@ -435,7 +448,7 @@ impl Tool for AnimateThreeDTool {
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(PAID_SECS)
+        Some(paid_secs(4))
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -465,7 +478,7 @@ impl Tool for AnimateThreeDTool {
         let started = Started::new();
         let work = self
             .client
-            .animate(target, motion, |id| started.set(&ctx, id));
+            .animate(target, motion, |id| started.add(&ctx, id));
         let animated = settle(&ctx, &self.client, &started, work).await?;
         save(
             &ctx,
@@ -511,13 +524,13 @@ async fn save(
     tokio::fs::create_dir_all(&output_dir).await?;
     let path = output_dir.join(format!("model_{}.glb", uuid::Uuid::new_v4()));
     let task = started
-        .id()
+        .last()
         .filter(|_| matches!(client.provider(), ThreeDProvider::Meshy));
     if let Err(error) = download(ctx, client, &made.url, &path).await {
         return Err(match &task {
             Some(id) => error.context(format!(
                 "It was made and charged, but its file did not arrive. Do not make it again: {}",
-                recover(id)
+                started.recover(id)
             )),
             None => error,
         });

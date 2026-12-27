@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use super::files::{FileKind, inline_local_files};
-use super::paid::{FETCH, PAID_SECS, Started, recover, settle, summary};
+use super::paid::{FETCH, Started, paid_secs, settle, summary};
 use crate::three_d::download;
 use crate::{Tool, ToolContext, ToolResult};
 
@@ -127,6 +127,7 @@ struct Target<'a> {
     /// Result fields worth reporting besides files.
     extras: &'a [&'a str],
     links: bool,
+    started: &'a Started,
 }
 
 impl Target<'_> {
@@ -159,7 +160,7 @@ impl Target<'_> {
                     saved.push(path);
                 }
                 Err(error) if ctx.cancel_token().is_cancelled() => {
-                    return Err(error.context(recover(&output.id)));
+                    return Err(error.context(self.started.recover(&output.id)));
                 }
                 Err(error) => {
                     lost = true;
@@ -168,7 +169,7 @@ impl Target<'_> {
             }
         }
         if lost {
-            let _ = writeln!(text, "{}.", recover(&output.id));
+            let _ = writeln!(text, "{}.", self.started.recover(&output.id));
         }
         for key in self.extras {
             if let Some(value) = output.output.get(*key).filter(|value| !value.is_null()) {
@@ -197,7 +198,7 @@ impl Tool for MeshyTaskTool {
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(PAID_SECS)
+        Some(paid_secs(1))
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -205,8 +206,14 @@ impl Tool for MeshyTaskTool {
             bail!("Tool '{}': arguments must be an object", self.name());
         };
         check_arguments(self.name(), &self.schema, &args)?;
+        let mut lab = String::new();
         if matches!(self.spec.route, Route::CreativeLab) {
             creative_lab_path(&mut args.clone())?;
+            for key in ["product", "stage"] {
+                if let Some(value) = args.get(key).and_then(Value::as_str) {
+                    let _ = write!(lab, ", {key} {value}");
+                }
+            }
         }
         if self.spec.default_glb && !args.contains_key("target_formats") {
             args.insert("target_formats".into(), json!(["glb"]));
@@ -216,8 +223,8 @@ impl Tool for MeshyTaskTool {
         }
         inline_local_files(&mut args, self.spec.files, ctx.working_dir).await?;
 
-        let started = Started::new();
-        let work = self.run(args, |id| started.set(&ctx, id));
+        let started = Started::with(lab);
+        let work = self.run(args, |id| started.add(&ctx, id));
         let output = settle(&ctx, &self.client, &started, work).await?;
         let target = Target {
             client: &self.client,
@@ -225,9 +232,36 @@ impl Tool for MeshyTaskTool {
             name: self.spec.name,
             extras: self.spec.extras,
             links: self.links,
+            started: &started,
         };
         target.report(&ctx, &output).await
     }
+}
+
+/// Every file of the finished Meshy task `id`, for a result with more than one.
+pub(crate) async fn report_all(
+    ctx: &ToolContext<'_>,
+    client: &ThreeDClient,
+    started: &Started,
+    id: &str,
+    output_dir: &PathBuf,
+    links: bool,
+) -> anyhow::Result<ToolResult> {
+    let task = client.meshy_finish(id, |_| {}).await?;
+    let finished = Finished {
+        id: task.id,
+        credits: task.consumed_credits,
+        output: task.output,
+    };
+    let target = Target {
+        client,
+        output_dir,
+        name: "model",
+        extras: &[],
+        links,
+        started,
+    };
+    target.report(ctx, &finished).await
 }
 
 /// Gets the files of a Meshy task started earlier, which costs nothing.
@@ -254,20 +288,24 @@ impl Tool for MeshyFetchTool {
     }
 
     fn description(&self) -> &str {
-        "Get the files of a Meshy task that was started earlier, by its task ID, such as after a stop or a failed download. Free, and waits while Meshy still works on it. Files last 3 days. Not for Creative Lab tasks."
+        "Get the files of a Meshy task that was started earlier, by its task ID, such as after a stop or a failed download. Free, and waits while Meshy still works on it. Files last 3 days. For a creative_lab_3d task, also give its product and stage."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
-            "properties": {"task_id": {"type": "string", "minLength": 1}},
+            "properties": {
+                "task_id": {"type": "string", "minLength": 1},
+                "product": {"type": "string", "enum": CREATIVE_LAB_PRODUCTS, "description": "Only for a creative_lab_3d task"},
+                "stage": {"type": "string", "enum": ["prototype", "build"], "description": "Only for a creative_lab_3d task"}
+            },
             "required": ["task_id"],
             "additionalProperties": false
         })
     }
 
     fn timeout_secs(&self) -> Option<u64> {
-        Some(PAID_SECS)
+        Some(paid_secs(1))
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -275,24 +313,47 @@ impl Tool for MeshyFetchTool {
         #[serde(deny_unknown_fields)]
         struct Args {
             task_id: String,
+            product: Option<String>,
+            stage: Option<String>,
         }
-        let args: Args = ctx.parse_args(self.name())?;
-        let task = tokio::select! {
+        let Args {
+            task_id: id,
+            product,
+            stage,
+        } = ctx.parse_args(self.name())?;
+        let work = async {
+            let Some(product) = product else {
+                let shown = |percent| ctx.progress(&format!("Meshy: {percent}%"));
+                let task = self.client.meshy_finish(&id, shown).await?;
+                return anyhow::Ok((task.consumed_credits, task.output));
+            };
+            let mut args = Map::new();
+            args.insert("product".into(), json!(product));
+            if let Some(stage) = stage {
+                args.insert("stage".into(), json!(stage));
+            }
+            let path = creative_lab_path(&mut args)?;
+            let task = self.client.meshy_task_result(&path, &id).await?;
+            Ok((task["consumed_credits"].as_u64(), task))
+        };
+        let (credits, output) = tokio::select! {
             biased;
             () = ctx.cancel_token().cancelled() => bail!("{} cancelled", self.name()),
-            task = self.client.meshy_finish(&args.task_id, |percent| ctx.progress(&format!("Meshy: {percent}%"))) => task?,
+            done = work => done?,
         };
         let finished = Finished {
-            id: task.id,
-            credits: task.consumed_credits,
-            output: task.output,
+            id,
+            credits,
+            output,
         };
+        let started = Started::new();
         let target = Target {
             client: &self.client,
             output_dir: &self.output_dir,
             name: "model",
             extras: &[],
             links: self.links,
+            started: &started,
         };
         target.report(&ctx, &finished).await
     }
@@ -364,6 +425,14 @@ fn result_files(task: &Value) -> Vec<(String, Url)> {
         add(format!("image{}", index + 1), value);
     }
     add("depth_map".into(), &task["depth_map_url"]);
+    for (key, value) in task["low_poly"]["model_urls"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        add(format!("low_poly_{}", label(key)), value);
+    }
+    add("motion".into(), &task["motion_url"]);
     add("rigged".into(), &task["rigged_character_glb_url"]);
     add("animated".into(), &task["animation_glb_url"]);
     found
@@ -721,7 +790,7 @@ mod tests {
     #[tokio::test]
     async fn a_stop_cancels_a_waiting_task_and_names_one_that_began() {
         let (told, asked) = stopped_while("PENDING").await;
-        assert_eq!(told, "Stopped before Meshy began, so it was not charged");
+        assert!(told.contains("not charged"), "{told}");
         assert_eq!(asked, 2);
 
         let (told, asked) = stopped_while("IN_PROGRESS").await;
@@ -784,5 +853,39 @@ mod tests {
                 assert!(known.split(' ').any(|known| known == key), "{tool}: {key}");
             }
         }
+    }
+
+    /// A rig is paid for and its motion fails: the error must not hide the rig.
+    #[tokio::test]
+    async fn a_failure_late_in_a_chain_names_what_was_paid() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tool_for("remesh_3d", &listener).await.client;
+        let tool = crate::three_d::AnimateThreeDTool::hosted(client, "out".into());
+        let server = serve(
+            listener,
+            vec![
+                ("POST /openapi/v2/rigging ", json!({"id": "rig-1"})),
+                (
+                    "GET /openapi/v2/tasks/rig-1 ",
+                    json!({"status": "SUCCEEDED", "output": {"rigged_character_glb_url": "https://example.com/r.glb"}}),
+                ),
+                (
+                    "POST /openapi/v2/text-to-motion ",
+                    json!({"id": "motion-1"}),
+                ),
+                (
+                    "GET /openapi/v2/tasks/motion-1 ",
+                    json!({"status": "FAILED"}),
+                ),
+            ],
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let args = json!({"glb": "https://example.com/a.glb", "prompt": "wave"});
+        let (result, _) = tokio::join!(
+            tool.execute(ToolContext::new("call", args, None, &cancel)),
+            server
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("charged before this: rig-1"), "{error}");
     }
 }

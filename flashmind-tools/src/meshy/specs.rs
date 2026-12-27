@@ -186,6 +186,15 @@ fn model_input(types: &str) -> Value {
 
 const ANY_MODEL: &str = "The model (GLB, glTF, OBJ, FBX or STL)";
 
+/// The formats of the endpoints that make no Blender file.
+fn formats_without_blend() -> Value {
+    let formats: Vec<&str> = FORMATS
+        .into_iter()
+        .filter(|name| *name != "blend")
+        .collect();
+    json!({"target_formats": {"type": "array", "items": {"type": "string", "enum": formats}, "minItems": 1, "description": "Formats to produce and save. Default: glb."}})
+}
+
 fn formats(default: &str) -> Value {
     json!({"target_formats": {"type": "array", "items": {"type": "string", "enum": FORMATS}, "minItems": 1, "description": format!("Formats to produce and save. Default: {default}.")}})
 }
@@ -203,7 +212,7 @@ fn retexture() -> Value {
                 "enable_pbr": {"type": "boolean", "default": false, "description": "Also generate metallic, roughness and normal maps"},
                 "texture_resolution": {"type": "string", "enum": ["2k", "4k", "8k"], "default": "2k", "description": "4k and 8k need meshy-7"},
             }),
-            formats("glb"),
+            formats_without_blend(),
         ],
         &[],
     )
@@ -350,7 +359,7 @@ fn relief() -> Value {
                 "bend_angle": {"type": "number", "minimum": 0, "maximum": 360, "default": 60},
                 "mesh_resolution": {"type": "integer", "minimum": 512, "maximum": 2048, "default": 1024}
             }),
-            formats("glb"),
+            formats_without_blend(),
         ],
         &["image_url"],
     )

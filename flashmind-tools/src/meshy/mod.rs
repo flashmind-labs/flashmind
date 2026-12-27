@@ -24,6 +24,7 @@ use crate::three_d::{AnimateThreeDTool, GenerateThreeDTool, RigThreeDTool};
 pub use credits::credits;
 pub use files::FileKind;
 pub use query::MeshyQueryTool;
+pub(crate) use task::report_all;
 pub use task::{MeshyFetchTool, MeshyTaskTool};
 
 /// Every Meshy tool for the configured key; empty without a Meshy key.
