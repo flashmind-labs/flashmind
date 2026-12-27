@@ -3186,8 +3186,9 @@ mod tests {
             {
                 use std::future::Future;
                 use std::task::{Context, Waker};
-                let mut future =
-                    Box::pin(conversation.compact_with_llm_keeping_tokens(&provider, &model, 0));
+                let mut future = std::pin::pin!(
+                    conversation.compact_with_llm_keeping_tokens(&provider, &model, 0)
+                );
                 assert!(
                     future
                         .as_mut()
