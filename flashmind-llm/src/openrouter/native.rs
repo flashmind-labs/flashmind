@@ -3,7 +3,7 @@
 //! OpenAI models route through OpenRouter's Responses endpoint when supported,
 //! falling back to Chat Completions for options Responses does not carry.
 //! Anthropic models use Chat Completions for ordinary turns, and OpenRouter's
-//! Messages endpoint for native compaction and replay.
+//! Messages endpoint for deferred tools and for native compaction and replay.
 
 use std::sync::Arc;
 
@@ -94,6 +94,9 @@ impl NativeApi {
                     && Self::Responses.accepts(request)
                 {
                     Ok(Some(Self::Responses))
+                } else if anthropic::defers_natively(request) {
+                    // Chat Completions drops the references that load tools.
+                    Ok(Some(Self::Messages))
                 } else {
                     Ok(None)
                 }
@@ -733,6 +736,39 @@ mod tests {
         // Non-OpenAI models still route to Chat Completions by default.
         let anthropic = request("anthropic/claude-opus-5.5", vec![Message::user("hi")]);
         assert_eq!(NativeApi::for_completion(&anthropic).unwrap(), None);
+    }
+
+    #[test]
+    fn claude_loads_deferred_tools_through_messages() {
+        for (model, budget) in [
+            ("claude-haiku-5.5", None),
+            ("claude-haiku-4.5", Some(51_200)),
+        ] {
+            let mut request =
+                crate::deferred::tests::request(&format!("openrouter:anthropic/{model}"));
+            request.reasoning = ReasoningLevel::High;
+            assert_eq!(
+                NativeApi::for_completion(&request).unwrap(),
+                Some(NativeApi::Messages)
+            );
+
+            let body = anthropic::openrouter_request(&request, None).unwrap();
+            let deferred: Vec<bool> = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["defer_loading"] == true)
+                .collect();
+            assert_eq!(deferred, [true, true, true, false, false]);
+            assert!(
+                body.to_string()
+                    .contains(r#"[{"tool_name":"docs","type":"tool_reference"}]"#)
+            );
+            // Claude 4.5 refuses the compaction edit and a budget this large.
+            assert!(body.get("context_management").is_none());
+            assert_eq!(body["max_tokens"], 64_000);
+            assert_eq!(body["thinking"]["budget_tokens"].as_u64(), budget);
+        }
     }
 
     #[tokio::test]

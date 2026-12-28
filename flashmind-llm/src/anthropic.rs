@@ -658,9 +658,28 @@ fn mark_tail(messages: &mut [AnthropicMessage]) -> bool {
         .any(|message| mark_message(message, ApiCacheControl::EPHEMERAL))
 }
 
+/// Whether Claude itself keeps this request's deferred tools out of context.
+pub(crate) fn defers_natively(request: &CompletionRequest) -> bool {
+    Native::of(request.model.capability_name()) == Some(Native::ToolReference)
+        && crate::deferred::can_hide(&request.tools)
+}
+
+/// Whether the history holds a compaction block, which needs the beta to replay.
+fn has_compaction(request: &CompletionRequest) -> bool {
+    request.messages.iter().any(|message| {
+        message
+            .reasoning_details
+            .native_items(NativeReasoningFormat::Anthropic)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block.get("type").and_then(Value::as_str) == Some("compaction"))
+            })
+    })
+}
+
 fn build_api_request(request: &CompletionRequest) -> AnthropicRequest {
-    let deferred = Native::of(request.model.capability_name()) == Some(Native::ToolReference)
-        && crate::deferred::can_hide(&request.tools);
+    let deferred = defers_natively(request);
     let loadable = if deferred {
         request.tools.as_slice()
     } else {
@@ -737,6 +756,10 @@ pub(crate) const OPENROUTER_COMPACTION_BETA: &str = "compact-2026-01-12";
 pub(crate) const MIN_COMPACTION_TRIGGER_TOKENS: u32 = 50_000;
 /// Keeps the edit present for replay without compacting during a normal turn.
 const INERT_COMPACTION_TRIGGER_TOKENS: u32 = 10_000_000;
+/// The output every Claude since 4.5 can write.
+const MAX_OUTPUT_TOKENS: u32 = 64_000;
+/// The smallest manual thinking budget the API takes.
+const MIN_THINKING_TOKENS: u32 = 1024;
 /// Closes a history that ends with an assistant turn before compaction.
 const COMPACTION_CHECKPOINT_REQUEST: &str =
     "Save a context checkpoint before my next request. Do not reply.";
@@ -744,8 +767,8 @@ const COMPACTION_CHECKPOINT_REQUEST: &str =
 /// Build a Messages request for OpenRouter's Anthropic-compatible endpoint.
 ///
 /// Compaction blocks are only accepted while the `compact_20260112` edit is
-/// configured, so every request carries it. With `compaction` set, the edit
-/// compacts at the minimum trigger and pauses before generating a reply.
+/// configured, so a request that replays one carries it. With `compaction` set,
+/// the edit compacts at the minimum trigger and pauses before generating a reply.
 pub(crate) fn openrouter_request(
     request: &CompletionRequest,
     compaction: Option<&str>,
@@ -757,6 +780,17 @@ pub(crate) fn openrouter_request(
         api_request.thinking = None;
         api_request.output_config = None;
         api_request.stream = false;
+    } else if defers_natively(request) {
+        // These turns would otherwise go to Chat Completions, which allows the
+        // model's whole output and fits the thinking budget inside it.
+        api_request.max_tokens = request.max_tokens.unwrap_or(MAX_OUTPUT_TOKENS);
+        let largest = api_request.max_tokens / 5 * 4;
+        if let Some(AnthropicThinking::Enabled { budget_tokens }) = &mut api_request.thinking {
+            *budget_tokens = largest.min(*budget_tokens);
+            if largest < MIN_THINKING_TOKENS {
+                api_request.thinking = None;
+            }
+        }
     }
     if compaction.is_some()
         && api_request
@@ -772,6 +806,7 @@ pub(crate) fn openrouter_request(
     }
     let mut body = serde_json::to_value(api_request)?;
     let edit = match compaction {
+        None if !has_compaction(request) => return Ok(body),
         Some(instructions) => serde_json::json!({
             "type": "compact_20260112",
             "trigger": {"type": "input_tokens", "value": MIN_COMPACTION_TRIGGER_TOKENS},
@@ -864,16 +899,7 @@ impl LlmProvider for AnthropicProvider {
         let rate_limiter = self.rate_limiter.clone();
         let provider_str = self.provider().to_string();
         let api_url = self.api_url.clone();
-        let has_compaction = request.messages.iter().any(|message| {
-            message
-                .reasoning_details
-                .native_items(NativeReasoningFormat::Anthropic)
-                .is_some_and(|blocks| {
-                    blocks.iter().any(|block| {
-                        block.get("type").and_then(Value::as_str) == Some("compaction")
-                    })
-                })
-        });
+        let has_compaction = has_compaction(&request);
 
         Box::pin(stream! {
             let start = Instant::now();

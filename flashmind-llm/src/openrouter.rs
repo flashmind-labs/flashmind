@@ -30,14 +30,13 @@ use serde_json::Value;
 use url::Url;
 use uuid::Uuid;
 
-use crate::deferred::Native;
 use crate::http::{
     http_client_builder, send_stream_with_retry, send_with_retry, streaming_http_client,
     stt_stream, tts_stream, wait_for_rate_limit,
 };
 use crate::request_builder::{OpenAiCompatRequest, RequestConfig, build_openai_compat_request};
 use crate::sse::{completion_request_error, stream_timeouts_for_model, tracked_sse_stream};
-use crate::wire_types::{ApiCacheControl, ApiContent, ApiContentPart, ApiImageUrl, to_api_tools};
+use crate::wire_types::{ApiCacheControl, ApiImageUrl};
 use crate::{ContextWindowCache, oss_capabilities};
 use cache::CacheScheme;
 use flashmind_types::llm::ImageModelCapabilities;
@@ -1003,11 +1002,6 @@ fn build_api_request_with_reasoning_off(
             }
         }
     }
-    if crate::deferred::can_hide(&request.tools)
-        && Native::of(model_name) == Some(Native::ToolReference)
-    {
-        defer_natively(&mut base, request);
-    }
     let cache = CacheScheme::for_model(model_name);
     let cache_control = cache.mark(&mut base.messages);
 
@@ -1047,28 +1041,6 @@ fn build_api_request_with_reasoning_off(
             id: "context-compression",
             enabled: false,
         }],
-    }
-}
-
-/// Send every tool, with the deferred ones hidden until a tool result refers
-/// to them. Claude keeps them out of the cached prefix.
-fn defer_natively(base: &mut OpenAiCompatRequest, request: &CompletionRequest) {
-    base.tools = to_api_tools(&request.tools);
-    for (tool, original) in base.tools.iter_mut().zip(&request.tools) {
-        tool.function.defer_loading = original.deferred;
-    }
-    for (message, original) in base.messages.iter_mut().zip(&request.messages) {
-        let references = crate::deferred::references(original, &request.tools);
-        if !references.is_empty() {
-            message.content = ApiContent::Parts(
-                references
-                    .into_iter()
-                    .map(|tool| ApiContentPart::ToolReference {
-                        tool_name: tool.name.clone(),
-                    })
-                    .collect(),
-            );
-        }
     }
 }
 
@@ -1987,21 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_loads_deferred_tools_by_reference_and_others_list_them() {
-        let request = crate::deferred::tests::request("openrouter:anthropic/claude-haiku-5.5");
-        let body = serde_json::to_value(build_api_request(&request, None)).unwrap();
-        let deferred: Vec<bool> = body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["function"]["defer_loading"] == true)
-            .collect();
-        assert_eq!(deferred, [true, true, true, false, false]);
-        assert_eq!(
-            body["messages"][3]["content"],
-            serde_json::json!([{"type": "tool_reference", "tool_name": "docs"}])
-        );
-
+    fn chat_completions_list_loaded_tools_last() {
         let request = crate::deferred::tests::request("openrouter:z-ai/glm-5.3-flash");
         let body = serde_json::to_value(build_api_request(&request, None)).unwrap();
         let names: Vec<_> = body["tools"]

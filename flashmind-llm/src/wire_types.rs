@@ -88,9 +88,6 @@ pub enum ApiContentPart {
     VideoUrl { video_url: ApiVideoUrl },
     #[serde(rename = "input_audio")]
     InputAudio { input_audio: ApiInputAudio },
-    /// Loads a tool sent with `defer_loading`.
-    #[serde(rename = "tool_reference")]
-    ToolReference { tool_name: String },
 }
 
 /// A prompt cache breakpoint, sent as `cache_control` on a request or a content part.
@@ -224,10 +221,6 @@ pub struct ApiToolFunction {
     pub name: String,
     pub description: String,
     pub parameters: serde_json::Value,
-    /// Hides the tool from the model until a `tool_reference` loads it
-    /// (Claude through OpenRouter).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub defer_loading: bool,
 }
 
 // ============================================================================
@@ -605,8 +598,9 @@ impl From<&Message> for ApiMessage {
                         },
                     }
                 }
-                ContentPart::ToolReference { tool_name } => ApiContentPart::ToolReference {
-                    tool_name: tool_name.clone(),
+                ContentPart::ToolReference { tool_name } => ApiContentPart::Text {
+                    text: format!("[Loaded tool: {tool_name}]"),
+                    cache_control: None,
                 },
             }));
             ApiContent::Parts(api_parts)
@@ -638,7 +632,6 @@ pub fn to_api_tools<'a>(tools: impl IntoIterator<Item = &'a ToolDefinition>) -> 
                 name: tool.name.clone(),
                 description: tool.description.clone(),
                 parameters: tool.parameters.clone(),
-                defer_loading: false,
             },
         })
         .collect()
