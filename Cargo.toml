@@ -99,7 +99,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 sqlite-vec = "0.1"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres"] }
 # 0.4.2 also takes sqlx 0.9, which Cargo then picks for it beside our 0.8. Lift with sqlx.
-pgvector = { version = ">=0.4, <0.4.2", features = ["sqlx"] }
+pgvector = { version = ">=0.4, <0.4.3", features = ["sqlx"] }
 
 # TUI
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color", "layout-cache", "unstable-rendered-line-info"] }
