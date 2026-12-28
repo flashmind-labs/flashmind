@@ -48,6 +48,11 @@ const DROPPED_FIELD: &str = "dropped";
 
 /// Metadata field of a checkpoint: how many entries before it stay active.
 const KEPT_FIELD: &str = "kept";
+/// The user messages a summary replaced, in its metadata.
+const USER_MESSAGES_FIELD: &str = "user_messages";
+/// Starts the part of a summary that repeats user messages.
+const USER_MESSAGES_HEADER: &str =
+    "\n\n## User Messages\nWhat the user wrote in the summarized part, verbatim, oldest first:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NativeCheckpoint {
@@ -324,7 +329,7 @@ impl ConversationEntry {
     }
 
     fn summary_content(&self) -> String {
-        let mut content = self.content().to_owned();
+        let mut content = self.summary_text().to_owned();
         if let EntryKind::Assistant {
             tool_calls: Some(calls),
             ..
@@ -389,6 +394,59 @@ impl ConversationEntry {
     fn summary_keeping(content: impl Into<String>, kept: usize) -> Self {
         let metadata = serde_json::json!({ KEPT_FIELD: kept });
         Self::developer(content, Some("summary"), Some(metadata))
+    }
+
+    /// Keep `messages` for the next compaction, and repeat them after the
+    /// summary, except one that the continuation note repeats already.
+    fn with_user_messages(mut self, messages: &[String], continued: Option<&str>) -> Self {
+        if let EntryKind::Developer {
+            content,
+            metadata: Some(metadata),
+            ..
+        } = &mut self.kind
+            && !messages.is_empty()
+        {
+            metadata[USER_MESSAGES_FIELD] = serde_json::json!(messages);
+            let mut shown = messages;
+            if let Some((last, rest)) = messages.split_last()
+                && Some(last.as_str()) == continued
+            {
+                shown = rest;
+            }
+            if !shown.is_empty() {
+                content.push_str(USER_MESSAGES_HEADER);
+                for message in shown {
+                    content.push_str(&format!("\n\n<user_message>\n{message}\n</user_message>"));
+                }
+            }
+        }
+        self
+    }
+
+    /// The user messages this summary carries.
+    fn carried_user_messages(&self) -> Vec<String> {
+        match &self.kind {
+            EntryKind::Developer {
+                metadata: Some(metadata),
+                ..
+            } if self.is_summary() => metadata
+                .get(USER_MESSAGES_FIELD)
+                .and_then(|messages| serde_json::from_value(messages.clone()).ok())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The content of a compaction summary without the user messages it
+    /// repeats for the model, which a transcript shows already.
+    pub fn summary_text(&self) -> &str {
+        let content = self.content();
+        if self.carried_user_messages().is_empty() {
+            return content;
+        }
+        content
+            .split_once(USER_MESSAGES_HEADER)
+            .map_or(content, |(summary, _)| summary)
     }
 
     /// The number of transcript entries just before this checkpoint that stay
@@ -694,6 +752,9 @@ pub(crate) const CHARS_PER_TOKEN: usize = 2;
 const RESPONSE_BUDGET_TOKENS: u32 = 12_000;
 /// Tokens we reserve for the system prompt and trailing instruction.
 const SYSTEM_OVERHEAD_TOKENS: u32 = 2_000;
+/// Most tokens of user messages a summary repeats verbatim. A small window
+/// takes at most a tenth.
+const USER_MESSAGE_TOKENS: u32 = 20_000;
 /// Floor on input budget so small-context models still get a usable window.
 const MIN_INPUT_CHARS: usize = 4_096;
 /// Conservative default when the provider can't report a context window.
@@ -1536,6 +1597,33 @@ impl Conversation {
         Some(ConversationEntry::continuation(request))
     }
 
+    /// The newest user messages in `span`, oldest first, as many as fit in
+    /// `max_chars`. Includes those an earlier summary there carries.
+    fn user_messages_to_carry(
+        &self,
+        span: std::ops::Range<usize>,
+        max_chars: usize,
+    ) -> Vec<String> {
+        let mut messages: Vec<String> = Vec::new();
+        for entry in &self.entries[span] {
+            messages.extend(entry.carried_user_messages());
+            if entry.is_user() && !entry.content().trim().is_empty() {
+                messages.push(entry.content().to_owned());
+            }
+        }
+        let mut left = max_chars;
+        let fitting = messages
+            .iter()
+            .rev()
+            .take_while(|message| {
+                let fits = message.len() <= left;
+                left = left.saturating_sub(message.len());
+                fits
+            })
+            .count();
+        messages.split_off(messages.len() - fitting)
+    }
+
     /// Number of leading entries (just the system prompt, if present) that are
     /// never eligible for summarization.
     fn compaction_prefix(&self) -> usize {
@@ -1685,10 +1773,24 @@ impl Conversation {
         let max_input_chars = ((available_tokens as usize) * CHARS_PER_TOKEN).max(MIN_INPUT_CHARS);
         let max_output_tokens = RESPONSE_BUDGET_TOKENS.min((window / 4).max(512));
 
+        // The previous summary is all that is left of older history, so it is
+        // always sent. The new entries share what it leaves of the budget.
+        let prior = to_summarize
+            .iter()
+            .rposition(|e| e.is_summary() || e.is_native_checkpoint());
+        let max_input_chars = prior
+            .map_or(max_input_chars, |i| {
+                max_input_chars.saturating_sub(to_summarize[i].summary_content().len())
+            })
+            .max(MIN_INPUT_CHARS);
+
         // Walk in reverse, accumulating until we hit the input budget.
         let mut total_chars = 0usize;
         let mut start_idx = 0;
         for (i, entry) in to_summarize.iter().enumerate().rev() {
+            if Some(i) == prior {
+                continue;
+            }
             total_chars = total_chars.saturating_add(entry.summary_content().len());
             if total_chars > max_input_chars {
                 start_idx = i + 1;
@@ -1703,25 +1805,26 @@ impl Conversation {
         while head < to_summarize.len() && to_summarize[head].is_tool() {
             head += 1;
         }
-        let entries_for_llm = &to_summarize[head..];
-        if entries_for_llm.is_empty() {
+        if head == to_summarize.len() {
             tracing::warn!(
                 "All entries exceed compaction budget or are orphan tool results, skipping LLM summary"
             );
             return Ok(None);
         }
-        if head > 0 {
-            tracing::info!(
-                "Compaction: trimmed {} oldest entries to fit compaction model context",
-                head
+        let pinned = prior.filter(|&i| i < head);
+        let trimmed = head - usize::from(pinned.is_some());
+        if trimmed > 0 {
+            tracing::warn!(
+                "Compaction: trimmed {trimmed} oldest entries to fit compaction model context"
             );
         }
+        let entries_for_llm: Vec<&ConversationEntry> = pinned
+            .into_iter()
+            .chain(head..to_summarize.len())
+            .map(|i| to_summarize[i])
+            .collect();
 
-        // Check if we're updating an existing summary (iterative compaction).
-        let has_prior_summary = entries_for_llm
-            .iter()
-            .any(|e| e.is_summary() || e.is_native_checkpoint());
-        let system_prompt = if has_prior_summary {
+        let system_prompt = if prior.is_some() {
             COMPACTION_PROMPT_ITERATIVE
         } else {
             COMPACTION_PROMPT
@@ -1737,7 +1840,7 @@ impl Conversation {
         //   we just stripped.
         let mut messages = Vec::with_capacity(entries_for_llm.len() + 2);
         messages.push(Message::system(system_prompt));
-        for entry in entries_for_llm {
+        for entry in &entries_for_llm {
             let mut msg = match &entry.kind {
                 EntryKind::Assistant {
                     tool_calls: Some(_),
@@ -1746,6 +1849,7 @@ impl Conversation {
                 EntryKind::Tool { output, .. } => {
                     Message::developer(format!("[tool result]\n{output}"))
                 }
+                _ if entry.is_summary() => Message::developer(entry.summary_text()),
                 _ => entry.to_message(),
             };
             // Summaries retain outcomes; signed and encrypted reasoning belongs
@@ -1875,6 +1979,10 @@ impl Conversation {
         );
 
         let continuation = self.continuation_after(keep_from);
+        let user_messages = self.user_messages_to_carry(
+            start..keep_from,
+            (USER_MESSAGE_TOKENS.min(window / 10) as usize) * CHARS_PER_TOKEN,
+        );
 
         // The LLM call succeeded. The summarized entries are in the
         // transcript already; the summary replaces them in memory. Transient
@@ -1898,8 +2006,15 @@ impl Conversation {
             .filter(|entry| entry.persists() && !entry.is_interaction_mode())
             .count();
         self.drop_history(keep_from);
+        let checkpoint = ConversationEntry::summary_keeping(summary.clone(), kept)
+            .with_user_messages(
+                &user_messages,
+                continuation
+                    .as_ref()
+                    .and_then(ConversationEntry::continued_request),
+            );
         let summary_index = self.entries.len();
-        self.add(ConversationEntry::summary_keeping(summary.clone(), kept));
+        self.add(checkpoint);
         self.entries.extend(tail);
         self.entries.extend(continuation);
         // A turn that began in the summarized span now starts at the summary.
@@ -3158,7 +3273,13 @@ mod tests {
             assert_eq!(messages.len(), 2);
             assert_eq!(messages[0].role, Role::System);
             assert_eq!(messages[1].role, Role::Developer);
-            assert_eq!(messages[1].content, "conversation summary");
+            assert_eq!(
+                messages[1].content,
+                carrying(
+                    "conversation summary",
+                    &["first question", "recent question"]
+                )
+            );
             assert_eq!(conv.entries().len(), 2);
             assert!(conv.entries().last().unwrap().is_summary());
         }
@@ -3253,10 +3374,13 @@ mod tests {
             assert_eq!(messages.len(), 2);
             assert_eq!(messages[0].role, Role::System);
             assert_eq!(messages[1].role, Role::Developer);
-            assert_eq!(messages[1].content, "a brief summary");
+            assert_eq!(messages[1].content, carrying("a brief summary", &["hello"]));
             assert_eq!(conv.entries().len(), 2);
             assert!(conv.entries()[1].is_summary());
-            assert_eq!(conv.entries()[1].content(), "a brief summary");
+            assert_eq!(
+                conv.entries()[1].content(),
+                carrying("a brief summary", &["hello"])
+            );
             assert_eq!(conv.entries()[1].kept(), Some(0));
 
             // The captured request must NOT include any memory entries.
@@ -3293,7 +3417,13 @@ mod tests {
             let messages = conv.to_messages();
             assert_eq!(messages.len(), 4);
             assert_eq!(messages[0].role, Role::System);
-            assert_eq!(messages[1].content, "summary of old stuff");
+            assert_eq!(
+                messages[1].content,
+                carrying(
+                    "summary of old stuff",
+                    &["old question 1", "old question 2"]
+                )
+            );
             assert_eq!(messages[2].role, Role::User);
             assert_eq!(messages[2].content, "recent question");
             assert_eq!(messages[3].role, Role::Assistant);
@@ -3376,7 +3506,10 @@ mod tests {
             // Active wire messages: system + summary + recent user + recent assistant
             let messages = conv.to_messages();
             assert_eq!(messages.len(), 4);
-            assert_eq!(messages[1].content, "summary");
+            assert_eq!(
+                messages[1].content,
+                carrying("summary", &["old q one!!", "old q two!!"])
+            );
             assert_eq!(messages[2].role, Role::User);
             assert_eq!(messages[2].content, "recent question");
             assert_eq!(messages[3].content, "recent answer");
@@ -3398,6 +3531,15 @@ mod tests {
 
             assert!(result.unwrap().is_none());
             assert_eq!(conv.entries().len(), 3);
+        }
+
+        /// A summary followed by the user messages it carries.
+        fn carrying(summary: &str, messages: &[&str]) -> String {
+            let messages: String = messages
+                .iter()
+                .map(|message| format!("\n\n<user_message>\n{message}\n</user_message>"))
+                .collect();
+            format!("{summary}{USER_MESSAGES_HEADER}{messages}")
         }
 
         /// A turn stopped after a tool round: the model has more to do.
@@ -3489,7 +3631,7 @@ mod tests {
 
             let messages = conv.to_messages();
             assert_eq!(messages.len(), 3);
-            assert_eq!(messages[1].content, "summary");
+            assert_eq!(messages[1].content, carrying("summary", &["old question"]));
             assert!(messages[2].content.ends_with("long task"));
             let entries = conv.entries();
             assert_eq!(entries.len(), 3);
@@ -3515,7 +3657,7 @@ mod tests {
             .unwrap();
 
             let messages = conv.to_messages();
-            assert_eq!(messages[1].content, "summary");
+            assert_eq!(messages[1].content, carrying("summary", &["old question"]));
             assert_eq!(messages[2].content, "long task");
             assert!(!conv.entries().iter().any(ConversationEntry::is_reminder));
         }
@@ -3555,7 +3697,15 @@ mod tests {
 
             // Wire messages start at summary 2 and keep turn 3.
             let wire: Vec<_> = conv.to_messages().into_iter().map(|m| m.content).collect();
-            assert_eq!(wire, ["sys", "summary 2", "turn 3", "reply 3"]);
+            assert_eq!(
+                wire,
+                [
+                    "sys",
+                    &carrying("summary 2", &["turn 1", "turn 2"]),
+                    "turn 3",
+                    "reply 3"
+                ]
+            );
 
             // Memory holds only the active window; older turns live in the
             // transcript.
@@ -3871,6 +4021,99 @@ mod tests {
                     .iter()
                     .any(|message| message.role == Role::Assistant && message.content == "answer")
             );
+        }
+
+        #[tokio::test]
+        async fn budget_cut_keeps_the_previous_summary() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::summary("the previous summary"));
+            conv.add(ConversationEntry::user("old question"));
+            conv.add(ConversationEntry::assistant("y".repeat(5_000)));
+            conv.add(ConversationEntry::user("recent question"));
+            conv.add(ConversationEntry::assistant("recent answer"));
+            let provider = MockProvider::replying("summary").with_context_window(4_000);
+
+            conv.compact_with_llm_keeping(&provider, &test_model(), 0)
+                .await
+                .unwrap();
+
+            let requests = provider.captured();
+            let requests = requests.lock().unwrap();
+            let messages = &requests[0].messages;
+            assert_eq!(messages[0].content, COMPACTION_PROMPT_ITERATIVE);
+            assert_eq!(messages[1].content, "the previous summary");
+            assert_eq!(messages[2].content, "recent question");
+        }
+
+        #[tokio::test]
+        async fn compaction_carries_user_messages_verbatim() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::user("never touch the parser"));
+            conv.add(ConversationEntry::assistant("understood"));
+            conv.add(ConversationEntry::user("now rename the module"));
+            conv.add(ConversationEntry::assistant("renamed"));
+
+            let result = conv
+                .compact_with_llm_keeping(&MockProvider::replying("summary"), &test_model(), 0)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(result.summary, "summary", "shown without the messages");
+            let content = conv.to_messages()[1].content.clone();
+            assert!(content.starts_with("summary"), "{content}");
+            let first = content.find("never touch the parser").unwrap();
+            assert!(first < content.find("now rename the module").unwrap());
+        }
+
+        #[tokio::test]
+        async fn a_second_compaction_still_carries_user_messages_once() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::user("never touch the parser"));
+            conv.add(ConversationEntry::assistant("understood"));
+            conv.compact_with_llm_keeping(&MockProvider::replying("summary"), &test_model(), 0)
+                .await
+                .unwrap();
+            // As after a restart.
+            let saved = serde_json::to_string(&conv.entries()[1]).unwrap();
+            let mut conv = Conversation::with_system("sys");
+            conv.add(serde_json::from_str(&saved).unwrap());
+            conv.add(ConversationEntry::user("now rename the module"));
+            conv.add(ConversationEntry::assistant("renamed"));
+            let provider = MockProvider::replying("summary");
+
+            conv.compact_with_llm_keeping(&provider, &test_model(), 0)
+                .await
+                .unwrap();
+
+            let content = conv.to_messages()[1].content.clone();
+            assert_eq!(content.matches("never touch the parser").count(), 1);
+            assert_eq!(content.matches("now rename the module").count(), 1);
+            let requests = provider.captured();
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests[0].messages[1].content, "summary");
+        }
+
+        #[tokio::test]
+        async fn carried_user_messages_stay_within_their_budget() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::user("the oldest request"));
+            conv.add(ConversationEntry::user("z".repeat(4_000)));
+            conv.add(ConversationEntry::user("w".repeat(500)));
+            conv.add(ConversationEntry::user("the newest request"));
+            conv.add(ConversationEntry::assistant("done"));
+            // A tenth of the window is 400 tokens, about 800 characters.
+            let provider = MockProvider::replying("summary").with_context_window(4_000);
+
+            conv.compact_with_llm_keeping(&provider, &test_model(), 0)
+                .await
+                .unwrap();
+
+            let content = conv.to_messages()[1].content.clone();
+            assert!(content.contains("the newest request"));
+            assert!(content.contains(&"w".repeat(500)));
+            assert!(!content.contains("zzzz"));
+            assert!(!content.contains("the oldest request"), "no gaps");
         }
 
         #[tokio::test]

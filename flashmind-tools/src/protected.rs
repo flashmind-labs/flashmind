@@ -40,6 +40,8 @@ const FORBIDDEN_DIRS: &[&str] = &[
 /// self-termination attempts.
 pub struct ProtectedPaths {
     pub paths: Vec<PathBuf>,
+    /// Files and directories closed to reads and writes.
+    private: Vec<PathBuf>,
     /// String forms of protected paths (original + canonical) for command substring matching.
     protected_strs: Vec<String>,
     pub own_pid: u32,
@@ -93,6 +95,7 @@ impl ProtectedPaths {
 
         Self {
             paths,
+            private: Vec::new(),
             protected_strs,
             own_pid: std::process::id(),
             executable,
@@ -105,13 +108,32 @@ impl ProtectedPaths {
     /// that depends on the operation. `canonical` is its canonical form.
     fn always_protected(&self, path: &Path, canonical: &Path) -> Option<bool> {
         // .env files are secrets, loaded internally by SkillRunner.
-        if is_gitignored(canonical) || canonical.file_name().is_some_and(|f| f == ".env") {
+        if is_gitignored(canonical)
+            || self.is_private(path, canonical)
+            || canonical.file_name().is_some_and(|f| f == ".env")
+        {
             return Some(true);
         }
         // SSH private keys are protected (not .pub)
         let ssh = self.ssh_dir_canonical.as_ref()?;
         (canonical.starts_with(ssh) || path.starts_with(ssh))
             .then(|| canonical.extension().is_none_or(|ext| ext != "pub"))
+    }
+
+    /// Also protect `paths`, files or directories with credentials, from
+    /// reads and writes.
+    pub fn with_private(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.private.extend(paths);
+        self
+    }
+
+    fn is_private(&self, path: &Path, canonical: &Path) -> bool {
+        self.private.iter().any(|private| {
+            path.starts_with(private)
+                || private
+                    .canonicalize()
+                    .is_ok_and(|private| canonical.starts_with(private))
+        })
     }
 
     /// Check if a path is protected from reads.
@@ -868,6 +890,21 @@ mod tests {
         // TOOLS.md and MEMORY.md are neither
         assert!(!protected.is_read_protected(&dir.path().join("TOOLS.md")));
         assert!(!protected.is_write_protected(&dir.path().join("TOOLS.md")));
+    }
+
+    #[test]
+    fn private_files_and_directories_are_closed_to_reads_and_writes() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("login.json");
+        let folder = dir.path().join("credentials");
+        let protected =
+            ProtectedPaths::new(dir.path()).with_private([file.clone(), folder.clone()]);
+
+        for path in [file, folder.join("server.json")] {
+            assert!(protected.is_read_protected(&path), "{path:?}");
+            assert!(protected.is_write_protected(&path), "{path:?}");
+        }
+        assert!(!protected.is_read_protected(&dir.path().join("notes.md")));
     }
 
     #[test]

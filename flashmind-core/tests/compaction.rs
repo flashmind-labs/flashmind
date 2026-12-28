@@ -334,7 +334,12 @@ async fn summarizes_older_history_when_recent_budget_is_exceeded() {
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     let messages = conversation.to_messages();
     assert_eq!(messages.len(), 4);
-    assert_eq!(messages[1].content, "Conversation summary.");
+    assert_eq!(
+        conversation.entries()[1].summary_text(),
+        "Conversation summary."
+    );
+    assert!(messages[1].content.contains("Question 6"));
+    assert!(!messages[1].content.contains("Question 7"));
     assert_eq!(messages[2].content, "Question 7");
     assert_eq!(messages[3].content, "Answer 7");
     assert_eq!(conversation.entries().len(), 4);
@@ -489,7 +494,7 @@ async fn compaction_queues_the_summary_after_everything_unsaved() {
         .await;
 
     let queued = conversation.take_unsaved();
-    let text: Vec<_> = queued.iter().map(ConversationEntry::content).collect();
+    let text: Vec<_> = queued.iter().map(ConversationEntry::summary_text).collect();
     assert_eq!(text, ["Question 8", "Answer 8", "Conversation summary."]);
     assert_eq!(queued[2].kept(), Some(2));
     assert!(conversation.take_unsaved().is_empty());

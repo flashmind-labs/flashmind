@@ -1255,7 +1255,8 @@ mod tests {
             wire,
             [
                 "original instructions",
-                "brief summary",
+                "brief summary\n\n## User Messages\nWhat the user wrote in the summarized part, \
+                 verbatim, oldest first:\n\n<user_message>\nfirst task\n</user_message>",
                 "second task",
                 "second answer",
             ]

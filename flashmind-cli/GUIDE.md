@@ -26,6 +26,12 @@ or `MISTRAL_API_KEY`. A key in the environment outranks `config.toml`, so
 `OPENROUTER_API_KEY=... flsh` overrides a configured key for one run. Keep keys
 out of source control.
 
+Shell commands that the model runs do not get these provider variables, and
+configured keys are replaced with `[REDACTED]` in their output. The file tools
+cannot open `config.toml` or saved sign-ins. Set `shell_api_keys = true` in
+`config.toml` if your own scripts need the variables. This is not a sandbox: a
+command can still read your files.
+
 Run `flsh models` to browse models, or `flsh models openrouter` to filter by
 provider. Select a model for a command with `-m provider:model`.
 

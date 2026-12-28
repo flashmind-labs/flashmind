@@ -809,7 +809,10 @@ impl<'a> Wizard<'a> {
             format!("{provider}:{}", model.id)
         });
         config.reasoning = reasoning.is_on().then_some(reasoning);
-        if let Some(key) = self.api_key() {
+        // A key from the environment stays there.
+        if !config.env_keys.contains_key(&provider.to_string())
+            && let Some(key) = self.api_key()
+        {
             config
                 .providers
                 .entry(provider.to_string())
@@ -833,7 +836,7 @@ impl<'a> Wizard<'a> {
         let config = self.config_for_save()?;
         let model_str = config.model.as_deref().context("no model selected")?;
         let config_path = config_dir()?.join("config.toml");
-        std::fs::write(&config_path, toml::to_string(&config)?)?;
+        crate::config::write_config(&config_path, &toml::to_string(&config)?)?;
 
         tui.println(&ratatui::text::Line::default())?;
         tui.println(&ratatui::text::Line::from(ratatui::text::Span::styled(

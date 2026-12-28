@@ -671,6 +671,14 @@ const MAX_PERSISTED_ENV_VARS: usize = 256;
 const MAX_PERSISTED_ENV_VALUE_BYTES: usize = 16 * 1024;
 
 impl ShellEnv {
+    /// Start commands without the variables `names`, such as the host's own
+    /// API keys. A command that exports one makes it visible again.
+    pub fn hiding(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let env = Self::default();
+        lock(&env.state).unsets = names.into_iter().map(Into::into).collect();
+        env
+    }
+
     /// Snapshot the effective starting environment for a spawned command and
     /// apply persisted overrides/unsets to `cmd`.
     fn prepare(&self, cmd: &mut Command, defaults: &[(&str, &str)]) -> HashMap<String, String> {
@@ -2498,6 +2506,25 @@ read -r line <&3"#,
             .unwrap();
         assert!(result.is_success());
         assert!(result.output().contains(cwd.to_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hidden_variables_do_not_reach_commands_until_one_sets_them() {
+        let name = "CARGO_MANIFEST_DIR";
+        assert!(std::env::var(name).is_ok(), "cargo sets it for tests");
+        let mut tool = make_tool();
+        tool.env = ShellEnv::hiding([name]);
+        let show = json!({"command": format!("echo \"[${{{name}-hidden}}]\"")});
+        let result = crate::tests::execute_tool(&tool, "1", show.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.output().trim(), "[exit code: 0]\n[hidden]");
+
+        let set = json!({"command": format!("export {name}=mine")});
+        crate::tests::execute_tool(&tool, "2", set).await.unwrap();
+        let result = crate::tests::execute_tool(&tool, "3", show).await.unwrap();
+        assert_eq!(result.output().trim(), "[exit code: 0]\n[mine]");
     }
 
     #[test]

@@ -184,12 +184,8 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<HistoryEven
                     sources: Vec::new(),
                 }));
             }
-            EntryKind::Developer {
-                content,
-                tag: Some(tag),
-                ..
-            } if tag == "summary" => {
-                events.push(agent(AgentEvent::Compacted(content.clone())));
+            EntryKind::Developer { tag: Some(tag), .. } if tag == "summary" => {
+                events.push(agent(AgentEvent::Compacted(entry.summary_text().into())));
             }
             EntryKind::Developer { tag: Some(tag), .. }
                 if tag == "interaction_mode" || tag == "reminder" => {}

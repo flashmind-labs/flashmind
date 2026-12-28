@@ -105,6 +105,9 @@ pub struct Config {
     /// `config.toml` and are never saved.
     #[serde(skip)]
     pub(crate) env_keys: BTreeMap<String, ApiKey>,
+    /// `FIRECRAWL_API_KEY`, used when the file sets no key. Never saved.
+    #[serde(skip)]
+    pub(crate) env_firecrawl_key: Option<ApiKey>,
     #[serde(default)]
     pub lsp: BTreeMap<String, flashmind_tools::lsp::LanguageServerConfig>,
     #[serde(default)]
@@ -154,6 +157,10 @@ pub struct Config {
     /// Skills left out of the skill index: a name, or a folder (an entry with
     /// a `/`) whose skills are all left out. They can still be loaded by name.
     pub hidden_skills: Option<Vec<String>>,
+
+    /// Leave provider keys such as `OPENAI_API_KEY` in the environment of the
+    /// shell commands the model runs. `None` means they are removed.
+    pub shell_api_keys: Option<bool>,
 
     /// Pet companion: a pet name (e.g. `"cat"`), `"random"` for a random pet
     /// per session, or `"off"`/`"none"` to disable. `None` leaves the pet off.
@@ -241,6 +248,40 @@ impl Config {
         }
     }
 
+    pub fn firecrawl_key(&self) -> Option<&str> {
+        self.firecrawl_api_key
+            .as_deref()
+            .or(self.env_firecrawl_key.as_ref().map(|key| key.0.as_str()))
+    }
+
+    /// Environment variables to keep from the shell commands the model runs.
+    pub fn hidden_shell_vars(&self) -> Vec<&'static str> {
+        use strum::VariantArray;
+        if self.shell_api_keys == Some(true) {
+            return Vec::new();
+        }
+        EnvironmentApiKey::VARIANTS
+            .iter()
+            .flat_map(|key| std::iter::once(key.env_var()).chain(key.env_aliases().iter().copied()))
+            .collect()
+    }
+
+    /// Every key this config holds, to redact from tool output.
+    pub fn secrets(&self) -> Vec<String> {
+        let mut secrets: Vec<String> = self
+            .env_keys
+            .values()
+            .chain(&self.env_firecrawl_key)
+            .chain(&self.endpoint_override.api_key)
+            .map(|key| key.0.clone())
+            .collect();
+        match toml::Value::try_from(self) {
+            Ok(saved) => collect_secrets(&saved, &mut secrets),
+            Err(error) => tracing::warn!(%error, "cannot list configured keys to redact"),
+        }
+        secrets
+    }
+
     pub fn global_auto_compact(&self) -> AutoCompactSettings {
         self.autocompact.unwrap_or(AutoCompactSettings {
             enabled: self.auto_compact.unwrap_or(true),
@@ -264,6 +305,55 @@ impl Config {
     }
 }
 
+/// Collect the strings in `value` whose name says that they are secret.
+fn collect_secrets(value: &toml::Value, secrets: &mut Vec<String>) {
+    match value {
+        toml::Value::Table(table) => {
+            for (name, value) in table {
+                let name = name.to_ascii_lowercase();
+                match value {
+                    toml::Value::String(text)
+                        if ["key", "token", "secret", "password"]
+                            .iter()
+                            .any(|word| name.contains(word)) =>
+                    {
+                        secrets.push(text.clone());
+                    }
+                    value => collect_secrets(value, secrets),
+                }
+            }
+        }
+        toml::Value::Array(values) => {
+            for value in values {
+                collect_secrets(value, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Write `config.toml`, which can hold keys, readable by its owner only.
+pub(crate) fn write_config(path: &Path, text: &str) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("cannot write config: {}", path.display()))?;
+    // `mode` applies to new files only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    Ok(())
+}
+
 const DEFAULT_CONFIG: &str = r#"# model = "ollama:llama3.2"
 # system_prompt = "You are a helpful coding assistant."
 # reasoning = "off"  # off, minimal, low, medium, high, xhigh, max
@@ -279,6 +369,8 @@ const DEFAULT_CONFIG: &str = r#"# model = "ollama:llama3.2"
 # always_skills = ["i-have-adhd"]  # skills loaded into every session's system prompt
 # Or create .<skill-name>-always next to this file or in Claude's config directory.
 # hidden_skills = ["pptx", "~/.claude/skills/synced"]  # left out of the skill index, still loadable by name
+
+# shell_api_keys = true  # leave provider keys in the environment of the model's shell commands
 
 # max_agents = 16  # subagents running at once; 0 for no limit
 
@@ -347,7 +439,7 @@ pub fn load_config() -> Result<Config> {
         let bytes = std::fs::read(&path)?;
         parse_config_bytes(&bytes, &path)?
     } else {
-        std::fs::write(&path, DEFAULT_CONFIG)?;
+        write_config(&path, DEFAULT_CONFIG)?;
         Config::default()
     };
     Ok(apply_process_env(config))
@@ -373,42 +465,19 @@ fn apply_env(
     config.compaction_override = compaction_override_from(read_var(AUTOCOMPACT_ENV).as_deref());
     config.env_keys = env_provider_keys(&mut read_key);
 
-    macro_rules! env_api_key {
-        ($field:ident, $key:expr) => {
-            if config.$field.is_none() {
-                config.$field = read_key($key).filter(|key| !key.is_empty()).map(ApiKey);
-            }
-        };
-    }
+    config.env_firecrawl_key = read_key(EnvironmentApiKey::Firecrawl)
+        .filter(|key| !key.is_empty())
+        .map(ApiKey);
+
     macro_rules! env_override {
-        ($field:ident, $key:expr) => {
-            if config.$field.is_none() {
-                config.$field = read_key($key).filter(|s| !s.is_empty());
-            }
-        };
         ($field:ident, env $var:literal) => {
             if config.$field.is_none() {
                 config.$field = read_var($var).filter(|s| !s.is_empty());
             }
         };
     }
-    env_api_key!(elevenlabs_api_key, EnvironmentApiKey::ElevenLabs);
-    env_api_key!(meshy_api_key, EnvironmentApiKey::Meshy);
-    env_api_key!(tripo_api_key, EnvironmentApiKey::Tripo);
-    env_api_key!(google_api_key, EnvironmentApiKey::Gemini);
-    env_api_key!(fal_api_key, EnvironmentApiKey::Fal);
-    env_api_key!(moonshot_api_key, EnvironmentApiKey::Moonshot);
-    env_api_key!(zai_api_key, EnvironmentApiKey::Zai);
-    env_api_key!(boundless_api_key, EnvironmentApiKey::Boundless);
-    env_api_key!(subq_api_key, EnvironmentApiKey::Subq);
-    env_api_key!(kimi_code_api_key, EnvironmentApiKey::KimiCode);
-    env_override!(openrouter_api_key, EnvironmentApiKey::OpenRouter);
-    env_override!(anthropic_api_key, EnvironmentApiKey::Anthropic);
-    env_override!(openai_api_key, EnvironmentApiKey::OpenAi);
     env_override!(openai_base_url, env "OPENAI_BASE_URL");
-    env_override!(mistral_api_key, EnvironmentApiKey::Mistral);
     env_override!(ollama_url, env "OLLAMA_URL");
-    env_override!(firecrawl_api_key, EnvironmentApiKey::Firecrawl);
 
     config
 }
@@ -432,7 +501,7 @@ impl LiveConfig {
     pub(crate) fn load(cli: &Cli) -> Result<Self> {
         let path = config_dir()?.join("config.toml");
         if !path.exists() {
-            std::fs::write(&path, DEFAULT_CONFIG)?;
+            write_config(&path, DEFAULT_CONFIG)?;
         }
         Self::open(path, cli, true)
     }
@@ -585,7 +654,7 @@ pub fn update_config<T>(edit: impl FnOnce(&mut DocumentMut) -> Result<T>) -> Res
         .parse()
         .with_context(|| format!("invalid config: {}", path.display()))?;
     let result = edit(&mut doc)?;
-    std::fs::write(&path, doc.to_string())?;
+    write_config(&path, &doc.to_string())?;
     Ok(result)
 }
 
@@ -593,6 +662,55 @@ pub fn update_config<T>(edit: impl FnOnce(&mut DocumentMut) -> Result<T>) -> Res
 mod tests {
     use super::*;
     use flashmind_types::ProviderSort;
+
+    #[test]
+    fn shell_commands_do_not_see_provider_keys_unless_asked() {
+        let hidden = Config::default().hidden_shell_vars();
+        for name in [
+            "OPENROUTER_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "FAL_KEY",
+        ] {
+            assert!(hidden.contains(&name), "{name}");
+        }
+        let config: Config = toml::from_str("shell_api_keys = true").unwrap();
+        assert!(config.hidden_shell_vars().is_empty());
+    }
+
+    #[test]
+    fn environment_keys_are_never_part_of_the_saved_config() {
+        let config = apply_env(
+            Config::default(),
+            |kind| Some(format!("example-{kind}-key")),
+            |_| None,
+        );
+        let saved = toml::to_string(&config).unwrap();
+        assert!(!saved.contains("example-"), "{saved}");
+        assert_eq!(
+            config.api_key_for(&"moonshot".parse().unwrap()),
+            Some("example-moonshot-key")
+        );
+        assert_eq!(config.firecrawl_key(), Some("example-firecrawl-key"));
+        assert!(
+            config
+                .secrets()
+                .contains(&"example-firecrawl-key".to_owned())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_files_are_private_even_when_they_were_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_config(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     #[test]
     fn environment_keys_outrank_config() {

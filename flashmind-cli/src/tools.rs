@@ -6,7 +6,7 @@ use std::sync::Arc;
 use flashmind_core::subagent::AgentManager;
 use flashmind_skills::{DiskSkillProvider, SkillLoadTool, SkillProvider};
 use flashmind_tools::background::{BackgroundExecTool, Jobs};
-use flashmind_tools::bash::BashTool;
+use flashmind_tools::bash::{BashTool, ShellEnv};
 use flashmind_tools::persona::PersonaDelegate;
 use flashmind_tools::protected::ProtectedPaths;
 use flashmind_tools::{ToolBuilder, ToolSync};
@@ -19,7 +19,7 @@ use tokio::sync::{
 
 use crate::config::Config;
 use crate::file_tools::register_file_tools;
-use crate::paths::{claude_config_dir, config_dir};
+use crate::paths::{claude_config_dir, config_dir, data_dir};
 use flashmind_tools::lsp::{LspManager, LspTool};
 
 /// `path` with a leading `~/` replaced by the home directory.
@@ -114,6 +114,26 @@ pub fn skill_instructions(index: &str, can_load: bool) -> String {
     )
 }
 
+/// Keep the model away from the files that hold keys and sign-ins.
+fn protected_paths(config: &Config) -> ProtectedPaths {
+    let Ok(dir) = config_dir() else {
+        return ProtectedPaths::new(Path::new("/"));
+    };
+    let sign_in = config
+        .providers
+        .get("openai")
+        .and_then(|openai| openai.chat_auth.as_ref())
+        .and_then(|auth| auth.file.as_ref())
+        .map(|file| dir.join(file));
+    let mcp_sign_ins = data_dir().ok().map(|dir| dir.join("mcp"));
+    ProtectedPaths::new(&dir).with_private(
+        sign_in
+            .into_iter()
+            .chain(mcp_sign_ins)
+            .chain([dir.join("chatgpt.json")]),
+    )
+}
+
 async fn build_coding_tools(
     config: &Config,
     provider: Arc<dyn LlmProvider>,
@@ -124,7 +144,7 @@ async fn build_coding_tools(
         &skill_index(&*skill_provider.read().await, config, &[]),
         true,
     );
-    let protected = Arc::new(ProtectedPaths::new(Path::new("/")));
+    let protected = Arc::new(protected_paths(config));
     let vision_model: Option<Model> = config.vision_model.as_deref().and_then(|s| s.parse().ok());
     let (sender, events) = mpsc::unbounded_channel();
     let manager = Arc::new(
@@ -140,7 +160,7 @@ async fn build_coding_tools(
         .js()
         // No Brave key: Firecrawl covers search as well as scraping, and one
         // provider with a key is worth more than two with a half-configured one.
-        .search(None, config.firecrawl_api_key.clone());
+        .search(None, config.firecrawl_key().map(str::to_owned));
 
     if let Some(ref vm) = vision_model
         && let Ok(provider) = crate::provider::build_provider(&vm.provider, config)
@@ -165,10 +185,10 @@ async fn build_coding_tools(
     }
     let exec = BackgroundExecTool::new(Arc::new(BashTool {
         protected: protected.clone(),
-        secrets: vec![],
+        secrets: config.secrets(),
         forbidden_cmds: vec![],
         allowlist: None,
-        env: Default::default(),
+        env: ShellEnv::hiding(config.hidden_shell_vars()),
     }));
     let jobs = exec.jobs();
     registry.register(Arc::new(exec.process_tool()));
@@ -512,6 +532,61 @@ mod tests {
             serde_json::to_value(&requests[1].tools).unwrap(),
             serde_json::to_value(&requests[2].tools).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn configured_keys_are_kept_from_the_model() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let config: Config = toml::from_str(
+            r#"
+            openrouter_api_key = "example-openrouter-key"
+            [providers.venice]
+            api_key = "example-venice-key"
+            [[mcp_servers]]
+            name = "docs"
+            command = "docs-server"
+            env = { DOCS_TOKEN = "example-docs-token", DOCS_ROOT = "/srv/example-docs" }
+            "#,
+        )
+        .unwrap();
+        let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
+        let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
+        let skills = Arc::new(RwLock::new(
+            DiskSkillProvider::discover(vec![]).await.unwrap(),
+        ));
+        let ToolSetup { registry, .. } = build_coding_tools(&config, provider, llm, skills).await;
+        let cancel = CancellationToken::new();
+        let run = |name: &str, arguments| {
+            let call = ToolCall {
+                id: "call".into(),
+                name: name.into(),
+                arguments,
+            };
+            let (registry, cancel) = (&registry, &cancel);
+            async move { registry.execute(&call, None, cancel).await }
+        };
+
+        let shown = run(
+            "exec",
+            json!({"command": "echo example-openrouter-key example-venice-key example-docs-token /srv/example-docs"}),
+        )
+        .await;
+        assert_eq!(
+            shown.output().trim(),
+            "[exit code: 0]\n[REDACTED] [REDACTED] [REDACTED] /srv/example-docs"
+        );
+
+        let private = [
+            config_dir().unwrap().join("config.toml"),
+            config_dir().unwrap().join("chatgpt.json"),
+            data_dir().unwrap().join("mcp/server.json"),
+        ];
+        for path in private {
+            let read = run("read", json!({"path": path})).await;
+            assert!(!read.is_success());
+            // Never print the output: it could be a real file.
+            assert!(read.output().contains("protected"));
+        }
     }
 
     #[tokio::test]

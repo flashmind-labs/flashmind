@@ -1816,7 +1816,7 @@ async fn load_session_replays_history_from_before_compaction() {
             requests[2]
                 .messages
                 .iter()
-                .any(|message| message.content == "Summary of first turn.")
+                .any(|message| message.content.starts_with("Summary of first turn."))
         );
         assert!(
             requests[2]
