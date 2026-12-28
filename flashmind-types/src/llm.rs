@@ -51,8 +51,8 @@ pub struct ToolDefinition {
     pub description: String,
     /// JSON Schema object describing the parameters this tool accepts.
     pub parameters: serde_json::Value,
-    /// Kept out of the model's context until a tool search loads it, on
-    /// providers that support deferred loading. Others send it as usual.
+    /// Kept out of the model's context until a tool named `tool_search`
+    /// loads it. Sent as usual when the request has no such tool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deferred: bool,
 }

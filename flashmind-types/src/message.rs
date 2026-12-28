@@ -109,8 +109,7 @@ pub enum ContentPart {
         data: String,
     },
     /// A deferred tool that a tool search loaded. Only meaningful in a tool
-    /// result: providers with deferred loading expand it into the tool's
-    /// definition, and others show the name as text.
+    /// result: from there on, requests give the model the tool's definition.
     #[serde(rename = "tool_reference")]
     ToolReference { tool_name: String },
 }

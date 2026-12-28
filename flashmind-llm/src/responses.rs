@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -12,13 +13,14 @@ use flashmind_types::{
     CompletionRequest, CompletionStream, ContentPart, FinishReason, ImageEditRequest,
     ImageGenRequest, LlmError, LlmErrorKind, LlmProvider, Model, ModelCapabilities, ModelInfo,
     ModelPricing, NativeCompaction, NativeReasoningFormat, Provider, ReasoningDetails,
-    ReasoningSummary, Role, StreamEvent, SttRequest, TokenUsage, TtsRequest, VideoGenRequest,
-    Voice,
+    ReasoningSummary, Role, StreamEvent, SttRequest, TokenUsage, ToolDefinition, TtsRequest,
+    VideoGenRequest, Voice,
 };
 use futures_util::{Stream, StreamExt};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
+use crate::deferred::Native;
 use crate::http::send_stream_with_retry;
 use crate::sse::{StreamWatchdog, stream_timeouts_for_model};
 
@@ -34,6 +36,8 @@ pub struct ResponsesProvider {
     tokens: Arc<dyn AccessTokenSource>,
     base_url: String,
     api_provider: Option<Arc<dyn LlmProvider>>,
+    /// Set once the endpoint refuses tools placed inside the conversation.
+    lists_loaded_tools: Arc<AtomicBool>,
 }
 
 struct ApiKeyToken(SecretString);
@@ -53,6 +57,7 @@ impl ResponsesProvider {
             tokens,
             base_url: "https://api.openai.com/v1".into(),
             api_provider: None,
+            lists_loaded_tools: Arc::default(),
         }
     }
 
@@ -169,29 +174,41 @@ impl LlmProvider for ResponsesProvider {
         let tokens = self.tokens.clone();
         let url = format!("{}/responses", self.base_url);
         let api_key_mode = self.api_provider.is_some();
+        let lists_loaded_tools = self.lists_loaded_tools.clone();
         Box::pin(async_stream::try_stream! {
             let mut body = build_request(&request)?;
             if api_key_mode {
                 apply_api_options(&mut body, &request);
             }
+            if lists_loaded_tools.load(Ordering::Relaxed) {
+                list_loaded_tools(&mut body);
+            }
             let token = tokens.access_token().await?;
-            let response = send_stream_with_retry(|| {
-                client
-                    .post(&url)
-                    .bearer_auth(token.expose_secret())
-                    .json(&body)
-            })
-            .await?;
-            let status = response.status();
-            if !status.is_success() {
+            let response = loop {
+                let response = send_stream_with_retry(|| {
+                    client
+                        .post(&url)
+                        .bearer_auth(token.expose_secret())
+                        .json(&body)
+                })
+                .await?;
+                let status = response.status();
+                if status.is_success() {
+                    break response;
+                }
                 let text = tokio::time::timeout(idle_timeout, response.text())
                     .await
                     .ok()
                     .and_then(|res| res.ok())
                     .unwrap_or_default();
+                if refuses_loaded_tools(status, &text) && list_loaded_tools(&mut body) {
+                    tracing::debug!(model = %request.model, "Endpoint takes loaded tools only in the tool list; retrying");
+                    lists_loaded_tools.store(true, Ordering::Relaxed);
+                    continue;
+                }
                 Err(LlmError::classify(format!("openai error: OpenAI Responses API error {}: {text}", status.as_u16())))?;
                 return;
-            }
+            };
             let mut stream = process_response_with_timeouts(response, start_timeout, idle_timeout);
             while let Some(event) = stream.next().await { yield event?; }
         })
@@ -215,14 +232,14 @@ impl LlmProvider for ResponsesProvider {
         request
             .messages
             .retain(|message| message.role != Role::System);
-        let body = build_request(&request)?;
+        let input = compaction_input(&request)?;
         let instructions = if system.is_empty() {
             instructions.to_owned()
         } else {
             format!("{system}\n\n{instructions}")
         };
-        let compact_body = json!({"model":request.model.capability_name(),"input":body["input"],"instructions":instructions});
-        tracing::debug!(model = %request.model, input_items = body["input"].as_array().map_or(0, Vec::len), "Requesting native Responses compaction");
+        let compact_body = json!({"model":request.model.capability_name(),"input":input,"instructions":instructions});
+        tracing::debug!(model = %request.model, input_items = input.len(), "Requesting native Responses compaction");
         let (compaction_timeout, _) = stream_timeouts_for_model(&request.model, None, None);
         let token = self.tokens.access_token().await?;
         let response = self
@@ -701,7 +718,62 @@ pub(crate) fn requires_chat_completions(request: &CompletionRequest) -> bool {
             })
 }
 
+const ADDITIONAL_TOOLS: &str = "additional_tools";
+
+/// The history to compact. Loaded tools are left out: they are not part of
+/// what was said, and compaction unloads them.
+pub(crate) fn compaction_input(request: &CompletionRequest) -> Result<Vec<Value>> {
+    let Value::Array(mut input) = build_request(request)?["input"].take() else {
+        bail!("Responses input is not a list");
+    };
+    input.retain(|item| item["type"] != ADDITIONAL_TOOLS);
+    Ok(input)
+}
+
+/// Whether an endpoint failed a request over its `additional_tools` items.
+pub(crate) fn refuses_loaded_tools(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST && body.contains(ADDITIONAL_TOOLS)
+}
+
+/// Move loaded tools from the conversation to the request's tool list, which
+/// every endpoint takes but which starts a new cached prefix. Returns whether
+/// there were any.
+pub(crate) fn list_loaded_tools(body: &mut Value) -> bool {
+    let Some(input) = body["input"].as_array_mut() else {
+        return false;
+    };
+    let mut loaded = Vec::new();
+    input.retain_mut(|item| {
+        if item["type"] != ADDITIONAL_TOOLS {
+            return true;
+        }
+        if let Some(tools) = item["tools"][0]["tools"].as_array_mut() {
+            loaded.append(tools);
+        }
+        false
+    });
+    if loaded.is_empty() {
+        return false;
+    }
+    if let Some(tools) = body["tools"][0]["tools"].as_array_mut() {
+        tools.append(&mut loaded);
+    }
+    true
+}
+
+/// Tools in the namespace that every function call of ours carries.
+fn namespace<'a>(tools: impl IntoIterator<Item = &'a ToolDefinition>) -> Value {
+    let tools: Vec<_> = tools
+        .into_iter()
+        .map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false}))
+        .collect();
+    json!([{"type":"namespace","name":"flsh","description":"Tools available to the assistant.","tools":tools}])
+}
+
 /// Convert a completion request to a streaming Responses API request.
+///
+/// Models known to take them there get deferred tools in the input, right after
+/// the search that loaded them, so the cached prefix before them stays valid.
 pub fn build_request(request: &CompletionRequest) -> Result<Value> {
     build_request_with_summary(request, ReasoningSummary::Auto)
 }
@@ -712,8 +784,17 @@ pub(crate) fn build_request_with_summary(
     request: &CompletionRequest,
     default_summary: ReasoningSummary,
 ) -> Result<Value> {
+    let native = crate::deferred::can_hide(&request.tools)
+        && Native::of(request.model.capability_name()) == Some(Native::AdditionalTools);
+    let mut loads = if native {
+        crate::deferred::loads(&request.messages, &request.tools)
+    } else {
+        Vec::new()
+    }
+    .into_iter()
+    .peekable();
     let mut input = Vec::new();
-    for message in &request.messages {
+    for (index, message) in request.messages.iter().enumerate() {
         if message.role == Role::Assistant
             && let Some(items) = message
                 .reasoning_details
@@ -730,6 +811,11 @@ pub(crate) fn build_request_with_summary(
             input.push(
                 json!({"type":"function_call_output", "call_id":call_id, "output":message.content}),
             );
+            if let Some(load) = loads.next_if(|load| load.after == index) {
+                input.push(
+                    json!({"type":ADDITIONAL_TOOLS,"role":"developer","tools":namespace(load.tools)}),
+                );
+            }
             continue;
         }
         let mut content = Vec::new();
@@ -766,18 +852,16 @@ pub(crate) fn build_request_with_summary(
             }
         }
     }
-    let omit_deferred = crate::wire_types::omit_deferred_tools(&request.tools);
-    let tools: Vec<_> = request
-        .tools
-        .iter()
-        .filter(|t| !(omit_deferred && t.deferred))
-        .map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false}))
-        .collect();
+    let tools: Vec<_> = if native {
+        request.tools.iter().filter(|tool| !tool.deferred).collect()
+    } else {
+        crate::deferred::visible(&request.messages, &request.tools)
+    };
     let mut body =
         json!({"model":request.model.capability_name(),"input":input,"stream":true,"store":false});
     body["include"] = json!(["reasoning.encrypted_content"]);
     if !tools.is_empty() {
-        body["tools"] = json!([{"type":"namespace","name":"flsh","description":"Tools available to the assistant.","tools":tools}]);
+        body["tools"] = namespace(tools);
     }
     if request.reasoning.is_on() {
         let summary = request.reasoning_summary.unwrap_or(default_summary);
@@ -1076,6 +1160,51 @@ mod tests {
         assert_eq!(body["input"][1]["call_id"], "call-1");
         assert_eq!(body["input"][2]["output"], "found");
         assert_eq!(body["tools"][0]["tools"][0]["name"], "search");
+    }
+
+    #[test]
+    fn loaded_tools_follow_the_results_that_loaded_them() {
+        let request = crate::deferred::tests::request("openai:gpt-6-luna");
+        let body = build_request(&request).unwrap();
+        let input = body["input"].as_array().unwrap();
+        let kinds: Vec<_> = input
+            .iter()
+            .skip(2)
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "function_call",
+                "function_call",
+                "function_call_output",
+                "function_call_output",
+                "additional_tools",
+                "function_call",
+                "function_call_output",
+                "additional_tools",
+            ]
+        );
+        let loaded = |index: usize| input[index]["tools"][0]["tools"].clone();
+        assert_eq!(loaded(6).as_array().unwrap().len(), 1);
+        assert_eq!(loaded(6)[0]["name"], "docs");
+        assert_eq!(loaded(9).as_array().unwrap().len(), 1);
+        assert_eq!(loaded(9)[0]["name"], "mail");
+        assert!(!body["tools"].to_string().contains("hidden"));
+
+        let unknown = crate::deferred::tests::request("openai:example-model");
+        let unknown = build_request(&unknown).unwrap();
+        assert!(!unknown["input"].to_string().contains(ADDITIONAL_TOOLS));
+        let listed = unknown["tools"][0]["tools"].as_array().unwrap();
+        assert_eq!(listed.len(), 4);
+        assert_eq!(listed[3]["name"], "mail");
+
+        let compacted = compaction_input(&request).unwrap();
+        assert!(
+            compacted
+                .iter()
+                .all(|item| item["type"] != ADDITIONAL_TOOLS)
+        );
     }
 
     #[test]

@@ -106,7 +106,7 @@ pub fn build_openai_compat_request(
     config: &RequestConfig,
 ) -> (OpenAiCompatRequest, RequestMeta) {
     let messages = to_api_messages(&request.messages);
-    let tools = to_api_tools(request.tools.clone());
+    let tools = to_api_tools(crate::deferred::visible(&request.messages, &request.tools));
 
     // Use capability_name for model lookup (handles aliases via real_name)
     let model_name = request.model.capability_name();

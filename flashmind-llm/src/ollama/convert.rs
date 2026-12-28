@@ -64,9 +64,8 @@ impl From<&Message> for NativeMessage {
                     ContentPart::VideoUrl { url } => {
                         text_parts.push(format!("[Video: {}]", url));
                     }
-                    ContentPart::ToolReference { tool_name } => {
-                        text_parts.push(format!("[Loaded tool: {tool_name}]"));
-                    }
+                    // A loaded tool is revealed by the request's tool list.
+                    ContentPart::ToolReference { .. } => {}
                 }
             }
             // Combine msg.content with any text parts from attachments.
@@ -139,17 +138,17 @@ pub(super) fn ensure_object(value: &serde_json::Value) -> serde_json::Value {
 }
 
 /// Convert Flashmind tool definitions to Ollama's native function calling format.
-pub(super) fn convert_tools(tools: Vec<ToolDefinition>) -> Option<Vec<NativeTool>> {
-    let omit_deferred = crate::wire_types::omit_deferred_tools(&tools);
+pub(super) fn convert_tools<'a>(
+    tools: impl IntoIterator<Item = &'a ToolDefinition>,
+) -> Option<Vec<NativeTool>> {
     let converted: Vec<NativeTool> = tools
         .into_iter()
-        .filter(|t| !(omit_deferred && t.deferred))
         .map(|t| NativeTool {
             tool_type: "function".into(),
             function: NativeToolFunction {
-                name: t.name,
-                description: t.description,
-                parameters: t.parameters,
+                name: t.name.clone(),
+                description: t.description.clone(),
+                parameters: t.parameters.clone(),
             },
         })
         .collect();
@@ -172,7 +171,7 @@ pub(super) fn build_native_request(
         model: request.model.name().to_string(),
         messages: request.messages.iter().map(NativeMessage::from).collect(),
         stream: true,
-        tools: convert_tools(request.tools),
+        tools: convert_tools(crate::deferred::visible(&request.messages, &request.tools)),
         think: request.reasoning.is_on(),
         options: NativeOptions {
             temperature: request.sampling.temperature,
@@ -289,7 +288,7 @@ mod tests {
             },
         ];
 
-        let native_tools = convert_tools(tools).unwrap();
+        let native_tools = convert_tools(&tools).unwrap();
         assert_eq!(native_tools.len(), 2);
         assert_eq!(native_tools[0].tool_type, "function");
         assert_eq!(native_tools[0].function.name, "file_read");
@@ -298,7 +297,7 @@ mod tests {
 
     #[test]
     fn test_tool_conversion_empty() {
-        let result = convert_tools(vec![]);
+        let result = convert_tools(&[]);
         assert!(result.is_none());
     }
 

@@ -21,6 +21,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::deferred::Native;
 use crate::http::{
     http_client_builder, send_stream_with_retry, streaming_http_client, wait_for_rate_limit,
 };
@@ -416,11 +417,11 @@ struct MessageUsage {
     cache_creation_input_tokens: Option<u32>,
 }
 
-/// With `deferred` set, tool results that loaded deferred tools carry
-/// `tool_reference` blocks; otherwise they keep their text.
+/// Tool results that loaded tools of `deferred` carry `tool_reference` blocks;
+/// the others keep their text.
 fn convert_messages(
     messages: &[Message],
-    deferred: bool,
+    deferred: &[flashmind_types::ToolDefinition],
 ) -> (Option<String>, Vec<AnthropicMessage>) {
     let mut system = None;
     let mut api_messages = Vec::new();
@@ -460,20 +461,16 @@ fn convert_messages(
                 });
             }
             Role::Tool => {
-                let references: Vec<AnthropicToolReference> = msg
-                    .parts
-                    .iter()
-                    .flatten()
-                    .filter_map(|part| match part {
-                        ContentPart::ToolReference { tool_name } => Some(AnthropicToolReference {
-                            tool_name: tool_name.clone(),
-                        }),
-                        _ => None,
-                    })
-                    .collect();
+                let references: Vec<AnthropicToolReference> =
+                    crate::deferred::references(msg, deferred)
+                        .into_iter()
+                        .map(|tool| AnthropicToolReference {
+                            tool_name: tool.name.clone(),
+                        })
+                        .collect();
                 // The API documents `tool_reference` blocks alone in a tool
                 // result, so the text meant for other providers is left out.
-                let content = if deferred && !references.is_empty() {
+                let content = if !references.is_empty() {
                     AnthropicToolResultContent::References(references)
                 } else {
                     AnthropicToolResultContent::Text(msg.content.clone())
@@ -577,49 +574,24 @@ fn convert_messages(
     (system, api_messages)
 }
 
-/// With `deferred` set, tools marked deferred get `defer_loading`. The API
-/// rejects a request whose tools are all deferred, so then none are.
-/// When native `defer_loading` is unsupported and `tool_call` is registered,
-/// deferred tools are omitted so they are invoked through `tool_call`.
-fn convert_tools(
-    tools: &[flashmind_types::ToolDefinition],
+/// With `deferred` set, tools marked deferred get `defer_loading`.
+fn convert_tools<'a>(
+    tools: impl IntoIterator<Item = &'a flashmind_types::ToolDefinition>,
     deferred: bool,
 ) -> Option<Vec<AnthropicTool>> {
-    if tools.is_empty() {
-        return None;
-    }
-    let native_deferred = deferred && tools.iter().any(|t| !t.deferred);
-    let omit_deferred = !native_deferred && crate::wire_types::omit_deferred_tools(tools);
     let converted: Vec<AnthropicTool> = tools
-        .iter()
-        .filter(|t| !(omit_deferred && t.deferred))
+        .into_iter()
         .map(|t| AnthropicTool {
             name: t.name.clone(),
             description: t.description.clone(),
             input_schema: t.parameters.clone(),
-            defer_loading: native_deferred && t.deferred,
+            defer_loading: deferred && t.deferred,
         })
         .collect();
     if converted.is_empty() {
         return None;
     }
     Some(converted)
-}
-
-/// Whether `model` accepts `defer_loading` and `tool_reference`: Claude 4.5
-/// and later.
-fn supports_deferred_tools(model: &str) -> bool {
-    if ClaudeGeneration::of(model).is_adaptive() {
-        return true;
-    }
-    let model = model.trim_start_matches('~');
-    let model = model.strip_prefix("anthropic/").unwrap_or(model);
-    ["opus-4", "sonnet-4", "haiku-4"].iter().any(|family| {
-        model
-            .strip_prefix("claude-")
-            .and_then(|rest| rest.strip_prefix(family))
-            .is_some_and(|rest| rest.starts_with("-5") || rest.starts_with(".5"))
-    })
 }
 
 /// Ends a cached prefix at the last cacheable block of `message`.
@@ -687,16 +659,24 @@ fn mark_tail(messages: &mut [AnthropicMessage]) -> bool {
 }
 
 fn build_api_request(request: &CompletionRequest) -> AnthropicRequest {
-    let deferred = supports_deferred_tools(request.model.capability_name());
-    build_api_request_with(request, deferred)
-}
-
-/// [`build_api_request`] with deferred tool loading on or off.
-fn build_api_request_with(request: &CompletionRequest, deferred: bool) -> AnthropicRequest {
-    let (system, mut messages) = convert_messages(&request.messages, deferred);
+    let deferred = Native::of(request.model.capability_name()) == Some(Native::ToolReference)
+        && crate::deferred::can_hide(&request.tools);
+    let loadable = if deferred {
+        request.tools.as_slice()
+    } else {
+        &[]
+    };
+    let (system, mut messages) = convert_messages(&request.messages, loadable);
     mark_turn_start(&request.messages, &mut messages);
     let marked_tail = mark_tail(&mut messages);
-    let tools = convert_tools(&request.tools, deferred);
+    let tools = if deferred {
+        convert_tools(&request.tools, true)
+    } else {
+        convert_tools(
+            crate::deferred::visible(&request.messages, &request.tools),
+            false,
+        )
+    };
 
     let generation = ClaudeGeneration::of(request.model.capability_name());
     let adaptive = generation.is_adaptive();
@@ -770,8 +750,7 @@ pub(crate) fn openrouter_request(
     request: &CompletionRequest,
     compaction: Option<&str>,
 ) -> anyhow::Result<Value> {
-    // Whether OpenRouter passes deferred loading through is unverified.
-    let mut api_request = build_api_request_with(request, false);
+    let mut api_request = build_api_request(request);
     api_request.model = request.model.capability_name().to_owned();
     if compaction.is_some() {
         // Thinking would require signed blocks that Chat Completions history lacks.
@@ -1781,7 +1760,7 @@ mod tests {
         assistant.reasoning_details = details;
         let (_, messages) = convert_messages(
             &[assistant, Message::tool_result("call_example", "evidence")],
-            true,
+            &[],
         );
         let messages = serde_json::to_value(messages).unwrap();
         assert_eq!(messages[0]["content"], expected);
@@ -2029,7 +2008,7 @@ mod tests {
     #[test]
     fn test_convert_messages_system() {
         let messages = vec![Message::system("You are helpful"), Message::user("Hello")];
-        let (system, api_msgs) = convert_messages(&messages, true);
+        let (system, api_msgs) = convert_messages(&messages, &[]);
         assert_eq!(system.as_deref(), Some("You are helpful"));
         assert_eq!(api_msgs.len(), 1);
         assert_eq!(api_msgs[0].role, "user");
@@ -2045,7 +2024,7 @@ mod tests {
                 arguments: serde_json::json!({"path": "/tmp"}),
             }],
         )];
-        let (_, api_msgs) = convert_messages(&messages, true);
+        let (_, api_msgs) = convert_messages(&messages, &[]);
         assert_eq!(api_msgs.len(), 1);
         assert_eq!(api_msgs[0].role, "assistant");
     }
@@ -2064,7 +2043,7 @@ mod tests {
                 },
             ],
         )];
-        let (_, api_msgs) = convert_messages(&messages, true);
+        let (_, api_msgs) = convert_messages(&messages, &[]);
         assert_eq!(api_msgs.len(), 1);
         match &api_msgs[0].content {
             AnthropicContent::Blocks(blocks) => {
@@ -2144,7 +2123,19 @@ mod tests {
     }
 
     #[test]
-    fn models_without_tool_search_get_every_tool_and_plain_results() {
+    fn references_to_missing_tools_are_left_out() {
+        let request = crate::deferred::tests::request("anthropic:claude-opus-5-5");
+        let body = serde_json::to_value(build_api_request(&request)).unwrap();
+
+        assert_eq!(body["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            body["messages"][2]["content"][0]["content"],
+            serde_json::json!([{"type": "tool_reference", "tool_name": "docs"}])
+        );
+    }
+
+    #[test]
+    fn older_models_get_loaded_tools_in_the_list_and_plain_results() {
         for model in [
             "anthropic:claude-sonnet-4-20250514",
             "anthropic:claude-3-5-haiku",
@@ -2167,28 +2158,5 @@ mod tests {
         let body = serde_json::to_value(build_api_request(&request)).unwrap();
 
         assert!(body["tools"][0].get("defer_loading").is_none());
-    }
-
-    #[test]
-    fn claude_4_5_and_later_support_deferred_tools() {
-        for model in [
-            "claude-opus-4-5-20251101",
-            "claude-sonnet-4-5",
-            "claude-haiku-4-5-20251001",
-            "claude-sonnet-4-6",
-            "claude-opus-5-5",
-            "claude-fable-5-1",
-            "~anthropic/claude-sonnet-4.5",
-        ] {
-            assert!(supports_deferred_tools(model), "{model}");
-        }
-        for model in [
-            "claude-sonnet-4-20250514",
-            "claude-opus-4-1",
-            "claude-3-5-haiku",
-            "gpt-5",
-        ] {
-            assert!(!supports_deferred_tools(model), "{model}");
-        }
     }
 }

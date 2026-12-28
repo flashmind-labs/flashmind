@@ -88,6 +88,9 @@ pub enum ApiContentPart {
     VideoUrl { video_url: ApiVideoUrl },
     #[serde(rename = "input_audio")]
     InputAudio { input_audio: ApiInputAudio },
+    /// Loads a tool sent with `defer_loading`.
+    #[serde(rename = "tool_reference")]
+    ToolReference { tool_name: String },
 }
 
 /// A prompt cache breakpoint, sent as `cache_control` on a request or a content part.
@@ -221,6 +224,10 @@ pub struct ApiToolFunction {
     pub name: String,
     pub description: String,
     pub parameters: serde_json::Value,
+    /// Hides the tool from the model until a `tool_reference` loads it
+    /// (Claude through OpenRouter).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub defer_loading: bool,
 }
 
 // ============================================================================
@@ -530,7 +537,15 @@ impl From<&Message> for ApiMessage {
                 .collect()
         });
 
-        let content = if let Some(ref parts) = msg.parts {
+        // A loaded tool is revealed by the request, not by the result's text.
+        let parts: Vec<&ContentPart> = msg
+            .parts
+            .iter()
+            .flatten()
+            .filter(|part| !matches!(part, ContentPart::ToolReference { .. }))
+            .collect();
+        let only_references = parts.is_empty() && msg.parts.iter().flatten().next().is_some();
+        let content = if msg.parts.is_some() && !only_references {
             // Prepend the text content as a Text part so the LLM sees both
             // the user's prompt and the multimodal attachments.
             let mut api_parts = Vec::with_capacity(parts.len() + 1);
@@ -540,7 +555,7 @@ impl From<&Message> for ApiMessage {
                     cache_control: None,
                 });
             }
-            api_parts.extend(parts.iter().map(|p| match p {
+            api_parts.extend(parts.into_iter().map(|p| match p {
                 ContentPart::Text { text } => ApiContentPart::Text {
                     text: text.clone(),
                     cache_control: None,
@@ -590,9 +605,8 @@ impl From<&Message> for ApiMessage {
                         },
                     }
                 }
-                ContentPart::ToolReference { tool_name } => ApiContentPart::Text {
-                    text: format!("[Loaded tool: {tool_name}]"),
-                    cache_control: None,
+                ContentPart::ToolReference { tool_name } => ApiContentPart::ToolReference {
+                    tool_name: tool_name.clone(),
                 },
             }));
             ApiContent::Parts(api_parts)
@@ -611,29 +625,20 @@ impl From<&Message> for ApiMessage {
     }
 }
 
-/// Whether deferred tool schemas should be omitted from the wire request
-/// because `tool_call` is registered to invoke them on demand.
-pub(crate) fn omit_deferred_tools(tools: &[ToolDefinition]) -> bool {
-    tools.iter().any(|t| t.name == "tool_call")
-}
-
 /// Convert tool definitions to API tool format.
 ///
 /// Wraps each [`ToolDefinition`] in an [`ApiTool`] with `type = "function"`,
 /// which is the format expected by the [OpenAI tools parameter](https://platform.openai.com/docs/api-reference/chat/create#chat-create-tools).
-/// When `tool_call` is registered, deferred tools are omitted so their schemas
-/// stay out of context until requested via `tool_search` / `tool_call`.
-pub fn to_api_tools(tools: Vec<ToolDefinition>) -> Vec<ApiTool> {
-    let omit_deferred = omit_deferred_tools(&tools);
+pub fn to_api_tools<'a>(tools: impl IntoIterator<Item = &'a ToolDefinition>) -> Vec<ApiTool> {
     tools
         .into_iter()
-        .filter(|t| !(omit_deferred && t.deferred))
-        .map(|t| ApiTool {
+        .map(|tool| ApiTool {
             tool_type: "function".into(),
             function: ApiToolFunction {
-                name: t.name,
-                description: t.description,
-                parameters: t.parameters,
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+                defer_loading: false,
             },
         })
         .collect()
@@ -861,34 +866,5 @@ mod tests {
             }
             _ => panic!("expected parts"),
         }
-    }
-
-    #[test]
-    fn to_api_tools_omits_deferred_tools_when_tool_call_is_registered() {
-        let defs = vec![
-            ToolDefinition {
-                name: "read".into(),
-                description: "Read".into(),
-                parameters: serde_json::json!({"type": "object"}),
-                deferred: false,
-            },
-            ToolDefinition {
-                name: "tool_call".into(),
-                description: "Invoke deferred".into(),
-                parameters: serde_json::json!({"type": "object"}),
-                deferred: false,
-            },
-            ToolDefinition {
-                name: "delegate".into(),
-                description: "Delegate".into(),
-                parameters: serde_json::json!({"type": "object"}),
-                deferred: true,
-            },
-        ];
-        let names: Vec<String> = to_api_tools(defs)
-            .into_iter()
-            .map(|t| t.function.name)
-            .collect();
-        assert_eq!(names, vec!["read", "tool_call"]);
     }
 }

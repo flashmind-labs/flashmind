@@ -189,11 +189,8 @@ impl OpenRouterProvider {
                 body
             }
             NativeApi::Responses => {
-                let mut input = responses::build_request(&request)?["input"].take();
-                input
-                    .as_array_mut()
-                    .context("Responses input is not a list")?
-                    .push(json!({"type": "compaction_trigger"}));
+                let mut input = responses::compaction_input(&request)?;
+                input.push(json!({"type": "compaction_trigger"}));
                 json!({
                     "model": request.model.capability_name(),
                     "input": input,
@@ -268,6 +265,14 @@ impl OpenRouterProvider {
             Ok(body) => body,
             Err(error) => return Box::pin(futures_util::stream::once(async { Err(error) })),
         };
+        let lists_loaded_tools = Arc::clone(&self.lists_loaded_tools);
+        if api == NativeApi::Responses
+            && lists_loaded_tools
+                .lock()
+                .is_ok_and(|models| models.contains(&model_name))
+        {
+            responses::list_loaded_tools(&mut body);
+        }
         let target = self.native_target(api);
         let (start_timeout, idle_timeout) = self.stream_timeouts(&request.model);
         let rate_limiter = self.rate_limiter.clone();
@@ -298,7 +303,7 @@ impl OpenRouterProvider {
                         return;
                     }
                 };
-                if disable_reasoning && is_mandatory_reasoning_error(status, &text) {
+                let retry = if disable_reasoning && is_mandatory_reasoning_error(status, &text) {
                     tracing::debug!(
                         model = %request.model,
                         "Endpoint requires mandatory reasoning; retrying Responses request without reasoning disable"
@@ -309,6 +314,23 @@ impl OpenRouterProvider {
                     if let Some(obj) = body.as_object_mut() {
                         obj.remove("reasoning");
                     }
+                    true
+                } else if api == NativeApi::Responses
+                    && responses::refuses_loaded_tools(status, &text)
+                    && responses::list_loaded_tools(&mut body)
+                {
+                    tracing::debug!(
+                        model = %request.model,
+                        "Endpoint takes loaded tools only in the tool list; retrying"
+                    );
+                    if let Ok(mut models) = lists_loaded_tools.lock() {
+                        models.insert(model_name);
+                    }
+                    true
+                } else {
+                    false
+                };
+                if retry {
                     wait_for_rate_limit(&rate_limiter).await;
                     response = match send_stream_with_retry(|| target.post(&body)).await {
                         Ok(response) => response,
@@ -859,6 +881,40 @@ mod tests {
         assert_eq!(captured[0].1["reasoning"], json!({"enabled": false}));
         assert!(captured[1].1.get("reasoning").is_none());
         assert!(captured[2].1.get("reasoning").is_none());
+    }
+
+    #[tokio::test]
+    async fn loaded_tools_move_to_the_tool_list_when_an_endpoint_refuses_them_in_the_input() {
+        let refused = r#"{"error":{"message":"Invalid value: 'additional_tools'."}}"#;
+        let ok_stream = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
+        let (url, server) = scripted_server(vec![
+            (400, "application/json", refused.into()),
+            (200, "text/event-stream", ok_stream.into()),
+            (200, "text/event-stream", ok_stream.into()),
+        ])
+        .await;
+        let provider = provider(&url);
+
+        for _ in 0..2 {
+            let request = crate::deferred::tests::request("openrouter:openai/gpt-6.3-astra");
+            let events = provider.complete(request).collect::<Vec<_>>().await;
+            assert!(matches!(events.last(), Some(Ok(StreamEvent::Finished(_)))));
+        }
+
+        let captured = server.await.unwrap();
+        let listed = |body: &Value| -> Vec<String> {
+            body["tools"][0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(listed(&captured[0].1), ["read", "tool_search"]);
+        for (_, body) in &captured[1..] {
+            assert_eq!(listed(body), ["read", "tool_search", "docs", "mail"]);
+            assert!(!body["input"].to_string().contains("additional_tools"));
+        }
     }
 
     #[tokio::test]

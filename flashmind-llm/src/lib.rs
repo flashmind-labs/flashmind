@@ -47,6 +47,7 @@
 
 pub mod anthropic;
 pub mod decisions;
+mod deferred;
 pub mod elevenlabs;
 pub(crate) mod fal_media;
 #[cfg(feature = "gemini-live")]
