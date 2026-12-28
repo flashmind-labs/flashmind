@@ -1,0 +1,7 @@
+# A Tokio guard held across an await makes every other user of the lock wait
+# for that work. Hold one only on purpose, with an #[allow] that says why.
+await-holding-invalid-types = [
+    "tokio::sync::MutexGuard",
+    "tokio::sync::RwLockReadGuard",
+    "tokio::sync::RwLockWriteGuard",
+]

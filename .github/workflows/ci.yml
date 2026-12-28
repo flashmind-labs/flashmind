@@ -26,25 +26,24 @@ jobs:
         with:
           key: ${{ matrix.toolchain }}
       - run: cargo fmt --all --check
-      - run: cargo generate-lockfile
       - run: python3 scripts/check-dependency-features.py
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo test -p flashmind-cli --no-default-features
-      - run: cargo test -p flashmind-cli --features full
-      - run: cargo test -p flashmind-memory --no-default-features
-      - run: cargo test -p flashmind-memory --no-default-features --features session
-      - run: cargo test -p flashmind-memory --no-default-features --features session-sqlite
-      - run: cargo test -p flashmind-memory --features full
-      - run: cargo test -p flashmind-memory --no-default-features --features sqlite
-      - run: cargo check -p flashmind-tools --no-default-features
-      - run: cargo check -p flashmind-tui --no-default-features
-      - run: cargo test -p flashmind --no-default-features --features core,llm
-      - run: cargo check -p flashmind --no-default-features --features session
-      - run: cargo check -p flashmind --no-default-features --features tools
-      - run: cargo check -p flashmind --no-default-features --features tui
-      - run: cargo test -p flashmind --features full
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p flashmind-cli --no-default-features
+      - run: cargo test --locked -p flashmind-cli --features full
+      - run: cargo test --locked -p flashmind-memory --no-default-features
+      - run: cargo test --locked -p flashmind-memory --no-default-features --features session
+      - run: cargo test --locked -p flashmind-memory --no-default-features --features session-sqlite
+      - run: cargo test --locked -p flashmind-memory --features full
+      - run: cargo test --locked -p flashmind-memory --no-default-features --features sqlite
+      - run: cargo check --locked -p flashmind-tools --no-default-features
+      - run: cargo check --locked -p flashmind-tui --no-default-features
+      - run: cargo test --locked -p flashmind --no-default-features --features core,llm
+      - run: cargo check --locked -p flashmind --no-default-features --features session
+      - run: cargo check --locked -p flashmind --no-default-features --features tools
+      - run: cargo check --locked -p flashmind --no-default-features --features tui
+      - run: cargo test --locked -p flashmind --features full
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 
   docs:
     runs-on: ubuntu-latest
@@ -61,7 +60,6 @@ jobs:
           DOCS_RS: "1"
           RUSTDOCFLAGS: "--cfg docsrs -D warnings"
         run: |
-          cargo generate-lockfile
           packages=$(cargo metadata --format-version 1 --no-deps |
             jq -r '.packages[] | select(any(.targets[]; .kind | index("lib"))) | .name')
           for package in $packages; do
@@ -71,3 +69,9 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo test --workspace --all-features --doc --locked
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2

@@ -1,6 +1,5 @@
 target/
 docs
-Cargo.lock
 .DS_Store
 
 # Local tooling and benchmark artifacts

@@ -1,0 +1,35 @@
+# Checked by `cargo deny check`.
+[graph]
+all-features = true
+
+[advisories]
+# Give each entry the reason, and what must happen before it can go.
+ignore = [
+    { id = "RUSTSEC-2026-0600", reason = "kube: only its openssl-tls feature is affected, and we use rustls-tls. Goes with kube 5.2, which needs Rust 1.95" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and part of our public API. Goes when we change the time library" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained. Goes with chrono" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained and formats durations in the TUI. Goes when we replace it" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained and comes with plotters. Goes when plotters drops it" },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is unmaintained and comes with serde_yaml. Goes when we replace serde_yaml" },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "MPL-2.0",
+    "0BSD",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

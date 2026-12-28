@@ -58,10 +58,10 @@ jobs:
             mkdir -p "$HOME/.cargo/registry"
             docker run --rm -v "$PWD":/src -v "$HOME/.cargo/registry":/usr/local/cargo/registry -w /src rust:alpine \
               sh -c "apk add --no-cache musl-dev cmake make perl clang \
-                && cargo build --release -p flashmind-cli --target '${{ matrix.target }}'; \
+                && cargo build --locked --release -p flashmind-cli --target '${{ matrix.target }}'; \
                 status=\$?; chown -R $(id -u):$(id -g) target /usr/local/cargo/registry; exit \$status"
           else
-            cargo build --release -p flashmind-cli --target '${{ matrix.target }}'
+            cargo build --locked --release -p flashmind-cli --target '${{ matrix.target }}'
           fi
           mkdir dist
           suffix=''
