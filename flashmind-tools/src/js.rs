@@ -371,7 +371,9 @@ impl Tool for JsTool {
             ));
         }
 
-        let registry = self.tools.read().await.clone();
+        let mut registry = self.tools.read().await.clone();
+        // A script filters whole results. The limit applies to its own answer.
+        registry.set_max_output_bytes(None);
         let access = self.access.clone();
         let store = Arc::clone(&self.store);
         let budget = self.budget;
@@ -1102,6 +1104,29 @@ mod tests {
         let cancel = CancellationToken::new();
         let ctx = ToolContext::new("call-1", json!({ "code": code }), None, &cancel);
         tool.execute(ctx).await.expect("execute should not error")
+    }
+
+    #[tokio::test]
+    async fn scripts_get_whole_results_and_a_long_answer_keeps_its_error() {
+        let shared = make_registry();
+        let mut registry = shared.read().await.clone();
+        registry.register(Arc::new(JsTool::new(shared.clone())));
+        registry.set_max_output_bytes(Some(4096));
+        *shared.write().await = registry.clone();
+        let call = ToolCall {
+            id: "call".into(),
+            name: "js".into(),
+            arguments: json!({"code": "const r = await tools.echo({ msg: 'x'.repeat(100000) }); text(r.output.length); text(r.output); throw new Error('example failure');"}),
+        };
+        let result = registry
+            .execute(&call, None, &CancellationToken::new())
+            .await;
+        let output = result.output();
+        assert!(!result.is_success());
+        assert!(output.starts_with("100005\n"));
+        assert!(output.contains("example failure"), "{output}");
+        assert!(output.contains("saved to "), "{output}");
+        assert!(output.len() < 5000, "{}", output.len());
     }
 
     #[tokio::test]

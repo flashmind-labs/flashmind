@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use flashmind_types::{
-    AgentEvent, AgentInput, AgentStream, CompactionReason, Outcome, ToolCall, TurnResult,
-    TurnStatus, TurnUsage,
+    AgentEvent, AgentInput, AgentStream, CompactionReason, Outcome, ProviderUnreachable, ToolCall,
+    TurnResult, TurnStatus, TurnUsage,
 };
+use tokio::sync::watch;
 use tokio::time::Instant as AsyncInstant;
 
 use super::{Agent, MAX_CONTINUATIONS, check_iteration_limits};
@@ -78,6 +79,8 @@ pub struct AgentRun {
     started: Instant,
     finished: bool,
     failed: bool,
+    /// Whether the size of the next request was checked already.
+    made_room: bool,
 }
 
 impl AgentRun {
@@ -131,7 +134,26 @@ impl AgentRun {
             started: Instant::now(),
             finished: false,
             failed: false,
+            made_room: false,
         }
+    }
+
+    /// Keep waiting while there is no network, for up to `limit`, instead of
+    /// giving up after a number of retries. `Duration::MAX` is for a run that
+    /// someone watches and can cancel.
+    #[must_use]
+    pub fn waiting_for_network(mut self, limit: Duration) -> Self {
+        self.recovery.network_limit = limit;
+        self
+    }
+
+    /// Send the next request at once, without waiting out a retry delay, while
+    /// `message` is true: the user has something to add at
+    /// [`RunBoundary::BeforeModel`].
+    #[must_use]
+    pub fn woken_by(mut self, message: watch::Receiver<bool>) -> Self {
+        self.recovery.message_waiting = Some(message);
+        self
     }
 
     /// Stream work until the next boundary. The caller executes returned tools
@@ -156,6 +178,25 @@ impl AgentRun {
                         return;
                     }
                     Phase::Model => {
+                        if !std::mem::replace(&mut self.made_room, true)
+                            && let Some((input_from, summarizers)) = agent.room_needed(conversation)
+                        {
+                            {
+                                use futures_util::StreamExt;
+                                let stream = crate::compaction::make_room(
+                                    conversation, input_from, agent.keep_recent_tokens,
+                                    &agent.llm().model, agent.context_window, &summarizers,
+                                )
+                                .take_until(cancel.cancelled());
+                                futures_util::pin_mut!(stream);
+                                while let Some(event) = stream.next().await {
+                                    yield Outcome::Item(event);
+                                }
+                            }
+                            self.phase = Phase::Ready;
+                            yield Outcome::Done(Ok(RunBoundary::Checkpoint(Checkpoint::Compaction)));
+                            return;
+                        }
                         self.iteration += 1;
                         metrics::counter!("agent.iterations").increment(1);
                         let warn = self.max_iterations.map(|max| (max as f64 * 0.9).ceil() as usize);
@@ -186,10 +227,17 @@ impl AgentRun {
                             }
                             turn.take_result().unwrap_or_else(|| Err(anyhow::anyhow!("Model stream ended without a result")))
                         };
-                        if result.is_ok() {
-                            self.recovery.record_success();
-                        } else if !cancel.is_cancelled() {
-                            self.recovery.record_drop(model_started.elapsed(), !partial_content.is_empty());
+                        match &result {
+                            Ok(_) => self.recovery.record_success(),
+                            Err(_) if cancel.is_cancelled() => {}
+                            Err(error) => {
+                                // The model did not think while there was no connection.
+                                let elapsed = match error.downcast_ref::<ProviderUnreachable>() {
+                                    Some(_) => Duration::ZERO,
+                                    None => model_started.elapsed(),
+                                };
+                                self.recovery.record_drop(elapsed, !partial_content.is_empty());
+                            }
                         }
                         if result.is_err() && cancel.is_cancelled() && (!partial_content.is_empty() || !partial_reasoning.is_empty()) {
                             conversation.add(ConversationEntry::assistant_with_reasoning(
@@ -219,7 +267,10 @@ impl AgentRun {
                         return;
                     }
                     Phase::Response(Ok(status)) => {
-                        let (content, _) = status.content_and_usage();
+                        let (content, usage) = status.content_and_usage();
+                        self.made_room = false;
+                        conversation.set_measured(usage.prompt_tokens, usage.completion_tokens);
+                        agent.record_answer();
                         if !content.trim().is_empty() {
                             self.content = content.to_owned();
                         }

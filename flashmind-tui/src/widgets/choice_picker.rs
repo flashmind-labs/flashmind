@@ -63,6 +63,9 @@ pub struct ChoicePicker {
     pub input_buffer: String,
     pub editing_input: bool,
     previews: Vec<String>,
+    /// Show previews as they are, with keys to scroll them, from this row.
+    /// `None` shows the first rows only.
+    preview_from: Option<usize>,
     /// When enabled, typed characters filter the list and `^D` deletes.
     searchable: bool,
     query: String,
@@ -90,6 +93,7 @@ impl ChoicePicker {
             input_buffer: String::new(),
             editing_input: false,
             previews: Vec::new(),
+            preview_from: None,
             searchable: false,
             query: String::new(),
             filtered,
@@ -124,6 +128,13 @@ impl ChoicePicker {
 
     pub fn with_previews(mut self, previews: Vec<String>) -> Self {
         self.previews = previews;
+        self
+    }
+
+    /// Show previews in full. One that does not fit says so, and PageUp and
+    /// PageDown scroll it.
+    pub fn whole_previews(mut self) -> Self {
+        self.preview_from = Some(0);
         self
     }
 
@@ -257,6 +268,10 @@ impl ChoicePicker {
         match key.code {
             KeyCode::Up => self.up(),
             KeyCode::Down => self.down(),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let (width, height) = ratatui::crossterm::terminal::size().unwrap_or((80, 24));
+                self.scroll_preview(key.code == KeyCode::PageDown, width.into(), height.into());
+            }
             KeyCode::Tab => self.switch_tab(true),
             KeyCode::BackTab => self.switch_tab(false),
             KeyCode::Enter => {
@@ -333,14 +348,57 @@ impl ChoicePicker {
         frame.render_widget(Paragraph::new(lines), area);
     }
 
+    /// All rows of the selected preview, and how many fit on the screen with
+    /// the options.
+    fn whole_preview(&self, width: usize, height: usize) -> (Vec<String>, usize) {
+        let text = self.previews.get(self.selected).map_or("", String::as_str);
+        let rows = wrap_all(text, width.saturating_sub(3));
+        // The rows that `lines_for_size` keeps for itself, and the row that
+        // tells what is not shown.
+        let fits = height.saturating_sub(self.filtered.len() + 8).max(1);
+        (rows, fits)
+    }
+
+    fn scroll_preview(&mut self, down: bool, width: usize, height: usize) {
+        let (rows, fits) = self.whole_preview(width, height);
+        if let Some(from) = &mut self.preview_from {
+            *from = if down {
+                (*from + fits).min(rows.len().saturating_sub(fits))
+            } else {
+                from.saturating_sub(fits)
+            };
+        }
+    }
+
+    /// The rows of the selected preview to show.
+    fn preview_rows(&self, width: usize, height: usize) -> Vec<String> {
+        let Some(from) = self.preview_from else {
+            return self
+                .previews
+                .get(self.selected)
+                .map(|preview| wrap_preview(preview, width.saturating_sub(3)))
+                .unwrap_or_default();
+        };
+        let (rows, fits) = self.whole_preview(width, height);
+        if rows.len() <= fits {
+            return rows;
+        }
+        // The window can have changed since the last key.
+        let from = from.min(rows.len() - fits);
+        let note = format!(
+            "[rows {}-{} of {}: PageUp/PageDown shows the rest]",
+            from + 1,
+            from + fits,
+            rows.len()
+        );
+        let shown = rows.into_iter().skip(from).take(fits);
+        std::iter::once(note).chain(shown).collect()
+    }
+
     fn lines_for_size(&self, width: usize, height: usize) -> Vec<Line<'static>> {
         let has_previews = !self.previews.is_empty();
+        let selected_preview = self.preview_rows(width, height);
         let width = width.saturating_sub(1);
-        let selected_preview = self
-            .previews
-            .get(self.selected)
-            .map(|preview| wrap_preview(preview, width.saturating_sub(2)))
-            .unwrap_or_default();
         let preview_rows = if selected_preview.is_empty() {
             0
         } else {
@@ -856,6 +914,42 @@ mod tests {
         assert_eq!(p.tabs[0].members, vec![0, 1]);
         assert_eq!(p.filtered, vec![0, 1]);
     }
+
+    #[test]
+    fn a_whole_preview_says_what_is_not_shown_and_scrolls_to_it() {
+        let options = ["yes", "no"].map(|label| ChoiceOption {
+            label: label.into(),
+            accepts_input: false,
+        });
+        let command: String = (0..40).map(|n| format!("  step {n}\n")).collect();
+        let mut p = ChoicePicker::new("t".into(), options.into())
+            .with_previews(vec![command; 2])
+            .whole_previews();
+        let text = |p: &ChoicePicker| {
+            let lines = p.lines_for_size(60, 20);
+            assert!(lines.len() <= 20);
+            let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+            // The options and the hint are always there.
+            assert!(text.iter().any(|line| line.contains("no")), "{text:?}");
+            assert!(text.last().unwrap().contains("Enter"), "{text:?}");
+            text.join("\n")
+        };
+        assert!(text(&p).contains("[rows 1-10 of 40"), "{}", text(&p));
+        let mut seen = text(&p);
+        for _ in 0..5 {
+            p.scroll_preview(true, 60, 20);
+            seen.push_str(&text(&p));
+        }
+        for n in 0..40 {
+            assert!(seen.contains(&format!("    step {n}\n")), "step {n}");
+        }
+        assert!(text(&p).contains("[rows 31-40 of 40"));
+        p.scroll_preview(false, 60, 20);
+        assert!(text(&p).contains("[rows 21-30 of 40"));
+        // A long line is not cut either.
+        p.set_previews(vec![format!("{}end", "x".repeat(500)); 2]);
+        assert!(text(&p).contains("end"));
+    }
 }
 
 #[allow(clippy::items_after_test_module)]
@@ -868,6 +962,23 @@ fn fit_text(text: &str, width: usize) -> String {
             used <= width
         })
         .collect()
+}
+
+/// `text` in rows of at most `width`, with its blank lines and indentation.
+#[allow(clippy::items_after_test_module)]
+fn wrap_all(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut row = String::new();
+        for c in line.chars().map(|c| if c.is_control() { ' ' } else { c }) {
+            if row.width() + c.width().unwrap_or(0) > width.max(1) {
+                rows.push(std::mem::take(&mut row));
+            }
+            row.push(c);
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 #[allow(clippy::items_after_test_module)]

@@ -557,8 +557,8 @@ impl Drop for AlternateScreen {
 
 impl Fullscreen {
     pub fn read_event(&mut self) -> io::Result<ratatui::crossterm::event::Event> {
-        use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, MouseEventKind};
-        let event = event::read()?;
+        use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, MouseEventKind};
+        let event = crate::notify::read_event()?;
         if let Some(action) = self
             .selection
             .as_mut()

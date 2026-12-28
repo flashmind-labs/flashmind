@@ -50,6 +50,10 @@ pub trait ChildTranscripts: Send + Sync {
     async fn append(&self, id: Uuid, entries: &[ConversationEntry]) -> anyhow::Result<()>;
 }
 
+/// Finds the project instructions for an agent that starts in a directory
+/// with a model.
+type ProjectInstructions = dyn Fn(&Path, &Model) -> String + Send + Sync;
+
 /// Orchestrates spawned agents with concurrency and depth limits.
 pub struct AgentManager {
     handles: Mutex<Vec<Arc<AgentHandle>>>,
@@ -59,6 +63,7 @@ pub struct AgentManager {
     event_sender: Option<mpsc::UnboundedSender<AgentEvent>>,
     gate: Option<Arc<dyn ToolGate>>,
     compaction_override: Option<CompactionOverride>,
+    project_instructions: Option<Box<ProjectInstructions>>,
     retain_transcript: AtomicBool,
     child_transcripts: OnceLock<Arc<dyn ChildTranscripts>>,
     /// Fires after any agent's status changes, so waiters re-check it.
@@ -75,6 +80,7 @@ impl AgentManager {
             event_sender: None,
             gate: None,
             compaction_override: None,
+            project_instructions: None,
             retain_transcript: AtomicBool::new(false),
             child_transcripts: OnceLock::new(),
             changed: Arc::new(Notify::new()),
@@ -108,6 +114,17 @@ impl AgentManager {
     /// Give every agent this manager spawns the same compaction rule.
     pub fn with_compaction_override(mut self, rule: Option<CompactionOverride>) -> Self {
         self.compaction_override = rule;
+        self
+    }
+
+    /// Add what `load` returns to the system prompt of every agent this
+    /// manager spawns in a working directory. It runs once per agent, so an
+    /// agent gets the instructions of the directory it starts in.
+    pub fn with_project_instructions(
+        mut self,
+        load: impl Fn(&Path, &Model) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.project_instructions = Some(Box::new(load));
         self
     }
 
@@ -190,6 +207,9 @@ impl AgentManager {
             system.push_str(&builder.instructions);
         }
         if let Some(path) = &builder.working_dir {
+            if let Some(load) = &self.project_instructions {
+                system.push_str(&load(path, &agent.llm().model));
+            }
             system.push_str(&format!("\n\nWorking directory: {}", path.display()));
         }
         conversation.set_system(&system);
@@ -659,6 +679,7 @@ mod tests {
         }
 
         fn complete(&self, request: CompletionRequest) -> CompletionStream {
+            crate::tool_pairs::assert_tool_pairs(&request.messages);
             let text = request
                 .messages
                 .iter()

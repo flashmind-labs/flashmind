@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::file_ops::{expand_tilde, resolve_path};
-use crate::image_read::ImageReadTool;
+use crate::image_read::{ImageReadTool, image_media_type};
 use crate::protected::ProtectedPaths;
 
 #[derive(Deserialize)]
@@ -124,6 +124,14 @@ impl Tool for AttachTool {
                 ));
             }
         };
+        let mime = if mime.starts_with("image/") {
+            match image_media_type(mime, &bytes) {
+                Ok(mime) => mime,
+                Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
+            }
+        } else {
+            mime
+        };
         let data = STANDARD.encode(bytes);
         let filename = path
             .file_name()
@@ -178,7 +186,7 @@ mod tests {
     async fn explicit_model_routes_supported_images_to_ocr() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        std::fs::write(dir.path().join("image.png"), b"image").unwrap();
+        std::fs::write(dir.path().join("image.png"), crate::image_read::tests::PNG).unwrap();
         let mut providers = std::collections::HashMap::new();
         providers.insert(
             Provider::Ollama,
@@ -269,7 +277,7 @@ mod tests {
             }
         }
         fn complete(&self, request: CompletionRequest) -> CompletionStream {
-            assert!(request.messages.iter().flat_map(|message| message.parts.iter().flatten()).any(|part| matches!(part, ContentPart::Image { media_type, data } if media_type == "image/png" && data == "aW1hZ2U=")));
+            assert!(request.messages.iter().flat_map(|message| message.parts.iter().flatten()).any(|part| matches!(part, ContentPart::Image { media_type, data } if media_type == "image/png" && data == "iVBORw0KGgo=")));
             Box::pin(futures_util::stream::iter([Ok(
                 flashmind_types::StreamEvent::ContentDelta("Image text".into()),
             )]))
@@ -280,9 +288,12 @@ mod tests {
     async fn image_falls_back_to_vision_model_for_text_only_model() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
-        tokio::fs::write(dir.path().join("picture.unknown"), b"image")
-            .await
-            .unwrap();
+        tokio::fs::write(
+            dir.path().join("picture.unknown"),
+            crate::image_read::tests::PNG,
+        )
+        .await
+        .unwrap();
         let mut providers = std::collections::HashMap::new();
         providers.insert(
             Provider::Ollama,

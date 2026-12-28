@@ -29,8 +29,8 @@ out of source control.
 Shell commands that the model runs do not get these provider variables, and
 configured keys are replaced with `[REDACTED]` in their output. The file tools
 cannot open `config.toml` or saved sign-ins. Set `shell_api_keys = true` in
-`config.toml` if your own scripts need the variables. This is not a sandbox: a
-command can still read your files.
+`config.toml` if your own scripts need the variables. A command can still read
+your other files. See [Limit shell commands](#limit-shell-commands).
 
 Run `flsh models` to browse models, or `flsh models openrouter` to filter by
 provider. Select a model for a command with `-m provider:model`.
@@ -109,24 +109,130 @@ flsh resume
 ```
 
 The agent can use tools, including file editing and shell commands. Shell
-commands run without approval prompts. Use `--tools` with a comma-separated list
+commands run without approval prompts unless you add
+[command rules](#limit-shell-commands). Use `--tools` with a comma-separated list
 to restrict the tools available. In a session, `/undo` removes the last exchange
-from the conversation and `/retry` sends it again; neither undoes file changes.
+from the conversation and puts your message back into the input, and `/retry`
+sends it again; neither undoes file changes.
 Use `flsh --help` and the interactive `/help` for more options.
 
 Press F1 for keyboard shortcuts. Completed commands and edits stay in the
 transcript. Click a result or press Ctrl+O to inspect the output. Failures
 open automatically. During a turn, Enter queues a follow-up. With the input
-empty, press Up to edit the newest queued message.
+empty, press Up to edit the newest queued message. A follow-up also ends the
+wait that a "Retrying in" or "trying again in" notice announces.
+
+A request that gets no connection is first repeated for up to two minutes
+without a notice, and a follow-up waits for that to end. Then the session says
+that it waits for the network, and keeps trying until the network is back or you
+press Esc. The notice names the address, so check it if the network is fine. An
+ACP session stops after about 30 minutes. `flsh -p`, subagents, providers on
+this machine, and failed TLS connections, such as a bad certificate, give up
+after ten retries.
+
+When a turn ends or a command needs your answer while another window has the
+focus, flsh sends a desktop notification in Ghostty, iTerm2, Kitty, Warp and
+WezTerm, and rings the bell in other terminals. In tmux this needs
+`set -g focus-events on`. Set `notifications = false` in `config.toml` to turn it
+off.
+
+Add `--json` to `-p` to print each event as one JSON object per line. The first
+line is `{"type":"session_started","data":{"session_id":"..."}}`.
+
+Unknown settings in `config.toml` are ignored, and flsh names them at startup.
 
 Use `/model` to switch models, `/status` to inspect the session, and
 `/compact` to compress conversation context. `/new` starts a session,
 `/resume` switches to an earlier one, and `/export` writes a conversation to
 Markdown. Use `/skills` and `/agents` to list available skills and agents.
 
+Auto-compaction also runs before a request when a long message or a switch to a
+model with a smaller context window would not fit. Your message is sent as you
+wrote it. After such a switch, the previous model writes the summary, and the
+new one does it if that fails. A history too long for one summary request is
+summarized in up to four parts, with long tool output shortened first; if that
+is still not enough, the summary says that the oldest part is missing.
+
 Set `FLASHMIND_AUTOCOMPACT` to fix auto-compaction for one process: `off`, a
 percent of the context window such as `70%`, or a token count such as `300000`.
 It overrides the config file and per-model rules, and subagents inherit it.
+
+### What the model is told and shown
+
+`AGENTS.md` and `CLAUDE.md` files are read from your global directories and
+from every directory between the filesystem root and the working directory.
+Subagents get them too, for the directory they start in. Each file is limited
+to 32 KiB: the model sees the start and is told to read the rest. It is also
+told to look for these files in deeper directories before it changes them. In
+interactive chat they are sent again only when the working directory or the
+prompt changes.
+
+A tool result is limited to 64 KiB. A longer one keeps its start and its end,
+and names a file with the full output. `read` stops at a line instead and says
+where to continue. A `js` script still gets whole results from the tools it
+calls.
+
+A command that moves to the background shows what it printed until then. A file
+named as a PNG, JPEG, GIF or WebP that is none of them is an error when the
+model opens it, and a wrong extension among these four is corrected. After you
+stop a turn, the model is told that commands may have partly run.
+
+### Limit shell commands
+
+Command rules in `config.toml` say which commands run, ask you first, or never
+run:
+
+```toml
+[[command_rules]]
+prefix = ["git", "push"]
+action = "ask"                 # allow, ask or deny
+reason = "shared repository"   # optional
+
+[[command_rules]]
+prefix = ["git", "push", "origin"]
+action = "allow"
+```
+
+A rule matches commands that start with its words. The longest prefix decides,
+and `ask` wins over `allow` for the same prefix. A `deny` always wins. In a
+command with several parts, such as `a && b`, the strictest part decides. An
+empty prefix, `[]`, matches every command, so `ask` with `[]` asks about
+everything you did not allow. `allow` covers plain commands only: one with a
+redirection, a variable, a wildcard or `$(...)` still asks.
+
+You can allow a command once, for the session, or always for its prefix. The
+last one adds a rule to `config.toml`. The question starts on "No". An editor
+connected through ACP shows the question itself. PageUp and PageDown scroll a
+command that does not fit on the screen. `flsh -p` has nobody to ask, so
+it refuses the command and tells the model why. The rules also hold for
+subagents. They do not hold for `!` commands, which you type yourself.
+
+Rules read the text of a command. They catch mistakes and are not a security
+boundary: a script, or a command written to get around them, can still run
+something else. Use a container or a separate user account for a real limit.
+
+### MCP servers
+
+```sh
+flsh mcp add notes -- npx example-notes-server
+flsh mcp add remote --url https://mcp.example.com/mcp
+flsh mcp login remote
+flsh mcp list
+```
+
+The servers start together with each session. When one fails, flsh says why,
+with the last lines of its error output, and goes on without it. Values from the
+server's `env`, keys in its `args` and the details of its URL are left out of
+the message. To stop
+instead, mark the server in `config.toml`:
+
+```toml
+[[mcp_servers]]
+name = "notes"
+command = "npx"
+args = ["example-notes-server"]
+required = true
+```
 
 ### Use flsh from an editor or another agent (ACP)
 

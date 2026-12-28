@@ -59,12 +59,16 @@ pub mod streaming;
 #[cfg(feature = "subagent")]
 pub mod subagent;
 mod tool_execution;
+#[cfg(test)]
+mod tool_pairs;
 
 pub use agent::{
     Agent, AgentBuilder, AgentRun, AgentRunner, Checkpoint, CompactionOverride, MAX_CONTINUATIONS,
     ParseCompactionOverrideError, RunBoundary, check_iteration_limits, handle_llm_error,
 };
-pub use conversation::{CompactionResult, Conversation, ConversationEntry, EntryKind};
+pub use conversation::{
+    CompactionResult, Conversation, ConversationEntry, EntryKind, INTERRUPTED_TURN,
+};
 pub use recovery::RecoveryAttempts;
 #[cfg(feature = "subagent")]
 pub use subagent::{

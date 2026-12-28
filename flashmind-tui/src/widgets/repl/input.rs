@@ -289,27 +289,7 @@ impl<'a> Repl<'a> {
                     && !self.shell_mode
                     && let Some((text, images)) = self.pending_inputs.pop_back()
                 {
-                    let labels = image_labels(images.len());
-                    let text = if images.is_empty() {
-                        text.as_str()
-                    } else {
-                        text.strip_suffix(&labels)
-                            .unwrap_or(&text)
-                            .trim_end_matches('\n')
-                    };
-                    self.set_input_text(text);
-                    self.prune_removed_tokens();
-                    if !images.is_empty() && !self.textarea.is_empty() {
-                        self.textarea.insert_newline();
-                    }
-                    for image in images {
-                        let id = self.textarea.insert_image_token();
-                        self.pasted_images.insert(id, image);
-                    }
-                    self.history_index = None;
-                    self.history_draft.clear();
-                    self.mention = None;
-                    self.argument_start = None;
+                    self.restore_input(&text, images);
                     return KeyAction::Redraw;
                 }
                 if self.textarea.cursor().0 == 0 && !self.history.is_empty() {
@@ -476,6 +456,30 @@ impl<'a> Repl<'a> {
         } else {
             text
         }
+    }
+
+    /// Put a submitted message back into the input, to edit and send again.
+    pub fn restore_input(&mut self, text: &str, images: Vec<PastedImage>) {
+        let text = if images.is_empty() {
+            text
+        } else {
+            text.strip_suffix(&image_labels(images.len()))
+                .unwrap_or(text)
+                .trim_end_matches('\n')
+        };
+        self.set_input_text(text);
+        self.prune_removed_tokens();
+        if !images.is_empty() && !self.textarea.is_empty() {
+            self.textarea.insert_newline();
+        }
+        for image in images {
+            let id = self.textarea.insert_image_token();
+            self.pasted_images.insert(id, image);
+        }
+        self.history_index = None;
+        self.history_draft.clear();
+        self.mention = None;
+        self.argument_start = None;
     }
 
     /// Replace the input, entering shell mode when `text` starts with `!`.
@@ -887,6 +891,22 @@ mod tests {
     use crate::widgets::repl::{KeyAction, Repl, ReplConfig};
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_restored_message_can_be_sent_again_with_its_image() {
+        let mut repl = Repl::new(crate::ReplConfig::default());
+        let image = PastedImage {
+            media_type: "image/png".into(),
+            data: "aW1hZ2U=".into(),
+        };
+        repl.restore_input("Look here.\n[image #1]", vec![image]);
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let KeyAction::Submit { text, images } = repl.process_key(enter) else {
+            panic!("the message must be ready to send");
+        };
+        assert_eq!(text, "Look here.\n[image #1]");
+        assert_eq!(images.len(), 1);
+    }
 
     #[test]
     fn ctrl_c_clears_input_before_interrupting() {

@@ -39,7 +39,7 @@ use flashmind_types::{
 };
 
 pub use crate::compaction_defaults::DEFAULT_KEEP_RECENT_TOKENS;
-use crate::conversation::{CHARS_PER_TOKEN, Conversation, ConversationEntry};
+use crate::conversation::{CHARS_PER_TOKEN, Conversation, ConversationEntry, INTERRUPTED_TURN};
 use crate::streaming::stream_llm_response;
 
 mod compaction_override;
@@ -276,6 +276,8 @@ pub struct Agent {
     background_events: Option<Arc<AsyncMutex<UnboundedReceiver<AgentEvent>>>>,
     periodic_reminder: Option<String>,
     user_update_reminder: Option<String>,
+    /// The model that answered last, and its context window.
+    answered: Option<(Arc<dyn LlmProvider>, Model, u32)>,
 }
 
 impl Agent {
@@ -307,7 +309,38 @@ impl Agent {
             background_events: self.background_events.clone(),
             periodic_reminder: self.periodic_reminder.clone(),
             user_update_reminder: self.user_update_reminder.clone(),
+            answered: self.answered.clone(),
         }
+    }
+
+    fn record_answer(&mut self) {
+        let window = self.context_window;
+        self.answered = Some((self.provider.clone(), self.llm.model.clone(), window));
+    }
+
+    /// When new input or a switch to a smaller window takes the next request
+    /// past the compaction trigger: where that input starts, and who can
+    /// summarize what is before it. After a switch, that is the last model
+    /// first, since it can read all of the history. A history that was past
+    /// the trigger already had its turn when it got there.
+    fn room_needed(
+        &self,
+        conversation: &Conversation,
+    ) -> Option<(usize, Vec<crate::compaction::Summarizer>)> {
+        let input_from = conversation.new_input_from()?;
+        let (last, next) = conversation.request_tokens()?;
+        let trigger = self.compaction_trigger_tokens();
+        let larger = self
+            .answered
+            .as_ref()
+            .filter(|(_, model, window)| *model != self.llm.model && *window > self.context_window)
+            .map(|(provider, model, _)| (provider.clone(), model.clone()));
+        if !self.auto_compact() || next <= trigger || (last > trigger && larger.is_none()) {
+            return None;
+        }
+        let current = (self.provider.clone(), self.llm.model.clone());
+        let summarizers = larger.into_iter().chain([current]).collect();
+        Some((input_from, summarizers))
     }
 
     /// Create an [`AgentBuilder`] with the given provider.
@@ -348,12 +381,17 @@ impl Agent {
             background_events: None,
             periodic_reminder: None,
             user_update_reminder: None,
+            answered: None,
         }
     }
 
     /// The next event of a spawned agent, or never when the agent has no
     /// background channel. Dropping the future before it is ready loses no
     /// event and releases the channel, so a caller may await it between turns.
+    #[allow(
+        clippy::await_holding_invalid_type,
+        reason = "the receiver has one reader"
+    )]
     pub async fn next_background_event(&self) -> Option<AgentEvent> {
         match &self.background_events {
             Some(events) => events.lock().await.recv().await,
@@ -724,7 +762,7 @@ impl Agent {
                     }
                     Err(error) => {
                         if cancel_token.is_cancelled() {
-                            conversation.add(ConversationEntry::assistant("User interrupted the task"));
+                            conversation.add(ConversationEntry::system_message(INTERRUPTED_TURN));
                         }
                         run.finish(conversation);
                         yield AgentEvent::Error(error.to_string());
@@ -1015,9 +1053,14 @@ pub fn handle_llm_error<'a>(
             Ok(None) => yield Outcome::Item(AgentEvent::Error(
                 "Context recovery produced no summary. Conversation unchanged.".into(),
             )),
-            Err(error) => yield Outcome::Item(AgentEvent::Error(format!(
-                "Context recovery failed: {error}. Conversation unchanged."
-            ))),
+            Err(error) => {
+                if let Some(event) = crate::compaction::paid(&error, compact_model) {
+                    yield Outcome::Item(event);
+                }
+                yield Outcome::Item(AgentEvent::Error(format!(
+                    "Context recovery failed: {error}. Conversation unchanged."
+                )));
+            }
         }
         yield Outcome::Done(());
     })
@@ -1144,6 +1187,7 @@ mod tests {
     #[async_trait]
     impl LlmProvider for MockProvider {
         fn complete(&self, request: CompletionRequest) -> CompletionStream {
+            crate::tool_pairs::assert_tool_pairs(&request.messages);
             self.sessions.lock().unwrap().push(request.session_id);
             self.requests.lock().unwrap().push(request.messages);
             self.tools.lock().unwrap().push(request.tools);

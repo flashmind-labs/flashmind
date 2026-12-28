@@ -55,6 +55,8 @@ pub(crate) struct Opened {
     pub tool_sync: Option<Arc<ToolSync>>,
     /// The background jobs of the session's `exec` tool.
     pub jobs: Option<Jobs>,
+    /// Commands that wait for the user.
+    pub questions: Option<crate::command_rules::Questions>,
     /// The session's context use and cost.
     pub meter: Meter,
     /// The saved title of a resumed session.
@@ -63,6 +65,8 @@ pub(crate) struct Opened {
     pub titles: TitleWriter,
     /// The skills a prompt can start with, as `/name`.
     pub skills: Vec<Skill>,
+    /// What to tell the user about the config and its MCP servers.
+    pub notices: Vec<String>,
 }
 
 /// How long the model's price may take to arrive before the session opens
@@ -190,6 +194,8 @@ impl Opener for FlshOpener {
             skill_provider,
             system_prompt,
             jobs,
+            questions,
+            mcp_failures,
             ..
         } = start_session(&self.cli, &config, &model, cwd, subagents).await?;
         manager.set_child_transcripts(Arc::new(ChildSaver::new(store.clone(), &key)));
@@ -239,6 +245,7 @@ impl Opener for FlshOpener {
             subagents: Some(manager),
             tool_sync: Some(Arc::new(tool_sync)),
             jobs: Some(jobs),
+            questions,
             meter,
             title,
             titles,
@@ -248,6 +255,11 @@ impl Opener for FlshOpener {
                 .list()
                 .into_iter()
                 .cloned()
+                .collect(),
+            notices: config
+                .unknown_keys_notice()
+                .into_iter()
+                .chain(mcp_failures)
                 .collect(),
         })
     }

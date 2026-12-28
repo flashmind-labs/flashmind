@@ -1,14 +1,19 @@
 //! Error recovery shared by the agent loop and interactive callers.
 
 use flashmind_types::{
-    AgentEvent, AgentStream, LlmError, LlmErrorKind, Model, Outcome, ReasoningLevel,
+    AgentEvent, AgentStream, LlmError, LlmErrorKind, Model, Outcome, ProviderUnreachable,
+    ReasoningLevel,
 };
 use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::{Agent, CancellationToken, Conversation, ConversationEntry, handle_llm_error};
 
 const MAX_STREAM_RETRIES: u8 = 10;
 const MAX_STREAM_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// First wait while the network is away. Each next one is twice as long.
+const NETWORK_WAIT: Duration = Duration::from_secs(5);
 /// A dropped model call this long with no content is a long drop.
 const LONG_STREAM: Duration = Duration::from_secs(60);
 const SMALLER_STEPS_NOTE: &str = "Your last two responses were cut off by the provider after several minutes of reasoning without any output. Work in smaller steps: reason briefly, then emit a tool call or a short answer, and continue from the result.";
@@ -47,6 +52,15 @@ pub struct RecoveryAttempts {
     /// The reasoning level the rest of the run uses for a model after
     /// repeated long drops.
     lowered: Option<(Model, ReasoningLevel)>,
+    /// How long to wait while the network is away. Zero counts it as any
+    /// other failure.
+    pub(crate) network_limit: Duration,
+    /// Waits for the network since the last completed response.
+    network_waits: u8,
+    /// When the first of them started.
+    offline_since: Option<Instant>,
+    /// Whether the user has a message for the next request.
+    pub(crate) message_waiting: Option<watch::Receiver<bool>>,
 }
 
 impl RecoveryAttempts {
@@ -58,6 +72,8 @@ impl RecoveryAttempts {
         }
         self.compactions = 0;
         self.stream_retries = 0;
+        self.network_waits = 0;
+        self.offline_since = None;
         self.long_drops = 0;
     }
 
@@ -77,6 +93,30 @@ impl RecoveryAttempts {
             Some((lowered_for, level)) if lowered_for == model => (*level).min(configured),
             _ => configured,
         }
+    }
+}
+
+/// Wait before the next request, or until the user has something to add to it.
+/// Returns `false` if the turn was cancelled.
+async fn wait_to_retry(
+    delay: Duration,
+    cancel: &CancellationToken,
+    attempts: &mut RecoveryAttempts,
+) -> bool {
+    let message = async {
+        if let Some(waiting) = &mut attempts.message_waiting
+            && waiting.wait_for(|waiting| *waiting).await.is_ok()
+        {
+            return;
+        }
+        // Nobody can send one.
+        std::future::pending().await
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        () = message => true,
+        _ = tokio::time::sleep(delay) => true,
     }
 }
 
@@ -148,6 +188,33 @@ impl Agent {
                 yield Outcome::Done(compacted);
                 return;
             }
+            // Without a network every retry fails the same way, and none of
+            // them reaches the provider, so they do not count.
+            if !attempts.network_limit.is_zero()
+                && error.downcast_ref::<ProviderUnreachable>().is_some_and(|error| !error.local)
+            {
+                let since = *attempts.offline_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= attempts.network_limit {
+                    yield Outcome::Item(AgentEvent::Status(format!(
+                        "Gave up after {} min without a connection. Last error: {}",
+                        since.elapsed().as_secs() / 60,
+                        shown(&format!("{error}: {}", error.root_cause())),
+                    )));
+                    yield Outcome::Done(false);
+                    return;
+                }
+                let delay = NETWORK_WAIT
+                    .saturating_mul(1 << attempts.network_waits.min(4))
+                    .min(MAX_STREAM_RETRY_DELAY);
+                attempts.network_waits = attempts.network_waits.saturating_add(1);
+                yield Outcome::Item(AgentEvent::Status(format!(
+                    "{} Waiting for the network, trying again in {}s.",
+                    shown(&format!("{error}: {}", error.root_cause())),
+                    delay.as_secs(),
+                )));
+                yield Outcome::Done(wait_to_retry(delay, cancel, attempts).await);
+                return;
+            }
             if matches!(kind, LlmErrorKind::StreamError | LlmErrorKind::RateLimited) {
                 if attempts.stream_retries >= MAX_STREAM_RETRIES {
                     tracing::warn!(model = %self.llm().model, attempts = attempts.stream_retries, "LLM stream retry limit reached");
@@ -193,15 +260,7 @@ impl Agent {
                         shown(&reason), delay.as_secs(), attempts.stream_retries,
                     )));
                 }
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        yield Outcome::Done(false);
-                        return;
-                    }
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                yield Outcome::Done(true);
+                yield Outcome::Done(wait_to_retry(delay, cancel, attempts).await);
                 return;
             }
             yield Outcome::Done(false);
@@ -291,8 +350,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stream_retries_back_off_and_cap_at_sixty_seconds() {
-        use tokio::time::{Duration, Instant};
-
         let agent = Agent::builder(Arc::new(UnusedProvider)).build_sync();
         let mut conversation = Conversation::new();
         let cancel = CancellationToken::new();
@@ -310,8 +367,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cancellation_interrupts_stream_retry_backoff() {
-        use tokio::time::Instant;
-
         let agent = Agent::builder(Arc::new(UnusedProvider)).build_sync();
         let mut conversation = Conversation::new();
         let cancel = CancellationToken::new();
@@ -324,6 +379,92 @@ mod tests {
         assert!(recovery.next().await.is_none());
         assert_eq!(recovery.take_result(), Some(false));
         assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
+
+    fn unreachable(local: bool) -> anyhow::Error {
+        anyhow::anyhow!("Connection refused")
+            .context(ProviderUnreachable { local })
+            .context(LlmError::new(LlmErrorKind::StreamError, "Request failed"))
+    }
+
+    /// How long each recovery waits, and whether it lets the turn go on.
+    async fn waits(
+        attempts: &mut RecoveryAttempts,
+        error: &anyhow::Error,
+        times: usize,
+    ) -> Vec<(u64, bool)> {
+        let agent = Agent::builder(Arc::new(UnusedProvider)).build_sync();
+        let mut conversation = Conversation::new();
+        let cancel = CancellationToken::new();
+        let mut waits = Vec::new();
+        for _ in 0..times {
+            let started = tokio::time::Instant::now();
+            let mut recovery = agent.recover(&mut conversation, &cancel, error, attempts);
+            while recovery.next().await.is_some() {}
+            let retried = recovery.take_result().unwrap();
+            waits.push((started.elapsed().as_secs(), retried));
+        }
+        waits
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_from_the_user_ends_the_wait() {
+        let (sender, receiver) = watch::channel(false);
+        let mut attempts = RecoveryAttempts {
+            message_waiting: Some(receiver),
+            stream_retries: 6,
+            ..RecoveryAttempts::default()
+        };
+        let error = LlmError::new(LlmErrorKind::StreamError, "Incomplete response").into();
+        let steer = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            sender.send_replace(true);
+        };
+        let (woken, ()) = tokio::join!(waits(&mut attempts, &error, 1), steer);
+        assert_eq!(woken, [(1, true)]);
+        // Sent before the stream broke: no wait at all.
+        assert_eq!(waits(&mut attempts, &error, 1).await, [(0, true)]);
+        // Read by the model, or nobody left to send one: the full wait.
+        sender.send_replace(false);
+        assert_eq!(waits(&mut attempts, &error, 1).await, [(60, true)]);
+        drop(sender);
+        assert_eq!(waits(&mut attempts, &error, 1).await, [(60, true)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_network_leaves_the_retry_budget_alone() {
+        let mut attempts = RecoveryAttempts {
+            network_limit: Duration::MAX,
+            ..RecoveryAttempts::default()
+        };
+        let offline = waits(&mut attempts, &unreachable(false), 12).await;
+        assert_eq!(offline[..5], [5, 10, 20, 40, 60].map(|wait| (wait, true)));
+        assert!(offline[5..].iter().all(|wait| *wait == (60, true)));
+        assert_eq!(attempts.stream_retries, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_network_ends_at_its_limit() {
+        let mut attempts = RecoveryAttempts {
+            network_limit: Duration::from_secs(100),
+            ..RecoveryAttempts::default()
+        };
+        // 5, 10, 20, 40 and 60 seconds are 135.
+        let waits = waits(&mut attempts, &unreachable(false), 6).await;
+        assert_eq!(waits[4], (60, true));
+        assert_eq!(waits[5], (0, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_local_provider_or_an_unattended_run_gives_up() {
+        for (network_limit, local) in [(Duration::MAX, true), (Duration::ZERO, false)] {
+            let mut attempts = RecoveryAttempts {
+                network_limit,
+                ..RecoveryAttempts::default()
+            };
+            let waits = waits(&mut attempts, &unreachable(local), 11).await;
+            assert_eq!(waits[10], (0, false));
+        }
     }
 
     #[tokio::test]
@@ -408,6 +549,8 @@ mod tests {
     enum Step {
         /// A stream error after this long.
         Drop(Duration),
+        /// No connection, after this long.
+        Unreachable(Duration),
         ToolCall,
         Reply,
     }
@@ -428,6 +571,7 @@ mod tests {
         }
 
         fn complete(&self, request: CompletionRequest) -> CompletionStream {
+            crate::tool_pairs::assert_tool_pairs(&request.messages);
             let mut requests = self.requests.lock().unwrap();
             let step = self.steps[requests.len()];
             requests.push((
@@ -440,6 +584,10 @@ mod tests {
                     Step::Drop(after) => {
                         tokio::time::sleep(after).await;
                         yield Err(LlmError::classify("LLM provider stream error (502): Network connection lost").into());
+                    }
+                    Step::Unreachable(after) => {
+                        tokio::time::sleep(after).await;
+                        yield Err(unreachable(false));
                     }
                     Step::ToolCall => {
                         yield Ok(StreamEvent::ToolCallStart { index: 0, id: "call".into(), name: "noop".into() });
@@ -561,5 +709,12 @@ mod tests {
             statuses.iter().all(|text| !text.contains("smaller steps")),
             "{statuses:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_out_of_reach_does_not_lower_reasoning() {
+        let long = Step::Unreachable(Duration::from_secs(120));
+        let (provider, _, _) = run_with_steps(vec![long, long, Step::Reply]).await;
+        assert_eq!(levels(&provider), [ReasoningLevel::High; 3]);
     }
 }

@@ -550,45 +550,56 @@ impl ToolResult {
         }
     }
 
-    /// Truncate output to fit within byte and line limits.
-    /// Appends `\n[truncated]` when the output was cut.
+    /// Cut the output to a byte and a line limit. Half of each limit goes to
+    /// the start and half to the end, since a command ends with its errors. A
+    /// marker between them, on top of the limits, says how much is left out.
     pub fn truncate_output(&mut self, max_bytes: usize, max_lines: usize) {
         let output = self.output();
         let content = match self {
             Self::Success { content, .. } | Self::Failure { content, .. } => content,
             Self::Interrupt { .. } => return,
         };
-        if output.len() <= max_bytes && max_lines == usize::MAX {
+        let mut head = output.len();
+        let mut tail = 0;
+        if output.len() > max_bytes {
+            head = output.floor_char_boundary(max_bytes.div_ceil(2));
+            tail = output.ceil_char_boundary(output.len() - max_bytes / 2);
+        }
+        if output.lines().count() > max_lines {
+            let end_of_line = |lines: usize| match lines.checked_sub(1) {
+                Some(last) => output
+                    .match_indices('\n')
+                    .nth(last)
+                    .map_or(output.len(), |(index, _)| index + 1),
+                None => 0,
+            };
+            head = head.min(end_of_line(max_lines.div_ceil(2)));
+            tail = tail.max(end_of_line(output.lines().count() - max_lines / 2));
+        }
+        if tail <= head {
             return;
         }
-        let byte_cut = output.floor_char_boundary(max_bytes);
-        let line_cut = if max_lines == 0 {
-            0
+        let newline = if output[..head].ends_with('\n') {
+            ""
         } else {
-            output
-                .match_indices('\n')
-                .nth(max_lines - 1)
-                .map(|(index, _)| index)
-                .unwrap_or(output.len())
+            "\n"
         };
-        let cut = byte_cut.min(line_cut);
-        if cut >= output.len() {
-            return;
-        }
-        let mut remaining = cut;
+        let marker = format!("{newline}[truncated: {} bytes left out]\n", tail - head);
+        let mut start = 0;
         let mut marked = false;
         for part in content {
-            if let ContentPart::Text { text } = part {
-                if marked {
-                    text.clear();
-                } else if text.len() > remaining {
-                    text.truncate(remaining);
-                    text.push_str("\n[truncated]");
-                    marked = true;
-                } else {
-                    remaining -= text.len();
-                }
+            let ContentPart::Text { text } = part else {
+                continue;
+            };
+            let end = start + text.len();
+            let kept_head = head.clamp(start, end) - start;
+            let kept_tail = tail.clamp(start, end) - start;
+            if kept_head < kept_tail {
+                let marker = if marked { "" } else { marker.as_str() };
+                text.replace_range(kept_head..kept_tail, marker);
+                marked = true;
             }
+            start = end;
         }
     }
 }
@@ -813,6 +824,7 @@ pub struct ToolContext<'a> {
     /// Optional channel for streaming incremental output during execution.
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     background_request: Option<&'a BackgroundRequest>,
+    max_output_bytes: Option<usize>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -832,6 +844,7 @@ impl<'a> ToolContext<'a> {
             cancel_token,
             progress_tx: None,
             background_request: None,
+            max_output_bytes: None,
         }
     }
 
@@ -861,6 +874,13 @@ impl<'a> ToolContext<'a> {
 
     pub fn background_request(&self) -> Option<&BackgroundRequest> {
         self.background_request
+    }
+
+    /// The registry's own limit on a result, set with
+    /// [`ToolRegistry::set_max_output_bytes`]. A tool that can continue in a
+    /// later call can stop there, before its result is cut.
+    pub fn max_output_bytes(&self) -> Option<usize> {
+        self.max_output_bytes
     }
 
     /// Clone the live output destination when execution moves to an owned task.
@@ -936,6 +956,7 @@ pub struct ToolRegistry {
     truncate_on_overflow: bool,
     output_dir: Arc<OutputDir>,
     gate: Option<Arc<dyn ToolGate>>,
+    max_output_bytes: Option<usize>,
 }
 
 /// Temp directory for oversized tool output, created on first use and
@@ -966,6 +987,7 @@ impl ToolRegistry {
             truncate_on_overflow: false,
             output_dir: Arc::default(),
             gate: None,
+            max_output_bytes: None,
         }
     }
 
@@ -986,6 +1008,13 @@ impl ToolRegistry {
     /// the registry and all its clones are dropped.
     pub fn set_truncate_on_overflow(&mut self, enabled: bool) {
         self.truncate_on_overflow = enabled;
+    }
+
+    /// Limit every result to `limit` bytes, on top of each tool's own
+    /// [`max_output_bytes`](Tool::max_output_bytes). Clones of the registry
+    /// keep it. Default: `None`.
+    pub fn set_max_output_bytes(&mut self, limit: Option<usize>) {
+        self.max_output_bytes = limit;
     }
 
     /// Register a tool (replaces existing tool with same name).
@@ -1131,6 +1160,7 @@ impl ToolRegistry {
         let child_token = cancel_token.child_token();
         let ctx = ToolContext {
             cancel_token: &child_token,
+            max_output_bytes: self.max_output_bytes,
             ..ctx
         };
         let fut = tool.execute(ctx);
@@ -1175,7 +1205,8 @@ impl ToolRegistry {
         self.enforce_output_limits(
             &call.id,
             result,
-            tool.max_output_bytes(),
+            tool.max_output_bytes()
+                .min(self.max_output_bytes.unwrap_or(usize::MAX)),
             tool.max_output_lines(),
         )
         .await
@@ -1274,13 +1305,13 @@ async fn pass_gate(
 impl ToolRegistry {
     /// Enforce output size limits on a tool result.
     ///
-    /// Oversized output is cut to the limits. Unless the registry opts into
+    /// Oversized output is cut to the limits, keeping its start and its end. Unless the registry opts into
     /// [`set_truncate_on_overflow`](ToolRegistry::set_truncate_on_overflow), the
     /// full output is first saved to a new file in the registry's temp directory,
     /// whose path ends the preview,
     /// so the agent can read or search it. If that file cannot be written, a
     /// successful result becomes a failure asking for narrower arguments. A
-    /// failure keeps its start (such as an exit code) either way.
+    /// failure keeps its start (such as an exit code) and its end either way.
     ///
     /// A result that kept its complete output with
     /// [`ToolResult::with_full_output`] has that output saved the same way,
@@ -1401,8 +1432,11 @@ mod tests {
             .await;
         assert!(!result.is_success());
         let output = result.output();
-        assert!(output.len() < 70, "{output}");
-        assert!(output.ends_with("[truncated]"), "{output}");
+        assert!(output.len() < 90, "{output}");
+        assert!(
+            output.contains("[truncated: 150 bytes left out]"),
+            "{output}"
+        );
     }
 
     #[tokio::test]
@@ -1421,8 +1455,8 @@ mod tests {
             assert_eq!(result.is_success(), was_success);
 
             let output = result.output();
-            assert!(output.starts_with(&"line\n".repeat(9)), "{output}");
-            assert!(output.contains("[truncated]"), "{output}");
+            assert_eq!(output.matches("line\n").count(), 10, "{output}");
+            assert!(output.contains("[truncated: "), "{output}");
             assert!(output.contains("(500 bytes, 100 lines)"), "{output}");
 
             let path = saved_path(&output);
@@ -1487,7 +1521,13 @@ mod tests {
             .enforce_output_limits("call", result, 3, usize::MAX)
             .await;
         assert!(result.is_success());
-        assert!(result.output().starts_with("ab\n[truncated]"));
+        assert!(
+            result
+                .output()
+                .starts_with("ab\n[truncated: 4 bytes left out]\nz\n[full output"),
+            "{}",
+            result.output()
+        );
         assert!(
             matches!(&result.content()[1], ContentPart::Image { data, .. } if data == "encoded")
         );
@@ -1515,6 +1555,32 @@ mod tests {
         assert!(!result.is_success());
         assert_eq!(result.output(), "failed details");
         assert_eq!(result.content().len(), 3);
+    }
+
+    #[test]
+    fn a_cut_keeps_the_start_and_the_end_on_character_boundaries() {
+        let cut = |text: &str, bytes, lines| {
+            let mut result = ToolResult::failure("call", text);
+            result.truncate_output(bytes, lines);
+            result.output()
+        };
+        assert_eq!(
+            cut("first ééééé last", 14, usize::MAX),
+            "first \n[truncated: 8 bytes left out]\né last"
+        );
+        assert_eq!(
+            cut("1\n2\n3\n4\n5\n6\n", usize::MAX, 3),
+            "1\n2\n[truncated: 6 bytes left out]\n6\n"
+        );
+        assert_eq!(cut("1\n2\n3\n", usize::MAX, 3), "1\n2\n3\n");
+        assert_eq!(
+            cut("abc", 0, usize::MAX),
+            "\n[truncated: 3 bytes left out]\n"
+        );
+        assert_eq!(
+            cut("a\nb", usize::MAX, 0),
+            "\n[truncated: 3 bytes left out]\n"
+        );
     }
 
     #[tokio::test]

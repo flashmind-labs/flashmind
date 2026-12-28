@@ -3,6 +3,11 @@
 //! Provides four tools that expose skill functionality to the agent:
 //! [`SkillListTool`], [`SkillLoadTool`], [`SkillRunTool`], and [`SkillInstallTool`].
 
+#![allow(
+    clippy::await_holding_invalid_type,
+    reason = "the registry changes rarely"
+)]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

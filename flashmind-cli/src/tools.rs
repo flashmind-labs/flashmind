@@ -19,6 +19,7 @@ use tokio::sync::{
 
 use crate::config::Config;
 use crate::file_tools::register_file_tools;
+use crate::instructions::{global_level, is_claude_model, project_instructions};
 use crate::paths::{claude_config_dir, config_dir, data_dir};
 use flashmind_tools::lsp::{LspManager, LspTool};
 
@@ -105,6 +106,10 @@ pub struct ToolSetup {
     pub jobs: Jobs,
 }
 
+/// The most bytes of one tool result the model gets, about 16,000 tokens. The
+/// rest is in a file the result names, or in a later part of the file read.
+const MAX_RESULT_BYTES: usize = 64 * 1024;
+
 pub fn skill_instructions(index: &str, can_load: bool) -> String {
     if index.is_empty() || !can_load {
         return String::new();
@@ -150,7 +155,10 @@ async fn build_coding_tools(
     let manager = Arc::new(
         AgentManager::new(config.max_agents(), 2)
             .with_event_sender(sender)
-            .with_compaction_override(config.compaction_override),
+            .with_compaction_override(config.compaction_override)
+            .with_project_instructions(|cwd, model| {
+                project_instructions(cwd, global_level(), is_claude_model(model))
+            }),
     );
     let lsp = Arc::new(LspManager::with_servers(config.lsp.clone()));
     let mut builder = ToolBuilder::new()
@@ -194,7 +202,7 @@ async fn build_coding_tools(
     registry.register(Arc::new(exec.process_tool()));
     registry.register(Arc::new(exec));
     // Names other harnesses use for their shell tool.
-    for alias in ["bash_exec", "bash", "command"] {
+    for alias in crate::command_rules::EXEC_ALIASES {
         registry.alias(alias, "exec");
     }
     registry.alias("codemode", "js");
@@ -204,6 +212,7 @@ async fn build_coding_tools(
         provider: skill_provider.clone(),
     }));
     registry.alias("load_skill", "skill_load");
+    registry.set_max_output_bytes(Some(MAX_RESULT_BYTES));
     sync.sync(&mut registry).await;
     ToolSetup {
         subagents: manager,
@@ -357,6 +366,7 @@ mod tests {
     use super::*;
     use flashmind_core::CancellationToken;
     use flashmind_llm::OllamaProvider;
+    use flashmind_types::tool::ToolContext;
     use flashmind_types::{
         CompletionRequest, CompletionStream, FinishReason, Provider, Role, SessionId, StreamEvent,
         TokenUsage, ToolCall,
@@ -590,6 +600,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn subagents_get_the_project_instructions_of_their_directory() {
+        let provider = Arc::new(UsageProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let llm = AgentLlmConfig::new("openrouter:openai/example".parse().unwrap());
+        let skills = Arc::new(RwLock::new(
+            DiskSkillProvider::discover(vec![]).await.unwrap(),
+        ));
+        let ToolSetup {
+            subagents,
+            registry,
+            ..
+        } = build_coding_tools(&Config::default(), provider.clone(), llm.clone(), skills).await;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["first", "second"] {
+            let cwd = dir.path().join(name);
+            std::fs::create_dir(&cwd).unwrap();
+            std::fs::write(cwd.join("AGENTS.md"), format!("Rules of {name}.")).unwrap();
+            let call = ToolCall {
+                id: name.into(),
+                name: "delegate".into(),
+                arguments: json!({"task": "Example task.", "name": name}),
+            };
+            let cancel = CancellationToken::new();
+            let ctx = ToolContext::new(&call.id, call.arguments.clone(), Some(&cwd), &cancel)
+                .with_llm(&llm);
+            let result = registry.execute_in_context(&call, ctx).await;
+            assert!(result.is_success(), "{}", result.output());
+            let worker = subagents.resolve(name).await.unwrap();
+            subagents.wait(worker).await.unwrap();
+        }
+
+        let requests = provider.requests.lock().unwrap();
+        let count = |request: usize, text: &str| {
+            let system = requests[request]
+                .messages
+                .iter()
+                .find(|message| message.role == Role::System)
+                .unwrap();
+            system.content.matches(text).count()
+        };
+        assert_eq!(requests.len(), 2);
+        assert_eq!(count(0, "Rules of first."), 1);
+        assert_eq!(count(0, "Rules of second."), 0);
+        assert_eq!(count(1, "Rules of first."), 0);
+        assert_eq!(count(1, "Rules of second."), 1);
+    }
+
+    #[tokio::test]
+    async fn no_tool_result_is_larger_than_the_limit() {
+        let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
+        let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
+        let skills = Arc::new(RwLock::new(
+            DiskSkillProvider::discover(vec![]).await.unwrap(),
+        ));
+        let ToolSetup { registry, .. } =
+            build_coding_tools(&Config::default(), provider, llm, skills).await;
+        let call = ToolCall {
+            id: "shell".into(),
+            name: "exec".into(),
+            arguments: json!({"command": "for i in $(seq 1000); do printf '%0200d\\n' $i; done", "tail": 1000}),
+        };
+        let cwd = tempfile::tempdir().unwrap().path().to_path_buf();
+        let result = registry
+            .execute(&call, Some(&cwd), &CancellationToken::new())
+            .await;
+        let output = result.output();
+        assert!(output.len() < 65 * 1024, "{}", output.len());
+        assert!(output.contains("001000\n[full output ("));
+    }
+
+    #[tokio::test]
     async fn shell_commands_run_without_permission_prompts() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         for source in ["", "command_allowlist = []"] {
@@ -729,6 +811,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_invalid_type, reason = "nothing else uses it")]
     async fn skill_load_uses_the_shared_provider_and_reports_missing_skills() {
         let dir = tempfile::tempdir().unwrap();
         let skill_dir = dir.path().join("example");

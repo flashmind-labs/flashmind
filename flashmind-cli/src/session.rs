@@ -585,6 +585,15 @@ pub(crate) fn skill_prompt(name: &str, args: &str) -> String {
     }
 }
 
+/// What the user typed to get the message `prompt` with the skill `name`.
+pub(crate) fn typed_skill(name: &str, prompt: &str) -> String {
+    if prompt == skill_prompt(name, "") {
+        format!("/{name}")
+    } else {
+        format!("/{name} {prompt}")
+    }
+}
+
 fn is_skill(entry: &ConversationEntry) -> bool {
     matches!(&entry.kind, EntryKind::Developer { content, tag: None, .. } if skill_entry(content).is_some())
 }
@@ -1078,6 +1087,99 @@ mod tests {
         );
     }
 
+    /// A checkpoint made before a new message is saved after it, and says how
+    /// many lines before it are still to be read.
+    #[tokio::test]
+    async fn a_native_checkpoint_reloads_with_the_message_that_came_before_it() {
+        use async_trait::async_trait;
+        use flashmind_core::{Agent, AgentRun, CancellationToken, RunBoundary};
+        use flashmind_types::{
+            AgentInput, CompletionRequest, CompletionStream, FinishReason, LlmProvider,
+            NativeCompaction, NativeReasoningFormat, Provider, ReasoningDetails, StreamEvent,
+            TokenUsage,
+        };
+        use futures_util::stream;
+
+        struct Native;
+        #[async_trait]
+        impl LlmProvider for Native {
+            fn name(&self) -> &str {
+                "native"
+            }
+            fn provider(&self) -> Provider {
+                Provider::OpenAi
+            }
+            async fn context_window(&self, _: &Model) -> Option<u32> {
+                Some(100_000)
+            }
+            fn complete(&self, _: CompletionRequest) -> CompletionStream {
+                Box::pin(stream::iter([
+                    Ok(StreamEvent::ContentDelta("answer".into())),
+                    Ok(StreamEvent::Usage(TokenUsage {
+                        prompt_tokens: 80_000,
+                        ..TokenUsage::default()
+                    })),
+                    Ok(StreamEvent::Finished(FinishReason::Stop)),
+                ]))
+            }
+            async fn compact(
+                &self,
+                _: CompletionRequest,
+                _: &str,
+            ) -> Result<Option<NativeCompaction>> {
+                let block = serde_json::json!({"type":"compaction","encrypted_content":"opaque"});
+                Ok(Some(NativeCompaction {
+                    context: ReasoningDetails::native(
+                        NativeReasoningFormat::Responses,
+                        vec![block],
+                    ),
+                    summary: "native checkpoint".into(),
+                    usage: TokenUsage::default(),
+                }))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = open_session_directory(directory.path().join("sessions"))
+            .await
+            .unwrap();
+        let mut agent = Agent::builder(Arc::new(Native)).build().await;
+        agent.llm_mut().model = "openai:example-model".parse().unwrap();
+        let mut conversation = new_conversation("instructions");
+        let cancel = CancellationToken::new();
+        let paste = "word ".repeat(10_000);
+        let mut run = AgentRun::new(&mut conversation, AgentInput::user("old task"), None);
+        let mut again = true;
+        loop {
+            let mut step = run.advance(&mut agent, &mut conversation, &cancel);
+            while step.next().await.is_some() {}
+            let boundary = step.take_result().unwrap().unwrap();
+            drop(step);
+            // Before the request, the message is saved ahead of the checkpoint.
+            append_unsaved(&store, "example", &mut conversation)
+                .await
+                .unwrap();
+            if matches!(boundary, RunBoundary::Done(_)) {
+                if !std::mem::take(&mut again) {
+                    break;
+                }
+                run = AgentRun::new(&mut conversation, AgentInput::user(&paste), None);
+            }
+        }
+
+        let model = &agent.llm().model;
+        let live = conversation.to_messages_for_model(model);
+        let restored = load_conversation_from(&store, "example", "instructions")
+            .await
+            .unwrap()
+            .to_messages_for_model(model);
+        for messages in [&live, &restored] {
+            let contents: Vec<_> = messages.iter().map(|m| m.content.as_str()).collect();
+            assert_eq!(contents, ["instructions", "", &paste, "answer"]);
+            assert!(!messages[1].reasoning_details.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn native_compaction_checkpoints_survive_database_reload_and_the_transcript_keeps_history()
      {
@@ -1151,13 +1253,9 @@ mod tests {
             assert_eq!(messages[1].reasoning_details, expected);
             let other =
                 restored.to_messages_for_model(&"openrouter:example/other-model".parse().unwrap());
-            assert_eq!(
-                other
-                    .iter()
-                    .map(|message| message.content.as_str())
-                    .collect::<Vec<_>>(),
-                ["original instructions", "native checkpoint"]
-            );
+            assert_eq!(other.len(), 2);
+            assert!(other[1].content.starts_with("native checkpoint"));
+            assert!(other[1].content.contains("original task"));
             let transcript: Vec<_> = store
                 .load("example")
                 .await
@@ -1166,14 +1264,18 @@ mod tests {
                 .map(|entry| entry.content)
                 .collect();
             assert_eq!(
-                &transcript[..4],
-                [
-                    "original instructions",
-                    "original task",
-                    "original answer",
-                    "native checkpoint"
-                ]
+                &transcript[..3],
+                ["original instructions", "original task", "original answer"]
             );
+            assert!(transcript[3].starts_with("native checkpoint"));
+            let shown = crate::interactive::conversation_display_events(restored.entries());
+            let status = shown.into_iter().find_map(|event| match event {
+                flashmind_tui::widgets::repl::HistoryEvent::Agent(
+                    flashmind_types::AgentEvent::Status(text),
+                ) => Some(text),
+                _ => None,
+            });
+            assert_eq!(status.as_deref(), Some("native checkpoint"));
         }
     }
 

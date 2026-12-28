@@ -17,7 +17,10 @@ use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt};
 
 use crate::wire_types::{StreamChunk, StreamToolCallDelta};
-use flashmind_types::{FinishReason, LlmError, LlmErrorKind, Model, StreamEvent, TokenUsage};
+use flashmind_types::{
+    FinishReason, LlmError, LlmErrorKind, Model, ProviderUnreachable, StreamEvent, TokenUsage,
+};
+use url::{Host, Url};
 
 /// How long a stream may wait before answer or tool output begins (reset by reasoning chunks).
 pub(crate) const DEFAULT_STREAM_START_TIMEOUT: Duration = Duration::from_secs(600);
@@ -690,17 +693,49 @@ pub(crate) fn process_sse_events(
     }
 }
 
+/// Whether a server answered and the TLS handshake with it failed, for example
+/// over its certificate.
+fn is_tls_failure(error: &reqwest::Error) -> bool {
+    let mut cause = std::error::Error::source(error);
+    while let Some(error) = cause {
+        if error.is::<rustls::Error>() {
+            return true;
+        }
+        // An I/O error leaves the error it wraps out of its source.
+        let wrapped = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref);
+        cause = match wrapped {
+            Some(error) => Some(error),
+            None => error.source(),
+        };
+    }
+    false
+}
+
 pub(crate) fn completion_request_error(provider: &str, source: anyhow::Error) -> anyhow::Error {
-    let kind = if source
-        .downcast_ref::<reqwest::Error>()
-        .is_some_and(reqwest::Error::is_builder)
-    {
+    let request = source.downcast_ref::<reqwest::Error>();
+    let kind = if request.is_some_and(reqwest::Error::is_builder) {
         LlmErrorKind::Other
     } else {
         LlmErrorKind::StreamError
     };
+    let unreachable = request
+        .filter(|error| error.is_connect() && !is_tls_failure(error))
+        .map(|error| ProviderUnreachable {
+            local: match error.url().and_then(Url::host) {
+                Some(Host::Domain(name)) => name == "localhost",
+                Some(Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            },
+        });
     let message = format!("{provider} error: Request failed: {source}");
-    source.context(LlmError::new(kind, message))
+    match unreachable {
+        Some(unreachable) => source.context(unreachable),
+        None => source,
+    }
+    .context(LlmError::new(kind, message))
 }
 
 #[cfg(test)]

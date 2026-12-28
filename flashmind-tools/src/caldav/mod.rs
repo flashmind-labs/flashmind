@@ -96,6 +96,10 @@ impl CalDavClient {
     /// Retrieve a valid OAuth access token, refreshing if necessary.
     ///
     /// The lock is held during a refresh, so concurrent callers share one.
+    #[allow(
+        clippy::await_holding_invalid_type,
+        reason = "callers share one refresh"
+    )]
     async fn access_token(&self) -> Result<String> {
         let mut guard = self.token.lock().await;
         if let Some(tok) = guard.as_ref()

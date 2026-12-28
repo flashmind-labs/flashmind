@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::deferred::Native;
 use crate::http::{error_body, error_stream, send_stream_with_retry};
-use crate::sse::{StreamWatchdog, stream_timeouts_for_model};
+use crate::sse::{StreamWatchdog, completion_request_error, stream_timeouts_for_model};
 
 /// Supplies an authorization token, refreshing it when necessary.
 #[async_trait]
@@ -188,7 +188,8 @@ impl LlmProvider for ResponsesProvider {
                         .bearer_auth(token.expose_secret())
                         .json(&body)
                 })
-                .await?;
+                .await
+                .map_err(|error| completion_request_error("openai", error))?;
                 let status = response.status();
                 if status.is_success() {
                     break response;
@@ -1502,5 +1503,12 @@ mod tests {
             error.downcast_ref::<LlmError>().unwrap().kind,
             LlmErrorKind::ContentFiltered
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_provider_can_be_tried_again() {
+        let mut provider = ResponsesProvider::new(Arc::new(TestToken));
+        provider.base_url = crate::test_server::refused_url().await;
+        crate::test_server::assert_unreachable(&provider, "openai:example-model").await;
     }
 }

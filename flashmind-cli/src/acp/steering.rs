@@ -16,7 +16,7 @@ use flashmind_core::{CancellationToken, ConversationEntry};
 use flashmind_types::ContentPart;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::lock;
 
@@ -139,6 +139,8 @@ impl Pending {
 #[derive(Default)]
 pub(super) struct State {
     active: Option<Active>,
+    /// Whether a turn has input to take.
+    waiting: watch::Sender<bool>,
 }
 
 struct Active {
@@ -167,7 +169,13 @@ impl State {
             active.bytes += pending.bytes;
             active.pending.push_back(pending);
         }
+        self.signal();
         Ok(None)
+    }
+
+    fn signal(&self) {
+        let waiting = self.active.as_ref().is_some_and(|a| !a.pending.is_empty());
+        self.waiting.send_replace(waiting);
     }
 
     /// Gives back the input whose request the client cancelled. Input a turn
@@ -176,6 +184,7 @@ impl State {
         if let Some(active) = &mut self.active {
             active.reject_cancelled();
         }
+        self.signal();
     }
 }
 
@@ -198,12 +207,20 @@ pub(super) struct Turn(Arc<Mutex<State>>);
 
 impl Turn {
     pub fn begin(state: Arc<Mutex<State>>, cancel: CancellationToken) -> Self {
-        lock(&state).active = Some(Active {
+        let mut started = lock(&state);
+        started.active = Some(Active {
             cancel,
             pending: VecDeque::new(),
             bytes: 0,
         });
+        started.signal();
+        drop(started);
         Self(state)
+    }
+
+    /// Whether [`take_pending`](Self::take_pending) has input to give.
+    pub fn input_waiting(&self) -> watch::Receiver<bool> {
+        lock(&self.0).waiting.subscribe()
     }
 
     /// Insert only before a model request or after all tools and compaction.
@@ -225,7 +242,9 @@ impl Turn {
             return VecDeque::new();
         }
         active.bytes = 0;
-        std::mem::take(&mut active.pending)
+        let pending = std::mem::take(&mut active.pending);
+        state.signal();
+        pending
     }
 }
 

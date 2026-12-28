@@ -95,6 +95,7 @@ impl CronStore for TomlCronStore {
         Ok(data.jobs.into_iter().find(|j| j.id == id))
     }
 
+    #[allow(clippy::await_holding_invalid_type, reason = "one writer of the file")]
     async fn upsert(&self, job: &CronJob) -> anyhow::Result<()> {
         let _guard = self.lock.lock().await;
         let mut data = self.read_file().await?;
@@ -106,6 +107,7 @@ impl CronStore for TomlCronStore {
         self.write_file(&data).await
     }
 
+    #[allow(clippy::await_holding_invalid_type, reason = "one writer of the file")]
     async fn delete(&self, id: uuid::Uuid) -> anyhow::Result<bool> {
         let _guard = self.lock.lock().await;
         let mut data = self.read_file().await?;

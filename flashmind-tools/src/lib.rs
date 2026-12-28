@@ -62,6 +62,7 @@ pub mod utils;
 pub mod file_diff;
 pub mod protected;
 pub mod search_cache;
+pub mod shell_words;
 
 // Simple tools
 pub mod json_query;

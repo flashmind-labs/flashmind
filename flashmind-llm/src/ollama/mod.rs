@@ -27,7 +27,7 @@ use serde::Deserialize;
 use crate::http::{
     RequestTimer, error_body, http_client_builder, send_stream_with_retry, streaming_client_builder,
 };
-use crate::sse::{StreamWatchdog, stream_timeouts_for_model};
+use crate::sse::{StreamWatchdog, completion_request_error, stream_timeouts_for_model};
 use flashmind_types::{
     CompletionRequest, CompletionStream, FinishReason, LlmError, LlmErrorKind, LlmProvider,
     ModelCapabilities, ModelInfo, ModelPricing, StreamEvent, TokenUsage,
@@ -110,7 +110,9 @@ async fn send_with_retry_helper(
 ) -> anyhow::Result<reqwest::Response> {
     let url_clone = url.clone();
 
-    let response = send_stream_with_retry(|| client.post(url_clone.clone()).json(request)).await?;
+    let response = send_stream_with_retry(|| client.post(url_clone.clone()).json(request))
+        .await
+        .map_err(|error| completion_request_error("ollama", error))?;
 
     let status = response.status();
 
@@ -494,5 +496,12 @@ mod tests {
     fn test_ollama_with_num_ctx() {
         let provider = OllamaProvider::new(None, Some(128000)).unwrap();
         assert_eq!(provider.num_ctx, Some(128000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_provider_can_be_tried_again() {
+        let url = crate::test_server::refused_url().await;
+        let provider = OllamaProvider::new(Some(url), None).unwrap();
+        crate::test_server::assert_unreachable(&provider, "ollama:example-model").await;
     }
 }

@@ -7,8 +7,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{ArgGroup, Args, Subcommand};
-use flashmind_tools::mcp::session::{SessionServerConfig, SessionTransport, valid_name};
-use flashmind_tools::mcp::{McpAuthRequired, McpConfigProvider, McpDiskConfig};
+use flashmind_tools::mcp::session::{
+    ServerFailure, SessionServerConfig, SessionTransport, valid_name,
+};
+use flashmind_tools::mcp::{
+    McpAuthRequired, McpConfigProvider, McpDiskConfig, without_url_details,
+};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, value};
 use url::Url;
 
@@ -117,7 +121,9 @@ pub(crate) async fn run(args: McpArgs) -> Result<()> {
             credentials()?.delete_config(&name).await?;
             println!("Removed MCP server '{name}'.");
         }
-        McpCommand::Login { name } => login::run(&name).await?,
+        McpCommand::Login { name } => login::run(&name)
+            .await
+            .map_err(|error| anyhow::anyhow!(without_url_details(&format!("{error:#}"))))?,
         McpCommand::Logout { name } => {
             let credentials = credentials()?;
             ensure!(
@@ -160,6 +166,16 @@ pub(crate) async fn explain(error: anyhow::Error) -> anyhow::Error {
     } else {
         anyhow::anyhow!("MCP server '{server}' needs a sign-in. Run: flsh mcp login {server}")
     }
+}
+
+/// What to tell the user about each server the session goes on without.
+pub(crate) async fn describe_failures(failures: Vec<ServerFailure>) -> Vec<String> {
+    let mut messages = Vec::new();
+    for ServerFailure { server, error } in failures {
+        let error = explain(error).await;
+        messages.push(format!("Going on without MCP server '{server}': {error:#}"));
+    }
+    messages
 }
 
 fn parse_env(arg: &str) -> Result<(String, String), String> {

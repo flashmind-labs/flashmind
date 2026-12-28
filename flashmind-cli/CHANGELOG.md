@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `[[command_rules]]` in `config.toml` allow, ask about or deny shell commands
+  by their first words.
+- `required` for an MCP server, to stop when it does not start.
+- A notification when a turn ends, or a command waits for your answer, while
+  the terminal is not focused. `notifications = false` turns it off.
+- `--json` output starts with a line that names the session.
+- Unknown settings in `config.toml` are named at startup.
+- Subagents follow the project's `AGENTS.md` and `CLAUDE.md` files.
+
+### Changed
+
+- Shell commands that the model runs do not get your provider keys. Set
+  `shell_api_keys = true` to pass them on. Configured keys are redacted from
+  command output, and the file tools cannot open `config.toml` or saved
+  sign-ins.
+- MCP servers start in parallel, and one that fails no longer ends the session.
+- Compaction keeps your recent messages word for word, and summarizes a very
+  long history in parts instead of dropping its oldest entries.
+- flsh compacts before a request that would not fit. After a switch to a
+  smaller model, the previous model writes the summary.
+- Interactive sessions wait for the network to come back. Editor sessions stop
+  waiting after about 30 minutes.
+- A message sent during a retry wait is delivered at once.
+- A tool result is limited to 64 KiB. Its start and end are kept, and the full
+  output is saved to a file.
+- A command that moves to the background shows its output so far.
+- `/undo` gives your message back for editing.
+- An `AGENTS.md` or `CLAUDE.md` file over 32 KiB is cut, with a note to read
+  the rest.
+
+### Fixed
+
+- Losing the network no longer removes attachments from the conversation.
+- Compaction no longer drops the previous summary.
+- flsh saves `config.toml` readable only by you, and a failed save no longer
+  empties it.
+- `flsh setup` no longer saves keys that come from the environment.
+- Dangerous commands are found inside control flow and substitutions, and no
+  longer in quoted text.
+- Interactive chat no longer sends project instructions twice.
+- An MCP server that is down is no longer reported as needing a sign-in.
+- A file that is not an image no longer enters the conversation as one.
+
 ## 0.4.17 - 2026-12-19
 
 ### Added

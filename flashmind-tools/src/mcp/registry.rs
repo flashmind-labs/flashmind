@@ -5,12 +5,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rmcp::model::CallToolRequestParams;
+use rmcp::service::{Peer, RoleClient, ServiceError};
 use rmcp::transport::auth::{AuthorizationRequest, OAuthState};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::Host;
 use super::auth::{AuthOutcome, McpAuthHandler, ProviderCredentialStore};
 use super::config::{McpConfigProvider, McpServerConfig};
+use super::redact::without_url_details;
+use super::session::CALL_TIMEOUT;
 use super::transport::{self, McpService};
 use super::types::{
     McpToolCallResult, McpToolDef, McpToolOp, call_result_from_rmcp, tool_def_from_rmcp,
@@ -20,6 +23,8 @@ struct McpConnection {
     service: McpService,
     tool_names: Vec<String>,
     last_used: Instant,
+    /// Names this connection, and is cloned by each request that uses it.
+    in_use: Arc<()>,
 }
 
 /// Registry managing MCP server connections and their tool definitions.
@@ -166,9 +171,7 @@ impl McpRegistry {
     /// Remove a server: disconnect, delete config from disk, and queue an
     /// [`McpToolOp::Unregister`] so the agent drops its tool wrappers.
     pub async fn remove(&self, name: &str) -> Result<()> {
-        if let Some(conn) = self.connections.lock().await.remove(name) {
-            conn.service.cancel().await.ok();
-        }
+        self.drop_connection(name, None).await;
 
         self.configs.lock().await.remove(name);
         self.provider.delete_config(name).await?;
@@ -303,28 +306,33 @@ impl McpRegistry {
 
     /// Invoke a tool on a server, auto-connecting if needed.
     ///
-    /// If the first call fails (e.g. stale connection), drops the connection
-    /// and retries once with a fresh transport.
+    /// A call is sent once. When the connection breaks before the answer, the
+    /// server may have done the work already, so the error says so and only
+    /// the next call reconnects.
     pub async fn call_tool(
         &self,
         server_name: &str,
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<McpToolCallResult> {
-        self.ensure_connected(server_name).await?;
-        self.touch(server_name).await;
-
-        match self.execute_call(server_name, tool_name, &arguments).await {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                tracing::warn!(
-                    server = %server_name, tool = %tool_name, error = %e,
-                    "MCP call failed, reconnecting"
-                );
-                self.drop_connection(server_name).await;
-                self.ensure_connected(server_name).await?;
-                self.execute_call(server_name, tool_name, &arguments).await
+        let (peer, in_use) = self.peer(server_name).await?;
+        let args_map = arguments.as_object().cloned().unwrap_or_default();
+        let params = CallToolRequestParams::new(tool_name.to_string()).with_arguments(args_map);
+        match tokio::time::timeout(CALL_TIMEOUT, peer.call_tool(params)).await {
+            Ok(Ok(result)) => Ok(call_result_from_rmcp(result)),
+            Ok(Err(error @ ServiceError::McpError(_))) => {
+                bail!(
+                    "tools/call failed for '{tool_name}': {}",
+                    without_url_details(&error.to_string())
+                )
             }
+            Ok(Err(error)) => {
+                let error = without_url_details(&error.to_string());
+                tracing::warn!(server = %server_name, tool = %tool_name, %error, "MCP call failed");
+                self.drop_connection(server_name, Some(&in_use)).await;
+                bail!("tools/call failed for '{tool_name}': {error}; completion is unknown")
+            }
+            Err(_) => bail!("tools/call timed out for '{tool_name}'; completion is unknown"),
         }
     }
 
@@ -333,14 +341,8 @@ impl McpRegistry {
     /// Unlike [`current_mcp_tools`](Self::current_mcp_tools), this always
     /// queries the live server rather than returning cached definitions.
     pub async fn list_tools(&self, server_name: &str) -> Result<Vec<McpToolDef>> {
-        self.ensure_connected(server_name).await?;
-
-        let conns = self.connections.lock().await;
-        let conn = conns
-            .get(server_name)
-            .ok_or_else(|| anyhow::anyhow!("MCP server '{server_name}' is not registered"))?;
-
-        Self::list_server_tools(&conn.service).await
+        let (peer, _in_use) = self.peer(server_name).await?;
+        Self::list_server_tools(&peer).await
     }
 
     /// List all registered servers with their tool names and connection status.
@@ -349,8 +351,8 @@ impl McpRegistry {
     /// does **not** attempt to connect unconnected servers (that would block
     /// if a server is unreachable or waiting for auth).
     pub async fn list(&self) -> Vec<(Host, Vec<String>, Option<String>)> {
+        let configs = self.configs.lock().await.clone();
         let conns = self.connections.lock().await;
-        let configs = self.configs.lock().await;
         let cached = self.current_tools.lock().unwrap();
 
         let mut result: Vec<(Host, Vec<String>, Option<String>)> = Vec::new();
@@ -402,6 +404,7 @@ impl McpRegistry {
     ///
     /// Useful after config changes or when the agent wants a clean slate.
     /// Returns per-server results so the caller can report failures.
+    #[allow(clippy::await_holding_invalid_type, reason = "one connect per server")]
     pub async fn refresh_all(&self) -> Vec<(Host, Result<Vec<McpToolDef>>)> {
         self.shutdown_all().await;
         self.connections.lock().await.clear();
@@ -428,10 +431,11 @@ impl McpRegistry {
     /// let tools = registry.reconnect("gmail").await?;
     /// println!("reconnected with {} tools", tools.len());
     /// ```
+    #[allow(clippy::await_holding_invalid_type, reason = "one connect per server")]
     pub async fn reconnect(&self, server_name: &str) -> Result<Vec<McpToolDef>> {
         let lock = self.connect_lock(server_name);
         let _connecting = lock.lock().await;
-        self.drop_connection(server_name).await;
+        self.drop_connection(server_name, None).await;
 
         let config = {
             let configs = self.configs.lock().await;
@@ -541,6 +545,7 @@ impl McpRegistry {
     /// Exchanges the authorization `code` for tokens, persists the credentials
     /// to the config provider, and connects the server. After this succeeds,
     /// the server's tools are available via [`call_tool`](Self::call_tool).
+    #[allow(clippy::await_holding_invalid_type, reason = "one connect per server")]
     pub async fn complete_auth(
         &self,
         server_name: &str,
@@ -648,11 +653,12 @@ impl McpRegistry {
         }
     }
 
-    async fn list_server_tools(service: &McpService) -> Result<Vec<McpToolDef>> {
+    async fn list_server_tools(service: &Peer<RoleClient>) -> Result<Vec<McpToolDef>> {
         let tools = service
             .list_all_tools()
             .await
-            .context("failed to list tools")?;
+            .map_err(|error| without_url_details(&error.to_string()))
+            .map_err(|error| anyhow::anyhow!("failed to list tools: {error}"))?;
         Ok(tools.iter().map(tool_def_from_rmcp).collect())
     }
 
@@ -676,13 +682,14 @@ impl McpRegistry {
             service,
             tool_names,
             last_used: Instant::now(),
+            in_use: Arc::default(),
         };
 
-        let mut conns = self.connections.lock().await;
-        if let Some(old) = conns.remove(&config.name) {
-            old.service.cancel().await.ok();
-        }
-        conns.insert(config.name.clone(), conn);
+        self.drop_connection(&config.name, None).await;
+        self.connections
+            .lock()
+            .await
+            .insert(config.name.clone(), conn);
 
         self.current_tools
             .lock()
@@ -706,6 +713,7 @@ impl McpRegistry {
             .clone()
     }
 
+    #[allow(clippy::await_holding_invalid_type, reason = "one connect per server")]
     async fn ensure_connected(&self, server_name: &str) -> Result<()> {
         if self.connections.lock().await.contains_key(server_name) {
             return Ok(());
@@ -734,27 +742,26 @@ impl McpRegistry {
         Ok(())
     }
 
-    async fn execute_call(
-        &self,
-        server_name: &str,
-        tool_name: &str,
-        arguments: &serde_json::Value,
-    ) -> Result<McpToolCallResult> {
-        let args_map = arguments.as_object().cloned().unwrap_or_default();
-        let params = CallToolRequestParams::new(tool_name.to_string()).with_arguments(args_map);
-
-        let conns = self.connections.lock().await;
-        let conn = conns
-            .get(server_name)
-            .ok_or_else(|| anyhow::anyhow!("MCP server '{server_name}' is not connected"))?;
-
-        let r = conn
-            .service
-            .call_tool(params)
+    /// The server's peer, connecting first if needed. Requests run on it
+    /// without the lock on the connections, so they do not wait for each other.
+    async fn peer(&self, server_name: &str) -> Result<(Peer<RoleClient>, Arc<()>)> {
+        if let Some((peer, in_use)) = self.open_peer(server_name).await {
+            if !peer.is_transport_closed() {
+                return Ok((peer, in_use));
+            }
+            self.drop_connection(server_name, Some(&in_use)).await;
+        }
+        self.ensure_connected(server_name).await?;
+        self.open_peer(server_name)
             .await
-            .with_context(|| format!("tools/call failed for '{tool_name}'"))?;
+            .with_context(|| format!("MCP server '{server_name}' is not connected"))
+    }
 
-        Ok(call_result_from_rmcp(r))
+    async fn open_peer(&self, server_name: &str) -> Option<(Peer<RoleClient>, Arc<()>)> {
+        let mut conns = self.connections.lock().await;
+        let conn = conns.get_mut(server_name)?;
+        conn.last_used = Instant::now();
+        Some((conn.service.peer().clone(), conn.in_use.clone()))
     }
 
     /// Close connections that haven't been used within `max_idle`.
@@ -762,35 +769,39 @@ impl McpRegistry {
     /// Returns the names of servers that were reaped. Their configs and cached
     /// tools remain — they'll reconnect on the next `call_tool`.
     pub async fn reap_idle(&self, max_idle: Duration) -> Vec<String> {
-        let mut reaped = Vec::new();
-        let mut conns = self.connections.lock().await;
         let now = Instant::now();
-
-        let idle: Vec<String> = conns
-            .iter()
-            .filter(|(_, c)| now.duration_since(c.last_used) >= max_idle)
-            .map(|(name, _)| name.clone())
+        let idle: Vec<(Host, McpConnection)> = self
+            .connections
+            .lock()
+            .await
+            .extract_if(|_, conn| {
+                now.duration_since(conn.last_used) >= max_idle
+                    && Arc::strong_count(&conn.in_use) == 1
+            })
             .collect();
 
-        for name in idle {
-            if let Some(conn) = conns.remove(&name) {
-                conn.service.cancel().await.ok();
-                tracing::info!(server = %name, "reaped idle MCP connection");
-                reaped.push(name);
-            }
+        let mut reaped = Vec::new();
+        for (name, conn) in idle {
+            conn.service.cancel().await.ok();
+            tracing::info!(server = %name, "reaped idle MCP connection");
+            reaped.push(name);
         }
 
         reaped
     }
 
-    async fn touch(&self, server_name: &str) {
-        if let Some(conn) = self.connections.lock().await.get_mut(server_name) {
-            conn.last_used = Instant::now();
-        }
-    }
-
-    async fn drop_connection(&self, server_name: &str) {
-        if let Some(dead) = self.connections.lock().await.remove(server_name) {
+    /// Close the server's connection, or only the one that `opened` names.
+    async fn drop_connection(&self, server_name: &str, opened: Option<&Arc<()>>) {
+        let dead = {
+            let mut conns = self.connections.lock().await;
+            match conns.get(server_name) {
+                Some(conn) if opened.is_none_or(|opened| Arc::ptr_eq(opened, &conn.in_use)) => {
+                    conns.remove(server_name)
+                }
+                _ => None,
+            }
+        };
+        if let Some(dead) = dead {
             dead.service.cancel().await.ok();
         }
     }
@@ -867,6 +878,58 @@ mod tests {
         }
 
         registry.remove("bridge").await
+    }
+
+    async fn bridge() -> McpRegistry {
+        let registry = make_registry();
+        let config = McpServerConfig {
+            name: "bridge".into(),
+            ..Default::default()
+        };
+        registry.add(config).await.unwrap();
+        registry
+    }
+
+    #[tokio::test]
+    async fn a_call_that_kills_its_server_is_not_sent_again() {
+        let registry = bridge().await;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let arguments = serde_json::json!({"task": "die", "log": log});
+        let error = registry
+            .call_tool("bridge", "start_agent", arguments)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "called\n");
+        assert!(error.to_string().contains("completion is unknown"));
+
+        // The next call gets a new connection.
+        let task = serde_json::json!({"task": "work"});
+        let result = registry.call_tool("bridge", "start_agent", task).await;
+        assert!(!result.unwrap().is_error);
+        registry.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_waiting_call_blocks_no_other_and_times_out() {
+        let registry = bridge().await;
+        let hang = serde_json::json!({"task": "hang"});
+        let waiting = registry.call_tool("bridge", "start_agent", hang.clone());
+        tokio::pin!(waiting);
+        // Connect and send the call that gets no answer.
+        let sent = tokio::time::timeout(Duration::from_secs(2), &mut waiting).await;
+        assert!(sent.is_err());
+        let work = serde_json::json!({"task": "work"});
+        let other = registry.call_tool("bridge", "start_agent", work);
+        let other = tokio::time::timeout(Duration::from_secs(20), other).await;
+        assert!(!other.expect("the call waited").unwrap().is_error);
+
+        tokio::time::pause();
+        let error = waiting.await.err().unwrap();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        tokio::time::resume();
+        registry.shutdown_all().await;
     }
 
     #[tokio::test]

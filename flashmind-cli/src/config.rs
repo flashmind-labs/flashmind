@@ -108,10 +108,15 @@ pub struct Config {
     /// `FIRECRAWL_API_KEY`, used when the file sets no key. Never saved.
     #[serde(skip)]
     pub(crate) env_firecrawl_key: Option<ApiKey>,
+    /// Keys in the file that are no settings, such as `openrouter.sort`.
+    #[serde(skip)]
+    pub(crate) unknown_keys: Vec<String>,
     #[serde(default)]
     pub lsp: BTreeMap<String, flashmind_tools::lsp::LanguageServerConfig>,
     #[serde(default)]
     pub mcp_servers: Vec<SessionServerConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_rules: Vec<crate::command_rules::CommandRule>,
     pub model: Option<String>,
     pub system_prompt: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
@@ -172,6 +177,10 @@ pub struct Config {
     /// Minimum display time before switching tools. `None` uses the UI default;
     /// `0` disables tool display pacing.
     pub tool_display_interval_ms: Option<u64>,
+
+    /// Send a desktop notification when a turn ends while another window has
+    /// the focus. `None` means on.
+    pub notifications: Option<bool>,
 
     /// Compact the conversation automatically; `false` waits for the context
     /// window to overflow. `None` means on. `/autocompact` saves it.
@@ -279,7 +288,20 @@ impl Config {
             Ok(saved) => collect_secrets(&saved, &mut secrets),
             Err(error) => tracing::warn!(%error, "cannot list configured keys to redact"),
         }
+        for server in &self.mcp_servers {
+            secrets.extend(flashmind_tools::mcp::secrets_in_args(&server.args));
+        }
         secrets
+    }
+
+    /// Names the settings of the file that flsh does not know.
+    pub(crate) fn unknown_keys_notice(&self) -> Option<String> {
+        (!self.unknown_keys.is_empty()).then(|| {
+            format!(
+                "config.toml has unknown settings, which are ignored: {}. Check for typos.",
+                self.unknown_keys.join(", ")
+            )
+        })
     }
 
     pub fn global_auto_compact(&self) -> AutoCompactSettings {
@@ -332,26 +354,26 @@ fn collect_secrets(value: &toml::Value, secrets: &mut Vec<String>) {
     }
 }
 
-/// Write `config.toml`, which can hold keys, readable by its owner only.
+/// Write `config.toml`, which can hold keys, readable by its owner only. The
+/// old text stays when this fails, and a link to the file stays a link.
 pub(crate) fn write_config(path: &Path, text: &str) -> Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("cannot write config: {}", path.display()))?;
-    // `mode` applies to new files only.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::io::Write::write_all(&mut file, text.as_bytes())?;
-    Ok(())
+    let write = || -> std::io::Result<()> {
+        // A link to a file that does not exist yet has no canonical path.
+        let target =
+            path.canonicalize()
+                .or_else(|error| match (path.read_link(), path.parent()) {
+                    (Ok(link), Some(dir)) => Ok(dir.join(link)),
+                    _ if error.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+                    _ => Err(error),
+                })?;
+        // Made readable by its owner only.
+        let mut file = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(&target)?;
+        Ok(())
+    };
+    write().with_context(|| format!("cannot write config: {}", path.display()))
 }
 
 const DEFAULT_CONFIG: &str = r#"# model = "ollama:llama3.2"
@@ -371,6 +393,8 @@ const DEFAULT_CONFIG: &str = r#"# model = "ollama:llama3.2"
 # hidden_skills = ["pptx", "~/.claude/skills/synced"]  # left out of the skill index, still loadable by name
 
 # shell_api_keys = true  # leave provider keys in the environment of the model's shell commands
+
+# notifications = false  # no desktop notification when a turn ends in the background
 
 # max_agents = 16  # subagents running at once; 0 for no limit
 
@@ -448,7 +472,20 @@ pub fn load_config() -> Result<Config> {
 fn parse_config_bytes(bytes: &[u8], path: &Path) -> Result<Config> {
     let text = std::str::from_utf8(bytes)
         .with_context(|| format!("invalid UTF-8 in config: {}", path.display()))?;
-    toml::from_str(text).with_context(|| format!("invalid config: {}", path.display()))
+    let mut unknown_keys = Vec::new();
+    let mut config: Config = toml::Deserializer::parse(text)
+        .and_then(|file| {
+            serde_ignored::deserialize(file, |key| {
+                // An optional table adds a `?` of its own to the path.
+                unknown_keys.push(key.to_string().replace(".?", ""));
+            })
+        })
+        .with_context(|| format!("invalid config: {}", path.display()))?;
+    config.unknown_keys = unknown_keys;
+    if let Some(notice) = config.unknown_keys_notice() {
+        tracing::warn!("{notice}");
+    }
+    Ok(config)
 }
 
 fn apply_process_env(config: Config) -> Config {
@@ -713,6 +750,43 @@ mod tests {
     }
 
     #[test]
+    fn keys_in_mcp_arguments_are_secrets() {
+        let config: Config = toml::from_str(
+            "[[mcp_servers]]\nname = 'a'\ncommand = 'b'\n\
+             args = ['--header', 'Authorization: Bearer in-a-header', '--token', 'flagged']",
+        )
+        .unwrap();
+        let secrets = config.secrets();
+        for secret in ["in-a-header", "flagged"] {
+            assert!(secrets.contains(&secret.to_owned()), "{secrets:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_cannot_be_written_is_kept_and_a_link_stays_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let target = real.join("settings.toml");
+        std::fs::write(&target, "old").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_config(&link, "new").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+
+        // The file itself can be written, but no other file beside it.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = write_config(&link, "newer");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 1);
+    }
+
+    #[test]
     fn environment_keys_outrank_config() {
         let mut config: Config = toml::from_str(
             r#"
@@ -934,6 +1008,41 @@ mod tests {
             90
         );
         assert!(toml::from_str::<Config>("[openrouter]\nstream_start_timeout_secs = 0").is_err());
+    }
+
+    #[test]
+    fn unknown_keys_are_named_and_the_default_file_has_none() {
+        let path = Path::new("config.toml");
+        let text = "max_agent = 3\nmodel = \"ollama:example\"\n\
+            [autocompact]\nenabled = true\ntoken = 5\n[providers.example]\nkey = \"x\"\n";
+        let config = parse_config_bytes(text.as_bytes(), path).unwrap();
+        assert_eq!(config.model.as_deref(), Some("ollama:example"));
+        assert_eq!(
+            config.unknown_keys,
+            ["autocompact.token", "max_agent", "providers.example.key"]
+        );
+        assert!(
+            config
+                .unknown_keys_notice()
+                .unwrap()
+                .contains(" autocompact.token, max_agent, ")
+        );
+
+        // Each example setting in the default file, as if in use.
+        let example: String = DEFAULT_CONFIG
+            .lines()
+            .filter_map(|line| line.strip_prefix("# "))
+            .filter(|line| {
+                line.starts_with('[')
+                    || line
+                        .split_once(" = ")
+                        .is_some_and(|(key, _)| !key.trim_matches('"').contains(' '))
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let config = parse_config_bytes(example.as_bytes(), path).unwrap();
+        assert_eq!(config.max_agents, Some(16));
+        assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
     }
 
     #[test]

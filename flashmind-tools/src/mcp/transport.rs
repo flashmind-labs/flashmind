@@ -9,19 +9,23 @@ use rmcp::model::{
     ServerRequest,
 };
 use rmcp::service::{
-    NotificationContext, RequestContext, RoleClient, RunningService, Service, ServiceRole,
+    ClientInitializeError, NotificationContext, RequestContext, RoleClient, RunningService,
+    Service, ServiceRole,
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::{
-    AuthClient, AuthorizationManager, CredentialStore, OAuthClientConfig, OAuthState,
+    AuthClient, AuthError, AuthorizationManager, CredentialStore, OAuthClientConfig, OAuthState,
     OAuthTokenResponse,
 };
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransportConfig, StreamableHttpError,
+};
 use rmcp::{ErrorData, ServiceExt};
 use tokio::time::timeout;
 
 use super::auth::{ProviderCredentialStore, RefreshCapturingStore, access_token_of};
 use super::config::McpConfigProvider;
+use super::redact::without_url_details;
 use super::types::McpAuthRequired;
 
 pub(super) const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -123,7 +127,8 @@ pub(crate) async fn connect_http(
         match result {
             Ok(Ok(service)) => return Ok(service),
             Ok(Err(e)) => {
-                bail!("Bearer token auth failed for '{server_name}': {e}");
+                let error = without_url_details(&format!("{e:#}"));
+                bail!("Bearer token auth failed for '{server_name}': {error}");
             }
             Err(_) => {
                 bail!("MCP connection timed out for '{server_name}' (bearer)");
@@ -131,33 +136,59 @@ pub(crate) async fn connect_http(
         }
     }
 
-    let result = timeout(
-        CONNECTION_TIMEOUT,
-        try_connect_with_credentials(provider, server_name, url, client_secret),
-    )
-    .await;
-    match result {
+    let timed_out = |_| anyhow::anyhow!("the connection timed out");
+    let stored = try_connect_with_credentials(provider, server_name, url, client_secret);
+    let stored = timeout(CONNECTION_TIMEOUT, stored).await;
+    let mut failures = Vec::new();
+    match stored.map_err(timed_out).flatten() {
         Ok(Some(service)) => return Ok(service),
         Ok(None) => {}
-        Err(_) => {
-            tracing::warn!(server = %server_name, "MCP connection timed out (credentials)");
-        }
+        Err(error) => failures.push(error),
     }
-
     if !requires_auth {
-        let result = timeout(CONNECTION_TIMEOUT, try_connect_plain(url)).await;
-        match result {
-            Ok(Some(service)) => return Ok(service),
-            Ok(None) => {}
-            Err(_) => {
-                tracing::warn!(server = %server_name, "MCP connection timed out (plain)");
-            }
+        let plain = timeout(CONNECTION_TIMEOUT, try_connect_plain(url)).await;
+        match plain.map_err(timed_out).flatten() {
+            Ok(service) => return Ok(service),
+            Err(error) => failures.push(error),
         }
     }
 
+    // A sign-in helps only when the server refused every attempt for lack of one.
+    if let Some(error) = failures.iter().find(|error| !is_refused(error)) {
+        let error = without_url_details(&format!("{error:#}"));
+        bail!("could not connect to MCP server '{server_name}': {error}");
+    }
     bail!(McpAuthRequired {
         server: server_name.to_string(),
     })
+}
+
+/// Whether the server wants a sign-in, or another one.
+fn is_refused(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<AuthError>() {
+        return matches!(
+            error,
+            AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)
+        );
+    }
+    let Some(ClientInitializeError::TransportError { error, .. }) = error.downcast_ref() else {
+        return false;
+    };
+    match error
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+    {
+        Some(
+            StreamableHttpError::AuthRequired(_)
+            | StreamableHttpError::InsufficientScope(_)
+            | StreamableHttpError::Auth(
+                AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_),
+            ),
+        ) => true,
+        // A server that refuses without saying how to sign in.
+        Some(StreamableHttpError::UnexpectedServerResponse(said)) => said.starts_with("HTTP 401"),
+        _ => false,
+    }
 }
 
 pub(crate) fn now_epoch_secs() -> u64 {
@@ -172,17 +203,17 @@ async fn try_connect_with_credentials(
     server_name: &str,
     url: &str,
     client_secret: Option<&str>,
-) -> Option<McpService> {
+) -> Result<Option<McpService>> {
     let store = ProviderCredentialStore::new(provider, server_name);
     let creds = match store.load().await {
         Ok(Some(c)) => c,
         Ok(None) => {
             tracing::debug!(server = %server_name, "no stored credentials");
-            return None;
+            return Ok(None);
         }
         Err(e) => {
             tracing::warn!(server = %server_name, error = %e, "failed to load credentials");
-            return None;
+            return Ok(None);
         }
     };
 
@@ -190,7 +221,7 @@ async fn try_connect_with_credentials(
 
     let Some(mut token_response) = creds.token_response else {
         tracing::warn!(server = %server_name, "stored credentials have no token_response");
-        return None;
+        return Ok(None);
     };
 
     // `set_credentials` resets `token_received_at` to now, masking real
@@ -216,7 +247,7 @@ async fn try_connect_with_credentials(
         if !has_refresh {
             tracing::info!(server = %server_name, "stored token expired with no refresh token");
             let _ = store.clear().await;
-            return None;
+            return Ok(None);
         }
 
         tracing::debug!(server = %server_name, "stored token expired, refreshing before connect");
@@ -237,10 +268,7 @@ async fn try_connect_with_credentials(
                 tracing::info!(server = %server_name, "refreshed OAuth token before connect");
                 token_response = new_token;
             }
-            Err(e) => {
-                tracing::warn!(server = %server_name, error = %e, "token refresh failed");
-                return None;
-            }
+            Err(e) => return Err(e.into()),
         }
     }
 
@@ -269,13 +297,7 @@ async fn try_connect_with_credentials(
     let config = StreamableHttpClientTransportConfig::with_uri(url);
     let transport = StreamableHttpClientTransport::with_client(auth_client, config);
 
-    match client_info().serve(transport).await {
-        Ok(service) => Some(service),
-        Err(e) => {
-            tracing::warn!(server = %server_name, error = %e, "connect with stored credentials failed");
-            None
-        }
-    }
+    Ok(Some(client_info().serve(transport).await?))
 }
 
 /// The server and OAuth client an authorization manager is built for.
@@ -286,36 +308,26 @@ struct OAuthTarget<'a> {
     client_secret: Option<&'a str>,
 }
 
-/// Build an authorization manager seeded with `token`, logging and returning
-/// `None` on any setup failure. A client configuration error is logged only.
+/// Build an authorization manager seeded with `token`. A client configuration
+/// error is logged only.
 async fn authorization_manager(
     target: &OAuthTarget<'_>,
     token: OAuthTokenResponse,
-) -> Option<AuthorizationManager> {
+) -> Result<AuthorizationManager> {
     let server_name = target.server_name;
-    let mut oauth_state = match OAuthState::new(target.url, None).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(server = %server_name, error = %e, "OAuth state init failed");
-            return None;
-        }
-    };
-    if let Err(e) = oauth_state.set_credentials(target.client_id, token).await {
-        tracing::warn!(server = %server_name, error = %e, "set_credentials failed");
-        return None;
-    }
-    let Some(mut mgr) = oauth_state.into_authorization_manager() else {
-        tracing::warn!(server = %server_name, "into_authorization_manager returned None");
-        return None;
-    };
+    let mut oauth_state = OAuthState::new(target.url, None).await?;
+    oauth_state.set_credentials(target.client_id, token).await?;
+    let mut mgr = oauth_state
+        .into_authorization_manager()
+        .context("the stored sign-in cannot be used")?;
     let mut client_config = OAuthClientConfig::new(target.client_id, target.url);
     if let Some(secret) = target.client_secret {
         client_config = client_config.with_client_secret(secret);
     }
     if let Err(e) = mgr.configure_client(client_config) {
-        tracing::warn!(server = %server_name, error = %e, "failed to configure OAuth client");
+        tracing::warn!(server = %server_name, error = %without_url_details(&e.to_string()), "failed to configure OAuth client");
     }
-    Some(mgr)
+    Ok(mgr)
 }
 
 async fn try_connect_bearer(url: &str, token: &str) -> Result<McpService> {
@@ -340,17 +352,10 @@ async fn try_connect_bearer(url: &str, token: &str) -> Result<McpService> {
         .context("MCP connect with bearer token failed")
 }
 
-async fn try_connect_plain(url: &str) -> Option<McpService> {
+async fn try_connect_plain(url: &str) -> Result<McpService> {
     let config = StreamableHttpClientTransportConfig::with_uri(url);
     let transport = StreamableHttpClientTransport::from_config(config);
-
-    match client_info().serve(transport).await {
-        Ok(service) => Some(service),
-        Err(e) => {
-            tracing::debug!(error = %e, "unauthenticated connect failed");
-            None
-        }
-    }
+    Ok(client_info().serve(transport).await?)
 }
 
 pub(crate) async fn connect_stdio(
@@ -407,7 +412,6 @@ pub(crate) fn resolve_command(command: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::service::ClientInitializeError;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
     /// A server on the other end of `stream` that answers `initialize` with

@@ -32,6 +32,7 @@ impl ToolCallLog {
         })
     }
 
+    #[allow(clippy::await_holding_invalid_type, reason = "lines must not mix")]
     async fn write(&self, call: &ToolCall) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(&serde_json::json!({
             "time": chrono::Utc::now().to_rfc3339(),

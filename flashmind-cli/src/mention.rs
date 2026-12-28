@@ -321,6 +321,9 @@ pub fn read_mentioned_file(cwd: &Path, rel: &str) -> Option<String> {
     Some(content)
 }
 
+const FILES_INTRO: &str = "The user referenced the following files with @mentions.";
+const SEARCH_INTRO: &str = "The user searched for the following content with #queries:";
+
 /// Build a single context block string for a set of mentioned files.
 ///
 /// Files that cannot be read are noted by name so the model is aware they were
@@ -330,9 +333,7 @@ pub fn build_context_block(cwd: &Path, mentions: &[MentionRef]) -> Option<String
     if mentions.is_empty() {
         return None;
     }
-    let mut block = String::from(
-        "The user referenced the following files with @mentions. Their contents are included below for context:\n",
-    );
+    let mut block = format!("{FILES_INTRO} Their contents are included below for context:\n");
     for mention in mentions {
         let rel = &mention.path;
         match (read_mentioned_file(cwd, rel), mention.line) {
@@ -367,12 +368,17 @@ pub fn build_context_block(cwd: &Path, mentions: &[MentionRef]) -> Option<String
     Some(block)
 }
 
+/// Whether `content` is one of the context blocks attached to a prompt.
+pub(crate) fn is_context_block(content: &str) -> bool {
+    content.starts_with(FILES_INTRO) || content.starts_with(SEARCH_INTRO)
+}
+
 /// Build context from `#query` content search results.
 pub fn build_search_context_block(cwd: &Path, queries: &[String]) -> Option<String> {
     if queries.is_empty() {
         return None;
     }
-    let mut block = String::from("The user searched for the following content with #queries:\n");
+    let mut block = format!("{SEARCH_INTRO}\n");
     let mut any = false;
     for query in queries {
         let results = search_content(cwd, query);

@@ -36,7 +36,7 @@ use crate::openai_compat::models::{CatalogModel, ModelsResponse, subq_model_defa
 use crate::openai_compat::{OpenAiCompatProfile, endpoint_url};
 use crate::oss_capabilities;
 use crate::request_builder::{RequestConfig, build_openai_compat_request};
-use crate::sse::{process_sse_stream, stream_timeouts_for_model};
+use crate::sse::{completion_request_error, process_sse_stream, stream_timeouts_for_model};
 use crate::wire_types::ApiContent;
 use flashmind_types::model::Provider;
 use flashmind_types::{
@@ -454,7 +454,7 @@ impl LlmProvider for OpenAiProvider {
                 Ok(r) => r,
                 Err(e) => {
                     timer.failed();
-                    yield Err(e.context(format!("{provider_str} error: OpenAI request failed")));
+                    yield Err(completion_request_error(&provider_str, e));
                     return;
                 }
             };
@@ -1495,5 +1495,13 @@ mod tests {
         assert_eq!(provider.context_window(&alias).await, Some(4_000_000));
         let caps = provider.capabilities(&alias).await;
         assert!(caps.tool_calling && caps.images && caps.documents && caps.reasoning);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_provider_can_be_tried_again() {
+        let provider = OpenAiProvider::builder(crate::test_server::refused_url().await)
+            .build()
+            .unwrap();
+        crate::test_server::assert_unreachable(&provider, "custom:example-model").await;
     }
 }

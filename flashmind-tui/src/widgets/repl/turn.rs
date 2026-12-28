@@ -8,6 +8,7 @@ use futures_util::{Stream, StreamExt};
 use ratatui::crossterm::event::{self, Event, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
@@ -93,7 +94,7 @@ impl<'a> Repl<'a> {
             if !got_event {
                 continue;
             }
-            let event = event::read()?;
+            let event = crate::notify::read_event()?;
             if self.handle_subagent_event(&event)? {
                 self.draw_input()?;
                 continue;
@@ -517,14 +518,27 @@ impl<'a> Repl<'a> {
     /// Take a queued message for the next model request. Slash commands and
     /// shell escapes stay queued for `read_input`, along with later inputs.
     pub fn take_pending_message(&mut self) -> Option<(String, Vec<PastedImage>)> {
-        if self.quit_requested {
-            return None;
-        }
-        let (text, _) = self.pending_inputs.front()?;
-        if text.starts_with(['/', '!']) {
-            return None;
-        }
-        self.pending_inputs.pop_front()
+        let message = self
+            .has_message()
+            .then(|| self.pending_inputs.pop_front())
+            .flatten();
+        self.signal_message();
+        message
+    }
+
+    /// Whether [`take_pending_message`](Self::take_pending_message) has one to
+    /// give, for a caller that waits while the user types.
+    pub fn message_waiting(&self) -> watch::Receiver<bool> {
+        self.message_waiting.subscribe()
+    }
+
+    fn has_message(&self) -> bool {
+        let first = self.pending_inputs.front();
+        !self.quit_requested && first.is_some_and(|(text, _)| !text.starts_with(['/', '!']))
+    }
+
+    fn signal_message(&self) {
+        self.message_waiting.send_replace(self.has_message());
     }
 
     /// Stream agent response events and render them to the terminal in real time.
@@ -578,6 +592,23 @@ impl<'a> Repl<'a> {
         self.tui.append_lines(lines)
     }
 
+    /// Turn desktop notifications on or off. They are off at first.
+    pub fn set_notifications(&mut self, on: bool) {
+        self.notifications = on;
+    }
+
+    /// Show `text` as a desktop notification while the user looks at another
+    /// window. A terminal that has none rings the bell.
+    pub fn notify_if_unfocused(&self, text: &str) -> io::Result<()> {
+        if !self.notifications || !crate::notify::is_unfocused() {
+            return Ok(());
+        }
+        let sequence = crate::notify::sequence(text, |name| std::env::var(name).ok());
+        let mut stdout = io::stdout().lock();
+        io::Write::write_all(&mut stdout, sequence.as_bytes())?;
+        io::Write::flush(&mut stdout)
+    }
+
     fn handle_live_event(&mut self, event: Event, cancel: &CancellationToken) -> io::Result<bool> {
         if self.handle_subagent_event(&event)? {
             return Ok(false);
@@ -613,6 +644,7 @@ impl<'a> Repl<'a> {
             KeyAction::ClearScreen => self.clear_screen()?,
             _ => {}
         }
+        self.signal_message();
         Ok(cancelled)
     }
 
@@ -633,7 +665,7 @@ impl<'a> Repl<'a> {
 async fn next_terminal_event() -> io::Result<Event> {
     loop {
         if event::poll(Duration::ZERO)? {
-            return event::read();
+            return crate::notify::read_event();
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -934,6 +966,24 @@ mod tests {
             assert_eq!(images.len(), 1);
             assert_eq!(images[0].data, "cG5n");
             assert!(!repl.has_pending_input());
+        }
+    }
+
+    #[test]
+    fn a_queued_message_is_signalled_until_it_is_taken_but_a_command_is_not() {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let cancel = CancellationToken::new();
+        for (text, signalled) in [("Use the other file", true), ("/compact", false)] {
+            let mut repl = Repl::new(ReplConfig::default());
+            let waiting = repl.message_waiting();
+            repl.set_input_text(text);
+            repl.handle_live_key(enter, &cancel).unwrap();
+            assert!(repl.has_pending_input(), "{text}");
+            assert_eq!(*waiting.borrow(), signalled, "{text}");
+            assert_eq!(repl.take_pending_message().is_some(), signalled, "{text}");
+            assert!(!*waiting.borrow(), "{text}");
         }
     }
 }

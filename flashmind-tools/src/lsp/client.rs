@@ -1,5 +1,7 @@
 //! One language server process and its JSON-RPC connection.
 
+#![allow(clippy::await_holding_invalid_type, reason = "messages must not mix")]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

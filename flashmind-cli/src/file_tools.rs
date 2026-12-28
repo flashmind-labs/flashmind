@@ -244,6 +244,8 @@ async fn syntax_check(path: &Path) -> Option<String> {
             run_syntax_cmd(
                 "python3",
                 &[
+                    // Keeps an `ast.py` in the project from being imported.
+                    "-I",
                     "-c",
                     "import ast, sys; ast.parse(open(sys.argv[1], encoding='utf-8').read(), filename=sys.argv[1])",
                     path.to_str()?,
@@ -385,6 +387,10 @@ fn json_text_field(val: Option<&Value>) -> Option<String> {
 
 /// Most lines one `read` call returns, across all of its ranges.
 const READ_MAX_LINES: usize = 10_000;
+/// Most bytes one `read` call returns when nothing sets a lower limit.
+const READ_MAX_BYTES: usize = 512 * 1024;
+/// Bytes of a `read` result kept free for headers and notes.
+const READ_NOTE_BYTES: usize = 4 * 1024;
 /// Most entries in one `read` call's `ranges`.
 const READ_MAX_RANGES: usize = 20;
 
@@ -503,12 +509,21 @@ impl ReadArgs {
     }
 }
 
-/// Lines of `content` for `target`, at most `budget` of them.
+/// What one `read` call can still return.
+#[derive(Clone, Copy)]
+struct ReadBudget {
+    lines: usize,
+    bytes: usize,
+}
+
+/// Lines of `content` for `target`, as many as `budget` allows. Gives the
+/// text and the number of lines in it. A first line that is over the budget
+/// on its own is cut.
 fn render_target(
     content: &str,
     target: &ReadTarget,
     show_lines: Option<bool>,
-    budget: usize,
+    budget: ReadBudget,
 ) -> Result<(String, usize), String> {
     let (from, to) = target.lines.unwrap_or((1, None));
     if content.is_empty() && target.lines.is_none() {
@@ -516,7 +531,35 @@ fn render_target(
     }
     let lines = select_lines(content, from, to)?;
     let numbered = show_lines.unwrap_or(target.lines.is_some());
-    let shown = &lines[..lines.len().min(budget)];
+    // Each line also costs its line break and, when shown, its number.
+    let extra = if numbered { 10 } else { 1 };
+    let mut bytes = 0;
+    let fit = lines
+        .iter()
+        .take(budget.lines)
+        .take_while(|line| {
+            bytes += line.len() + extra;
+            bytes <= budget.bytes
+        })
+        .count();
+    if fit == 0 {
+        let line = lines[0];
+        let start = &line[..line.floor_char_boundary(budget.bytes)];
+        let more = if lines.len() > 1 {
+            format!(" Read from from_line {} to see more.", from + 1)
+        } else {
+            String::new()
+        };
+        return Ok((
+            format!(
+                "[Line {from} has {} bytes. Only the first {} are shown. Use `exec` with `fold` or `cut` to print the rest.{more}]\n\n{start}",
+                line.len(),
+                start.len()
+            ),
+            1,
+        ));
+    }
+    let shown = &lines[..fit];
     let mut out = if numbered {
         number_lines(from, shown)
     } else if shown.len() == lines.len() && target.lines.is_none() {
@@ -601,6 +644,13 @@ impl Tool for ReadTool {
             Ok(targets) => targets,
             Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
         };
+        let mut budget = ReadBudget {
+            lines: READ_MAX_LINES,
+            bytes: ctx
+                .max_output_bytes()
+                .map_or(READ_MAX_BYTES, |limit| limit.min(READ_MAX_BYTES))
+                .saturating_sub(READ_NOTE_BYTES),
+        };
         let read = async |target: &ReadTarget, budget| {
             let content = read_rendered_file(
                 &self.protected,
@@ -612,16 +662,15 @@ impl Tool for ReadTool {
             render_target(&content, target, show_lines, budget)
         };
         if let [target] = targets.as_slice() {
-            return Ok(match read(target, READ_MAX_LINES).await {
+            return Ok(match read(target, budget).await {
                 Ok((out, _)) => ToolResult::success(ctx.tool_call_id, out),
                 Err(error) => ToolResult::failure(ctx.tool_call_id, error),
             });
         }
-        let mut budget = READ_MAX_LINES;
         let mut sections = Vec::with_capacity(targets.len());
         let mut failures = 0;
         for target in &targets {
-            if budget == 0 {
+            if budget.lines == 0 || budget.bytes == 0 {
                 sections.push(format!(
                     "{}\n[Skipped: output limit reached. Read it in another call.]",
                     target_header(target, 0)
@@ -630,7 +679,8 @@ impl Tool for ReadTool {
             }
             sections.push(match read(target, budget).await {
                 Ok((out, shown)) => {
-                    budget -= shown;
+                    budget.lines -= shown;
+                    budget.bytes = budget.bytes.saturating_sub(out.len());
                     format!("{}\n{out}", target_header(target, shown))
                 }
                 Err(error) => {
@@ -665,7 +715,7 @@ impl Tool for ReadTool {
     }
 
     fn max_output_bytes(&self) -> usize {
-        512 * 1024
+        READ_MAX_BYTES
     }
 
     fn max_output_lines(&self) -> usize {
@@ -1479,6 +1529,49 @@ mod tests {
             )
             .await;
         assert!(!both.is_success());
+    }
+
+    #[tokio::test]
+    async fn a_large_read_stops_at_a_line_and_says_where_to_continue() {
+        let mut fixture = Fixture::new();
+        fixture.registry.set_max_output_bytes(Some(64 * 1024));
+        let line = "x".repeat(99);
+        let long = "y".repeat(200 * 1024);
+        let content = format!("{}{long}\nlast\n", format!("{line}\n").repeat(1000));
+        fs::write(fixture.dir.path().join("big.txt"), content).unwrap();
+
+        let output = fixture
+            .run("read", json!({"path": "big.txt"}))
+            .await
+            .output();
+        assert!(output.len() < 64 * 1024, "{}", output.len());
+        assert!(!output.contains("saved to"));
+        let next = output
+            .split("Read from from_line ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|line| line.parse::<usize>().ok())
+            .expect("the note names the next line");
+        assert_eq!(output.matches(&line).count(), next - 1);
+
+        // Line 1001 alone is over the limit.
+        let output = fixture
+            .run("read", json!({"path": "big.txt", "from_line": 1001}))
+            .await
+            .output();
+        assert!(output.len() < 64 * 1024, "{}", output.len());
+        assert!(output.contains("Line 1001 has 204800 bytes"));
+        assert!(output.contains("from_line 1002"));
+
+        let output = fixture
+            .run(
+                "read",
+                json!({"path": "big.txt", "ranges": [{"to_line": 900}, {"to_line": 1}]}),
+            )
+            .await
+            .output();
+        assert!(output.len() < 64 * 1024, "{}", output.len());
+        assert!(!output.contains("saved to"));
     }
 
     #[tokio::test]

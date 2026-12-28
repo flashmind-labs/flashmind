@@ -124,6 +124,10 @@ struct CapabilityLookup {
 impl CapabilityLookup {
     /// What `model` can do, or `None` when OpenRouter does not list it or cannot be reached.
     /// A failed refresh keeps the last list.
+    #[allow(
+        clippy::await_holding_invalid_type,
+        reason = "callers share one refresh"
+    )]
     async fn get(&self, model: &str) -> Option<ModelCapabilities> {
         let mut cached = self.cached.lock().await;
 

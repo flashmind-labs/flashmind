@@ -3,7 +3,7 @@
 #[cfg(feature = "mcp")]
 use crate::mcp::McpConfigProvider;
 #[cfg(feature = "mcp")]
-use crate::mcp::session::{ServerInstructions, SessionMcp, SessionServerConfig};
+use crate::mcp::session::{ServerFailure, ServerInstructions, SessionMcp, SessionServerConfig};
 #[cfg(feature = "mcp")]
 use anyhow::Result;
 #[cfg(feature = "mcp")]
@@ -127,10 +127,30 @@ impl ToolSync {
         tools: &mut ToolRegistry,
     ) -> Result<Vec<ServerInstructions>> {
         let session = SessionMcp::connect(servers, cwd, credentials, tools).await?;
+        Ok(self.keep(session, tools).await)
+    }
+
+    /// Like [`connect_servers`](Self::connect_servers), but goes on without
+    /// the servers that fail, except required ones. Returns those too.
+    #[cfg(feature = "mcp")]
+    pub async fn connect_available_servers(
+        &self,
+        servers: &[SessionServerConfig],
+        cwd: &Path,
+        credentials: Option<&Arc<dyn McpConfigProvider>>,
+        tools: &mut ToolRegistry,
+    ) -> Result<(Vec<ServerInstructions>, Vec<ServerFailure>)> {
+        let mut session = SessionMcp::connect_available(servers, cwd, credentials, tools).await?;
+        let failures = session.take_failures();
+        Ok((self.keep(session, tools).await, failures))
+    }
+
+    #[cfg(feature = "mcp")]
+    async fn keep(&self, session: SessionMcp, tools: &mut ToolRegistry) -> Vec<ServerInstructions> {
         crate::tool_search::register_tool_search(tools);
         let instructions = session.instructions().to_vec();
         self.session_mcp.lock().await.push(session);
-        Ok(instructions)
+        instructions
     }
 
     /// Shut down all MCP server connections (no-op if MCP is not enabled).

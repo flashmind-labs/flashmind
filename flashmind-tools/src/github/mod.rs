@@ -62,6 +62,10 @@ impl GitHubClient {
         })
     }
 
+    #[allow(
+        clippy::await_holding_invalid_type,
+        reason = "callers share one refresh"
+    )]
     async fn access_token(&self) -> Result<String> {
         let mut guard = self.token.lock().await;
         if let Some(tok) = guard.as_ref()

@@ -178,6 +178,9 @@ pub enum EntryKind {
 // ConversationEntry
 // ---------------------------------------------------------------------------
 
+/// What the model is told after the user stops a turn.
+pub const INTERRUPTED_TURN: &str = "The user interrupted the previous turn. A command that was stopped may have partly run. Background processes may still be running. Check the current state before you repeat work.";
+
 /// A single entry in the conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationEntry {
@@ -429,7 +432,7 @@ impl ConversationEntry {
             EntryKind::Developer {
                 metadata: Some(metadata),
                 ..
-            } if self.is_summary() => metadata
+            } if self.is_summary() || self.is_native_checkpoint() => metadata
                 .get(USER_MESSAGES_FIELD)
                 .and_then(|messages| serde_json::from_value(messages.clone()).ok())
                 .unwrap_or_default(),
@@ -720,6 +723,25 @@ pub struct Conversation {
     /// the conversation is not saved.
     #[serde(default, skip)]
     unsaved: Option<Vec<ConversationEntry>>,
+    /// The last request as the provider counted it.
+    #[serde(default, skip)]
+    measured: Option<Measured>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    prompt: u32,
+    completion: u32,
+    /// How many entries the request and its reply cover.
+    entries: usize,
+}
+
+/// A summary in parts failed after some of them were paid for.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+pub(crate) struct PartFailed {
+    pub(crate) usage: TokenUsage,
+    reason: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -757,6 +779,15 @@ const SYSTEM_OVERHEAD_TOKENS: u32 = 2_000;
 const USER_MESSAGE_TOKENS: u32 = 20_000;
 /// Floor on input budget so small-context models still get a usable window.
 const MIN_INPUT_CHARS: usize = 4_096;
+/// Bytes per token when measuring the next request. Closer than
+/// [`CHARS_PER_TOKEN`], since a request that fits needs no compaction.
+const BYTES_PER_TOKEN: usize = 4;
+/// About what a model counts for one image.
+const IMAGE_TOKENS: usize = 1_800;
+/// Most requests one compaction makes for a history over the input limit.
+const MAX_COMPACTION_PARTS: usize = 4;
+/// What is left of a long tool result when the history is over the input limit.
+const SHORTENED_OUTPUT_CHARS: usize = 2_000;
 /// Conservative default when the provider can't report a context window.
 const DEFAULT_CONTEXT_WINDOW: u32 = 32_000;
 
@@ -859,6 +890,198 @@ fn is_summarizable(e: &ConversationEntry) -> bool {
             || matches!(&e.kind, EntryKind::Assistant { tool_calls: Some(calls), .. } if !calls.is_empty()))
 }
 
+/// How much a checkpoint repeats of what the user wrote, in a window of this
+/// many tokens.
+fn carried_chars(window: u32) -> usize {
+    USER_MESSAGE_TOKENS.min(window / 10) as usize * CHARS_PER_TOKEN
+}
+
+/// The start and end of a tool result, for a history that is too long.
+fn shortened(text: &str) -> String {
+    let head = text.floor_char_boundary(SHORTENED_OUTPUT_CHARS / 2);
+    let tail = text.ceil_char_boundary(text.len().saturating_sub(SHORTENED_OUTPUT_CHARS / 2));
+    let note = "\n[... left out ...]\n";
+    if head + note.len() >= tail {
+        return text.to_owned();
+    }
+    format!("{}{note}{}", &text[..head], &text[tail..])
+}
+
+/// Divide `messages` into parts of at most `limit` bytes of text, in order.
+/// A longer message is divided too.
+fn split_messages(messages: Vec<Message>, limit: usize) -> Vec<Vec<Message>> {
+    let mut parts = vec![Vec::new()];
+    let mut room = limit;
+    let mut add = |message: Message| {
+        if message.content.len() > room {
+            parts.push(Vec::new());
+            room = limit;
+        }
+        room = room.saturating_sub(message.content.len());
+        if let Some(part) = parts.last_mut() {
+            part.push(message);
+        }
+    };
+    for mut message in messages {
+        while message.content.len() > limit {
+            let rest = message
+                .content
+                .split_off(message.content.floor_char_boundary(limit));
+            let next = Message {
+                content: rest,
+                parts: None,
+                ..message.clone()
+            };
+            add(std::mem::replace(&mut message, next));
+        }
+        add(message);
+    }
+    parts
+}
+
+/// The usage of two requests as one. The charge is known only if both are.
+fn sum(first: TokenUsage, second: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        billed_usd: first.billed_usd.zip(second.billed_usd).map(|(a, b)| a + b),
+        prompt_tokens: first.prompt_tokens.saturating_add(second.prompt_tokens),
+        completion_tokens: first
+            .completion_tokens
+            .saturating_add(second.completion_tokens),
+        total_tokens: first.total_tokens.saturating_add(second.total_tokens),
+        cache_read_tokens: first
+            .cache_read_tokens
+            .saturating_add(second.cache_read_tokens),
+        cache_creation_tokens: first
+            .cache_creation_tokens
+            .saturating_add(second.cache_creation_tokens),
+        reasoning_tokens: first
+            .reasoning_tokens
+            .saturating_add(second.reasoning_tokens),
+        ..second
+    }
+}
+
+/// Finish with a user turn. Some providers move developer messages into the
+/// system instruction, leaving an unsupported assistant prefill.
+fn finish_with(messages: &mut Vec<Message>, instruction: &str) {
+    if let Some(last) = messages.last_mut()
+        && last.role == Role::User
+    {
+        last.content.push_str("\n\n");
+        last.content.push_str(instruction);
+    } else {
+        messages.push(Message::user(instruction));
+    }
+}
+
+/// Ask for a summary of `part`, or for an update of `prior` with it.
+fn summary_request(
+    model: &Model,
+    prior: Option<&str>,
+    part: Vec<Message>,
+    max_output_tokens: u32,
+) -> CompletionRequest {
+    let mut messages = Vec::with_capacity(part.len() + 3);
+    messages.push(Message::system(match prior {
+        Some(_) => COMPACTION_PROMPT_ITERATIVE,
+        None => COMPACTION_PROMPT,
+    }));
+    messages.extend(prior.map(Message::developer));
+    messages.extend(part);
+    finish_with(
+        &mut messages,
+        "Now produce the summary as instructed in the system prompt.",
+    );
+    CompletionRequest {
+        model: model.clone(),
+        messages,
+        tools: vec![],
+        max_tokens: Some(max_output_tokens),
+        reasoning: ReasoningLevel::Off,
+        reasoning_summary: None,
+        sampling: SamplingParams {
+            temperature: Some(Decimal::new(3, 1)),
+            ..Default::default()
+        },
+        modalities: vec![],
+        audio_config: None,
+        image_config: None,
+        user: None,
+        provider_preferences: None,
+        session_id: None,
+    }
+}
+
+/// Run one summary request. Returns `None` when the model wrote nothing.
+async fn request_summary(
+    provider: &dyn LlmProvider,
+    request: CompletionRequest,
+) -> anyhow::Result<Option<(String, TokenUsage)>> {
+    let model = request.model.clone();
+    // Bounded by an inactivity timeout reset on content or reasoning progress,
+    // so slow thinking traces can finish while stalled streams still fail cleanly.
+    let timeout_secs = compaction_timeout_secs(&model);
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+    let mut stream = provider.complete(request);
+    let mut summary = String::new();
+    let mut usage = TokenUsage::default();
+    let mut finish_reason = None;
+    let mut reasoning_chars = 0usize;
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    while let Some(result) = match tokio::time::timeout_at(deadline, stream.next()).await {
+        Ok(next) => next,
+        Err(_) => {
+            tracing::warn!(
+                model = %model,
+                "Compaction LLM call timed out after {timeout_secs}s without progress"
+            );
+            return Err(anyhow::anyhow!(
+                "compaction timed out after {timeout_secs}s without progress"
+            ));
+        }
+    } {
+        match result {
+            Ok(StreamEvent::ContentDelta(delta)) => {
+                if !delta.is_empty() {
+                    deadline = tokio::time::Instant::now() + timeout;
+                }
+                summary.push_str(&delta);
+            }
+            Ok(StreamEvent::ReasoningDelta(delta)) => {
+                if !delta.is_empty() {
+                    reasoning_chars += delta.len();
+                    deadline = tokio::time::Instant::now() + timeout;
+                }
+            }
+            Ok(StreamEvent::ReasoningDetailsDelta(details)) => {
+                if !details.is_empty() {
+                    deadline = tokio::time::Instant::now() + timeout;
+                }
+            }
+            Ok(StreamEvent::Usage(u)) => usage = u,
+            Ok(StreamEvent::Finished(reason)) => finish_reason = Some(reason),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(model = %model, "Compaction LLM stream error: {e}");
+                return Err(anyhow::anyhow!("compaction stream error: {e}"));
+            }
+        }
+    }
+
+    if summary.trim().is_empty() {
+        tracing::warn!(
+            model = %model,
+            ?finish_reason,
+            reasoning_chars,
+            prompt_tokens = usage.prompt_tokens,
+            completion_tokens = usage.completion_tokens,
+            "Compaction LLM call returned empty summary, skipping"
+        );
+        return Ok(None);
+    }
+    Ok(Some((summary, usage)))
+}
+
 impl Conversation {
     pub fn interaction_mode(&self) -> InteractionMode {
         let Some(saved) = self
@@ -906,6 +1129,7 @@ impl Conversation {
             compaction_context: None,
             entries: Vec::new(),
             last_turn_start: None,
+            measured: None,
             unsaved: None,
         }
     }
@@ -980,6 +1204,7 @@ impl Conversation {
             .filter(|entry| entry.persists() && !entry.is_interaction_mode())
             .count();
         self.entries.truncate(len);
+        self.measured = self.measured.filter(|measured| measured.entries <= len);
         if self.last_turn_start.is_some_and(|start| start > len) {
             self.last_turn_start = Some(len);
         }
@@ -1010,12 +1235,24 @@ impl Conversation {
 
     /// Mutable access to the entry history.
     pub fn entries_mut(&mut self) -> &mut Vec<ConversationEntry> {
+        self.measured = None;
         &mut self.entries
+    }
+
+    /// Drop the entries `keep` refuses. The last request then no longer says
+    /// how large the next one is.
+    fn retain(&mut self, keep: impl FnMut(&ConversationEntry) -> bool) {
+        let before = self.entries.len();
+        self.entries.retain(keep);
+        if self.entries.len() < before {
+            self.measured = None;
+        }
     }
 
     /// Clear all entries.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.measured = None;
         self.last_turn_start = None;
     }
 
@@ -1146,7 +1383,7 @@ impl Conversation {
 
     /// Remove all Memory entries.
     pub fn strip_memories(&mut self) {
-        self.entries.retain(|e| !e.is_memory());
+        self.retain(|e| !e.is_memory());
     }
 
     /// Remove unused reminders while preserving the input of signed responses.
@@ -1157,7 +1394,7 @@ impl Conversation {
                 if reasoning_details.is_context_bound())
         });
         let mut index = 0;
-        self.entries.retain(|entry| {
+        self.retain(|entry| {
             let keep = bound.is_some_and(|bound| index < bound) || !entry.is_reminder();
             index += 1;
             keep
@@ -1166,7 +1403,7 @@ impl Conversation {
 
     /// Remove all agent progress entries.
     pub fn strip_agent_progress(&mut self) {
-        self.entries.retain(|e| !e.is_agent_progress());
+        self.retain(|e| !e.is_agent_progress());
     }
 
     /// Remove unused reminders, then push a new reminder.
@@ -1178,7 +1415,7 @@ impl Conversation {
     /// Replace or insert an agent progress entry for the given subagent ID.
     pub fn replace_agent_progress(&mut self, id: impl Into<String>, content: impl Into<String>) {
         let id = id.into();
-        self.entries.retain(|e| {
+        self.retain(|e| {
             e.tagged("agent_progress")
                 .is_none_or(|m| m["id"].as_str() != Some(&id))
         });
@@ -1211,7 +1448,7 @@ impl Conversation {
         let to_remove: HashSet<usize> = memory_entries[keep..].iter().map(|(i, _)| *i).collect();
 
         let mut idx = 0;
-        self.entries.retain(|_| {
+        self.retain(|_| {
             let keep = !to_remove.contains(&idx);
             idx += 1;
             keep
@@ -1557,6 +1794,85 @@ impl Conversation {
         }
     }
 
+    /// Note what the provider counted for the entries so far.
+    pub(crate) fn set_measured(&mut self, prompt: u32, completion: u32) {
+        self.measured = (prompt > 0).then_some(Measured {
+            prompt,
+            completion,
+            entries: self.entries.len(),
+        });
+    }
+
+    /// Prompt size of the last request, as the provider counted it, and an
+    /// estimate for the next one, which adds the reply and the entries since. `None` when
+    /// the history changed in between, or was just restored.
+    pub(crate) fn request_tokens(&self) -> Option<(u32, u32)> {
+        let last = self.measured?;
+        let added = self.entries.get(last.entries..)?.iter().map(|entry| {
+            let images = match &entry.kind {
+                EntryKind::User {
+                    parts: Some(parts), ..
+                }
+                | EntryKind::Tool { parts, .. } => parts
+                    .iter()
+                    .filter(|part| {
+                        matches!(
+                            part,
+                            ContentPart::Image { .. } | ContentPart::ImageUrl { .. }
+                        )
+                    })
+                    .count(),
+                _ => 0,
+            };
+            entry.request_bytes() / BYTES_PER_TOKEN + images * IMAGE_TOKENS
+        });
+        let added = added.fold(0, usize::saturating_add);
+        let next = last
+            .prompt
+            .saturating_add(last.completion)
+            .saturating_add(u32::try_from(added).unwrap_or(u32::MAX));
+        Some((last.prompt, next))
+    }
+
+    /// Where the input starts that the model has not seen, if the user is
+    /// waiting for an answer to it and there is history before it to compact.
+    pub(crate) fn new_input_from(&self) -> Option<usize> {
+        let from = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.is_assistant() || entry.is_tool())?
+            + 1;
+        let history = self.entries.get(self.active_start()..from)?;
+        (self.entries[from..].iter().any(ConversationEntry::is_user)
+            && history.iter().any(|entry| !entry.is_summary()))
+        .then_some(from)
+    }
+
+    /// Compact the history before `input_from`, which stays as it is, with as
+    /// much recent history as fits in `keep_recent_tokens`. The result is for a
+    /// model with a window of `target_window`. Without `native`, any model can
+    /// read it.
+    pub(crate) async fn compact_before_input(
+        &mut self,
+        provider: &dyn LlmProvider,
+        model: &Model,
+        input_from: usize,
+        keep_recent_tokens: u32,
+        target_window: u32,
+        native: bool,
+    ) -> anyhow::Result<Option<CompactionResult>> {
+        if native && let Some(result) = self.compact_natively(provider, model, input_from).await? {
+            return Ok(Some(result));
+        }
+        let keep_from = if self.has_compaction_input(keep_recent_tokens) {
+            self.keep_recent_from(keep_recent_tokens).min(input_from)
+        } else {
+            input_from
+        };
+        self.compact_locally(provider, model, keep_from, target_window)
+            .await
+    }
+
     /// Whether the model is mid-task: the newest message is not a final
     /// assistant reply, so another request follows.
     fn turn_in_progress(&self) -> bool {
@@ -1647,6 +1963,7 @@ impl Conversation {
     /// interaction mode. They are in the transcript, which is the only place
     /// that replays them.
     fn drop_history(&mut self, end: usize) {
+        self.measured = None;
         let prefix = self.compaction_prefix();
         let kept: Vec<ConversationEntry> = self
             .entries
@@ -1669,18 +1986,27 @@ impl Conversation {
         request
     }
 
+    /// Compact everything before `keep_from` into a checkpoint only this
+    /// model's provider can read.
     async fn compact_natively(
         &mut self,
         provider: &dyn LlmProvider,
         model: &Model,
+        keep_from: usize,
     ) -> anyhow::Result<Option<CompactionResult>> {
-        if !self.entries[self.active_start()..]
+        if !self.entries[self.active_start()..keep_from]
             .iter()
             .any(|entry| entry.is_user() || entry.is_assistant())
         {
             return Ok(None);
         }
-        let request = self.compaction_request(model);
+        let request = if keep_from == self.entries.len() {
+            self.compaction_request(model)
+        } else {
+            let mut history = self.clone();
+            history.entries.truncate(keep_from);
+            history.compaction_request(model)
+        };
         let timeout_secs = compaction_timeout_secs(model);
         let result = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
@@ -1695,7 +2021,18 @@ impl Conversation {
             !result.context.is_empty(),
             "Native compaction returned no context"
         );
-        let continuation = self.continuation_after(self.entries.len());
+        let window = provider
+            .context_window(model)
+            .await
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let user_messages =
+            self.user_messages_to_carry(self.active_start()..keep_from, carried_chars(window));
+        let continuation = self.continuation_after(keep_from);
+        let tail = self.entries.split_off(keep_from);
+        let kept = tail
+            .iter()
+            .filter(|entry| entry.persists() && !entry.is_interaction_mode())
+            .count();
         // Nothing before the checkpoint stays in memory, so the window it
         // is checked against holds only the tools.
         let checkpoint = NativeCheckpoint {
@@ -1706,17 +2043,28 @@ impl Conversation {
             context: result.context,
         };
         let mut metadata = serde_json::to_value(checkpoint)?;
-        metadata[KEPT_FIELD] = serde_json::json!(0);
+        metadata[KEPT_FIELD] = serde_json::json!(kept);
         let turn_start = self.last_turn_start;
         // Everything before the checkpoint is in the transcript. Only the
         // system prompt and the interaction mode stay in memory.
         self.drop_history(self.entries.len());
-        self.last_turn_start = turn_start.map(|_| self.entries.len());
-        self.add(ConversationEntry::developer(
+        let index = self.entries.len();
+        self.last_turn_start = turn_start.map(|start| match start.checked_sub(keep_from) {
+            Some(into_tail) if !tail.is_empty() => index + 1 + into_tail,
+            _ => index,
+        });
+        // The provider's context has the user messages. The entry repeats them
+        // for a model that cannot read it.
+        let checkpoint = ConversationEntry::developer(
             result.summary.clone(),
             Some(NATIVE_COMPACTION_TAG),
             Some(metadata),
-        ));
+        );
+        let continued = continuation
+            .as_ref()
+            .and_then(ConversationEntry::continued_request);
+        self.add(checkpoint.with_user_messages(&user_messages, continued));
+        self.entries.extend(tail);
         self.entries.extend(continuation);
         tracing::info!(provider = provider.name(), model = %model, entries = self.entries.len(), "Native context checkpoint saved");
         Ok(Some(CompactionResult {
@@ -1744,9 +2092,171 @@ impl Conversation {
         {
             return Ok(None);
         }
-        if let Some(result) = self.compact_natively(provider, model).await? {
+        let all = self.entries.len();
+        if let Some(result) = self.compact_natively(provider, model, all).await? {
             return Ok(Some(result));
         }
+        self.compact_locally(provider, model, keep_from, u32::MAX)
+            .await
+    }
+
+    /// Let the model summarize what it sees of a native checkpoint of its own.
+    /// The text of the checkpoint may say nothing. `None` when there is no such
+    /// checkpoint before `keep_from`, or this failed.
+    async fn summarize_natively(
+        &self,
+        provider: &dyn LlmProvider,
+        model: &Model,
+        keep_from: usize,
+        max_output_tokens: u32,
+    ) -> Option<(String, TokenUsage)> {
+        let (index, _) = self.native_checkpoint(model)?;
+        let mut history = self.clone();
+        history.entries.truncate(keep_from);
+        let mut request = history.compaction_request(model);
+        if index >= keep_from || !provider.supports_native_context(&request) {
+            return None;
+        }
+        request.max_tokens = Some(max_output_tokens);
+        request.reasoning = ReasoningLevel::Off;
+        finish_with(
+            &mut request.messages,
+            &format!("{COMPACTION_PROMPT}\n\nWrite the summary now. Do not call tools."),
+        );
+        match request_summary(provider, request).await {
+            Ok(written) => written,
+            Err(error) => {
+                tracing::warn!(model = %model, "Could not summarize a native checkpoint: {error}");
+                None
+            }
+        }
+    }
+
+    /// Summarize `to_summarize` with as many requests as it takes to fit the
+    /// model's `window`, each one updating the summary so far.
+    async fn summarize_in_parts(
+        provider: &dyn LlmProvider,
+        model: &Model,
+        to_summarize: &[&ConversationEntry],
+        window: u32,
+        max_output_tokens: u32,
+    ) -> anyhow::Result<Option<(String, TokenUsage)>> {
+        let available_tokens =
+            window.saturating_sub(RESPONSE_BUDGET_TOKENS + SYSTEM_OVERHEAD_TOKENS);
+        let max_input_chars = ((available_tokens as usize) * CHARS_PER_TOKEN).max(MIN_INPUT_CHARS);
+
+        // The previous summary is all that is left of older history, so it is
+        // always sent. Every part updates it.
+        let prior = to_summarize
+            .iter()
+            .rposition(|e| e.is_summary() || e.is_native_checkpoint());
+        let mut summary = prior.map(|i| to_summarize[i].summary_text().to_owned());
+        let room = max_input_chars
+            .saturating_sub(summary.as_ref().map_or(0, String::len))
+            .max(MIN_INPUT_CHARS);
+
+        // Build the message list, sanitizing entries to avoid provider errors:
+        // - `Assistant { tool_calls: Some(_) }` is rewritten to plain assistant
+        //   text (with a `[tool calls: …]` annotation) because the compaction
+        //   request declares `tools: vec![]`, and providers reject `tool_calls`
+        //   in messages when no tools are declared.
+        // - `Tool { … }` entries become `developer` messages — `tool` messages
+        //   require a preceding `Assistant` with matching `tool_calls`, which
+        //   we just stripped.
+        let mut messages = Vec::with_capacity(to_summarize.len());
+        let mut chars = 0usize;
+        for (i, entry) in to_summarize.iter().enumerate() {
+            if Some(i) == prior {
+                continue;
+            }
+            let mut msg = match &entry.kind {
+                EntryKind::Assistant {
+                    tool_calls: Some(_),
+                    ..
+                } => Message::assistant(entry.summary_content()),
+                EntryKind::Tool { output, .. } => {
+                    Message::developer(format!("[tool result]\n{output}"))
+                }
+                _ if entry.is_summary() => Message::developer(entry.summary_text()),
+                _ => entry.to_message(),
+            };
+            // Summaries retain outcomes; signed and encrypted reasoning belongs
+            // only on the original assistant message in the active history.
+            msg.reasoning = None;
+            msg.reasoning_details = ReasoningDetails::default();
+            chars += msg.content.len();
+            messages.push((entry.is_tool(), msg));
+        }
+
+        // Over the limit, tool output goes first, oldest first: its middle
+        // matters least. What is still too long is summarized in parts.
+        for (_, msg) in messages.iter_mut().filter(|(is_tool, _)| *is_tool) {
+            if chars <= room {
+                break;
+            }
+            let short = shortened(&msg.content);
+            chars -= msg.content.len() - short.len();
+            msg.content = short;
+        }
+        let messages = messages.into_iter().map(|(_, msg)| msg).collect();
+        let mut parts = if chars <= room {
+            vec![messages]
+        } else {
+            let summary_chars = max_output_tokens as usize * CHARS_PER_TOKEN;
+            let part_chars = max_input_chars
+                .saturating_sub(summary_chars)
+                .clamp(MIN_INPUT_CHARS, room);
+            split_messages(messages, part_chars)
+        };
+        let cut = parts.len().saturating_sub(MAX_COMPACTION_PARTS);
+        parts.drain(..cut);
+
+        let count = parts.len();
+        let mut usage = TokenUsage::default();
+        for (index, part) in parts.into_iter().enumerate() {
+            tracing::info!(
+                model = %model,
+                part = index + 1,
+                parts = count,
+                messages = part.len(),
+                context_window = window,
+                max_output_tokens,
+                "Compaction: sending LLM request"
+            );
+            let request = summary_request(model, summary.as_deref(), part, max_output_tokens);
+            let (text, used) = match request_summary(provider, request).await {
+                Ok(Some(written)) => written,
+                failed if index == 0 => return failed,
+                failed => {
+                    let reason = failed.err().map_or_else(
+                        || "a part of the summary came back empty".to_owned(),
+                        |error| error.to_string(),
+                    );
+                    return Err(PartFailed { usage, reason }.into());
+                }
+            };
+            summary = Some(text);
+            usage = if index == 0 { used } else { sum(usage, used) };
+        }
+        let mut summary = summary.unwrap_or_default();
+        if cut > 0 {
+            tracing::warn!("Compaction: the oldest {cut} parts did not fit");
+            summary.push_str(
+                "\n\nThe oldest part of the history was too long to summarize and is not covered here.",
+            );
+        }
+        Ok(Some((summary, usage)))
+    }
+
+    /// Replace the entries before `keep_from` with a summary in plain text, for
+    /// a model with a window of `target_window` if that is the smaller one.
+    async fn compact_locally(
+        &mut self,
+        provider: &dyn LlmProvider,
+        model: &Model,
+        keep_from: usize,
+        target_window: u32,
+    ) -> anyhow::Result<Option<CompactionResult>> {
         let start = self.active_start();
         if keep_from <= start {
             return Ok(None);
@@ -1768,198 +2278,22 @@ impl Conversation {
             .context_window(model)
             .await
             .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-        let available_tokens =
-            window.saturating_sub(RESPONSE_BUDGET_TOKENS + SYSTEM_OVERHEAD_TOKENS);
-        let max_input_chars = ((available_tokens as usize) * CHARS_PER_TOKEN).max(MIN_INPUT_CHARS);
-        let max_output_tokens = RESPONSE_BUDGET_TOKENS.min((window / 4).max(512));
+        let limit = window.min(target_window);
+        let max_output_tokens = RESPONSE_BUDGET_TOKENS.min((limit / 4).max(512));
 
-        // The previous summary is all that is left of older history, so it is
-        // always sent. The new entries share what it leaves of the budget.
-        let prior = to_summarize
-            .iter()
-            .rposition(|e| e.is_summary() || e.is_native_checkpoint());
-        let max_input_chars = prior
-            .map_or(max_input_chars, |i| {
-                max_input_chars.saturating_sub(to_summarize[i].summary_content().len())
-            })
-            .max(MIN_INPUT_CHARS);
-
-        // Walk in reverse, accumulating until we hit the input budget.
-        let mut total_chars = 0usize;
-        let mut start_idx = 0;
-        for (i, entry) in to_summarize.iter().enumerate().rev() {
-            if Some(i) == prior {
-                continue;
-            }
-            total_chars = total_chars.saturating_add(entry.summary_content().len());
-            if total_chars > max_input_chars {
-                start_idx = i + 1;
-                break;
-            }
-        }
-
-        // Drop any `Tool` entries at the head whose paired `Assistant` was cut
-        // by the budget walk — sending an orphan tool_result without its
-        // tool_call is rejected by OpenAI/Anthropic.
-        let mut head = start_idx;
-        while head < to_summarize.len() && to_summarize[head].is_tool() {
-            head += 1;
-        }
-        if head == to_summarize.len() {
-            tracing::warn!(
-                "All entries exceed compaction budget or are orphan tool results, skipping LLM summary"
-            );
-            return Ok(None);
-        }
-        let pinned = prior.filter(|&i| i < head);
-        let trimmed = head - usize::from(pinned.is_some());
-        if trimmed > 0 {
-            tracing::warn!(
-                "Compaction: trimmed {trimmed} oldest entries to fit compaction model context"
-            );
-        }
-        let entries_for_llm: Vec<&ConversationEntry> = pinned
-            .into_iter()
-            .chain(head..to_summarize.len())
-            .map(|i| to_summarize[i])
-            .collect();
-
-        let system_prompt = if prior.is_some() {
-            COMPACTION_PROMPT_ITERATIVE
-        } else {
-            COMPACTION_PROMPT
-        };
-
-        // Build the message list, sanitizing entries to avoid provider errors:
-        // - `Assistant { tool_calls: Some(_) }` is rewritten to plain assistant
-        //   text (with a `[tool calls: …]` annotation) because the compaction
-        //   request declares `tools: vec![]`, and providers reject `tool_calls`
-        //   in messages when no tools are declared.
-        // - `Tool { … }` entries become `developer` messages — `tool` messages
-        //   require a preceding `Assistant` with matching `tool_calls`, which
-        //   we just stripped.
-        let mut messages = Vec::with_capacity(entries_for_llm.len() + 2);
-        messages.push(Message::system(system_prompt));
-        for entry in &entries_for_llm {
-            let mut msg = match &entry.kind {
-                EntryKind::Assistant {
-                    tool_calls: Some(_),
-                    ..
-                } => Message::assistant(entry.summary_content()),
-                EntryKind::Tool { output, .. } => {
-                    Message::developer(format!("[tool result]\n{output}"))
-                }
-                _ if entry.is_summary() => Message::developer(entry.summary_text()),
-                _ => entry.to_message(),
-            };
-            // Summaries retain outcomes; signed and encrypted reasoning belongs
-            // only on the original assistant message in the active history.
-            msg.reasoning = None;
-            msg.reasoning_details = ReasoningDetails::default();
-            messages.push(msg);
-        }
-        // Finish with a user turn. Some providers move developer messages into
-        // the system instruction, leaving an unsupported assistant prefill.
-        let instruction = "Now produce the summary as instructed in the system prompt.";
-        if let Some(last) = messages.last_mut()
-            && last.role == Role::User
+        let written = match self
+            .summarize_natively(provider, model, keep_from, max_output_tokens)
+            .await
         {
-            last.content.push_str("\n\n");
-            last.content.push_str(instruction);
-        } else {
-            messages.push(Message::user(instruction));
-        }
-
-        let request = CompletionRequest {
-            model: model.clone(),
-            messages,
-            tools: vec![],
-            max_tokens: Some(max_output_tokens),
-            reasoning: ReasoningLevel::Off,
-            reasoning_summary: None,
-            sampling: SamplingParams {
-                temperature: Some(Decimal::new(3, 1)),
-                ..Default::default()
-            },
-            modalities: vec![],
-            audio_config: None,
-            image_config: None,
-            user: None,
-            provider_preferences: None,
-            session_id: None,
+            Some(written) => Some(written),
+            None => {
+                Self::summarize_in_parts(provider, model, &to_summarize, window, max_output_tokens)
+                    .await?
+            }
         };
-
-        tracing::info!(
-            model = %model,
-            entries = entries_for_llm.len(),
-            messages = request.messages.len(),
-            context_window = window,
-            max_output_tokens,
-            keep_from,
-            "Compaction: sending LLM request"
-        );
-
-        // Bounded by an inactivity timeout reset on content or reasoning progress,
-        // so slow thinking traces can finish while stalled streams still fail cleanly.
-        let timeout_secs = compaction_timeout_secs(model);
-        let timeout = std::time::Duration::from_secs(timeout_secs);
-        let mut stream = provider.complete(request);
-        let mut summary = String::new();
-        let mut usage = TokenUsage::default();
-        let mut finish_reason = None;
-        let mut reasoning_chars = 0usize;
-        let mut deadline = tokio::time::Instant::now() + timeout;
-        while let Some(result) = match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(next) => next,
-            Err(_) => {
-                tracing::warn!(
-                    model = %model,
-                    "Compaction LLM call timed out after {timeout_secs}s without progress"
-                );
-                return Err(anyhow::anyhow!(
-                    "compaction timed out after {timeout_secs}s without progress"
-                ));
-            }
-        } {
-            match result {
-                Ok(StreamEvent::ContentDelta(delta)) => {
-                    if !delta.is_empty() {
-                        deadline = tokio::time::Instant::now() + timeout;
-                    }
-                    summary.push_str(&delta);
-                }
-                Ok(StreamEvent::ReasoningDelta(delta)) => {
-                    if !delta.is_empty() {
-                        reasoning_chars += delta.len();
-                        deadline = tokio::time::Instant::now() + timeout;
-                    }
-                }
-                Ok(StreamEvent::ReasoningDetailsDelta(details)) => {
-                    if !details.is_empty() {
-                        deadline = tokio::time::Instant::now() + timeout;
-                    }
-                }
-                Ok(StreamEvent::Usage(u)) => usage = u,
-                Ok(StreamEvent::Finished(reason)) => finish_reason = Some(reason),
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(model = %model, "Compaction LLM stream error: {e}");
-                    return Err(anyhow::anyhow!("compaction stream error: {e}"));
-                }
-            }
-        }
-
-        if summary.trim().is_empty() {
-            tracing::warn!(
-                model = %model,
-                ?finish_reason,
-                reasoning_chars,
-                prompt_tokens = usage.prompt_tokens,
-                completion_tokens = usage.completion_tokens,
-                "Compaction LLM call returned empty summary, skipping"
-            );
+        let Some((summary, usage)) = written else {
             return Ok(None);
-        }
+        };
 
         // Append a deterministic Files Touched section derived from the tool
         // calls in the summarized span — computed in code (not asked of the
@@ -1979,10 +2313,7 @@ impl Conversation {
         );
 
         let continuation = self.continuation_after(keep_from);
-        let user_messages = self.user_messages_to_carry(
-            start..keep_from,
-            (USER_MESSAGE_TOKENS.min(window / 10) as usize) * CHARS_PER_TOKEN,
-        );
+        let user_messages = self.user_messages_to_carry(start..keep_from, carried_chars(limit));
 
         // The LLM call succeeded. The summarized entries are in the
         // transcript already; the summary replaces them in memory. Transient
@@ -2104,7 +2435,7 @@ impl Conversation {
     pub fn strip_tool_messages(&mut self) -> usize {
         let before = self.entries.len();
 
-        self.entries.retain(|e| !e.is_tool());
+        self.retain(|e| !e.is_tool());
 
         for entry in &mut self.entries {
             entry.invalidate_native_reasoning();
@@ -2816,6 +3147,7 @@ mod tests {
             }
 
             fn complete(&self, request: CompletionRequest) -> CompletionStream {
+                crate::tool_pairs::assert_tool_pairs(&request.messages);
                 self.captured.lock().unwrap().push(request);
                 let events = self.response.clone();
                 Box::pin(async_stream::stream! {
@@ -2964,13 +3296,10 @@ mod tests {
                 ]
             );
             let other = restored.to_messages_for_model(&"openai:other-model".parse().unwrap());
-            assert_eq!(
-                other
-                    .iter()
-                    .map(|message| message.content.as_str())
-                    .collect::<Vec<_>>(),
-                ["original instructions", "native checkpoint"]
-            );
+            assert_eq!(other.len(), 2);
+            assert_eq!(other[0].content, "original instructions");
+            assert!(other[1].content.starts_with("native checkpoint"));
+            assert!(other[1].content.contains("original task"));
             assert!(
                 other
                     .iter()
@@ -3001,6 +3330,46 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_native_checkpoint_from_an_older_version_still_loads() {
+            let (mut conversation, model) = native_conversation();
+            conversation
+                .compact_with_llm_keeping_tokens(
+                    &NativeProvider::new(NativeOutcome::Success),
+                    &model,
+                    0,
+                )
+                .await
+                .unwrap();
+            let expected = conversation.to_messages_for_model(&model);
+            // Older versions saved no user messages in it.
+            let EntryKind::Developer {
+                content,
+                metadata: Some(metadata),
+                ..
+            } = &mut conversation.entries[1].kind
+            else {
+                panic!("expected the checkpoint")
+            };
+            *content = "native checkpoint".into();
+            assert!(
+                metadata
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(USER_MESSAGES_FIELD)
+                    .is_some()
+            );
+            let saved = serde_json::to_string(&conversation).unwrap();
+            let restored: Conversation = serde_json::from_str(&saved).unwrap();
+            let messages = restored.to_messages_for_model(&model);
+            assert_eq!(messages[1].reasoning_details, expected[1].reasoning_details);
+            let other: Model = "openai:other-model".parse().unwrap();
+            assert_eq!(
+                restored.to_messages_for_model(&other)[1].content,
+                "native checkpoint"
+            );
+        }
+
+        #[tokio::test]
         async fn switching_models_does_not_revive_an_earlier_native_window() {
             let (mut conversation, first) = native_conversation();
             let provider = NativeProvider::new(NativeOutcome::Success);
@@ -3028,7 +3397,10 @@ mod tests {
                     .all(|message| message.reasoning.is_none()
                         && message.reasoning_details.is_empty())
             );
-            assert_eq!(first_window[1].content, "native checkpoint");
+            let summary = &first_window[1].content;
+            assert!(summary.starts_with("native checkpoint"), "{summary}");
+            assert_eq!(summary.matches("original task").count(), 1);
+            assert_eq!(summary.matches("second task").count(), 1);
             let second_window = conversation.to_messages_for_model(&second);
             assert_eq!(second_window.len(), 2);
             assert!(!second_window[1].reasoning_details.is_empty());
@@ -3074,7 +3446,8 @@ mod tests {
             while stream.next().await.is_some() {}
             stream.take_result().unwrap().unwrap();
             let captured = provider.local.captured.lock().unwrap();
-            assert_eq!(captured[0].messages[1].content, "native checkpoint");
+            let summary = &captured[0].messages[1].content;
+            assert!(summary.starts_with("native checkpoint"), "{summary}");
             assert_eq!(captured[0].messages.len(), 2);
             assert!(
                 captured[0]
@@ -3104,10 +3477,8 @@ mod tests {
                     deferred: false,
                 }],
             );
-            assert_eq!(
-                conversation.to_messages_for_model(&model)[1].content,
-                "native checkpoint"
-            );
+            let summary = &conversation.to_messages_for_model(&model)[1].content;
+            assert!(summary.starts_with("native checkpoint"), "{summary}");
         }
 
         #[tokio::test]
@@ -4042,7 +4413,7 @@ mod tests {
             let messages = &requests[0].messages;
             assert_eq!(messages[0].content, COMPACTION_PROMPT_ITERATIVE);
             assert_eq!(messages[1].content, "the previous summary");
-            assert_eq!(messages[2].content, "recent question");
+            assert!(messages[2].content.starts_with("old question"));
         }
 
         #[tokio::test]
@@ -4116,47 +4487,193 @@ mod tests {
             assert!(!content.contains("the oldest request"), "no gaps");
         }
 
-        #[tokio::test]
-        async fn budget_cut_drops_orphan_tool_results() {
-            // Context window of 4_000 floors max_input_chars at MIN_INPUT_CHARS
-            // (4_096). The reverse walk should cut between the assistant
-            // (large enough to overflow) and the tool result that follows it.
-            // The orphan-drop pass must then remove the now-unpaired tool.
-            let big_assistant = "y".repeat(5_000);
-            let mut conv = Conversation::with_system("sys");
-            conv.add(ConversationEntry::user("ancient")); // would be cut
-            conv.add(ConversationEntry::assistant_with_tool_calls(
-                big_assistant,
-                vec![ToolCall {
-                    id: "c1".into(),
-                    name: "exec".into(),
-                    arguments: serde_json::json!({}),
-                }],
-                None,
-            )); // overflow point — gets cut
-            conv.add(ConversationEntry::tool("c1", "result")); // orphan after cut
-            conv.add(ConversationEntry::user("recent prompt"));
-            conv.add(ConversationEntry::assistant("recent reply"));
-
-            let provider = MockProvider::replying("summary").with_context_window(4_000);
+        /// Every message sent in request `index`, joined.
+        fn sent(provider: &MockProvider, index: usize) -> String {
             let captured = provider.captured();
-            let _ = conv
+            let captured = captured.lock().unwrap();
+            let messages = captured[index].messages.iter();
+            messages
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn requests(provider: &MockProvider) -> usize {
+            provider.captured().lock().unwrap().len()
+        }
+
+        #[tokio::test]
+        async fn long_tool_output_is_shortened_before_anything_else() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::user("the first request"));
+            let output = format!("HEAD{}TAIL", "é".repeat(4_000));
+            conv.add(ConversationEntry::tool("c1", output));
+            conv.add(ConversationEntry::assistant("the last answer"));
+            let provider = MockProvider::replying("summary").with_context_window(4_000);
+
+            conv.compact_with_llm_keeping(&provider, &test_model(), 0)
+                .await
+                .unwrap();
+
+            assert_eq!(requests(&provider), 1);
+            let sent = sent(&provider, 0);
+            for text in ["the first request", "HEAD", "TAIL", "the last answer"] {
+                assert!(sent.contains(text), "{text}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_history_over_the_input_limit_is_summarized_in_parts() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::user("the first request"));
+            conv.add(ConversationEntry::assistant("y".repeat(6_000)));
+            conv.add(ConversationEntry::user("the second request"));
+            conv.add(ConversationEntry::assistant("the last answer"));
+            let usage = TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 10,
+                total_tokens: 110,
+                billed_usd: Some(Decimal::ONE),
+                ..TokenUsage::default()
+            };
+            let provider = MockProvider::new(vec![
+                Ok(StreamEvent::ContentDelta("summary".into())),
+                Ok(StreamEvent::Usage(usage)),
+                Ok(StreamEvent::Finished(FinishReason::Stop)),
+            ])
+            .with_context_window(4_000);
+
+            let result = conv
+                .compact_with_llm_keeping(&provider, &test_model(), 0)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let parts = requests(&provider);
+            assert_eq!(parts, 3);
+            let all: Vec<String> = (0..parts).map(|index| sent(&provider, index)).collect();
+            assert!(all[0].contains("the first request"));
+            assert!(all[2].contains("the last answer"));
+            let answer: usize = all.iter().map(|sent| sent.matches('y').count()).sum();
+            assert!(answer >= 6_000);
+            // Each later part updates the summary so far.
+            assert!(all[1].starts_with(COMPACTION_PROMPT_ITERATIVE));
+            assert!(all[1].contains("\nsummary\n"), "{}", all[1]);
+            assert_eq!(result.usage.prompt_tokens, 300);
+            assert_eq!(result.usage.billed_usd, Some(Decimal::from(3)));
+            let content = conv.to_messages()[1].content.clone();
+            assert_eq!(content.matches("the first request").count(), 1);
+            assert_eq!(content.matches("the second request").count(), 1);
+        }
+
+        #[tokio::test]
+        async fn history_beyond_the_last_part_is_reported() {
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::user("the first request"));
+            conv.add(ConversationEntry::assistant("y".repeat(40_000)));
+            conv.add(ConversationEntry::user("the last request"));
+            conv.add(ConversationEntry::assistant("done"));
+            let provider = MockProvider::replying("summary").with_context_window(4_000);
+
+            let result = conv
+                .compact_with_llm_keeping(&provider, &test_model(), 0)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(requests(&provider), MAX_COMPACTION_PARTS);
+            assert!(result.summary.contains("not covered"), "{}", result.summary);
+            assert!(!sent(&provider, 0).contains("the first request"));
+            let content = conv.to_messages()[1].content.clone();
+            assert!(content.contains("the first request"), "carried verbatim");
+        }
+
+        #[tokio::test]
+        async fn a_failed_part_leaves_the_conversation_unchanged() {
+            struct FailsSecond(MockProvider);
+
+            #[async_trait]
+            impl LlmProvider for FailsSecond {
+                fn name(&self) -> &str {
+                    "fails-second"
+                }
+
+                fn provider(&self) -> Provider {
+                    Provider::Ollama
+                }
+
+                async fn context_window(&self, _: &Model) -> Option<u32> {
+                    Some(4_000)
+                }
+
+                fn complete(&self, request: CompletionRequest) -> CompletionStream {
+                    let stream = self.0.complete(request);
+                    if requests(&self.0) < 2 {
+                        return stream;
+                    }
+                    Box::pin(futures_util::stream::once(async {
+                        Err(anyhow::anyhow!("dropped"))
+                    }))
+                }
+            }
+
+            let mut conv = Conversation::with_system("sys");
+            conv.add(ConversationEntry::user("request"));
+            conv.add(ConversationEntry::assistant("y".repeat(6_000)));
+            let before = serde_json::to_value(&conv).unwrap();
+            let provider = FailsSecond(MockProvider::replying("summary"));
+
+            let result = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 0)
                 .await;
 
-            let reqs = captured.lock().unwrap();
-            let msgs = &reqs[0].messages;
-            // We rewrite Tool→Developer in the request, so a leftover orphan
-            // would show up as a Developer message with "[tool result]". The
-            // orphan-drop pass must remove it.
-            let orphans: Vec<_> = msgs
-                .iter()
-                .filter(|m| m.content.starts_with("[tool result]"))
-                .collect();
-            assert!(
-                orphans.is_empty(),
-                "orphan tool results must be dropped after the budget cut, got: {orphans:?}"
-            );
+            assert!(result.is_err());
+            assert_eq!(requests(&provider.0), 2);
+            assert_eq!(serde_json::to_value(&conv).unwrap(), before);
+
+            // The first part was paid for, so it is still reported.
+            let provider = FailsSecond(MockProvider::new(vec![
+                Ok(StreamEvent::ContentDelta("summary".into())),
+                Ok(StreamEvent::Usage(TokenUsage {
+                    prompt_tokens: 100,
+                    total_tokens: 110,
+                    ..TokenUsage::default()
+                })),
+                Ok(StreamEvent::Finished(FinishReason::Stop)),
+            ]));
+            let model = test_model();
+            let events: Vec<_> = crate::compaction::compact_manually(&mut conv, &provider, &model)
+                .collect()
+                .await;
+            assert!(events.iter().any(|event| matches!(
+                event,
+                AgentEvent::CompactionUsage { usage, .. } if usage.prompt_tokens == 100
+            )));
+            assert!(matches!(events.last(), Some(AgentEvent::Error(_))));
+        }
+
+        #[test]
+        fn a_history_that_lost_entries_is_not_measured_any_more() {
+            type Change = fn(&mut Conversation);
+            let changes: [(Change, bool); 5] = [
+                (|conv| conv.truncate(1), false),
+                (Conversation::clear, false),
+                (Conversation::strip_memories, false),
+                (Conversation::strip_agent_progress, true),
+                (|conv| conv.truncate(3), true),
+            ];
+            for (index, (change, measured)) in changes.into_iter().enumerate() {
+                let mut conv = Conversation::with_system("sys");
+                conv.add(ConversationEntry::memory("fact", "m1", 0.9));
+                conv.add(ConversationEntry::assistant("answer"));
+                conv.set_measured(1_000, 10);
+                conv.add(ConversationEntry::user("a question taken back"));
+                change(&mut conv);
+                for _ in 0..4 {
+                    conv.add(ConversationEntry::user("next"));
+                }
+                assert_eq!(conv.request_tokens().is_some(), measured, "change {index}");
+            }
         }
     }
 }

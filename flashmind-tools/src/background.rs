@@ -649,6 +649,8 @@ impl Tool for BackgroundExecTool {
                 state.progress = None;
                 state.background = true;
             }
+            // What it printed until now, so the model need not ask for it.
+            let printed = lock(&job.state).unread_output(job.id, false);
             let id = job.id;
             self.processes.announce(&job, ctx.tool_call_id, command);
             jobs.push(job);
@@ -672,11 +674,13 @@ impl Tool for BackgroundExecTool {
                 return Ok(dir.report(ToolResult::success(
                     ctx.tool_call_id,
                     format!(
-                        "Still running after {secs} s, so it continues as background process {id}. Use process with action=status to read its output so far, or action=stop to stop it. Set timeout_secs on a command to keep it in the foreground."
+                        "Still running after {secs} s, so it continues as background process {id}. Use process with action=wait to wait for it, action=status to read new output, or action=stop to stop it. Set timeout_secs on a command to keep it in the foreground.\n{printed}"
                     ),
                 )));
             }
-            return Ok(dir.report(background_result(ctx.tool_call_id, id)));
+            let mut result = background_result(ctx.tool_call_id, id);
+            result.append_text(&format!("\n{printed}"));
+            return Ok(dir.report(result));
         }
     }
 }
@@ -1346,12 +1350,13 @@ mod tests {
             }
         };
 
-        let moved = run(json!({ "command": "sleep 30" })).await;
+        let moved = run(json!({ "command": "echo ready; sleep 30" })).await;
         assert!(
             moved.output().starts_with("Still running after"),
             "{}",
             moved.output()
         );
+        assert!(moved.output().ends_with("\nready"), "{}", moved.output());
         assert_eq!(jobs.running(), 1);
         let id = moved
             .output()

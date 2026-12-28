@@ -60,6 +60,16 @@ pub struct LlmError {
     pub message: String,
 }
 
+/// The request never reached the provider: no network, no such host, or
+/// nothing listening there. Providers add it below an [`LlmError`], as context
+/// inside the `anyhow::Error`.
+#[derive(Debug, Clone, Copy, Error)]
+#[error("Could not connect to the provider")]
+pub struct ProviderUnreachable {
+    /// The provider is on this machine, so waiting for the network is no help.
+    pub local: bool,
+}
+
 /// Semantic category for an [`LlmError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmErrorKind {

@@ -1,5 +1,7 @@
 //! Session selections, saved before they are acknowledged and applied between turns.
 
+#![allow(clippy::await_holding_invalid_type, reason = "one change at a time")]
+
 use std::{
     sync::{
         Arc,

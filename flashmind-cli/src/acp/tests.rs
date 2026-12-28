@@ -132,6 +132,7 @@ impl LlmProvider for Script {
     }
 
     fn complete(&self, request: CompletionRequest) -> CompletionStream {
+        crate::tool_pairs::assert_tool_pairs(&request.messages);
         self.requests.lock().unwrap().push(request);
         self.called.notify_one();
         let reply = self.replies.lock().unwrap().pop_front();
@@ -364,10 +365,12 @@ impl Opener for Scripted {
             subagents: None,
             tool_sync: None,
             jobs: Some(jobs),
+            questions: None,
             meter: Meter::new(model, self.pricing.clone()),
             title: None,
             titles: TitleWriter::Off,
             skills: self.script.skills.clone(),
+            notices: Vec::new(),
         })
     }
 }
@@ -569,6 +572,50 @@ async fn steering_at_model_completion_continues_the_owning_prompt_then_becomes_i
             .messages
             .iter()
             .all(|message| message.content != "Keep with client.")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn steering_ends_the_wait_before_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let script = Script::new([
+        Reply::Broken {
+            release: release.clone(),
+        },
+        Reply::Text("Adjusted."),
+    ]);
+    connect(script.clone(), async |cx, mut updates| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let id = cx
+            .send_request(NewSessionRequest::new(dir.path().to_path_buf()))
+            .block_task()
+            .await?
+            .session_id;
+        let answer = cx.send_request(PromptRequest::new(id.clone(), text("Work.")));
+        while !matches!(
+            updates.recv().await,
+            Some(SessionUpdate::AgentMessageChunk(_))
+        ) {}
+        let steer = cx.send_request(steering(&id, text("Adjust.")));
+        steering_barrier(&cx, &id).await;
+        let broken = tokio::time::Instant::now();
+        release.notify_one();
+        assert_eq!(steer.block_task().await?, SteeringResponse::Injected);
+        // The first retry waits two seconds when nobody steers.
+        assert!(broken.elapsed().as_secs() < 1);
+        assert_eq!(answer.block_task().await?.stop_reason, StopReason::EndTurn);
+        Ok(())
+    })
+    .await;
+    let requests = script.requests.lock().unwrap();
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content == "Adjust.")
     );
 }
 
@@ -3061,7 +3108,7 @@ async fn a_completed_parallel_tool_is_durable_while_its_peer_is_pending() {
             assert!(
                 entries
                     .iter()
-                    .any(|entry| entry.content == "The user interrupted the previous turn.")
+                    .any(|entry| entry.content == flashmind_core::INTERRUPTED_TURN)
             );
             assert!(
                 entries
@@ -3848,15 +3895,42 @@ async fn mcp_tools_work_in_new_resumed_and_loaded_sessions() {
 async fn mcp_open_errors_are_reported_to_the_acp_client() {
     use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
     let dir = tempfile::tempdir().unwrap();
-    connect(Script::new([]), async |cx, _updates| {
+    connect(Script::new([]), async |cx, mut updates| {
         cx.send_request(InitializeRequest::new(ProtocolVersion::V1)).block_task().await?;
         let missing = McpServer::Stdio(McpServerStdio::new("fixture", "/nonexistent/mcp-fixture"));
-        assert!(cx.send_request(NewSessionRequest::new(dir.path().to_path_buf()).mcp_servers(vec![missing])).block_task().await.is_err());
+        cx.send_request(NewSessionRequest::new(dir.path().to_path_buf()).mcp_servers(vec![missing])).block_task().await?;
+        let said = loop {
+            if let SessionUpdate::AgentMessageChunk(chunk) = updates.recv().await.unwrap() {
+                break serde_json::to_string(&chunk).unwrap();
+            }
+        };
+        assert!(said.contains("Going on without MCP server 'fixture'"), "{said}");
         let unsupported: McpServer = serde_json::from_value(json!({"type": "http", "name": "fixture", "url": "https://example.invalid/mcp", "headers": []})).unwrap();
         assert!(cx.send_request(NewSessionRequest::new(dir.path().to_path_buf()).mcp_servers(vec![unsupported])).block_task().await.is_err());
         cx.send_request(NewSessionRequest::new(dir.path().to_path_buf())).block_task().await?;
         Ok(())
     }).await;
+}
+
+#[tokio::test]
+async fn a_session_names_the_unknown_settings() {
+    use clap::Parser;
+    use flashmind_memory::session::SessionStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let stub = StubOpenRouter::start([]).await;
+    let config = format!(
+        "model = \"openrouter:example/model\"\nmax_agent = 3\n\
+         [providers.openrouter]\napi_key = \"example-key\"\nurl = \"{}\"\n",
+        stub.base_url
+    );
+    std::fs::write(&path, config).unwrap();
+    let cli = crate::Cli::try_parse_from(["flsh", "--title-model", "off", "acp"]).unwrap();
+    let live = crate::config::LiveConfig::without_env(path, &cli).unwrap();
+    let titles = TitleWriter::new(&cli, &live.current(&cli)).unwrap();
+    let opener = super::FlshOpener::new(cli, live, titles).with_store(SessionStore::in_memory());
+    let opened = opener.open(dir.path(), None, false).await.unwrap();
+    assert!(opened.notices[0].contains("max_agent"));
 }
 
 /// [`PersistentScript`] sessions that also carry flsh's subagent tools, and
@@ -5186,4 +5260,93 @@ only = ["cloudflare"]
         Ok(())
     })
     .await;
+}
+
+/// Opens [`Scripted`] sessions whose commands must all be approved.
+struct Asking(Scripted);
+
+#[async_trait]
+impl Opener for Asking {
+    async fn open(&self, cwd: &Path, resume: Option<&str>, subagents: bool) -> Result<Opened> {
+        use crate::command_rules::{CommandRule, ExecGate, RuleAction};
+
+        let mut opened = self.0.open(cwd, resume, subagents).await?;
+        let rule = CommandRule {
+            prefix: vec![],
+            action: RuleAction::Ask,
+            reason: None,
+        };
+        let mut gate = ExecGate::new(vec![rule], None);
+        opened.questions = Some(gate.ask());
+        opened.agent.tools_mut().set_gate(Arc::new(gate));
+        Ok(opened)
+    }
+}
+
+#[tokio::test]
+async fn the_client_answers_whether_a_held_command_runs() {
+    use agent_client_protocol::on_receive_request;
+    use agent_client_protocol::v1::schema::{
+        PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+        RequestPermissionResponse, SelectedPermissionOutcome,
+    };
+
+    for (chosen, ran) in [
+        (Some(PermissionOptionKind::AllowOnce), true),
+        (Some(PermissionOptionKind::RejectOnce), false),
+        (None, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new([
+            Reply::Exec {
+                command: "touch ran",
+                background: false,
+            },
+            Reply::Text("Done."),
+        ]);
+        let mut server = Server::new(Asking(Scripted {
+            script: script.clone(),
+            pricing: ModelPricing::default(),
+        }));
+        server.presence_file = Some(dir.path().join("absent-presence.json"));
+        let (asked_tx, mut asked) = mpsc::unbounded_channel();
+        Client
+            .v1()
+            .on_receive_request(
+                async move |request: RequestPermissionRequest, responder, _cx| {
+                    let outcome = match chosen {
+                        Some(kind) => {
+                            let option = request.options.iter().find(|o| o.kind == kind).unwrap();
+                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                option.option_id.clone(),
+                            ))
+                        }
+                        None => RequestPermissionOutcome::Cancelled,
+                    };
+                    asked_tx.send(request).unwrap();
+                    responder.respond(RequestPermissionResponse::new(outcome))
+                },
+                on_receive_request!(),
+            )
+            .connect_with(server.agent(), async |cx| {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let id = cx
+                    .send_request(NewSessionRequest::new(dir.path().to_path_buf()))
+                    .block_task()
+                    .await?
+                    .session_id;
+                let request = PromptRequest::new(id, text("Work."));
+                cx.send_request(request).block_task().await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        server.shutdown().await;
+        let request = asked.recv().await.unwrap();
+        assert_eq!(request.tool_call.fields.title.as_deref(), Some("touch ran"));
+        assert_eq!(dir.path().join("ran").exists(), ran, "{chosen:?}");
+        assert_eq!(script.requests.lock().unwrap().len(), 2);
+    }
 }

@@ -1259,7 +1259,7 @@ impl BashTool {
             record_exec(start);
             let next_cwd = if exit_code == 0 {
                 if let (Some(tracker), Some(before)) = (&env_tracker, &before_env)
-                    && let Ok(bytes) = std::fs::read(&tracker.path)
+                    && let Some(bytes) = tracker.read()
                 {
                     self.env.apply_snapshot(before, &bytes);
                 }
@@ -1347,8 +1347,36 @@ impl TempStateFile {
         }
     }
 
+    /// What the shell wrote. The command knows the path too, so anything but
+    /// the shell's own small file is ignored: a link could name a file with
+    /// secrets, and a pipe would never end.
+    #[cfg(unix)]
+    fn read(&self) -> Option<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        const MAX_BYTES: u64 = 4 * 1024 * 1024;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    #[cfg(not(unix))]
+    fn read(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     fn changed_dir(&self, previous: &Path) -> Option<PathBuf> {
-        let raw = std::fs::read_to_string(&self.path).ok()?;
+        let raw = String::from_utf8(self.read()?).ok()?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
@@ -2716,5 +2744,50 @@ read -r line <&3"#,
         .err()
         .unwrap();
         assert!(error.to_string().contains("unknown field `background`"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_state_file_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let secret = cwd.join("secret");
+        std::fs::write(&secret, "PLANTED=1\0").unwrap();
+        let other = cwd.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(cwd.join("place"), other.to_str().unwrap()).unwrap();
+        let tool = BashTool {
+            protected: Arc::new(ProtectedPaths::new(dir.path())),
+            secrets: vec![],
+            forbidden_cmds: vec![],
+            allowlist: None,
+            env: Default::default(),
+        };
+        let cancel = CancellationToken::new();
+        let run = async |command: &str| {
+            let ctx = ToolContext::new("call", json!({"command": command}), Some(&cwd), &cancel);
+            let run = tool.execute(ctx);
+            let result = tokio::time::timeout(Duration::from_secs(5), run).await;
+            result.expect("the state file blocked").unwrap()
+        };
+        for plant in ["ln -s", "ln"] {
+            run(&format!(
+                "X=1; trap - EXIT; {plant} \"$PWD/secret\" \"$__FLSH_ENV_FILE\""
+            ))
+            .await;
+            let output = run("echo \"<$PLANTED>\"").await.output();
+            assert!(output.contains("<>"), "{plant}: {output}");
+            let moved = run(&format!(
+                "cd .; trap - EXIT; {plant} \"$PWD/place\" \"$__FLSH_CWD_FILE\""
+            ))
+            .await;
+            assert_eq!(moved.working_dir(), None, "{plant}");
+        }
+        run("X=1; trap - EXIT; mkfifo \"$__FLSH_ENV_FILE\"").await;
+        run("cd .; trap - EXIT; mkfifo \"$__FLSH_CWD_FILE\"").await;
+        run("X=1; trap - EXIT; { printf 'BIG='; head -c 20000000 /dev/zero; } > \"$__FLSH_ENV_FILE\"").await;
+        // The ordinary use still works.
+        run("export KEPT=1").await;
+        assert!(run("echo \"<$KEPT>\"").await.output().contains("<1>"));
     }
 }

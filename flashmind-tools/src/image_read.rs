@@ -32,6 +32,44 @@ fn mime_type(path: &str) -> &'static str {
     flashmind_types::llm::mime_from_extension(std::path::Path::new(path))
 }
 
+/// The MIME type to send for an image: what its first bytes say, or
+/// `declared` for a format that is not checked here. An error when it is
+/// declared as a common format and is none of them. A provider would reject
+/// the whole request for it.
+pub(crate) fn image_media_type<'a>(declared: &'a str, bytes: &[u8]) -> Result<&'a str, String> {
+    let found = match bytes {
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => "image/webp",
+        _ => {
+            return match declared {
+                "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" => {
+                    Err(format!(
+                        "This file is not a PNG, JPEG, GIF or WebP image, although its name or type says {declared}. Check the file. If it is another image format, set media_type."
+                    ))
+                }
+                _ => Ok(declared),
+            };
+        }
+    };
+    Ok(found)
+}
+
 async fn find_vision_model(providers: &ProviderRegistry) -> Option<(Model, Arc<dyn LlmProvider>)> {
     for (provider_type, provider) in providers.iter() {
         let models = provider.list_models().await.unwrap_or_default();
@@ -156,6 +194,10 @@ impl Tool for ImageReadTool {
             .media_type
             .as_deref()
             .unwrap_or_else(|| mime_type(args.path.as_str()));
+        let mime = match image_media_type(mime, &bytes) {
+            Ok(mime) => mime,
+            Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
+        };
         let base64_data = base64::engine::general_purpose::STANDARD.encode(&bytes);
 
         if let (Some(llm), Some(provider)) = (ctx.llm, &ctx.provider)
@@ -228,7 +270,56 @@ impl Tool for ImageReadTool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// The bytes every PNG file starts with.
+    pub(crate) const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+    #[test]
+    fn the_bytes_decide_the_type_of_a_common_image() {
+        let jpeg = b"\xff\xd8\xff\xe0";
+        for (declared, bytes, expected) in [
+            ("image/png", PNG, "image/png"),
+            ("image/png", jpeg, "image/jpeg"),
+            ("application/octet-stream", b"GIF89a", "image/gif"),
+            ("image/jpeg", b"RIFF\0\0\0\0WEBPVP8 ", "image/webp"),
+            // Other formats go to the provider as they are.
+            ("image/heic", b"\0\0\0\x18ftypheic", "image/heic"),
+            ("image/bmp", b"BM", "image/bmp"),
+        ] {
+            assert_eq!(image_media_type(declared, bytes), Ok(expected));
+        }
+        for bytes in [&b"<html>not found</html>"[..], b""] {
+            for declared in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+                let error = image_media_type(declared, bytes).unwrap_err();
+                assert!(error.contains("media_type"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_no_image_is_an_error_and_not_an_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("page.png"), "<html>").unwrap();
+        let cwd = dir.path().to_path_buf();
+        let token = CancellationToken::new();
+        let llm = AgentLlmConfig::new("ollama:test".parse().unwrap());
+        let reader = || ImageReadTool {
+            providers: Arc::new(Default::default()),
+            ocr_model: None,
+        };
+        let attach = crate::attach::AttachTool {
+            protected: Arc::new(crate::protected::ProtectedPaths::new(dir.path())),
+            image_reader: reader(),
+        };
+        for tool in [&attach as &dyn Tool, &reader()] {
+            let context = ToolContext::new("call", json!({"path": "page.png"}), Some(&cwd), &token)
+                .with_llm(&llm)
+                .with_provider(Arc::new(VisionProvider));
+            let result = tool.execute(context).await.unwrap();
+            assert!(!result.is_success(), "{}", tool.name());
+        }
+    }
+
     #[test]
     fn image_args_rejects_unknown_fields() {
         let error = serde_json::from_value::<ImageArgs>(json!({"unexpected_parameter": true}))
@@ -252,7 +343,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_model_is_used_even_with_a_vision_parent() {
         let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("sample.png"), b"image")
+        tokio::fs::write(dir.path().join("sample.png"), PNG)
             .await
             .unwrap();
         let cwd = dir.path().to_path_buf();
@@ -320,7 +411,7 @@ mod tests {
     #[tokio::test]
     async fn text_model_receives_description_from_vision_model() {
         let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("sample.png"), b"image")
+        tokio::fs::write(dir.path().join("sample.png"), PNG)
             .await
             .unwrap();
         let cwd = dir.path().to_path_buf();
@@ -351,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn vision_model_receives_image_content_instead_of_base64_text() {
         let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("sample.png"), b"image")
+        tokio::fs::write(dir.path().join("sample.png"), PNG)
             .await
             .unwrap();
         let cwd = dir.path().to_path_buf();
@@ -366,9 +457,9 @@ mod tests {
             .with_provider(Arc::new(VisionProvider));
         let result = tool.execute(context).await.unwrap();
         assert!(result.is_success());
-        assert!(!result.output().contains("aW1hZ2U="));
+        assert!(!result.output().contains("iVBORw0KGgo="));
         assert!(
-            result.content().iter().any(|part| matches!(part, ContentPart::Image { media_type, data } if media_type == "image/png" && data == "aW1hZ2U="))
+            result.content().iter().any(|part| matches!(part, ContentPart::Image { media_type, data } if media_type == "image/png" && data == "iVBORw0KGgo="))
         );
     }
 }

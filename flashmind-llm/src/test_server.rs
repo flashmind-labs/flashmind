@@ -3,7 +3,10 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use flashmind_types::{CompletionStream, StreamEvent};
+use flashmind_types::{
+    CompletionRequest, CompletionStream, LlmError, LlmErrorKind, LlmProvider, Message,
+    ProviderUnreachable, StreamEvent,
+};
 use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,6 +51,27 @@ pub(crate) struct Server {
     /// Address without a slash at the end.
     pub(crate) url: String,
     task: JoinHandle<Vec<Request>>,
+}
+
+/// An address on this machine where nothing listens.
+pub(crate) async fn refused_url() -> String {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+/// Checks that a request that never reached the provider can be sent again,
+/// and says that it never got there. Pause the clock: HTTP retries first.
+pub(crate) async fn assert_unreachable(provider: &dyn LlmProvider, model: &str) {
+    let request = CompletionRequest::new(model.parse().unwrap(), vec![Message::user("Hello")]);
+    let events: Vec<_> = provider.complete(request).collect().await;
+    let error = events.last().unwrap().as_ref().unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<LlmError>().map(|error| error.kind),
+        Some(LlmErrorKind::StreamError),
+        "{error:#}"
+    );
+    let unreachable = error.downcast_ref::<ProviderUnreachable>().unwrap();
+    assert!(unreachable.local);
 }
 
 /// Answers one connection with each reply, in order.

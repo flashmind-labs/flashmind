@@ -41,12 +41,15 @@ use std::time::Duration;
 use crate::event_render::format_cost;
 use crate::selection::ScreenSelection;
 use crate::transcript::{TranscriptLayout, TranscriptScroll};
-use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, KeyEvent};
+use ratatui::crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, KeyEvent,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 use rust_decimal::Decimal;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use flashmind_types::llm::TokenUsage;
@@ -73,14 +76,14 @@ pub struct RawModeGuard;
 impl RawModeGuard {
     pub fn enable() -> io::Result<Self> {
         enable_raw_mode()?;
-        let _ = execute!(io::stdout(), EnableBracketedPaste);
+        let _ = execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange);
         Ok(Self)
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), DisableFocusChange, DisableBracketedPaste);
         let _ = disable_raw_mode();
     }
 }
@@ -503,7 +506,10 @@ pub struct Repl<'a> {
     tick: u32,
     /// Inputs submitted during streaming, queued for the next model request.
     pending_inputs: VecDeque<(String, Vec<PastedImage>)>,
+    /// Whether the next model request can take the first of them.
+    message_waiting: watch::Sender<bool>,
     quit_requested: bool,
+    notifications: bool,
     /// Activity label shown in the input bar (e.g. "thinking", "file_read").
     activity: Option<String>,
     foreground_command: Option<ForegroundCommand>,
@@ -585,7 +591,9 @@ impl<'a> Repl<'a> {
             toast: None,
             tick: 0,
             pending_inputs: VecDeque::new(),
+            message_waiting: watch::Sender::new(false),
             quit_requested: false,
+            notifications: false,
             activity: None,
             foreground_command: None,
             reverse_search: None,

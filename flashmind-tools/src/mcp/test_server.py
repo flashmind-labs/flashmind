@@ -2,10 +2,16 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 if len(sys.argv) > 1:
     Path(sys.argv[1]).write_text(str(os.getpid()))
+while "WAIT_FOR" in os.environ and not Path(os.environ["WAIT_FOR"]).exists():
+    time.sleep(0.01)
+if "FAIL_START" in os.environ:
+    print("starting", os.environ["FAIL_START"], file=sys.stderr)
+    sys.exit("cannot reach https://example.com/s/path-secret")
 
 for line in sys.stdin:
     request = json.loads(line)
@@ -39,6 +45,10 @@ for line in sys.stdin:
         params = request["params"]
         if params.get("arguments", {}).get("task") == "hang":
             continue
+        if params.get("arguments", {}).get("task") == "die":
+            with open(params["arguments"]["log"], "a") as log:
+                log.write("called\n")
+            sys.exit(1)
         if params.get("arguments", {}).get("task") == "rpc-error":
             response["error"] = {"code": -32603, "message": "call failed"}
             print(json.dumps(response), flush=True)

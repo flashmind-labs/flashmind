@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 
 use flashmind_types::{Model, Provider};
 
+/// How the section [`project_instructions`] returns starts.
+pub const HEADING: &str = "\n\n## Instructions\n\nFollow these instruction files.";
+
+/// The most bytes of one instruction file that go into the prompt.
+const MAX_FILE_BYTES: usize = 32 * 1024;
+
 /// Instruction files found at one level: the global config, or one project
 /// directory. CLAUDE.md files are skipped when the level has an AGENTS.md,
 /// unless the model is a Claude model.
@@ -74,15 +80,26 @@ pub fn project_instructions(cwd: &Path, global: Level, claude_model: bool) -> St
         if !real.is_file() || !seen_paths.insert(real) {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Ok(bytes) = fs::read(&path) else {
             continue;
         };
+        let content = String::from_utf8_lossy(&bytes);
         let content = content.trim();
         if content.is_empty() || !seen_contents.insert(content.to_string()) {
             continue;
         }
+        let shown = &content[..content.floor_char_boundary(MAX_FILE_BYTES)];
+        let note = if shown.len() < content.len() {
+            tracing::warn!(path = %path.display(), "instruction file cut to 32 KiB");
+            format!(
+                "\n[Only the first 32 KiB of {} are shown. Read the rest of the file before you start work.]",
+                path.display()
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "\n\n<instructions path=\"{}\">\n{content}\n</instructions>",
+            "\n\n<instructions path=\"{}\">\n{shown}{note}\n</instructions>",
             path.display()
         ));
     }
@@ -91,7 +108,7 @@ pub fn project_instructions(cwd: &Path, global: Level, claude_model: bool) -> St
         return out;
     }
     format!(
-        "\n\n## Instructions\n\nFollow these instruction files. When they conflict, later files win over earlier ones.{out}"
+        "{HEADING} When they conflict, later files win over earlier ones. A deeper directory can have its own AGENTS.md or CLAUDE.md: read it before you change files there.{out}"
     )
 }
 
@@ -164,6 +181,35 @@ mod tests {
         assert!(!other.contains("global claude"), "{other}");
         let claude_got = project_instructions(&cwd, level(), true);
         assert!(claude_got.contains("global claude"), "{claude_got}");
+    }
+
+    #[test]
+    fn a_large_file_is_cut_with_its_path_and_invalid_text_still_loads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let inner = dir.path().join("crate");
+        fs::create_dir(&inner).expect("create dir");
+        let large = format!("first rule\n{}last rule", "\u{e9}".repeat(20 * 1024));
+        fs::write(dir.path().join("AGENTS.md"), &large).expect("write");
+        fs::write(inner.join("AGENTS.md"), b"caf\xe9 rules").expect("write");
+
+        let got = project_instructions(&inner, Level::default(), false);
+        assert!(got.len() < 34 * 1024, "{}", got.len());
+        assert!(got.contains("first rule"));
+        assert!(!got.contains("last rule"));
+        let note = format!(
+            "[Only the first 32 KiB of {} are shown.",
+            dir.path().join("AGENTS.md").display()
+        );
+        assert!(got.contains(&note));
+        assert!(got.contains(" rules\n</instructions>"), "invalid UTF-8");
+    }
+
+    #[test]
+    fn names_the_files_of_deeper_directories_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(dir.path().join("AGENTS.md"), "root rules").expect("write");
+        let got = project_instructions(dir.path(), Level::default(), false);
+        assert_eq!(got.matches("deeper directory").count(), 1, "{got}");
     }
 
     #[test]

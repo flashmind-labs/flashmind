@@ -164,6 +164,10 @@ impl LspManager {
     }
 
     /// Return the running server for `root`, starting one if needed.
+    #[allow(
+        clippy::await_holding_invalid_type,
+        reason = "starts one server at a time"
+    )]
     pub(super) async fn client(&self, selection: &Selection) -> anyhow::Result<Arc<LspClient>> {
         let key = &selection.key;
         let root = &key.root;
@@ -228,6 +232,10 @@ fn trim(servers: &mut HashMap<ServerKey, Arc<LspClient>>, adding: Option<&Server
     }
 }
 
+#[allow(
+    clippy::await_holding_invalid_type,
+    reason = "dropped before each await"
+)]
 async fn reap_when_idle(servers: Weak<Servers>, client: Weak<LspClient>, key: ServerKey) {
     let mut wait = IDLE_TIMEOUT;
     loop {

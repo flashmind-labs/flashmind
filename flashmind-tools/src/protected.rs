@@ -6,9 +6,9 @@
 //! shell commands that need the user's confirmation before they run.
 
 use regex::Regex;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+
+use crate::shell_words::literal_commands;
 
 /// Directories that should never be recursively deleted, chmod'd, or chown'd.
 const FORBIDDEN_DIRS: &[&str] = &[
@@ -271,26 +271,9 @@ impl ProtectedPaths {
         }
         let root = normalize_path(working_dir);
         let mut cwd = root.to_string_lossy().into_owned();
-        for part in split_shell_commands(command) {
-            let mut tokens = Vec::new();
-            let mut words = part.split_whitespace();
-            while let Some(word) = words.next() {
-                // Redirections are not arguments: `> file` drops the file too.
-                let operator = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
-                if operator.starts_with(['>', '<']) {
-                    if operator.trim_start_matches(['>', '<']).is_empty() {
-                        words.next();
-                    }
-                    continue;
-                }
-                let word = word.strip_prefix("$(").unwrap_or(word);
-                let word =
-                    word.trim_matches(|c| matches!(c, '\'' | '"' | '`' | '(' | ')' | '{' | '}'));
-                if !word.is_empty() {
-                    tokens.push(word);
-                }
-            }
-            let words = command_words(&tokens);
+        for words in literal_commands(command) {
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            let words = words.as_slice();
             if let Some(path) = extract_cd_path(words) {
                 cwd = resolve_path(path, Some(&cwd))
                     .to_string_lossy()
@@ -313,14 +296,10 @@ impl ProtectedPaths {
         command: &str,
         working_dir: Option<&str>,
     ) -> Option<&'static str> {
-        let parts = split_shell_commands(command);
         let mut effective_wd = working_dir.map(|s| s.to_string());
 
-        for part in &parts {
-            let tokens: Vec<&str> = part.split_whitespace().collect();
-            if tokens.is_empty() {
-                continue;
-            }
+        for words in literal_commands(command) {
+            let tokens: Vec<&str> = words.iter().map(String::as_str).collect();
 
             // Track `cd` commands to update effective working directory
             if let Some(cd_path) = extract_cd_path(&tokens) {
@@ -359,13 +338,22 @@ fn canonical_or_same(path: &Path) -> PathBuf {
 
 /// `tokens` without the wrappers that run another command: variable
 /// assignments, `sudo`, `env`, `nohup`, `time`, `timeout`, `nice`, `xargs`,
-/// `bash -c` and `ssh host`.
-fn command_words<'a, 'b>(mut tokens: &'b [&'a str]) -> &'b [&'a str] {
+/// `eval`, `bash -c`, `ssh host` and similar.
+pub(crate) fn command_words<'a, 'b>(mut tokens: &'b [&'a str]) -> &'b [&'a str] {
     /// Options of each wrapper that take a value as the next word.
     fn takes_value(wrapper: &str, option: &str) -> bool {
+        if is_shell(wrapper) {
+            // `-o name` can end a group of options, as in `-euo pipefail`.
+            return ["--rcfile", "--init-file"].contains(&option)
+                || (!option.starts_with("--") && option.ends_with(['o', 'O']));
+        }
         let options: &[&str] = match wrapper {
-            "sudo" => &["-u", "-g", "-U", "-C", "-D", "-h", "-p", "-r", "-t", "-T"],
-            "env" => &["-u", "-C", "-S"],
+            "sudo" => &[
+                "-u", "-g", "-U", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "--user", "--group",
+            ],
+            "doas" => &["-u", "-C"],
+            // The value of `-S` is the command.
+            "env" => &["-u", "-C"],
             "nice" => &["-n"],
             "timeout" => &["-s", "-k"],
             "xargs" => &["-I", "-n", "-P", "-L", "-d", "-a", "-E", "-s"],
@@ -375,7 +363,18 @@ fn command_words<'a, 'b>(mut tokens: &'b [&'a str]) -> &'b [&'a str] {
             ],
             _ => &[],
         };
-        options.contains(&option)
+        // Short options can be joined, as in `-Eu root`. The first one with a
+        // value ends the group, so in `-uroot` the value is not the next word.
+        let group = option.strip_prefix('-').filter(|o| !o.starts_with('-'));
+        let valued = group.and_then(|group| {
+            group
+                .char_indices()
+                .find(|(_, c)| options.contains(&format!("-{c}").as_str()))
+        });
+        match (group, valued) {
+            (Some(group), Some((at, c))) => at + c.len_utf8() == group.len(),
+            _ => options.contains(&option),
+        }
     }
     loop {
         let Some((&first, rest)) = tokens.split_first() else {
@@ -397,16 +396,17 @@ fn command_words<'a, 'b>(mut tokens: &'b [&'a str]) -> &'b [&'a str] {
                 | "time"
                 | "command"
                 | "exec"
+                | "eval"
                 | "builtin"
                 | "nice"
                 | "timeout"
                 | "xargs"
                 | "stdbuf"
-                | "bash"
-                | "sh"
-                | "zsh"
+                | "doas"
+                | "setsid"
                 | "ssh"
-        ) {
+        ) && !is_shell(wrapper)
+        {
             return tokens;
         }
         let mut index = 1;
@@ -415,7 +415,8 @@ fn command_words<'a, 'b>(mut tokens: &'b [&'a str]) -> &'b [&'a str] {
                 index += 1;
                 break;
             }
-            let is_option = token.starts_with('-') && token.len() > 1;
+            let is_option = (token.starts_with('-') || is_shell(wrapper) && token.starts_with('+'))
+                && token.len() > 1;
             let is_assignment = wrapper == "env" && token.contains('=');
             if !is_option && !is_assignment {
                 break;
@@ -436,8 +437,15 @@ fn command_words<'a, 'b>(mut tokens: &'b [&'a str]) -> &'b [&'a str] {
     }
 }
 
+pub(crate) fn is_shell(program: &str) -> bool {
+    matches!(
+        program_name(program),
+        "bash" | "sh" | "zsh" | "dash" | "ksh"
+    )
+}
+
 /// The file name of a program path, such as `pkill` for `/usr/bin/pkill`.
-fn program_name(word: &str) -> &str {
+pub(crate) fn program_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
@@ -576,54 +584,6 @@ fn is_disposable(path: &Path, root: &Path) -> bool {
     [root, temp.as_path(), Path::new("/tmp")]
         .iter()
         .any(|parent| path.starts_with(parent) && path != *parent)
-}
-
-/// Split a shell command string on `&&`, `||`, `;`, `|` and newlines to get individual commands.
-/// Tracks `cd` to update an effective working directory for subsequent commands.
-fn split_shell_commands(command: &str) -> Vec<String> {
-    // Split on &&, ||, ;, | (but not inside quotes — simplified: split on delimiters)
-    let re = Regex::new(r"\s*(?:&&|\|\||[;|\n])\s*").unwrap();
-    re.split(&strip_heredocs(command))
-        .map(|s| s.trim().to_string())
-        .collect()
-}
-
-/// `command` without the bodies of its here-documents, which are data such
-/// as a script being written, not commands that run.
-fn strip_heredocs(command: &str) -> String {
-    static HEREDOC: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([A-Za-z0-9_.-]+))"#)
-            .expect("The here-document regex is valid.")
-    });
-    let mut kept = Vec::new();
-    // Delimiters still open, in order, and whether leading tabs are ignored.
-    let mut open: VecDeque<(&str, bool)> = VecDeque::new();
-    for line in command.split('\n') {
-        if let Some(&(delimiter, tabs)) = open.front() {
-            let line = if tabs {
-                line.trim_start_matches('\t')
-            } else {
-                line
-            };
-            if line.trim_end_matches('\r') == delimiter {
-                open.pop_front();
-            }
-            continue;
-        }
-        for captures in HEREDOC.captures_iter(line) {
-            let whole = captures.get(0).expect("A match has a whole group.");
-            // `<<<` is a here-string, which has no body.
-            if line[..whole.start()].ends_with('<') {
-                continue;
-            }
-            let delimiter = (2..=4)
-                .find_map(|group| captures.get(group))
-                .map_or("", |word| word.as_str());
-            open.push_back((delimiter, &captures[1] == "-"));
-        }
-        kept.push(line);
-    }
-    kept.join("\n")
 }
 
 /// Resolve a path string to an absolute path, expanding `~`, `$HOME`, and resolving `..`.
@@ -1140,15 +1100,6 @@ mod tests {
     }
 
     #[test]
-    fn test_split_shell_commands() {
-        let parts = split_shell_commands("cd /tmp && rm -rf foo; echo done");
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[0], "cd /tmp");
-        assert_eq!(parts[1], "rm -rf foo");
-        assert_eq!(parts[2], "echo done");
-    }
-
-    #[test]
     fn test_rm_recursive_flag_variants() {
         assert!(blocked("rm --recursive /home"));
         assert!(blocked("rm -rfi /home"));
@@ -1199,6 +1150,18 @@ mod tests {
             "mkfs.ext4 /dev/sda1",
             "cat <<EOF > notes.txt\ntext\nEOF\ngit push --force",
             "cat <<-'EOF' > a\n\tEOF\npkill node",
+            "sleep 1 & pkill node",
+            "if true; then pkill node; fi",
+            "for x in a b; do pkill $x; done",
+            "echo $(pkill node)",
+            "echo ${x:-$(pkill node)}",
+            "echo \"`pkill node`\"",
+            "bash -c 'sleep 1;pkill node'",
+            "ssh host 'cd /srv && pkill node'",
+            "eval \"pkill node\"",
+            "{ pkill node; }",
+            "(pkill node)",
+            "\\pkill node",
         ] {
             assert!(confirm(command).is_some(), "{command}");
         }
@@ -1247,6 +1210,11 @@ mod tests {
             "cat > sync.sh <<EOF\nrm -rf /var/www/old\nEOF".to_owned(),
             "git commit -m \"$(cat <<'EOF'\nRelease\n\ngit push --force was not needed\nEOF\n)\"".to_owned(),
             "grep <<< 'git push --force' push".to_owned(),
+            "git commit -m \"fix; pkill node\"".to_owned(),
+            "git commit -m 'a && pkill node | b'".to_owned(),
+            "echo '$(pkill node)'".to_owned(),
+            "echo ok # ; pkill node".to_owned(),
+            "cargo test 2>&1 | tail -5 &> log".to_owned(),
         ] {
             assert_eq!(confirm(&command), None, "{command}");
         }

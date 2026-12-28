@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::Meta;
@@ -25,8 +26,8 @@ use agent_client_protocol::{
 use flashmind_core::compaction::compact_manually;
 use flashmind_core::subagent::Notifications;
 use flashmind_core::{
-    AgentRun, CancellationToken, Checkpoint, Conversation, ConversationEntry, RunBoundary,
-    ToolBatchEvent,
+    AgentRun, CancellationToken, Checkpoint, Conversation, ConversationEntry, INTERRUPTED_TURN,
+    RunBoundary, ToolBatchEvent,
 };
 use flashmind_memory::session::SessionStore;
 use flashmind_skills::Skill;
@@ -60,6 +61,9 @@ use crate::usage::context_pct;
 
 /// The most prompts waiting behind a session's running turn.
 const MAX_QUEUED: usize = 8;
+
+/// How long a turn waits for the network. Nobody may be there to stop it.
+const OFFLINE_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// The prompt that compacts the conversation instead of starting a turn.
 const COMPACT: &str = "/compact";
@@ -126,6 +130,8 @@ struct Handle {
     title: Arc<Mutex<Option<String>>>,
     /// What a prompt can start with.
     commands: Vec<AvailableCommand>,
+    /// What to tell the user once the client knows the session.
+    notices: Vec<String>,
     stop: CancellationToken,
     closed: oneshot::Receiver<()>,
 }
@@ -385,9 +391,11 @@ impl Server {
             .open(cwd, resume, subagents)
             .await
             .map_err(|error| failed("could not open the session", &error))?;
-        let mcp = SessionMcp::connect(&servers, cwd, None, opened.agent.tools_mut())
+        let mut mcp = SessionMcp::connect_available(&servers, cwd, None, opened.agent.tools_mut())
             .await
             .map_err(|error| failed("could not connect session MCP servers", &error))?;
+        let mut notices = std::mem::take(&mut opened.notices);
+        notices.extend(crate::mcp::describe_failures(mcp.take_failures()).await);
         if let Some(sync) = &opened.tool_sync {
             sync.sync(opened.agent.tools_mut()).await;
         }
@@ -421,6 +429,9 @@ impl Server {
         let presence = Presence::with_locator(&opened.key, cwd, self.presence_file.clone());
         if let Some(saved) = &opened.title {
             presence.updates().title(&opened.key, saved);
+        }
+        if let Some(questions) = opened.questions.take() {
+            cx.spawn(super::permission::relay(cx.clone(), id.clone(), questions))?;
         }
         let title = Arc::new(Mutex::new(opened.title.clone()));
         let commands = commands(&opened.skills);
@@ -472,6 +483,7 @@ impl Server {
                 steering,
                 title,
                 commands,
+                notices,
                 stop,
                 closed: wait_for_close,
             },
@@ -652,11 +664,20 @@ impl Server {
     /// Tells the client an opened session's title, if it has one, and its
     /// commands.
     fn advertise(&self, cx: &ConnectionTo<Client>, id: SessionId) -> Result<(), Error> {
-        let (title, commands) = self
+        let (title, commands, notices) = self
             .lock()
-            .get(&id)
-            .map(|handle| (lock(&handle.title).clone(), handle.commands.clone()))
+            .get_mut(&id)
+            .map(|handle| {
+                (
+                    lock(&handle.title).clone(),
+                    handle.commands.clone(),
+                    std::mem::take(&mut handle.notices),
+                )
+            })
             .unwrap_or_default();
+        if !notices.is_empty() {
+            say(cx, &id, &format!("{}\n\n", notices.join("\n\n")))?;
+        }
         if let Some(title) = title {
             send_title(cx, id.clone(), title)?;
         }
@@ -681,7 +702,7 @@ fn send_title(cx: &ConnectionTo<Client>, id: SessionId, title: String) -> Result
 }
 
 /// Sends `said` as the agent's message.
-fn say(cx: &ConnectionTo<Client>, id: &SessionId, said: &str) -> Result<(), Error> {
+pub(super) fn say(cx: &ConnectionTo<Client>, id: &SessionId, said: &str) -> Result<(), Error> {
     let update = SessionUpdate::AgentMessageChunk(chunk(said));
     cx.send_notification(SessionNotification::new(id.clone(), update))
 }
@@ -1195,7 +1216,7 @@ impl Session {
             }
             input
         };
-        let mut run = AgentRun::new(conversation, input, None);
+        let mut run = AgentRun::new(conversation, input, None).waiting_for_network(OFFLINE_LIMIT);
         if let Err(error) = self.save_transcript().await {
             let conversation = &mut self.opened.conversation;
             conversation.truncate(entries_before);
@@ -1237,6 +1258,7 @@ impl Session {
             cwd: &self.cwd,
         });
         let turn = steering::Turn::begin(self.steering.clone(), cancel.clone());
+        let mut run = run.woken_by(turn.input_waiting());
         self.updates.begin_turn();
         let mut output = TurnUpdates {
             cx: &self.cx,
@@ -1373,9 +1395,7 @@ impl Session {
         lock(&self.foreground).clear();
         let result = if cancel.is_cancelled() {
             answer_open_tool_calls(conversation, "Cancelled by user.");
-            conversation.add(ConversationEntry::system_message(
-                "The user interrupted the previous turn.",
-            ));
+            conversation.add(ConversationEntry::system_message(INTERRUPTED_TURN));
             result.map(|_| StopReason::Cancelled)
         } else {
             if result.is_err() {

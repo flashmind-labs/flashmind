@@ -608,4 +608,37 @@ mod tests {
             }
         }
     }
+
+    /// Without a network, a request must not look like one the model refused.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_provider_leaves_attachments_in_the_conversation() {
+        use flashmind_core::{AgentRun, CancellationToken, Conversation};
+        use flashmind_types::{AgentInput, ContentPart};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let provider = flashmind_llm::OpenAiProvider::builder(url).build().unwrap();
+        let mut agent = Agent::builder(Arc::new(provider)).build_sync();
+        let mut conversation = Conversation::new();
+        let input = AgentInput::User {
+            content: "What is this?".into(),
+            context: None,
+            parts: Some(vec![ContentPart::Image {
+                media_type: "image/png".into(),
+                data: "cG5n".into(),
+            }]),
+        };
+        let mut run = AgentRun::new(&mut conversation, input, None);
+        let cancel = CancellationToken::new();
+        loop {
+            let mut step = run.advance(&mut agent, &mut conversation, &cancel);
+            while step.next().await.is_some() {}
+            if step.take_result().unwrap().is_err() {
+                break;
+            }
+        }
+        let sent = serde_json::to_string(&conversation.to_messages()).unwrap();
+        assert!(sent.contains("cG5n"), "{sent}");
+    }
 }

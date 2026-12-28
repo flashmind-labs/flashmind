@@ -192,6 +192,7 @@ async fn send_with_retry_budget(
         budget,
         retry_interval,
         ResponseBody::Buffered,
+        &mut None,
     )
     .await
 }
@@ -218,8 +219,7 @@ async fn send_stream_with_retry_budget(
     budget: Duration,
     retry_interval: Duration,
 ) -> anyhow::Result<Response> {
-    use anyhow::Context;
-
+    let mut unconnected = None;
     let response = tokio::time::timeout(
         budget,
         send_with_retry_mode(
@@ -227,18 +227,27 @@ async fn send_stream_with_retry_budget(
             budget,
             retry_interval,
             ResponseBody::Streaming,
+            &mut unconnected,
         ),
     )
-    .await
-    .context("LLM stream connection deadline exceeded")??;
-    Ok(response)
+    .await;
+    match (response, unconnected) {
+        (Ok(response), _) => Ok(response?),
+        (Err(_), Some(error)) => Err(error.into()),
+        (Err(elapsed), None) => {
+            Err(anyhow::Error::new(elapsed).context("LLM stream connection deadline exceeded"))
+        }
+    }
 }
 
+/// `unconnected` holds the error of the attempt before the current one, if it
+/// got no connection. It says what went wrong when a deadline cuts this short.
 async fn send_with_retry_mode(
     build_request: impl Fn() -> RequestBuilder,
     budget: Duration,
     retry_interval: Duration,
     body: ResponseBody,
+    unconnected: &mut Option<Error>,
 ) -> Result<Response, Error> {
     let deadline = Instant::now() + budget;
     let mut attempt = 0;
@@ -305,6 +314,7 @@ async fn send_with_retry_mode(
         if Instant::now() >= deadline {
             return result;
         }
+        *unconnected = result.err().filter(Error::is_connect);
     }
 }
 
@@ -990,5 +1000,50 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert_eq!(retry_after_delay("invalid", now), None);
+    }
+
+    fn unreachable(error: anyhow::Error) -> bool {
+        crate::sse::completion_request_error("example", error)
+            .downcast_ref::<flashmind_types::ProviderUnreachable>()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_deadline_during_a_retry_still_reports_the_failed_connection() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("http://{}", silent.local_addr().unwrap());
+        let refused = crate::test_server::refused_url().await;
+        let client = http_client_builder().no_proxy().build().unwrap();
+        for (first, expected) in [(&refused, true), (&silent, false)] {
+            let attempts = Cell::new(0);
+            let error = send_stream_with_retry_budget(
+                || {
+                    attempts.set(attempts.get() + 1);
+                    client.get(if attempts.get() == 1 { first } else { &silent })
+                },
+                Duration::from_millis(200),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(unreachable(error), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tls_failure_is_not_a_missing_network() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        let answer = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(b"this is not TLS").await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let (error, ()) = tokio::join!(client.get(url).send(), answer);
+        let error = error.unwrap_err();
+        assert!(error.is_connect());
+        assert!(error.is_connect());
+        assert!(!unreachable(error.into()));
     }
 }

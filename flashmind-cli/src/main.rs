@@ -2,6 +2,7 @@
 mod acp;
 mod agents;
 mod autocompact;
+mod command_rules;
 mod config;
 mod credits;
 mod decide;
@@ -33,6 +34,9 @@ mod subagents;
 mod terminal_title;
 mod three_d;
 mod tool_log;
+#[cfg(test)]
+#[path = "../../flashmind-core/src/tool_pairs.rs"]
+mod tool_pairs;
 mod tools;
 #[cfg(feature = "self-update")]
 mod update;
@@ -402,6 +406,7 @@ async fn main() -> Result<()> {
             io::stdout(),
             ratatui::crossterm::event::DisableMouseCapture,
             ratatui::crossterm::event::DisableBracketedPaste,
+            ratatui::crossterm::event::DisableFocusChange,
             ratatui::crossterm::terminal::LeaveAlternateScreen
         );
         let _ = ratatui::crossterm::execute!(io::stdout(), ratatui::crossterm::cursor::Show);
@@ -586,8 +591,12 @@ async fn main() -> Result<()> {
             tool_sync,
             pricing,
             jobs,
+            mcp_failures,
             ..
         } = startup;
+        for notice in config.unknown_keys_notice().iter().chain(&mcp_failures) {
+            eprintln!("{notice}");
+        }
         subagents.set_child_transcripts(Arc::new(session::ChildSaver::new(
             store.clone(),
             &session_key,
@@ -707,11 +716,19 @@ pub(crate) struct Startup {
     pub context_window: Option<u32>,
     pub always_skills: AlwaysOnSkills,
     pub jobs: Jobs,
+    /// Commands that wait for the user, unless nobody can answer.
+    pub questions: Option<command_rules::Questions>,
+    /// The MCP servers that did not start, for the user.
+    pub mcp_failures: Vec<String>,
 }
 
 /// Build the provider, tools, system prompt and agent for `model`, tagging
 /// requests with the cache key of `cwd`. Without `subagent_tools` the model
 /// gets none of the tools that spawn or control agents.
+#[allow(
+    clippy::await_holding_invalid_type,
+    reason = "dropped before the next await"
+)]
 pub(crate) async fn start_session(
     cli: &Cli,
     config: &Config,
@@ -743,8 +760,8 @@ pub(crate) async fn start_session(
         jobs.background_after(std::time::Duration::from_secs(45));
     }
 
-    let mcp_instructions = match tool_sync
-        .connect_servers(
+    let (mcp_instructions, failures) = match tool_sync
+        .connect_available_servers(
             &config.mcp_servers,
             cwd,
             Some(&mcp::credentials()?),
@@ -752,9 +769,10 @@ pub(crate) async fn start_session(
         )
         .await
     {
-        Ok(instructions) => instructions,
+        Ok(connected) => connected,
         Err(error) => return Err(mcp::explain(error).await),
     };
+    let mcp_failures = mcp::describe_failures(failures).await;
     if let Some(allowed) = cli.tools.as_deref()
         && !allowed.iter().any(|name| name == "all")
     {
@@ -769,8 +787,19 @@ pub(crate) async fn start_session(
     }
     // The filters above can remove deferred tools or the search itself.
     flashmind_tools::tool_search::register_tool_search(&mut tools);
-    if let Some(path) = &cli.log_all_tools {
-        tools.set_gate(Arc::new(tool_log::ToolCallLog::open(path).await?));
+    let log = match &cli.log_all_tools {
+        Some(path) => Some(tool_log::ToolCallLog::open(path).await?),
+        None => None,
+    };
+    let mut questions = None;
+    if !config.command_rules.is_empty() {
+        let mut gate = command_rules::ExecGate::new(config.command_rules.clone(), log);
+        if cli.prompt.is_none() {
+            questions = Some(gate.ask());
+        }
+        tools.set_gate(Arc::new(gate));
+    } else if let Some(log) = log {
+        tools.set_gate(Arc::new(log));
     }
     tool_sync.sync(&mut tools).await;
 
@@ -871,6 +900,8 @@ pub(crate) async fn start_session(
         context_window,
         always_skills,
         jobs,
+        questions,
+        mcp_failures,
     })
 }
 
@@ -1319,6 +1350,56 @@ mod cli_tests {
         assert!(startup.system_prompt.ends_with(&environment));
         assert_eq!(startup.system_prompt.matches("# Environment").count(), 1);
         startup.tool_sync.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn command_rules_refuse_in_a_oneshot_run_and_ask_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = "ollama:example".parse().unwrap();
+        let ruled: Config = toml::from_str(
+            "[[command_rules]]\nprefix = ['touch']\naction = 'ask'\nreason = 'no new files'",
+        )
+        .unwrap();
+        for (args, config, asks) in [
+            (vec!["flsh", "-p", "x"], &ruled, false),
+            (vec!["flsh"], &ruled, true),
+            (vec!["flsh"], &Config::default(), false),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let startup = start_session(&cli, config, &model, dir.path(), true)
+                .await
+                .unwrap();
+            assert_eq!(startup.questions.is_some(), asks);
+            let gated = !config.command_rules.is_empty();
+            let tools = startup.agent.tools();
+            assert_eq!(tools.gate().is_some(), gated);
+            if gated && !asks {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                for (name, arguments) in [
+                    ("bash", serde_json::json!({"command": "touch a"})),
+                    (
+                        "js",
+                        serde_json::json!({"code": "return await tools.exec({command: 'touch a'})"}),
+                    ),
+                ] {
+                    let call = flashmind_types::ToolCall {
+                        id: "1".into(),
+                        name: name.into(),
+                        arguments,
+                    };
+                    let result = tools
+                        .execute(&call, Some(&dir.path().to_path_buf()), &cancel)
+                        .await;
+                    assert!(
+                        result.output().contains("no new files"),
+                        "{}",
+                        result.output()
+                    );
+                    assert!(!dir.path().join("a").exists());
+                }
+            }
+            startup.tool_sync.shutdown().await;
+        }
     }
 
     #[tokio::test]

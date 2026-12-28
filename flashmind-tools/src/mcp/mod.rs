@@ -24,6 +24,7 @@
 
 pub mod auth;
 pub mod config;
+mod redact;
 pub mod registry;
 pub mod session;
 pub mod tools;
@@ -35,6 +36,7 @@ pub type Host = String;
 
 pub use auth::{AuthOutcome, McpAuthHandler};
 pub use config::{McpConfigProvider, McpDiskConfig, McpServerConfig};
+pub use redact::{secrets_in_args, without_url_details};
 pub use registry::McpRegistry;
 pub use tools::{McpToolApproval, McpToolWrapper, make_mcp_tool_wrappers};
 pub use transport::McpTransport;

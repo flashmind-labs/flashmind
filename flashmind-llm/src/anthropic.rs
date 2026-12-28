@@ -27,7 +27,8 @@ use crate::http::{
     wait_for_rate_limit,
 };
 use crate::sse::{
-    StreamWatchdog, content_filter_error, stream_error_kind, stream_timeouts_for_model,
+    StreamWatchdog, completion_request_error, content_filter_error, stream_error_kind,
+    stream_timeouts_for_model,
 };
 use crate::wire_types::ApiCacheControl;
 use flashmind_types::message::{ContentPart, Message, Role};
@@ -899,8 +900,7 @@ impl LlmProvider for AnthropicProvider {
                 Ok(r) => r,
                 Err(e) => {
                     timer.failed();
-
-                    yield Err(anyhow::anyhow!("{} error: Anthropic request failed: {}", provider_str, e));
+                    yield Err(completion_request_error(&provider_str, e));
                     return;
                 }
             };
@@ -2237,5 +2237,12 @@ mod tests {
         let body = serde_json::to_value(build_api_request(&request)).unwrap();
 
         assert!(body["tools"][0].get("defer_loading").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_provider_can_be_tried_again() {
+        let mut provider = AnthropicProvider::new("example-key".into());
+        provider.api_url = crate::test_server::refused_url().await;
+        crate::test_server::assert_unreachable(&provider, "anthropic:example-model").await;
     }
 }

@@ -1,3 +1,4 @@
+mod ask;
 mod display;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -6,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -16,7 +18,7 @@ use ratatui::text::{Line, Span};
 use flashmind_core::subagent::Notifications;
 use flashmind_core::{
     Agent, AgentManager, AgentRun, CancellationToken, Conversation, ConversationEntry, EntryKind,
-    RunBoundary, ToolBatch, ToolBatchEvent,
+    INTERRUPTED_TURN, RunBoundary, ToolBatch, ToolBatchEvent,
 };
 use flashmind_memory::session::SessionSummary;
 use flashmind_memory::session::{SessionStore, SessionWriter};
@@ -37,6 +39,7 @@ use flashmind_types::{
 use tokio::sync::RwLock;
 
 use crate::autocompact::AutoCompactCommand;
+use crate::command_rules::Question;
 use crate::config::Config;
 use crate::metadata::{MetadataLoader, ModelMetadata};
 use crate::prompt::{current_git_branch, prompt_input};
@@ -45,8 +48,8 @@ use crate::provider::{
 };
 use crate::session::{
     Before, Undone, answer_open_tool_calls, append_unsaved, format_session_age,
-    load_conversation_from, new_session_key, read_page, read_span, record_tool, skill_message,
-    skill_prompt, summary_cost, summary_totals, summary_usage,
+    load_conversation_from, new_session_key, read_page, read_span, record_tool, skill_entry,
+    skill_message, skill_prompt, summary_cost, summary_totals, summary_usage, typed_skill,
 };
 use crate::session_title::{PendingTitle, TitleWriter};
 use crate::setup::{run_choice, run_choice_action};
@@ -133,7 +136,7 @@ fn restore_conversation_entries(conversation: &Conversation) -> &[ConversationEn
     &entries[start..]
 }
 
-fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<HistoryEvent> {
+pub(crate) fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<HistoryEvent> {
     let tool_names: HashMap<&str, &str> = entries
         .iter()
         .filter_map(|entry| match &entry.kind {
@@ -189,8 +192,8 @@ fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<HistoryEven
             }
             EntryKind::Developer { tag: Some(tag), .. }
                 if tag == "interaction_mode" || tag == "reminder" => {}
-            EntryKind::Developer { content, .. } => {
-                events.push(agent(AgentEvent::Status(content.clone())));
+            EntryKind::Developer { .. } => {
+                events.push(agent(AgentEvent::Status(entry.summary_text().into())));
             }
         }
     }
@@ -502,6 +505,10 @@ pub async fn run_oneshot(
     store: &SessionStore,
     key: &str,
 ) -> Result<()> {
+    if json {
+        let session = serde_json::json!({"type": "session_started", "data": {"session_id": key}});
+        println!("{session}");
+    }
     let mut usage = SessionUsage::default();
     let mut render = |event: AgentEvent| -> Result<()> {
         if let Some(request_usage) = event_usage(&event) {
@@ -1139,6 +1146,7 @@ pub async fn run_interactive(
         startup.subagents.clone(),
     )));
     repl.enable_subagent_progress();
+    repl.set_notifications(config.notifications.unwrap_or(true));
     repl.set_expand_reasoning(false)?;
     if let Some(name) = config.pet.as_deref().map(str::trim) {
         if name.eq_ignore_ascii_case("random") {
@@ -1176,6 +1184,14 @@ pub async fn run_interactive(
 
     tui.append_lines(&banner_lines(agent.tools().list().len(), always_skills))?;
     replay_history(&mut repl, store, &session_key)?;
+    let unknown_keys = config.unknown_keys_notice();
+    for line in unknown_keys
+        .iter()
+        .chain(&startup.mcp_failures)
+        .flat_map(|notice| notice.lines())
+    {
+        repl.println(Line::from(Span::styled(format!("  {line}"), S_TOOL_FAIL)))?;
+    }
 
     // Restore running cost and last token usage from the session state (resume).
     let mut usage = state.usage;
@@ -1193,12 +1209,18 @@ pub async fn run_interactive(
     let mut catalog_tasks = model_completion.start(providers, config);
 
     let mut notifications = Notifications::new(startup.subagents.clone());
+    let mut ask = ask::AskUser {
+        questions: startup.questions.take(),
+        tui: tui.clone(),
+    };
     loop {
         let cwd = agent.working_dir().unwrap_or(Path::new(".")).to_path_buf();
         repl.set_mention_provider(Arc::new(crate::mention::CwdMentionProvider::new(
             cwd.clone(),
         )));
         let mut completed = Vec::new();
+        // A subagent can ask while no turn runs.
+        let mut question = None;
         let input = repl.read_input_until(|repl| {
             metadata.discard_if_changed(agent);
             if let Some(result) = metadata.try_ready() {
@@ -1227,9 +1249,18 @@ pub async fn run_interactive(
                 terminal_title.set(repl, new);
                 repl.draw_input()?;
             }
+            question = ask.waiting();
+            if question.is_some() {
+                return Ok(true);
+            }
             completed = notifications.take_completed();
             Ok(!completed.is_empty())
         })?;
+        if let Some(question) = question {
+            notify_question(&repl, &question)?;
+            ask.ask(question)?;
+            continue;
+        }
         let background = input.is_none();
         let (mut text, pasted_images) = match input {
             Some(ReplEvent::UserInput(text, images)) => (text, images),
@@ -1457,7 +1488,7 @@ pub async fn run_interactive(
                         repl.println(Line::from("  Wait for subagents to finish before undo."))?;
                         continue;
                     }
-                    if undo_conversation(conversation) {
+                    if let Some((prompt, images)) = undo_prompt(conversation) {
                         append_unsaved(store, &session_key, conversation).await?;
                         turn_count = conversation
                             .entries()
@@ -1468,6 +1499,7 @@ pub async fn run_interactive(
                         replay_history(&mut repl, store, &session_key)?;
                         refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
                         repl.println(Line::from("  Last user message and replies removed."))?;
+                        repl.restore_input(&prompt, images);
                     } else {
                         repl.println(Line::from("  Nothing to undo."))?;
                     }
@@ -1502,6 +1534,7 @@ pub async fn run_interactive(
                                 store,
                                 session_key: &session_key,
                                 presence: &presence_updates,
+                                ask: &mut ask,
                             },
                             &mut notifications,
                         )
@@ -1900,6 +1933,7 @@ pub async fn run_interactive(
                 store,
                 session_key: &session_key,
                 presence: &presence_updates,
+                ask: &mut ask,
             },
             &mut notifications,
         )
@@ -1910,6 +1944,14 @@ pub async fn run_interactive(
         startup.tool_sync.sync(agent.tools_mut()).await;
         repl.set_available_commands(build_available_commands(skill_provider, &agent_store).await);
         turn_count += 1;
+        if !repl.has_pending_input() {
+            let reply = conversation
+                .entries()
+                .last()
+                .filter(|entry| entry.is_assistant());
+            let text = reply.map_or("The turn has ended.", |entry| entry.content());
+            repl.notify_if_unfocused(&format!("flsh: {text}"))?;
+        }
 
         refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
 
@@ -1959,19 +2001,59 @@ pub async fn run_interactive(
 // Turn-based agent loop
 // ---------------------------------------------------------------------------
 
+/// Removes the last user message and what follows it. The files, searches and
+/// skill that came with the message stay.
 fn undo_conversation(conversation: &mut Conversation) -> bool {
+    let Some((_, prompt)) = last_prompt(conversation.entries()) else {
+        return false;
+    };
+    conversation.truncate(prompt);
+    conversation.mark_turn_start();
+    true
+}
+
+/// Removes the last user message with all that came with it and follows it.
+/// Returns what the user typed.
+fn undo_prompt(conversation: &mut Conversation) -> Option<(String, Vec<PastedImage>)> {
     let entries = conversation.entries();
+    let (start, prompt) = last_prompt(entries)?;
+    let mut text = entries[prompt].content().to_owned();
+    let images = prompt_images(&entries[prompt]);
+    let mut first = prompt;
+    while let Some(entry) = entries[start..first].last() {
+        let skill = skill_entry(entry.content());
+        if !entry.is_system_message()
+            || skill.is_none() && !crate::mention::is_context_block(entry.content())
+        {
+            break;
+        }
+        first -= 1;
+        if let Some((name, _)) = skill {
+            text = typed_skill(&name, &text);
+            break;
+        }
+    }
+    conversation.truncate(first);
+    conversation.mark_turn_start();
+    Some((text, images))
+}
+
+/// Where the entries since the last compaction start, and the last user
+/// message in them.
+fn last_prompt(entries: &[ConversationEntry]) -> Option<(usize, usize)> {
     let start = entries
         .iter()
         .rposition(ConversationEntry::is_summary)
         .map_or(0, |index| index + 1);
-    let Some(offset) = entries[start..].iter().rposition(|entry| entry.is_user()) else {
-        return false;
-    };
-    let index = start + offset;
-    conversation.truncate(index);
-    conversation.mark_turn_start();
-    true
+    let prompt = entries[start..].iter().rposition(|entry| entry.is_user())?;
+    Some((start, start + prompt))
+}
+
+/// A run whose retries wait for the network, or until the user adds something.
+fn attended_run(conversation: &mut Conversation, repl: &Repl<'_>) -> AgentRun {
+    AgentRun::new(conversation, AgentInput::Resume, None)
+        .waiting_for_network(std::time::Duration::MAX)
+        .woken_by(repl.message_waiting())
 }
 
 /// Run the agent turn loop: stream one LLM turn, execute tool calls, repeat.
@@ -1993,7 +2075,7 @@ async fn run_turn_loop(
         )
         .await?;
     }
-    let mut run = AgentRun::new(conversation, AgentInput::Resume, None);
+    let mut run = attended_run(conversation, repl);
     repl.mark_turn_start();
 
     loop {
@@ -2034,7 +2116,7 @@ async fn run_turn_loop(
             save_turn(repl, &cancel, &accounting, conversation).await?;
             finish_cancelled_turn(repl)?;
             if resume_queued_turn(repl, conversation, &mut cancel)? {
-                run = AgentRun::new(conversation, AgentInput::Resume, None);
+                run = attended_run(conversation, repl);
                 continue;
             }
             break;
@@ -2071,7 +2153,7 @@ async fn run_turn_loop(
                     if cancel.is_cancelled() {
                         finish_cancelled_turn(repl)?;
                         if resume_queued_turn(repl, conversation, &mut cancel)? {
-                            run = AgentRun::new(conversation, AgentInput::Resume, None);
+                            run = attended_run(conversation, repl);
                             continue;
                         }
                     } else {
@@ -2130,7 +2212,15 @@ fn sync_workspace_context(agent: &Agent, conversation: &mut Conversation) {
     let Some(path) = agent.working_dir() else {
         return;
     };
-    let metadata = serde_json::json!({"working_dir": path, "claude": crate::is_claude_model(&agent.llm().model)});
+    let system = conversation
+        .entries()
+        .first()
+        .filter(|entry| entry.is_system())
+        .map_or("", ConversationEntry::content);
+    // Kept with the entry, so a prompt that `/system` or a persona replaced
+    // gets the instructions again.
+    let in_prompt = system.contains(crate::instructions::HEADING);
+    let metadata = serde_json::json!({"working_dir": path, "claude": crate::is_claude_model(&agent.llm().model), "in_prompt": in_prompt});
     let previous = restore_conversation_entries(conversation)
         .iter()
         .rev()
@@ -2148,10 +2238,25 @@ fn sync_workspace_context(agent: &Agent, conversation: &mut Conversation) {
         crate::instructions::global_level(),
         crate::is_claude_model(&agent.llm().model),
     );
+    let earlier = in_prompt || previous.is_some();
+    let project = if instructions.is_empty() {
+        let mut note = String::from("This directory has no project instructions.");
+        if earlier {
+            note.push_str(" Earlier project instructions no longer apply.");
+        }
+        note
+    } else if system.contains(&instructions) {
+        "The project instructions in the system prompt apply here.".into()
+    } else if earlier {
+        format!(
+            "The project instructions below replace all earlier project instructions.\n{instructions}"
+        )
+    } else {
+        format!("Project instructions for this directory follow.\n{instructions}")
+    };
     let mut entry = ConversationEntry::system_message(format!(
-        "Current session working directory: {}. Commands and file tools resolve paths here. Project instructions for this directory follow.\n{}",
+        "Current session working directory: {}. Commands and file tools resolve paths here. {project}",
         path.display(),
-        instructions,
     ));
     if let EntryKind::Developer {
         tag,
@@ -2165,6 +2270,13 @@ fn sync_workspace_context(agent: &Agent, conversation: &mut Conversation) {
     conversation.add(entry);
 }
 
+fn notify_question(repl: &Repl<'_>, question: &Question) -> io::Result<()> {
+    if question.is_stale() {
+        return Ok(());
+    }
+    repl.notify_if_unfocused("flsh: A command waits for your answer.")
+}
+
 struct UsageAccounting<'a> {
     total: &'a mut SessionUsage,
     active: &'a ModelChoice,
@@ -2172,30 +2284,53 @@ struct UsageAccounting<'a> {
     store: &'a SessionStore,
     session_key: &'a str,
     presence: &'a crate::presence::Updates,
+    ask: &'a mut ask::AskUser,
 }
 
 async fn stream_accounted_events(
     repl: &mut Repl<'_>,
     cancel: &CancellationToken,
-    stream: impl Stream<Item = AgentEvent> + Unpin,
+    mut stream: impl Stream<Item = AgentEvent> + Unpin,
     accounting: &mut UsageAccounting<'_>,
 ) -> io::Result<bool> {
-    repl.stream_events_with(cancel, stream, |repl, event| {
-        if let Some(usage) = event_usage(event) {
-            let pricing = event_pricing(
-                event,
-                &accounting.active.model,
-                &accounting.active.pricing,
-                accounting.catalog,
-            );
-            accounting.store.record_request(
-                accounting.session_key,
-                RequestUsage::new(event_model(event, &accounting.active.model), usage),
-            );
-            accrue_cost(repl, accounting.total, &pricing, usage.clone());
+    loop {
+        // A question ends the display of this part of the stream, so the
+        // picker can take the terminal. The stream goes on after the answer.
+        let mut question = None;
+        let part = futures_util::stream::poll_fn(|cx| {
+            if let Poll::Ready(asked) = accounting.ask.poll(cx) {
+                question = Some(asked);
+                return Poll::Ready(None);
+            }
+            stream.poll_next_unpin(cx)
+        });
+        let cancelled = repl
+            .stream_events_with(cancel, part, |repl, event| {
+                if let Some(usage) = event_usage(event) {
+                    let pricing = event_pricing(
+                        event,
+                        &accounting.active.model,
+                        &accounting.active.pricing,
+                        accounting.catalog,
+                    );
+                    accounting.store.record_request(
+                        accounting.session_key,
+                        RequestUsage::new(event_model(event, &accounting.active.model), usage),
+                    );
+                    accrue_cost(repl, accounting.total, &pricing, usage.clone());
+                }
+            })
+            .await?;
+        match question {
+            Some(question) if !cancelled && !cancel.is_cancelled() => {
+                notify_question(repl, &question)?;
+                if accounting.ask.ask(question)? {
+                    cancel.cancel();
+                }
+            }
+            _ => return Ok(cancelled),
         }
-    })
-    .await
+    }
 }
 
 async fn save_accounted_usage(
@@ -2280,6 +2415,21 @@ pub(crate) fn user_entry(text: &str, images: Vec<PastedImage>) -> ConversationEn
     ConversationEntry::user_with_parts(text, parts)
 }
 
+/// The images of a [`user_entry`].
+fn prompt_images(entry: &ConversationEntry) -> Vec<PastedImage> {
+    let EntryKind::User { parts, .. } = &entry.kind else {
+        return Vec::new();
+    };
+    let images = parts.iter().flatten().filter_map(|part| match part {
+        ContentPart::Image { media_type, data } => Some(PastedImage {
+            media_type: media_type.clone(),
+            data: data.clone(),
+        }),
+        _ => None,
+    });
+    images.collect()
+}
+
 /// Keep accepting input during persistence without dropping an unfinished write.
 async fn run_checkpoint<T>(
     repl: &mut Repl<'_>,
@@ -2342,9 +2492,7 @@ fn steer(repl: &mut Repl<'_>, conversation: &mut Conversation) -> Result<bool> {
 }
 
 fn mark_cancelled_turn(conversation: &mut Conversation) {
-    conversation.add(ConversationEntry::system_message(
-        "The user interrupted the previous turn.",
-    ));
+    conversation.add(ConversationEntry::system_message(INTERRUPTED_TURN));
 }
 
 fn finish_cancelled_turn(repl: &mut Repl<'_>) -> io::Result<()> {
@@ -2743,6 +2891,78 @@ mod tests {
         fn complete(&self, _: CompletionRequest) -> flashmind_types::CompletionStream {
             Box::pin(futures_util::stream::pending())
         }
+    }
+
+    fn workspace_notes(conversation: &Conversation) -> Vec<&str> {
+        conversation
+            .entries()
+            .iter()
+            .filter(|entry| matches!(&entry.kind, EntryKind::Developer { tag, .. } if tag.as_deref() == Some("workspace")))
+            .map(ConversationEntry::content)
+            .collect()
+    }
+
+    #[test]
+    fn project_instructions_are_sent_once_and_again_only_when_they_change() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |name: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("AGENTS.md"), format!("Rules of {name}.")).unwrap();
+            dir
+        };
+        let (first, second) = (dir("first"), dir("second"));
+        let mut agent = Agent::builder(Arc::new(StalledProvider))
+            .working_dir(first.clone())
+            .build_sync();
+        let instructions = crate::instructions::project_instructions(
+            &first,
+            crate::instructions::global_level(),
+            crate::is_claude_model(&agent.llm().model),
+        );
+        let system = format!("Example prompt.{instructions}\n\n# Environment");
+        let mut conversation = Conversation::with_system(&system);
+
+        sync_workspace_context(&agent, &mut conversation);
+        sync_workspace_context(&agent, &mut conversation);
+        let notes = workspace_notes(&conversation);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains(&first.display().to_string()));
+        assert!(!notes[0].contains("Rules of first."));
+
+        // A compaction drops the note. The system prompt still has the text.
+        conversation.add(ConversationEntry::summary("Example summary."));
+        sync_workspace_context(&agent, &mut conversation);
+        let notes = workspace_notes(&conversation);
+        assert_eq!(notes.len(), 2);
+        assert!(!notes[1].contains("Rules of first."));
+
+        agent.set_working_dir(second);
+        sync_workspace_context(&agent, &mut conversation);
+        let notes = workspace_notes(&conversation);
+        assert_eq!(notes.len(), 3);
+        assert!(notes[2].contains("Rules of second."));
+        assert!(notes[2].contains("replace"));
+
+        // `/system` and a persona replace the prompt that held the text.
+        agent.set_working_dir(first);
+        sync_workspace_context(&agent, &mut conversation);
+        conversation.set_system("Custom prompt.");
+        sync_workspace_context(&agent, &mut conversation);
+        let notes = workspace_notes(&conversation);
+        assert_eq!(notes.len(), 5);
+        assert!(!notes[3].contains("Rules of first."));
+        assert!(notes[4].contains("Rules of first."));
+    }
+
+    #[test]
+    fn a_stopped_turn_warns_about_work_that_may_be_half_done() {
+        let mut conversation = Conversation::new();
+        mark_cancelled_turn(&mut conversation);
+        let note = conversation.entries()[0].content();
+        assert!(note.starts_with("The user interrupted the previous turn."));
+        assert!(note.contains("partly run"), "{note}");
+        assert!(note.contains("Background processes"), "{note}");
     }
 
     #[tokio::test]
@@ -3304,6 +3524,10 @@ mod tests {
         let catalog = crate::model_completion::ModelCompletion::default();
         let mut notifications =
             Notifications::new(Arc::new(flashmind_core::subagent::AgentManager::new(1, 1)));
+        let mut ask = ask::AskUser {
+            questions: None,
+            tui: Tui::default(),
+        };
         let turn = run_turn_loop(
             &mut agent,
             &mut conversation,
@@ -3315,6 +3539,7 @@ mod tests {
                 store: &store,
                 session_key: key,
                 presence: &presence_updates,
+                ask: &mut ask,
             },
             &mut notifications,
         );
@@ -3330,6 +3555,51 @@ mod tests {
             header["metadata"]["working_dir"],
             directory.path().to_str().unwrap()
         );
+    }
+
+    #[test]
+    fn an_undone_prompt_returns_with_its_images() {
+        let image = PastedImage {
+            media_type: "image/png".into(),
+            data: "aW1hZ2U=".into(),
+        };
+        let mut conversation = Conversation::with_system("instructions");
+        conversation.add(user_entry("Look.\n[image #1]", vec![image]));
+        conversation.add(ConversationEntry::assistant("A reply."));
+        let (text, images) = undo_prompt(&mut conversation).unwrap();
+        assert_eq!(conversation.entries().len(), 1);
+        assert_eq!(text, "Look.\n[image #1]");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].data, "aW1hZ2U=");
+        assert!(undo_prompt(&mut conversation).is_none());
+    }
+
+    #[test]
+    fn undo_takes_back_what_came_with_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle").unwrap();
+        let files = crate::mention::extract_mentions("@a.txt");
+        let files = crate::mention::build_context_block(dir.path(), &files).unwrap();
+        let found = crate::mention::build_search_context_block(dir.path(), &["needle".into()]);
+        let mut conversation = Conversation::with_system("instructions");
+        conversation.add(ConversationEntry::system_message("A shell note."));
+        for (args, typed) in [
+            ("fix @a.txt #needle", "/tidy fix @a.txt #needle"),
+            ("", "/tidy"),
+        ] {
+            conversation.add(skill_message("tidy", "Read the code."));
+            conversation.add(ConversationEntry::system_message(files.clone()));
+            conversation.add(ConversationEntry::system_message(found.clone().unwrap()));
+            conversation.add(ConversationEntry::user(skill_prompt("tidy", args)));
+            conversation.add(ConversationEntry::assistant("A reply."));
+            // A retry sends the prompt again, so it keeps what came with it.
+            let mut retried = conversation.clone();
+            assert!(undo_conversation(&mut retried));
+            assert_eq!(retried.entries().len(), 5);
+
+            assert_eq!(undo_prompt(&mut conversation).unwrap().0, typed);
+            assert_eq!(conversation.entries().len(), 2);
+        }
     }
 
     #[test]

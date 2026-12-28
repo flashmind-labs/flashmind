@@ -139,6 +139,7 @@ mod tests {
             Provider::Ollama
         }
         fn complete(&self, request: CompletionRequest) -> CompletionStream {
+            crate::tool_pairs::assert_tool_pairs(&request.messages);
             self.0.lock().unwrap().push(request);
             Box::pin(stream::iter([
                 Ok(StreamEvent::ContentDelta("Parent response.".into())),
