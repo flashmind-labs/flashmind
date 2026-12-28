@@ -1,6 +1,6 @@
 [package]
 name = "flashmind"
-version.workspace = true
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "AI agent framework for building, composing, and running LLM-powered agents in Rust"

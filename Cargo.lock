@@ -2200,7 +2200,7 @@ checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flashmind"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2278,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-cron"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-llm"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-memory"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2389,14 +2389,14 @@ dependencies = [
 
 [[package]]
 name = "flashmind-prompts"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "flashmind-skills"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-tailscale"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytes",
  "home",
@@ -2429,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-tools"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-tui"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "ansi-to-tui",
  "arboard",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-types"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "async-stream",

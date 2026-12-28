@@ -61,7 +61,7 @@ You need Rust 1.91 or later. This example uses [Ollama](https://ollama.com), so 
    ```toml
    [dependencies]
    anyhow = "1"
-   flashmind = "0.6"
+   flashmind = "0.7"
    futures = "0.3"
    tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
    ```
@@ -249,7 +249,7 @@ let llm = AgentLlmConfig::new("openrouter:example/model".parse()?)
 The default features include the agent runtime and the providers. Add what you need:
 
 ```toml
-flashmind = { version = "0.6", features = ["tools", "memory", "mcp"] }
+flashmind = { version = "0.7", features = ["tools", "memory", "mcp"] }
 ```
 
 | Feature | Adds |

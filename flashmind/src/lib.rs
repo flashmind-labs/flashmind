@@ -10,7 +10,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! flashmind = "0.6"
+//! flashmind = "0.7"
 //! futures = "0.3"
 //! tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 //! ```
@@ -95,7 +95,7 @@
 //! feature. `tools` alone does not enable the agent runtime.
 //!
 //! ```toml
-//! flashmind = { version = "0.6", features = ["memory", "mcp"] }
+//! flashmind = { version = "0.7", features = ["memory", "mcp"] }
 //! ```
 //!
 //! # Extending an agent

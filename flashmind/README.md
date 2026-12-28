@@ -10,7 +10,7 @@ provider setup, and feature requirements.
 
 ```toml
 [dependencies]
-flashmind = "0.6"
+flashmind = "0.7"
 ```
 
 ## Modules and features
@@ -32,7 +32,7 @@ The default `sqlite` feature adds SQLite support when `memory`, `session`, or
 `tools` is enabled. Enable `memory` for SQLite vector storage with HTTP embeddings:
 
 ```toml
-flashmind = { version = "0.6", features = ["memory"] }
+flashmind = { version = "0.7", features = ["memory"] }
 ```
 
 `mcp`, `gmail`, `google-calendar`, `google-contacts`, `github`, `slack`,
