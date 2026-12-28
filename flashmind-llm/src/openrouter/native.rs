@@ -760,10 +760,16 @@ mod tests {
                 .map(|tool| tool["defer_loading"] == true)
                 .collect();
             assert_eq!(deferred, [true, true, true, false, false]);
-            assert!(
-                body.to_string()
-                    .contains(r#"[{"tool_name":"docs","type":"tool_reference"}]"#)
-            );
+            let results: Vec<&Value> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .filter(|block| block["type"] == "tool_result")
+                .map(|block| &block["content"])
+                .collect();
+            assert!(results.contains(&&json!([{"type": "tool_reference", "tool_name": "docs"}])));
             // Claude 4.5 refuses the compaction edit and a budget this large.
             assert!(body.get("context_management").is_none());
             assert_eq!(body["max_tokens"], 64_000);
