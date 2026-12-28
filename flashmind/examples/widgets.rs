@@ -11,7 +11,7 @@ use std::io;
 use std::time::Duration;
 
 use async_stream::stream;
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event::Event;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -188,9 +188,6 @@ fn run_plan_picker(tui: &mut Tui) -> io::Result<PlanResponse> {
     screen.draw_lines(picker.lines(width))?;
 
     loop {
-        if !event::poll(Duration::from_millis(100))? {
-            continue;
-        }
         let Event::Key(key) = screen.read_event()? else {
             continue;
         };
@@ -237,9 +234,6 @@ fn run_choice_picker(tui: &mut Tui) -> io::Result<Option<ChoiceResponse>> {
     screen.draw(|frame| picker.render(frame))?;
 
     loop {
-        if !event::poll(Duration::from_millis(100))? {
-            continue;
-        }
         let Event::Key(key) = screen.read_event()? else {
             continue;
         };
@@ -471,9 +465,6 @@ fn run_dropdown(tui: &mut Tui) -> io::Result<Option<String>> {
     screen.draw_lines(dropdown.lines(max_w))?;
 
     loop {
-        if !event::poll(Duration::from_millis(100))? {
-            continue;
-        }
         let Event::Key(key) = screen.read_event()? else {
             continue;
         };

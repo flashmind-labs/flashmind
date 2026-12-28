@@ -1,6 +1,6 @@
 //! SQLite conversation storage and shared read access for JSONL imports.
 
-use super::types::{SessionEntry, SessionEntryKind, SessionSummary};
+use super::types::{SessionEntry, SessionSummary};
 use flashmind_types::ReasoningLevel;
 #[cfg(feature = "session-sqlite")]
 use flashmind_types::{Model, SessionUsage, TokenUsage};
@@ -10,7 +10,6 @@ use rusqlite::types::Type;
 use std::path::Path;
 
 /// A [`SessionEntry`] serialized into the column values of a `sessions` row.
-#[cfg(feature = "session-sqlite")]
 #[derive(PartialEq, Eq)]
 struct EntryRow {
     chat_key: String,
@@ -24,8 +23,8 @@ struct EntryRow {
     created_at: i64,
 }
 
-#[cfg(feature = "session-sqlite")]
 impl EntryRow {
+    #[cfg(feature = "session-sqlite")]
     fn from_entry(e: &SessionEntry) -> serde_json::Result<Self> {
         Ok(Self {
             chat_key: e.chat_key.clone(),
@@ -40,24 +39,43 @@ impl EntryRow {
         })
     }
 
+    #[cfg(feature = "session-sqlite")]
     fn from_entries(entries: &[SessionEntry]) -> serde_json::Result<Vec<Self>> {
         entries.iter().map(Self::from_entry).collect()
     }
 
-    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    /// Read the columns in field order, the first of them at `first`.
+    fn from_row(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Self> {
         Ok(Self {
-            chat_key: row.get(0)?,
-            entry_kind: row.get(1)?,
-            content: row.get(2)?,
-            tool_calls: row.get(3)?,
-            tool_call_id: row.get(4)?,
-            tool_name: row.get(5)?,
-            metadata: row.get(6)?,
-            turn_index: row.get(7)?,
-            created_at: row.get(8)?,
+            chat_key: row.get(first)?,
+            entry_kind: row.get(first + 1)?,
+            content: row.get(first + 2)?,
+            tool_calls: row.get(first + 3)?,
+            tool_call_id: row.get(first + 4)?,
+            tool_name: row.get(first + 5)?,
+            metadata: row.get(first + 6)?,
+            turn_index: row.get(first + 7)?,
+            created_at: row.get(first + 8)?,
         })
     }
 
+    fn into_entry(self, id: i64) -> serde_json::Result<SessionEntry> {
+        let parse = |json: Option<String>| json.map(|s| serde_json::from_str(&s)).transpose();
+        Ok(SessionEntry {
+            id,
+            chat_key: self.chat_key,
+            entry_kind: serde_json::from_str(&self.entry_kind)?,
+            content: self.content,
+            tool_calls: parse(self.tool_calls)?,
+            tool_call_id: self.tool_call_id,
+            tool_name: self.tool_name,
+            metadata: parse(self.metadata)?,
+            turn_index: self.turn_index,
+            created_at: self.created_at,
+        })
+    }
+
+    #[cfg(feature = "session-sqlite")]
     fn insert(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO sessions
@@ -119,6 +137,20 @@ impl SqliteSessionStore {
         Self { conn }
     }
 
+    /// Run one statement and return how many rows it changed.
+    #[cfg(feature = "session-sqlite")]
+    async fn execute(
+        &self,
+        sql: &'static str,
+        params: impl rusqlite::Params + Send + 'static,
+    ) -> anyhow::Result<u64> {
+        let count = self
+            .conn
+            .call(move |conn| conn.execute(sql, params))
+            .await?;
+        Ok(count as u64)
+    }
+
     /// Insert a single entry and return the generated row ID.
     #[cfg(feature = "session-sqlite")]
     pub async fn save_entry(&self, entry: &SessionEntry) -> anyhow::Result<i64> {
@@ -171,18 +203,7 @@ impl SqliteSessionStore {
 
                 let rows = stmt
                     .query_map(rusqlite::params![chat_key], |row| {
-                        Ok(RawRow {
-                            id: row.get(0)?,
-                            chat_key: row.get(1)?,
-                            entry_kind: row.get(2)?,
-                            content: row.get(3)?,
-                            tool_calls: row.get(4)?,
-                            tool_call_id: row.get(5)?,
-                            tool_name: row.get(6)?,
-                            metadata: row.get(7)?,
-                            turn_index: row.get(8)?,
-                            created_at: row.get(9)?,
-                        })
+                        Ok((row.get(0)?, EntryRow::from_row(row, 1)?))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
 
@@ -190,7 +211,10 @@ impl SqliteSessionStore {
             })
             .await?;
 
-        entries.into_iter().map(raw_to_entry).collect()
+        entries
+            .into_iter()
+            .map(|(id, row)| Ok(row.into_entry(id)?))
+            .collect()
     }
 
     /// Delete all entries for a conversation. Returns the number of deleted rows.
@@ -198,35 +222,19 @@ impl SqliteSessionStore {
     pub async fn delete_session(&self, chat_key: &str) -> anyhow::Result<u64> {
         let chat_key = chat_key.to_string();
 
-        let count = self
-            .conn
-            .call(move |conn| {
-                let count = conn.execute(
-                    "DELETE FROM sessions WHERE chat_key = ?1",
-                    rusqlite::params![chat_key],
-                )?;
-                Ok::<_, rusqlite::Error>(count as u64)
-            })
-            .await?;
-
-        Ok(count)
+        self.execute("DELETE FROM sessions WHERE chat_key = ?1", [chat_key])
+            .await
     }
 
     /// Delete all sessions whose chat_key starts with the given prefix.
     #[cfg(feature = "session-sqlite")]
     pub async fn delete_sessions_by_prefix(&self, prefix: &str) -> anyhow::Result<u64> {
         let prefix = prefix.to_owned();
-        let count = self
-            .conn
-            .call(move |conn| {
-                let count = conn.execute(
-                    "DELETE FROM sessions WHERE substr(chat_key, 1, length(?1)) = ?1",
-                    rusqlite::params![prefix],
-                )?;
-                Ok::<_, rusqlite::Error>(count as u64)
-            })
-            .await?;
-        Ok(count)
+        self.execute(
+            "DELETE FROM sessions WHERE substr(chat_key, 1, length(?1)) = ?1",
+            [prefix],
+        )
+        .await
     }
 
     /// Save a conversation in a single transaction. Append when existing entries
@@ -253,7 +261,7 @@ impl SqliteSessionStore {
                     let mut saved = stmt.query(rusqlite::params![chat_key])?;
                     let mut unchanged = true;
                     while let Some(row) = saved.next()? {
-                        if rows.get(saved_count) != Some(&EntryRow::from_row(row)?) {
+                        if rows.get(saved_count) != Some(&EntryRow::from_row(row, 0)?) {
                             unchanged = false;
                             break;
                         }
@@ -338,23 +346,16 @@ impl SqliteSessionStore {
     pub async fn prune(&self, max_age_days: u32) -> anyhow::Result<u64> {
         let cutoff = chrono::Utc::now().timestamp() - i64::from(max_age_days) * 86400;
 
-        let count = self
-            .conn
-            .call(move |conn| {
-                let count = conn.execute(
-                    "DELETE FROM sessions
+        self.execute(
+            "DELETE FROM sessions
                      WHERE chat_key IN (
                          SELECT chat_key FROM sessions
                          GROUP BY chat_key
                          HAVING MAX(created_at) < ?1
                      )",
-                    rusqlite::params![cutoff],
-                )?;
-                Ok::<_, rusqlite::Error>(count as u64)
-            })
-            .await?;
-
-        Ok(count)
+            [cutoff],
+        )
+        .await
     }
 
     /// List all sessions with entry count, last update timestamp, and optional
@@ -442,21 +443,17 @@ impl SqliteSessionStore {
         let working_dir = working_dir.map(str::to_string);
         let created_at = chrono::Utc::now().timestamp();
 
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT INTO session_meta
+        self.execute(
+            "INSERT INTO session_meta
                         (chat_key, title, model, working_dir, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(chat_key) DO UPDATE SET
                          title = excluded.title,
                          model = excluded.model,
                          working_dir = excluded.working_dir",
-                    rusqlite::params![chat_key, title, model, working_dir, created_at],
-                )?;
-                Ok::<_, rusqlite::Error>(())
-            })
-            .await?;
+            (chat_key, title, model, working_dir, created_at),
+        )
+        .await?;
 
         Ok(())
     }
@@ -471,16 +468,12 @@ impl SqliteSessionStore {
         let chat_key = chat_key.to_owned();
         let reasoning = serde_json::to_string(&level)?;
         let created_at = chrono::Utc::now().timestamp();
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT INTO session_meta (chat_key, reasoning, created_at) VALUES (?1, ?2, ?3)
+        self.execute(
+            "INSERT INTO session_meta (chat_key, reasoning, created_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(chat_key) DO UPDATE SET reasoning = excluded.reasoning",
-                    rusqlite::params![chat_key, reasoning, created_at],
-                )?;
-                Ok::<_, rusqlite::Error>(())
-            })
-            .await?;
+            (chat_key, reasoning, created_at),
+        )
+        .await?;
         Ok(())
     }
 
@@ -511,16 +504,12 @@ impl SqliteSessionStore {
         let chat_key = chat_key.to_owned();
         let model = model.to_string();
         let created_at = chrono::Utc::now().timestamp();
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT INTO session_meta (chat_key, model, created_at) VALUES (?1, ?2, ?3)
+        self.execute(
+            "INSERT INTO session_meta (chat_key, model, created_at) VALUES (?1, ?2, ?3)
                      ON CONFLICT(chat_key) DO UPDATE SET model = excluded.model",
-                    rusqlite::params![chat_key, model, created_at],
-                )?;
-                Ok::<_, rusqlite::Error>(())
-            })
-            .await?;
+            (chat_key, model, created_at),
+        )
+        .await?;
         Ok(())
     }
 
@@ -533,16 +522,12 @@ impl SqliteSessionStore {
             .ok_or_else(|| anyhow::anyhow!("session directory is not UTF-8"))?
             .to_owned();
         let created_at = chrono::Utc::now().timestamp();
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT INTO session_meta (chat_key, working_dir, created_at) VALUES (?1, ?2, ?3)
+        self.execute(
+            "INSERT INTO session_meta (chat_key, working_dir, created_at) VALUES (?1, ?2, ?3)
                      ON CONFLICT(chat_key) DO UPDATE SET working_dir = excluded.working_dir",
-                    rusqlite::params![chat_key, path, created_at],
-                )?;
-                Ok::<_, rusqlite::Error>(())
-            })
-            .await?;
+            (chat_key, path, created_at),
+        )
+        .await?;
         Ok(())
     }
 
@@ -552,15 +537,11 @@ impl SqliteSessionStore {
         let chat_key = chat_key.to_string();
         let title = title.to_string();
 
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "UPDATE session_meta SET title = ?1 WHERE chat_key = ?2",
-                    rusqlite::params![title, chat_key],
-                )?;
-                Ok::<_, rusqlite::Error>(())
-            })
-            .await?;
+        self.execute(
+            "UPDATE session_meta SET title = ?1 WHERE chat_key = ?2",
+            (title, chat_key),
+        )
+        .await?;
 
         Ok(())
     }
@@ -582,15 +563,11 @@ impl SqliteSessionStore {
         let total_cost = total_cost.to_string();
         let last_usage = last_usage.to_string();
 
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "UPDATE session_meta SET total_cost = ?1, last_usage = ?2 WHERE chat_key = ?3",
-                    rusqlite::params![total_cost, last_usage, chat_key],
-                )?;
-                Ok::<_, rusqlite::Error>(())
-            })
-            .await?;
+        self.execute(
+            "UPDATE session_meta SET total_cost = ?1, last_usage = ?2 WHERE chat_key = ?3",
+            (total_cost, last_usage, chat_key),
+        )
+        .await?;
 
         Ok(())
     }
@@ -609,21 +586,17 @@ impl SqliteSessionStore {
         let total_usage = serde_json::to_string(total_usage)?;
         let created_at = chrono::Utc::now().timestamp();
 
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT INTO session_meta
+        self.execute(
+            "INSERT INTO session_meta
                          (chat_key, total_cost, last_usage, total_usage, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(chat_key) DO UPDATE SET
                          total_cost = excluded.total_cost,
                          last_usage = excluded.last_usage,
                          total_usage = excluded.total_usage",
-                    rusqlite::params![chat_key, total_cost, last_usage, total_usage, created_at],
-                )?;
-                Ok::<_, rusqlite::Error>(())
-            })
-            .await?;
+            (chat_key, total_cost, last_usage, total_usage, created_at),
+        )
+        .await?;
 
         Ok(())
     }
@@ -634,57 +607,11 @@ impl SqliteSessionStore {
     pub async fn delete_meta(&self, chat_key: &str) -> anyhow::Result<()> {
         let chat_key = chat_key.to_string();
 
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "DELETE FROM session_meta WHERE chat_key = ?1",
-                    rusqlite::params![chat_key],
-                )?;
-                Ok::<_, rusqlite::Error>(())
-            })
+        self.execute("DELETE FROM session_meta WHERE chat_key = ?1", [chat_key])
             .await?;
 
         Ok(())
     }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-struct RawRow {
-    id: i64,
-    chat_key: String,
-    entry_kind: String,
-    content: String,
-    tool_calls: Option<String>,
-    tool_call_id: Option<String>,
-    tool_name: Option<String>,
-    metadata: Option<String>,
-    turn_index: i64,
-    created_at: i64,
-}
-
-fn raw_to_entry(raw: RawRow) -> anyhow::Result<SessionEntry> {
-    let entry_kind: SessionEntryKind = serde_json::from_str(&raw.entry_kind)?;
-    let tool_calls = raw
-        .tool_calls
-        .map(|s| serde_json::from_str(&s))
-        .transpose()?;
-    let metadata = raw.metadata.map(|s| serde_json::from_str(&s)).transpose()?;
-
-    Ok(SessionEntry {
-        id: raw.id,
-        chat_key: raw.chat_key,
-        entry_kind,
-        content: raw.content,
-        tool_calls,
-        tool_call_id: raw.tool_call_id,
-        tool_name: raw.tool_name,
-        metadata,
-        turn_index: raw.turn_index,
-        created_at: raw.created_at,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -693,6 +620,7 @@ fn raw_to_entry(raw: RawRow) -> anyhow::Result<SessionEntry> {
 
 #[cfg(all(test, feature = "session-sqlite"))]
 mod tests {
+    use super::super::types::SessionEntryKind;
     use super::*;
     use chrono::Utc;
     use flashmind_types::ModelPricing;

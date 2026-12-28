@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{CATALOG_REQUEST_TIMEOUT, OpenRouterProvider};
+use super::OpenRouterProvider;
 
 /// Metadata about a video generation model available through OpenRouter.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -332,25 +332,10 @@ fn parse_catalog(entries: Vec<Value>) -> Vec<VideoModelInfo> {
 impl OpenRouterProvider {
     /// Fetch the list of video generation models from OpenRouter.
     pub async fn list_video_models(&self) -> anyhow::Result<Vec<VideoModelInfo>> {
-        let resp = self
-            .client
-            .get(format!("{}/models", self.videos_url()))
-            .bearer_auth(&self.api_key)
-            .timeout(CATALOG_REQUEST_TIMEOUT)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            anyhow::bail!("Video models API error: {}", resp.status());
-        }
-
-        #[derive(Deserialize)]
-        struct ModelsResp {
-            data: Vec<Value>,
-        }
-
-        let parsed: ModelsResp = resp.json().await?;
-        Ok(parse_catalog(parsed.data))
+        let url = format!("{}/models", self.videos_url());
+        self.catalog(url, "Video models API error")
+            .await
+            .map(parse_catalog)
     }
 }
 

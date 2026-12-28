@@ -6,6 +6,7 @@ use anyhow::Result;
 use flashmind_core::{Conversation, ConversationEntry, EntryKind};
 
 use super::open::Saved;
+use crate::lock;
 use crate::session::{SYSTEM_INSTRUCTIONS_TAG, append_unsaved_after};
 
 #[derive(Default)]
@@ -79,10 +80,4 @@ impl SystemInstructions {
         }
         result.map(drop)
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

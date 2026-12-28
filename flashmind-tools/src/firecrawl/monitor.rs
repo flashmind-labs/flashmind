@@ -1,12 +1,13 @@
 //! Firecrawl v2 scheduled web change monitoring tools (`/monitor`).
 
 use async_trait::async_trait;
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
-use super::client::{FirecrawlApi, Tags, insert_opt, pretty_capped};
+use super::client::{FirecrawlApi, REQUEST_TIMEOUT, Tags, insert_opt, pretty_capped};
 
 /// Manages Firecrawl v2 scheduled monitors and change-detection checks.
 pub struct FirecrawlMonitorTool {
@@ -19,46 +20,25 @@ impl FirecrawlMonitorTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MonitorArgs {
     action: String,
-    #[serde(default)]
     monitor_id: Option<String>,
-    #[serde(default)]
     check_id: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     schedule: Option<Value>,
-    #[serde(default)]
     targets: Option<Vec<Value>>,
-    #[serde(default)]
     webhook: Option<Value>,
-    #[serde(default)]
     notification: Option<Value>,
-    #[serde(default)]
     retention_days: Option<u64>,
-    #[serde(default)]
     goal: Option<String>,
-    #[serde(default)]
     judge_enabled: Option<bool>,
-    #[serde(default)]
     status: Option<String>,
-    #[serde(default)]
     limit: Option<u64>,
-    #[serde(default)]
     offset: Option<u64>,
-    #[serde(default)]
     skip: Option<u64>,
 }
 
@@ -103,12 +83,9 @@ impl Tool for FirecrawlMonitorTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: MonitorArgs = ctx.parse_args(self.name())?;
-        let tags = Tags {
-            error: "firecrawl_monitor",
-            log: "firecrawl_monitor",
-        };
+        let tags = Tags::new("firecrawl_monitor");
 
-        let body_text = match args.action.as_str() {
+        let reply = match args.action.as_str() {
             "create" => {
                 let name = args.name.ok_or_else(|| {
                     anyhow::anyhow!("firecrawl_monitor: 'name' is required for create")
@@ -129,8 +106,7 @@ impl Tool for FirecrawlMonitorTool {
                 insert_opt(&mut body, "goal", args.goal);
                 insert_opt(&mut body, "judgeEnabled", args.judge_enabled);
 
-                match self
-                    .api
+                self.api
                     .post(
                         "/monitor",
                         &Value::Object(body),
@@ -138,10 +114,6 @@ impl Tool for FirecrawlMonitorTool {
                         "POST /monitor".into(),
                     )
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
             }
             "list" => {
                 let mut query = Vec::new();
@@ -151,26 +123,12 @@ impl Tool for FirecrawlMonitorTool {
                 if let Some(offset) = args.offset {
                     query.push(("offset", offset.to_string()));
                 }
-                match self
-                    .api
-                    .get("/monitor", &query, tags, "GET /monitor".into())
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
+                self.api.get("/monitor", &query, tags).await?
             }
             "get" => {
                 let id = require_monitor_id(args.monitor_id, "get")?;
                 let path = format!("/monitor/{id}");
-                match self
-                    .api
-                    .get(&path, &[], tags, format!("GET {path}"))
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
+                self.api.get(&path, &[], tags).await?
             }
             "update" => {
                 let id = require_monitor_id(args.monitor_id, "update")?;
@@ -186,38 +144,22 @@ impl Tool for FirecrawlMonitorTool {
                 insert_opt(&mut body, "status", args.status);
 
                 let path = format!("/monitor/{id}");
-                match self
-                    .api
-                    .patch(&path, &Value::Object(body), tags, format!("PATCH {path}"))
+                let request = self.api.request(Method::PATCH, &path).json(&body);
+                self.api
+                    .send(request, REQUEST_TIMEOUT, tags, format!("PATCH {path}"))
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
             }
             "delete" => {
                 let id = require_monitor_id(args.monitor_id, "delete")?;
                 let path = format!("/monitor/{id}");
-                match self
-                    .api
-                    .delete(&path, tags, format!("DELETE {path}"))
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
+                self.api.delete(&path, tags).await?
             }
             "run" => {
                 let id = require_monitor_id(args.monitor_id, "run")?;
                 let path = format!("/monitor/{id}/run");
-                match self
-                    .api
+                self.api
                     .post(&path, &json!({}), tags, format!("POST {path}"))
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
             }
             "list_checks" => {
                 let id = require_monitor_id(args.monitor_id, "list_checks")?;
@@ -232,14 +174,7 @@ impl Tool for FirecrawlMonitorTool {
                     query.push(("status", status));
                 }
                 let path = format!("/monitor/{id}/checks");
-                match self
-                    .api
-                    .get(&path, &query, tags, format!("GET {path}"))
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
+                self.api.get(&path, &query, tags).await?
             }
             "get_check" => {
                 let id = require_monitor_id(args.monitor_id, "get_check")?;
@@ -257,16 +192,13 @@ impl Tool for FirecrawlMonitorTool {
                     query.push(("status", status));
                 }
                 let path = format!("/monitor/{id}/checks/{check_id}");
-                match self
-                    .api
-                    .get(&path, &query, tags, format!("GET {path}"))
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
+                self.api.get(&path, &query, tags).await?
             }
             other => anyhow::bail!("firecrawl_monitor: unsupported action '{other}'"),
+        };
+        let body_text = match reply {
+            Ok(text) => text,
+            Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
         };
 
         let val: Value = serde_json::from_str(&body_text)
@@ -316,7 +248,9 @@ mod tests {
         ])
         .await;
 
-        let tool = FirecrawlMonitorTool::with_base_url("key".into(), server.base_url);
+        let tool = FirecrawlMonitorTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
 
         let r1 = crate::tests::execute_tool(
             &tool,

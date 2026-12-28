@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
+use reqwest::Method;
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -31,13 +32,6 @@ impl FirecrawlParseTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 fn default_parse_action() -> String {
@@ -49,21 +43,14 @@ fn default_parse_action() -> String {
 struct ParseArgs {
     #[serde(default = "default_parse_action")]
     action: String,
-    #[serde(default)]
     file_path: Option<String>,
     #[serde(default, deserialize_with = "deserialize_format_list")]
     formats: Option<Vec<Value>>,
-    #[serde(default)]
     only_main_content: Option<bool>,
-    #[serde(default)]
     parsers: Option<Vec<Value>>,
-    #[serde(default)]
     check_prompt_injection: Option<bool>,
-    #[serde(default)]
     redact_pii: Option<Value>,
-    #[serde(default)]
     zero_data_retention: Option<bool>,
-    #[serde(default)]
     timeout: Option<u64>,
 }
 
@@ -73,7 +60,6 @@ struct ParseResponse {
     success: bool,
     #[serde(default)]
     data: ScrapeData,
-    #[serde(default)]
     warning: Option<String>,
 }
 
@@ -114,17 +100,10 @@ impl Tool for FirecrawlParseTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: ParseArgs = ctx.parse_args(self.name())?;
-        let tags = Tags {
-            error: "firecrawl_parse",
-            log: "firecrawl_parse",
-        };
+        let tags = Tags::new("firecrawl_parse");
 
         if args.action == "formats" {
-            let body_text = match self
-                .api
-                .get("/parse/formats", &[], tags, "GET /parse/formats".into())
-                .await?
-            {
+            let body_text = match self.api.get("/parse/formats", &[], tags).await? {
                 Ok(text) => text,
                 Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
             };
@@ -203,7 +182,12 @@ impl Tool for FirecrawlParseTool {
         let detail = format!("POST /parse file={filename}");
         let body_text = match self
             .api
-            .post_multipart("/parse", form, wait, tags, detail)
+            .send(
+                self.api.request(Method::POST, "/parse").multipart(form),
+                wait,
+                tags,
+                detail,
+            )
             .await?
         {
             Ok(text) => text,
@@ -274,7 +258,9 @@ mod tests {
         ])
         .await;
 
-        let tool = FirecrawlParseTool::with_base_url("key".into(), server.base_url);
+        let tool = FirecrawlParseTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
         let cancel = CancellationToken::new();
         let cwd = dir.path().to_path_buf();
         let r1 = tool

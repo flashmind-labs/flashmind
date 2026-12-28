@@ -69,25 +69,8 @@ impl PlotArgs {
         }
         for series in &self.series {
             if let Some(color) = &series.color {
-                let named = matches!(
-                    color.to_ascii_lowercase().as_str(),
-                    "red"
-                        | "blue"
-                        | "green"
-                        | "orange"
-                        | "purple"
-                        | "brown"
-                        | "pink"
-                        | "gray"
-                        | "grey"
-                        | "black"
-                        | "yellow"
-                );
-                let hex = color.len() == 7
-                    && color.starts_with('#')
-                    && color.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit);
                 anyhow::ensure!(
-                    named || hex,
+                    color_value(color).is_some(),
                     "series.color must be a supported color name or #RRGGBB"
                 );
             }
@@ -142,6 +125,15 @@ struct Series {
     x: Option<Vec<f64>>,
     y: Vec<f64>,
     color: Option<String>,
+}
+
+impl Series {
+    /// The given x values, or the index of each point.
+    fn x_values(&self) -> Vec<f64> {
+        self.x
+            .clone()
+            .unwrap_or_else(|| (0..self.y.len()).map(|i| i as f64).collect())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -381,15 +373,7 @@ where
 
     for (i, s) in args.series.iter().enumerate() {
         let color = parse_color(s.color.as_deref(), i);
-        let x_vals: Vec<f64> =
-            s.x.clone()
-                .unwrap_or_else(|| (0..s.y.len()).map(|i| i as f64).collect());
-
-        let points: Vec<(f64, f64)> = x_vals
-            .iter()
-            .zip(s.y.iter())
-            .map(|(&x, &y)| (x, y))
-            .collect();
+        let points: Vec<(f64, f64)> = s.x_values().into_iter().zip(s.y.iter().copied()).collect();
 
         match args.chart_type {
             ChartType::Line => {
@@ -707,13 +691,7 @@ fn compute_ranges(
     x_range: Option<[f64; 2]>,
     y_range: Option<[f64; 2]>,
 ) -> (std::ops::Range<f64>, std::ops::Range<f64>) {
-    let all_x: Vec<f64> = series
-        .iter()
-        .flat_map(|s| {
-            s.x.clone()
-                .unwrap_or_else(|| (0..s.y.len()).map(|i| i as f64).collect())
-        })
-        .collect();
+    let all_x: Vec<f64> = series.iter().flat_map(Series::x_values).collect();
     let all_y: Vec<f64> = series.iter().flat_map(|s| s.y.iter().copied()).collect();
 
     let x_min = all_x.iter().copied().fold(f64::INFINITY, f64::min);
@@ -753,29 +731,34 @@ const PALETTE: &[RGBColor] = &[
     RGBColor(127, 127, 127),
 ];
 
-fn parse_color(color_str: Option<&str>, index: usize) -> RGBColor {
-    match color_str {
-        Some(s) if s.starts_with('#') && s.len() == 7 && s.is_ascii() => {
-            let r = u8::from_str_radix(&s[1..3], 16).unwrap_or(0);
-            let g = u8::from_str_radix(&s[3..5], 16).unwrap_or(0);
-            let b = u8::from_str_radix(&s[5..7], 16).unwrap_or(0);
-            RGBColor(r, g, b)
+/// The color a name or `#RRGGBB` stands for.
+fn color_value(color: &str) -> Option<RGBColor> {
+    if let Some(hex) = color.strip_prefix('#') {
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
-        Some(name) => match name.to_lowercase().as_str() {
-            "red" => RGBColor(214, 39, 40),
-            "blue" => RGBColor(31, 119, 180),
-            "green" => RGBColor(44, 160, 44),
-            "orange" => RGBColor(255, 127, 14),
-            "purple" => RGBColor(148, 103, 189),
-            "brown" => RGBColor(140, 86, 75),
-            "pink" => RGBColor(227, 119, 194),
-            "gray" | "grey" => RGBColor(127, 127, 127),
-            "black" => RGBColor(0, 0, 0),
-            "yellow" => RGBColor(255, 215, 0),
-            _ => PALETTE[index % PALETTE.len()],
-        },
-        None => PALETTE[index % PALETTE.len()],
+        let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+        return Some(RGBColor(r, g, b));
     }
+    Some(match color.to_ascii_lowercase().as_str() {
+        "red" => RGBColor(214, 39, 40),
+        "blue" => RGBColor(31, 119, 180),
+        "green" => RGBColor(44, 160, 44),
+        "orange" => RGBColor(255, 127, 14),
+        "purple" => RGBColor(148, 103, 189),
+        "brown" => RGBColor(140, 86, 75),
+        "pink" => RGBColor(227, 119, 194),
+        "gray" | "grey" => RGBColor(127, 127, 127),
+        "black" => RGBColor(0, 0, 0),
+        "yellow" => RGBColor(255, 215, 0),
+        _ => return None,
+    })
+}
+
+fn parse_color(color: Option<&str>, index: usize) -> RGBColor {
+    color
+        .and_then(color_value)
+        .unwrap_or(PALETTE[index % PALETTE.len()])
 }
 
 // ---------------------------------------------------------------------------

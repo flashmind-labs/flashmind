@@ -109,11 +109,7 @@ impl CronRunner {
         }
 
         tracing::info!("cron runner shutting down");
-        let handles = self.handles.lock().await;
-        for token in handles.values() {
-            token.cancel();
-        }
-
+        // Every job token is a child of `cancel`, so the jobs stop too.
         Ok(())
     }
 
@@ -262,10 +258,7 @@ async fn run_recurring_job(
 
     loop {
         let now = chrono::Utc::now();
-        let Some(next) = (match tz {
-            Some(tz) => schedule.next_after_in_tz(&now, tz),
-            None => schedule.next_after(&now),
-        }) else {
+        let Some(next) = schedule.next_after_in_tz(&now, tz.unwrap_or(Tz::UTC)) else {
             tracing::warn!(job_id = %job.id, "no future match found, stopping");
             break;
         };

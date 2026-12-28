@@ -6,24 +6,15 @@ use std::fmt;
 ///
 /// Uses SI-style suffixes: `1M`, `1.5M`, `128k`, `512`.
 pub fn format_tokens(tokens: u32) -> String {
-    if tokens >= 1_000_000 {
-        let whole = tokens / 1_000_000;
-        let rem = tokens % 1_000_000;
-        if rem == 0 {
-            format!("{whole}M")
-        } else {
-            format!("{:.1}M", tokens as f64 / 1_000_000.0)
-        }
-    } else if tokens >= 1_000 {
-        let whole = tokens / 1_000;
-        let rem = tokens % 1_000;
-        if rem == 0 {
-            format!("{whole}k")
-        } else {
-            format!("{:.1}k", tokens as f64 / 1_000.0)
-        }
+    let (unit, suffix) = match tokens {
+        1_000_000.. => (1_000_000, "M"),
+        1_000.. => (1_000, "k"),
+        _ => return tokens.to_string(),
+    };
+    if tokens.is_multiple_of(unit) {
+        format!("{}{suffix}", tokens / unit)
     } else {
-        format!("{tokens}")
+        format!("{:.1}{suffix}", f64::from(tokens) / f64::from(unit))
     }
 }
 

@@ -28,6 +28,15 @@ impl TextSelection {
         (self.start.min(self.end), self.start.max(self.end))
     }
 
+    /// Whether any column of a symbol is selected.
+    fn touches(&self, row: usize, column: u16, width: u16) -> bool {
+        self.contains(TextPoint { row, column })
+            || self.contains(TextPoint {
+                row,
+                column: column + width - 1,
+            })
+    }
+
     pub fn text(&self, buffer: &Buffer, first_row: usize) -> String {
         let area = buffer.area;
         let (start, end) = self.bounds();
@@ -38,19 +47,10 @@ impl TextSelection {
                 continue;
             }
             let mut line = String::new();
-            let mut x = area.x;
-            while x < area.right() {
-                let symbol = buffer[(x, y)].symbol();
-                let footprint = (symbol.width() as u16).max(1);
-                if self.contains(TextPoint { row, column: x })
-                    || self.contains(TextPoint {
-                        row,
-                        column: x + footprint - 1,
-                    })
-                {
+            for (x, width, symbol) in symbols(buffer, y) {
+                if self.touches(row, x, width) {
                     line.push_str(symbol);
                 }
-                x += footprint;
             }
             lines.push(line.trim_end().to_string());
         }
@@ -76,22 +76,13 @@ impl TextSelection {
             let mut rendered = String::new();
             let mut row_start = None;
             let mut row_end = 0;
-            let mut x = buffer.area.x;
-            while x < buffer.area.right() {
-                let symbol = buffer[(x, y)].symbol();
-                let footprint = (symbol.width() as u16).max(1);
+            for (x, width, symbol) in symbols(buffer, y) {
                 let offset = rendered.len();
                 rendered.push_str(symbol);
-                if self.contains(TextPoint { row, column: x })
-                    || self.contains(TextPoint {
-                        row,
-                        column: x + footprint - 1,
-                    })
-                {
+                if self.touches(row, x, width) {
                     row_start.get_or_insert(offset);
                     row_end = rendered.len();
                 }
-                x += footprint;
             }
             let content = rendered.trim_end();
             let content = if y == buffer.area.y {
@@ -127,6 +118,21 @@ impl TextSelection {
         }
         selected_start.map(|start| source[start..selected_end].to_owned())
     }
+}
+
+/// The symbols of a row with their first column and width, wide ones once.
+fn symbols(buffer: &Buffer, y: u16) -> impl Iterator<Item = (u16, u16, &str)> {
+    let mut next = buffer.area.x;
+    std::iter::from_fn(move || {
+        if next >= buffer.area.right() {
+            return None;
+        }
+        let x = next;
+        let symbol = buffer[(x, y)].symbol();
+        let width = (symbol.width() as u16).max(1);
+        next += width;
+        Some((x, width, symbol))
+    })
 }
 
 pub(crate) enum SelectionAction {
@@ -263,22 +269,13 @@ impl ScreenSelection {
             return;
         }
         for y in source.area.y..source.area.bottom() {
-            let mut x = source.area.x;
-            while x < source.area.right() {
-                let width = (source[(x, y)].symbol().width() as u16).max(1);
-                if selection.contains(TextPoint {
-                    row: y as usize,
-                    column: x,
-                }) || selection.contains(TextPoint {
-                    row: y as usize,
-                    column: x + width - 1,
-                }) {
+            for (x, width, _) in symbols(source, y) {
+                if selection.touches(y as usize, x, width) {
                     for column in x..(x + width).min(source.area.right()) {
                         buffer[(column, y)] = source[(column, y)].clone();
                         buffer[(column, y)].set_style(styles::S_SELECTION);
                     }
                 }
-                x += width;
             }
         }
     }

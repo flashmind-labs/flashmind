@@ -34,7 +34,6 @@ url = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "macros"] }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
-crossterm = "0.29"
 base64 = { workspace = true }
 humantime = "2.4"
 

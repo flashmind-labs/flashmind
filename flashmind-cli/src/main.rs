@@ -43,7 +43,7 @@ use std::fmt::{Debug, Formatter};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use url::Url;
 
 use anyhow::Result;
@@ -202,6 +202,12 @@ impl FromStr for ApiKey {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Ok(Self(value.to_owned()))
     }
+}
+
+/// Locks `mutex`, also after a panic elsewhere: no half-done change can leave
+/// what it holds inconsistent.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Cli {
@@ -377,22 +383,17 @@ async fn main() -> Result<()> {
     let stderr_requested = std::env::var("RUST_LOG_STDERR")
         .map(|value| !value.is_empty() && value != "0")
         .unwrap_or(false);
-    if stderr_requested {
-        let to_stderr = tracing_subscriber::fmt::layer()
+    let to_stderr = stderr_requested.then(|| {
+        tracing_subscriber::fmt::layer()
             .with_target(false)
             .with_ansi(false)
-            .with_writer(std::io::stderr);
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(to_file)
-            .with(to_stderr)
-            .init();
-    } else {
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(to_file)
-            .init();
-    }
+            .with_writer(std::io::stderr)
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(to_file)
+        .with(to_stderr)
+        .init();
 
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -568,18 +569,7 @@ async fn main() -> Result<()> {
     let model = resolve_model(&cli, &config)?;
     let titles = session_title::TitleWriter::new(&cli, &config)?;
     let session_key = session::new_session_key();
-    let Startup {
-        mut agent,
-        subagents,
-        tool_sync,
-        skill_provider,
-        system_prompt,
-        reasoning,
-        pricing,
-        context_window,
-        always_skills,
-        jobs,
-    } = start_session(&cli, &config, &model, &std::env::current_dir()?, true).await?;
+    let mut startup = start_session(&cli, &config, &model, &std::env::current_dir()?, true).await?;
 
     let store = if cli.ephemeral {
         session::open_ephemeral_store().await?
@@ -587,9 +577,17 @@ async fn main() -> Result<()> {
         session::open_session_store().await?
     };
 
-    let mut conversation = session::new_conversation(&system_prompt);
+    let mut conversation = session::new_conversation(&startup.system_prompt);
     let writer = store.claim_writer(&session_key)?;
     if let Some(prompt) = cli.prompt {
+        let Startup {
+            mut agent,
+            subagents,
+            tool_sync,
+            pricing,
+            jobs,
+            ..
+        } = startup;
         subagents.set_child_transcripts(Arc::new(session::ChildSaver::new(
             store.clone(),
             &session_key,
@@ -658,28 +656,18 @@ async fn main() -> Result<()> {
         }
     } else {
         run_interactive(
-            &mut agent,
+            &mut startup,
             &mut conversation,
             &store,
             &config,
             SessionState {
-                subagents,
                 writer,
                 ephemeral: cli.ephemeral,
                 session_key,
-                model,
-                reasoning,
-                pricing,
-                context_window,
-                system_prompt,
-                skip_banner: false,
-                skill_provider: Some(skill_provider),
                 usage: SessionUsage::default(),
                 last_usage: None,
-                always_skills,
                 titles,
             },
-            &tool_sync,
         )
         .await?;
     }
@@ -745,7 +733,7 @@ pub(crate) async fn start_session(
         sync: tool_sync,
         skill_provider,
         jobs,
-    } = build_tools(config, provider.clone(), llm_config.clone(), None).await;
+    } = build_tools(config, provider.clone(), llm_config.clone()).await;
     if cli.prompt.is_some() {
         // A one-shot run ends with its answer; a server it started is meant to
         // stay up, so its jobs outlive it (see the end of `main`).

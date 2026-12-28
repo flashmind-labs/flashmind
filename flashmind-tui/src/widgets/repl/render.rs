@@ -445,7 +445,7 @@ impl<'a> Repl<'a> {
                         self.older_wanted = true;
                     } else {
                         self.search_position = None;
-                        self.toast = Some(("No matches".into(), self.tick));
+                        self.show_toast("No matches");
                     }
                 }
             }
@@ -676,11 +676,7 @@ impl<'a> Repl<'a> {
             frame.set_cursor_position(cursor);
         }
         if let Some(text) = self.pending_screen_copy.take() {
-            let toast = match super::input::copy_to_clipboard(&text) {
-                Ok(()) => "Copied selection".to_string(),
-                Err(error) => format!("Copy failed: {error}"),
-            };
-            self.toast = Some((toast, self.tick));
+            self.copy_selected(&text);
         }
         self.screen_selection.render(frame.buffer_mut());
     }

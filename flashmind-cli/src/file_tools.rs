@@ -6,7 +6,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use flashmind_core::CancellationToken;
 use flashmind_tools::file_ops::{
-    DirListing, FileWriteTool, expand_tilde, list_dir, number_lines, select_lines,
+    DirListing, FileWriteTool, expand_tilde, list_dir, number_lines, resolve_path, select_lines,
 };
 use flashmind_tools::glob::GlobTool;
 use flashmind_tools::grep::GrepTool;
@@ -55,15 +55,12 @@ impl FileStamp {
 impl FileReadTracker {
     fn record(&self, path: &Path, bytes: &[u8]) {
         let key = normalize_file_key(path);
-        self.seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, FileStamp::from_bytes(bytes));
+        crate::lock(&self.seen).insert(key, FileStamp::from_bytes(bytes));
     }
 
     fn verify(&self, path: &Path, current_bytes: &[u8]) -> TrackedState {
         let key = normalize_file_key(path);
-        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = crate::lock(&self.seen);
         match seen.get(&key) {
             None => TrackedState::NotRead,
             Some(&stamp) if stamp == FileStamp::from_bytes(current_bytes) => TrackedState::Fresh,
@@ -178,18 +175,27 @@ pub fn register_file_tools(
 
 /// `path` with `~` expanded and made absolute against the working directory.
 fn absolute_path(path: &str, working_dir: Option<&PathBuf>) -> PathBuf {
-    let path = PathBuf::from(expand_tilde(path).as_ref());
-    if path.is_absolute() {
-        path
-    } else {
-        working_dir.map_or(path.clone(), |cwd| cwd.join(&path))
-    }
+    resolve_path(&expand_tilde(path), working_dir)
+}
+
+/// The path a call names. `file_path` is what other harnesses call it.
+fn path_arg(args: &Value) -> Option<&str> {
+    args.get("path")
+        .or_else(|| args.get("file_path"))
+        .and_then(Value::as_str)
+}
+
+/// Calls that write the same file run one after another.
+fn write_concurrency(args: &Value, working_dir: Option<&PathBuf>) -> ToolConcurrency {
+    path_arg(args).map_or(ToolConcurrency::Serial, |path| {
+        ToolConcurrency::WriteKeys(vec![path_concurrency_key(path, working_dir)])
+    })
 }
 
 async fn append_diagnostics(
     result: &mut ToolResult,
     lsp: Option<&LspManager>,
-    path: Option<&Path>,
+    path: &Path,
     cwd: Option<&Path>,
     cancel: &CancellationToken,
     prior_syntax_error: Option<&str>,
@@ -197,9 +203,6 @@ async fn append_diagnostics(
     if !result.is_success() {
         return;
     }
-    let Some(path) = path else {
-        return;
-    };
     if let Some(lsp) = lsp {
         match lsp.diagnostics_after_edit(path, cwd, cancel).await {
             Ok(Some(message)) => {
@@ -414,14 +417,7 @@ struct RangeArgs {
     limit: Option<usize>,
 }
 
-struct Span {
-    from_line: Option<usize>,
-    to_line: Option<usize>,
-    offset: Option<usize>,
-    limit: Option<usize>,
-}
-
-impl Span {
+impl RangeArgs {
     fn is_empty(&self) -> bool {
         self.from_line.is_none()
             && self.to_line.is_none()
@@ -463,7 +459,8 @@ struct ReadTarget {
 
 impl ReadArgs {
     fn targets(self) -> Result<Vec<ReadTarget>, String> {
-        let span = Span {
+        let span = RangeArgs {
+            path: None,
             from_line: self.from_line,
             to_line: self.to_line,
             offset: self.offset,
@@ -492,19 +489,14 @@ impl ReadArgs {
         ranges
             .into_iter()
             .map(|range| {
+                let lines = range.lines();
                 let path = range
                     .path
                     .or_else(|| self.path.clone())
                     .ok_or("Each ranges entry needs a path when read has no path.")?;
-                let span = Span {
-                    from_line: range.from_line,
-                    to_line: range.to_line,
-                    offset: range.offset,
-                    limit: range.limit,
-                };
                 Ok(ReadTarget {
                     path,
-                    lines: span.lines()?,
+                    lines: lines?,
                 })
             })
             .collect()
@@ -554,25 +546,12 @@ fn target_header(target: &ReadTarget, shown: usize) -> String {
 #[async_trait]
 impl Tool for ReadTool {
     fn concurrency(&self, args: &Value, working_dir: Option<&PathBuf>) -> ToolConcurrency {
-        let mut keys = Vec::new();
-        if let Some(path) = args
-            .get("path")
-            .or_else(|| args.get("file_path"))
-            .and_then(Value::as_str)
-        {
-            keys.push(path_concurrency_key(path, working_dir));
-        }
-        if let Some(ranges) = args.get("ranges").and_then(Value::as_array) {
-            for range in ranges {
-                if let Some(path) = range
-                    .get("path")
-                    .or_else(|| range.get("file_path"))
-                    .and_then(Value::as_str)
-                {
-                    keys.push(path_concurrency_key(path, working_dir));
-                }
-            }
-        }
+        let ranges = args.get("ranges").and_then(Value::as_array);
+        let keys: Vec<_> = std::iter::once(args)
+            .chain(ranges.into_iter().flatten())
+            .filter_map(path_arg)
+            .map(|path| path_concurrency_key(path, working_dir))
+            .collect();
         if keys.is_empty() {
             ToolConcurrency::Parallel
         } else {
@@ -622,19 +601,18 @@ impl Tool for ReadTool {
             Ok(targets) => targets,
             Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
         };
-        if let [target] = targets.as_slice() {
-            let rendered = match read_rendered_file(
+        let read = async |target: &ReadTarget, budget| {
+            let content = read_rendered_file(
                 &self.protected,
                 &self.tracker,
                 &target.path,
                 ctx.working_dir,
             )
-            .await
-            {
-                Ok(content) => render_target(&content, target, show_lines, READ_MAX_LINES),
-                Err(error) => Err(error),
-            };
-            return Ok(match rendered {
+            .await?;
+            render_target(&content, target, show_lines, budget)
+        };
+        if let [target] = targets.as_slice() {
+            return Ok(match read(target, READ_MAX_LINES).await {
                 Ok((out, _)) => ToolResult::success(ctx.tool_call_id, out),
                 Err(error) => ToolResult::failure(ctx.tool_call_id, error),
             });
@@ -650,18 +628,7 @@ impl Tool for ReadTool {
                 ));
                 continue;
             }
-            let rendered = match read_rendered_file(
-                &self.protected,
-                &self.tracker,
-                &target.path,
-                ctx.working_dir,
-            )
-            .await
-            {
-                Ok(content) => render_target(&content, target, show_lines, budget),
-                Err(error) => Err(error),
-            };
-            sections.push(match rendered {
+            sections.push(match read(target, budget).await {
                 Ok((out, shown)) => {
                     budget -= shown;
                     format!("{}\n{out}", target_header(target, shown))
@@ -684,11 +651,7 @@ impl Tool for ReadTool {
         if let Some(ranges) = args.get("ranges").and_then(Value::as_array) {
             return format!("Reading {} ranges", ranges.len());
         }
-        let path = args
-            .get("path")
-            .or_else(|| args.get("file_path"))
-            .and_then(Value::as_str)
-            .unwrap_or("?");
+        let path = path_arg(args).unwrap_or("?");
         let from = args.get("from_line").or_else(|| args.get("offset"));
         match (
             from.and_then(Value::as_u64),
@@ -727,17 +690,8 @@ struct WriteTool {
 
 #[async_trait]
 impl Tool for WriteTool {
-    fn concurrent(&self) -> bool {
-        true
-    }
-
     fn concurrency(&self, args: &Value, working_dir: Option<&PathBuf>) -> ToolConcurrency {
-        args.get("path")
-            .or_else(|| args.get("file_path"))
-            .and_then(Value::as_str)
-            .map_or(ToolConcurrency::Serial, |path| {
-                ToolConcurrency::WriteKeys(vec![path_concurrency_key(path, working_dir)])
-            })
+        write_concurrency(args, working_dir)
     }
 
     fn name(&self) -> &str {
@@ -806,7 +760,7 @@ impl Tool for WriteTool {
         append_diagnostics(
             &mut result,
             self.lsp.as_deref(),
-            Some(path.as_path()),
+            &path,
             cwd.as_deref(),
             &cancel,
             prior_error.as_deref(),
@@ -862,17 +816,8 @@ struct EditTool {
 
 #[async_trait]
 impl Tool for EditTool {
-    fn concurrent(&self) -> bool {
-        true
-    }
-
     fn concurrency(&self, args: &Value, working_dir: Option<&PathBuf>) -> ToolConcurrency {
-        args.get("path")
-            .or_else(|| args.get("file_path"))
-            .and_then(Value::as_str)
-            .map_or(ToolConcurrency::Serial, |path| {
-                ToolConcurrency::WriteKeys(vec![path_concurrency_key(path, working_dir)])
-            })
+        write_concurrency(args, working_dir)
     }
 
     fn name(&self) -> &str {
@@ -939,7 +884,7 @@ impl Tool for EditTool {
         append_diagnostics(
             &mut result,
             self.lsp.as_deref(),
-            Some(&abs_path),
+            &abs_path,
             ctx.working_dir.map(PathBuf::as_path),
             ctx.cancel_token(),
             prior_error.as_deref(),
@@ -949,11 +894,7 @@ impl Tool for EditTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let path = args
-            .get("path")
-            .or_else(|| args.get("file_path"))
-            .and_then(Value::as_str)
-            .unwrap_or("?");
+        let path = path_arg(args).unwrap_or("?");
         format!("Editing {path}")
     }
 }

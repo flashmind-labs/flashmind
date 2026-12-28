@@ -20,9 +20,7 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use rmcp::{ErrorData, ServiceExt};
 use tokio::time::timeout;
 
-use super::auth::{
-    ArcCredentialStore, ProviderCredentialStore, RefreshCapturingStore, access_token_of,
-};
+use super::auth::{ProviderCredentialStore, RefreshCapturingStore, access_token_of};
 use super::config::McpConfigProvider;
 use super::types::McpAuthRequired;
 
@@ -112,16 +110,6 @@ impl Service<RoleClient> for McpClient {
     }
 }
 
-pub(crate) fn make_credential_store(
-    provider: &Arc<dyn McpConfigProvider>,
-    server_name: &str,
-) -> Arc<dyn CredentialStore> {
-    Arc::new(ProviderCredentialStore {
-        provider: provider.clone(),
-        server_name: server_name.to_string(),
-    })
-}
-
 pub(crate) async fn connect_http(
     provider: &Arc<dyn McpConfigProvider>,
     server_name: &str,
@@ -185,7 +173,7 @@ async fn try_connect_with_credentials(
     url: &str,
     client_secret: Option<&str>,
 ) -> Option<McpService> {
-    let store = make_credential_store(provider, server_name);
+    let store = ProviderCredentialStore::new(provider, server_name);
     let creds = match store.load().await {
         Ok(Some(c)) => c,
         Ok(None) => {
@@ -240,12 +228,12 @@ async fn try_connect_with_credentials(
             client_secret,
         };
         let mut mgr = authorization_manager(&target, token_response).await?;
-        mgr.set_credential_store(ArcCredentialStore(store.clone()));
+        mgr.set_credential_store(store.clone());
 
         match mgr.refresh_token().await {
             Ok(new_token) => {
                 // `refresh_token` already saved the refreshed `StoredCredentials`
-                // (including `issuer` and `granted_scopes`) via `ArcCredentialStore`.
+                // (including `issuer` and `granted_scopes`) via `store`.
                 tracing::info!(server = %server_name, "refreshed OAuth token before connect");
                 token_response = new_token;
             }
@@ -273,7 +261,10 @@ async fn try_connect_with_credentials(
     // but drop a stale process's proactive re-save of the seed token so it can't
     // clobber fresher credentials written elsewhere. Genuine new tokens are
     // persisted by rmcp during OAuth completion and pre-connect refresh.
-    mgr.set_credential_store(RefreshCapturingStore::new(store, seed_access_token));
+    mgr.set_credential_store(RefreshCapturingStore::new(
+        Arc::new(store),
+        seed_access_token,
+    ));
     let auth_client = AuthClient::new(reqwest::Client::default(), mgr);
     let config = StreamableHttpClientTransportConfig::with_uri(url);
     let transport = StreamableHttpClientTransport::with_client(auth_client, config);
@@ -367,7 +358,7 @@ pub(crate) async fn connect_stdio(
     args: &[String],
     env: &HashMap<String, String>,
 ) -> Result<McpService> {
-    use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
+    use rmcp::transport::TokioChildProcess;
     use tokio::process::Command;
 
     let resolved = if !command.contains('/') {
@@ -376,27 +367,17 @@ pub(crate) async fn connect_stdio(
         command.to_owned()
     };
 
-    let args = args.to_vec();
-    let env = env.clone();
-    let (transport, _stderr) =
-        TokioChildProcess::builder(Command::new(&resolved).configure(move |cmd| {
-            for arg in &args {
-                cmd.arg(arg);
-            }
-            for (k, v) in &env {
-                cmd.env(k, v);
-            }
-        }))
+    let mut command = Command::new(&resolved);
+    command.args(args).envs(env);
+    let (transport, _stderr) = TokioChildProcess::builder(command)
         .stderr(std::process::Stdio::null())
         .spawn()
         .with_context(|| format!("failed to spawn MCP server: {resolved}"))?;
 
-    let service = client_info()
+    client_info()
         .serve(transport)
         .await
-        .context("MCP initialize failed")?;
-
-    Ok(service)
+        .context("MCP initialize failed")
 }
 
 pub(crate) fn resolve_command(command: &str) -> Option<String> {

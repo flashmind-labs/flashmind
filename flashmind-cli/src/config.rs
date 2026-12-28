@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use toml_edit::DocumentMut;
+use toml_edit::{DocumentMut, Item, KeyMut, Value};
 use url::Url;
 
 use crate::{ApiKey, Cli};
@@ -218,36 +218,21 @@ impl Config {
             return Some(&key.0);
         }
         match provider {
-            Provider::Custom(name) if name == "meshy" => {
-                self.meshy_api_key.as_ref().map(|key| key.0.as_str())
+            Provider::Custom(name) => match name.as_str() {
+                "meshy" => &self.meshy_api_key,
+                "tripo" => &self.tripo_api_key,
+                "elevenlabs" => &self.elevenlabs_api_key,
+                "google" => &self.google_api_key,
+                "fal" => &self.fal_api_key,
+                "moonshot" => &self.moonshot_api_key,
+                "kimi-code" => &self.kimi_code_api_key,
+                "zai" => &self.zai_api_key,
+                "boundless" => &self.boundless_api_key,
+                "subq" => &self.subq_api_key,
+                _ => return None,
             }
-            Provider::Custom(name) if name == "tripo" => {
-                self.tripo_api_key.as_ref().map(|key| key.0.as_str())
-            }
-            Provider::Custom(name) if name == "elevenlabs" => {
-                self.elevenlabs_api_key.as_ref().map(|key| key.0.as_str())
-            }
-            Provider::Custom(name) if name == "google" => {
-                self.google_api_key.as_ref().map(|key| key.0.as_str())
-            }
-            Provider::Custom(name) if name == "fal" => {
-                self.fal_api_key.as_ref().map(|key| key.0.as_str())
-            }
-            Provider::Custom(name) if name == "moonshot" => {
-                self.moonshot_api_key.as_ref().map(|key| key.0.as_str())
-            }
-            Provider::Custom(name) if name == "kimi-code" => {
-                self.kimi_code_api_key.as_ref().map(|key| key.0.as_str())
-            }
-            Provider::Custom(name) if name == "zai" => {
-                self.zai_api_key.as_ref().map(|key| key.0.as_str())
-            }
-            Provider::Custom(name) if name == "boundless" => {
-                self.boundless_api_key.as_ref().map(|key| key.0.as_str())
-            }
-            Provider::Custom(name) if name == "subq" => {
-                self.subq_api_key.as_ref().map(|key| key.0.as_str())
-            }
+            .as_ref()
+            .map(|key| key.0.as_str()),
             Provider::OpenRouter => self.openrouter_api_key.as_deref(),
             Provider::Anthropic => self.anthropic_api_key.as_deref(),
             Provider::OpenAi => self.openai_api_key.as_deref(),
@@ -483,10 +468,7 @@ impl LiveConfig {
     }
 
     pub(crate) fn snapshot(&self, cli: &Cli) -> (u64, Arc<Config>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = crate::lock(&self.state);
         match std::fs::read(&self.path) {
             Ok(bytes) => {
                 if state.good_bytes.as_deref() == Some(bytes.as_slice()) {
@@ -570,6 +552,24 @@ fn env_provider_keys(
             Some((provider, ApiKey(key)))
         })
         .collect()
+}
+
+/// Turn an inline table into a `[table]`, keeping the comments around it.
+pub(crate) fn expand_inline_table(key: &mut KeyMut<'_>, item: &mut Item) {
+    let Item::Value(Value::InlineTable(inline)) = item else {
+        return;
+    };
+    let prefix = key.leaf_decor().prefix().cloned();
+    let suffix = inline.decor().suffix().cloned();
+    let mut table = std::mem::take(inline).into_table();
+    key.leaf_decor_mut().clear();
+    if let Some(prefix) = prefix {
+        table.decor_mut().set_prefix(prefix);
+    }
+    if let Some(suffix) = suffix {
+        table.decor_mut().set_suffix(suffix);
+    }
+    *item = Item::Table(table);
 }
 
 /// Change `config.toml` through `edit`, keeping its comments and layout.

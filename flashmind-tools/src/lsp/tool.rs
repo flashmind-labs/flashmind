@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,7 +19,7 @@ use super::client::{LspClient, file_uri};
 use super::manager::LspManager;
 use super::protocol::{
     DocumentSymbol, Location, Position, WorkspaceSymbol, hover_text, parse_locations,
-    symbol_kind_name,
+    render_diagnostics, symbol_kind_name,
 };
 
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -54,7 +55,7 @@ struct LspArgs {
 fn validate_operation_args(args: &Value) -> anyhow::Result<()> {
     let operation = args["operation"].as_str().unwrap_or_default();
     if matches!(operation, "hover" | "outline") && args.get("max_results").is_some() {
-        anyhow::bail!("max_results is not supported by {operation}");
+        bail!("max_results is not supported by {operation}");
     }
     let ignored: &[&str] = match operation {
         "outline" | "diagnostics" => &["symbol", "line"],
@@ -64,7 +65,7 @@ fn validate_operation_args(args: &Value) -> anyhow::Result<()> {
     };
     for key in ignored {
         if args.get(*key).is_some() {
-            anyhow::bail!("{key} is not supported by {operation} with these arguments");
+            bail!("{key} is not supported by {operation} with these arguments");
         }
     }
     Ok(())
@@ -223,34 +224,30 @@ impl Tool for LspTool {
         };
         let output = match run(&call, &args, file.as_deref()).await {
             Ok(output) => output,
-            Err(message) => return Ok(ToolResult::failure(id, message)),
+            Err(error) => return Ok(ToolResult::failure(id, error.to_string())),
         };
         client.touch();
         Ok(ToolResult::success(id, output))
     }
 }
 
-/// Run one operation. `Err` holds a message for the model.
-async fn run(call: &Call<'_>, args: &LspArgs, file: Option<&Path>) -> Result<String, String> {
+/// Run one operation. The model sees the error message.
+async fn run(call: &Call<'_>, args: &LspArgs, file: Option<&Path>) -> anyhow::Result<String> {
     match args.operation {
         Operation::Diagnostics => {
-            let path = file.ok_or("`diagnostics` needs `file`.")?;
-            let diagnostics = call
-                .client
-                .diagnostics(path, call.cancel)
-                .await
-                .map_err(|error| error.to_string())?;
+            let path = file.context("`diagnostics` needs `file`.")?;
+            let diagnostics = call.client.diagnostics(path, call.cancel).await?;
             Ok(render_diagnostics(path, &diagnostics, call.max_results))
         }
         Operation::Outline => {
-            let path = file.ok_or("`outline` needs `file`.")?;
+            let path = file.context("`outline` needs `file`.")?;
             outline(call, path).await
         }
         Operation::Symbols => {
             let query = args
                 .symbol
                 .as_deref()
-                .ok_or("`symbols` needs `symbol` as the query.")?;
+                .context("`symbols` needs `symbol` as the query.")?;
             let symbols = workspace_symbols(call, query).await?;
             Ok(render_symbols(
                 call,
@@ -265,7 +262,7 @@ async fn run(call: &Call<'_>, args: &LspArgs, file: Option<&Path>) -> Result<Str
             let symbol = args
                 .symbol
                 .as_deref()
-                .ok_or("This operation needs `symbol`.")?;
+                .context("This operation needs `symbol`.")?;
             let mut note = None;
             let target = match file {
                 Some(path) => {
@@ -287,9 +284,9 @@ async fn run(call: &Call<'_>, args: &LspArgs, file: Option<&Path>) -> Result<Str
                         return Ok(output);
                     }
                     ByName::Definitions(output) => {
-                        return Err(format!(
+                        bail!(
                             "`{symbol}` matches several symbols. Pass `file` and `line` for one of them:\n{output}"
-                        ));
+                        );
                     }
                 },
             };
@@ -302,43 +299,6 @@ async fn run(call: &Call<'_>, args: &LspArgs, file: Option<&Path>) -> Result<Str
     }
 }
 
-pub(super) fn render_diagnostics(
-    path: &Path,
-    diagnostics: &[super::protocol::Diagnostic],
-    limit: usize,
-) -> String {
-    if diagnostics.is_empty() {
-        return "No diagnostics reported.".into();
-    }
-    let mut output = diagnostics
-        .iter()
-        .take(limit)
-        .map(|diagnostic| {
-            let severity = match diagnostic.severity {
-                Some(1) => "error",
-                Some(2) => "warning",
-                Some(3) => "information",
-                _ => "hint",
-            };
-            format!(
-                "{}:{}:{}: {severity}: {}",
-                path.display(),
-                u64::from(diagnostic.range.start.line) + 1,
-                u64::from(diagnostic.range.start.character) + 1,
-                diagnostic.message
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if diagnostics.len() > limit {
-        output.push_str(&format!(
-            "\n... {} more diagnostics",
-            diagnostics.len() - limit
-        ));
-    }
-    output
-}
-
 enum ByName {
     Found(Target),
     /// Zero or several exact matches, already rendered.
@@ -346,7 +306,7 @@ enum ByName {
 }
 
 /// Look a symbol up through `workspace/symbol` and keep exact name matches.
-async fn locate_by_name(call: &Call<'_>, symbol: &str) -> Result<ByName, String> {
+async fn locate_by_name(call: &Call<'_>, symbol: &str) -> anyhow::Result<ByName> {
     let name = last_segment(symbol);
     let exact: Vec<_> = workspace_symbols(call, name)
         .await?
@@ -355,9 +315,9 @@ async fn locate_by_name(call: &Call<'_>, symbol: &str) -> Result<ByName, String>
         .collect();
     if exact.len() != 1 {
         if exact.is_empty() {
-            return Err(format!(
+            bail!(
                 "No symbol named `{name}` in the workspace. Try `symbols` for a fuzzy search, or pass `file` and `line`."
-            ));
+            );
         }
         return Ok(ByName::Definitions(render_symbols(
             call,
@@ -366,7 +326,7 @@ async fn locate_by_name(call: &Call<'_>, symbol: &str) -> Result<ByName, String>
         )));
     }
     let found = &exact[0];
-    let path = uri_to_path(&found.location.uri).ok_or("Symbol has a non-file location.")?;
+    let path = uri_to_path(&found.location.uri).context("Symbol has a non-file location.")?;
     let line = found
         .location
         .range
@@ -374,12 +334,11 @@ async fn locate_by_name(call: &Call<'_>, symbol: &str) -> Result<ByName, String>
     Ok(ByName::Found(locate_in_file(&path, name, line)?))
 }
 
-async fn workspace_symbols(call: &Call<'_>, query: &str) -> Result<Vec<WorkspaceSymbol>, String> {
+async fn workspace_symbols(call: &Call<'_>, query: &str) -> anyhow::Result<Vec<WorkspaceSymbol>> {
     let value = call
         .client
         .request("workspace/symbol", json!({"query": query}), call.cancel)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     Ok(Vec::<WorkspaceSymbol>::deserialize(&value).unwrap_or_default())
 }
 
@@ -388,12 +347,9 @@ async fn point_query(
     operation: Operation,
     symbol: &str,
     target: &Target,
-) -> Result<String, String> {
-    call.client
-        .sync_document(&target.path)
-        .await
-        .map_err(|e| e.to_string())?;
-    let uri = file_uri(&target.path).map_err(|e| e.to_string())?;
+) -> anyhow::Result<String> {
+    call.client.sync_document(&target.path).await?;
+    let uri = file_uri(&target.path)?;
     let mut params = json!({
         "textDocument": {"uri": uri.as_str()},
         "position": {"line": target.position.line, "character": target.position.character},
@@ -407,17 +363,10 @@ async fn point_query(
         Operation::Implementations => "textDocument/implementation",
         Operation::Hover => "textDocument/hover",
         Operation::Symbols | Operation::Outline | Operation::Diagnostics => {
-            return Err(format!(
-                "`{}` does not take a position.",
-                <&str>::from(operation)
-            ));
+            bail!("`{}` does not take a position.", <&str>::from(operation));
         }
     };
-    let value = call
-        .client
-        .request(method, params, call.cancel)
-        .await
-        .map_err(|e| e.to_string())?;
+    let value = call.client.request(method, params, call.cancel).await?;
 
     if operation == Operation::Hover {
         let text = hover_text(&value);
@@ -433,12 +382,9 @@ async fn point_query(
     Ok(render_locations(call, &title, &locations))
 }
 
-async fn outline(call: &Call<'_>, path: &Path) -> Result<String, String> {
-    call.client
-        .sync_document(path)
-        .await
-        .map_err(|e| e.to_string())?;
-    let uri = file_uri(path).map_err(|e| e.to_string())?;
+async fn outline(call: &Call<'_>, path: &Path) -> anyhow::Result<String> {
+    call.client.sync_document(path).await?;
+    let uri = file_uri(path)?;
     let value = call
         .client
         .request(
@@ -446,8 +392,7 @@ async fn outline(call: &Call<'_>, path: &Path) -> Result<String, String> {
             json!({"textDocument": {"uri": uri.as_str()}}),
             call.cancel,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     let display = display_path(path, call.working_dir);
     if let Ok(symbols) = Vec::<DocumentSymbol>::deserialize(&value) {
@@ -576,10 +521,10 @@ impl SourceCache {
 }
 
 /// Find `symbol` in `path`, at or near `line` (1-based), or its first occurrence.
-fn locate_in_file(path: &Path, symbol: &str, line: Option<usize>) -> Result<Target, String> {
+fn locate_in_file(path: &Path, symbol: &str, line: Option<usize>) -> anyhow::Result<Target> {
     let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let position = find_position(&text, last_segment(symbol), line)?;
+        .map_err(|e| anyhow!("Cannot read {}: {e}", path.display()))?;
+    let position = find_position(&text, last_segment(symbol), line).map_err(anyhow::Error::msg)?;
     Ok(Target {
         path: path.to_path_buf(),
         position,

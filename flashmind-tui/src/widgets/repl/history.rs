@@ -1,6 +1,7 @@
 //! Older history read on demand, so the transcript holds only a tail.
 
 use std::io;
+use std::ops::Range;
 use std::sync::{Arc, mpsc};
 
 use flashmind_types::AgentEvent;
@@ -59,21 +60,18 @@ pub(super) struct Mark {
     pub gap_end: Option<u64>,
 }
 
-/// A read of history that runs beside the screen, so drawing never waits for
-/// the file.
-pub(super) struct HistoryJob {
-    kind: JobKind,
-    result: mpsc::Receiver<Loaded>,
-}
-
-enum JobKind {
-    Older { before: u64 },
-    Gap { start: u64, end: u64 },
-}
-
-enum Loaded {
-    Older(Result<HistoryPage, String>),
-    Gap(Result<GapPage, String>),
+/// What a thread read, so drawing never waits for the file, and the bounds
+/// it was asked for.
+pub(super) enum Loaded {
+    Older {
+        before: u64,
+        page: Result<HistoryPage, String>,
+    },
+    Gap {
+        start: u64,
+        end: u64,
+        page: Result<GapPage, String>,
+    },
 }
 
 fn gap_row() -> Line<'static> {
@@ -276,13 +274,10 @@ impl Repl<'_> {
             return;
         };
         let (start, end) = (gap.offset, gap.gap_end.unwrap_or(gap.offset));
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(Loaded::Gap(source.span(start, end)));
-        });
-        self.history_job = Some(HistoryJob {
-            kind: JobKind::Gap { start, end },
-            result: receiver,
+        self.start_read(move || Loaded::Gap {
+            start,
+            end,
+            page: source.span(start, end),
         });
     }
 
@@ -337,27 +332,26 @@ impl Repl<'_> {
         // A gap above the screen grows what is above the view, which moves
         // down with it.
         if measured && row + old_rows <= self.transcript_scroll.top {
-            let width = self.transcript_layout.width().max(1);
-            let rows = self.tui.with_lines(|lines| {
-                let mut layout = TranscriptLayout::default();
-                layout.measure(&lines[gap.line..gap.line + added], width);
-                layout.rows()
-            })?;
-            if rows >= old_rows {
-                let grown = rows - old_rows;
-                self.transcript_scroll.top += grown;
-                self.pending_scroll_top = self.pending_scroll_top.map(|top| top + grown);
-            } else {
-                let shrunk = old_rows - rows;
-                self.transcript_scroll.top = self.transcript_scroll.top.saturating_sub(shrunk);
-                self.pending_scroll_top = self
-                    .pending_scroll_top
-                    .map(|top| top.saturating_sub(shrunk));
-            }
+            let rows = self.rows_of(gap.line..gap.line + added)?;
+            self.transcript_scroll.top =
+                (self.transcript_scroll.top + rows).saturating_sub(old_rows);
+            self.pending_scroll_top = self
+                .pending_scroll_top
+                .map(|top| (top + rows).saturating_sub(old_rows));
         }
         self.transcript_layout.invalidate();
 
         Ok(())
+    }
+
+    /// Rows the given transcript lines take at the width last drawn.
+    fn rows_of(&self, lines: Range<usize>) -> io::Result<usize> {
+        let width = self.transcript_layout.width().max(1);
+        self.tui.with_lines(|all| {
+            let mut layout = TranscriptLayout::default();
+            layout.measure(&all[lines], width);
+            layout.rows()
+        })
     }
 
     /// Render history events into the transcript in place of `remove` lines
@@ -437,15 +431,19 @@ impl Repl<'_> {
         if self.history_job.is_some() {
             return false;
         }
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(Loaded::Older(source.older(before)));
-        });
-        self.history_job = Some(HistoryJob {
-            kind: JobKind::Older { before },
-            result: receiver,
+        self.start_read(move || Loaded::Older {
+            before,
+            page: source.older(before),
         });
         true
+    }
+
+    fn start_read(&mut self, read: impl FnOnce() -> Loaded + Send + 'static) {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read());
+        });
+        self.history_job = Some(receiver);
     }
 
     /// Take in what the reading thread has sent, if it has. With `wait` the
@@ -455,11 +453,9 @@ impl Repl<'_> {
             return Ok(false);
         };
         let loaded = if wait {
-            job.result
-                .recv()
-                .map_err(|_| mpsc::TryRecvError::Disconnected)
+            job.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
         } else {
-            job.result.try_recv()
+            job.try_recv()
         };
         let loaded = match loaded {
             Ok(loaded) => loaded,
@@ -469,8 +465,8 @@ impl Repl<'_> {
             }
             Err(mpsc::TryRecvError::Disconnected) => return Ok(false),
         };
-        match (job.kind, loaded) {
-            (JobKind::Older { before }, Loaded::Older(page)) => {
+        match loaded {
+            Loaded::Older { before, page } => {
                 // The transcript may have dropped its front meanwhile.
                 if self.history_before != Some(before) {
                     return Ok(false);
@@ -479,20 +475,18 @@ impl Repl<'_> {
                     Ok(page) => self.insert_older(page)?,
                     Err(error) => {
                         self.history_before = None;
-                        self.toast =
-                            Some((format!("Could not read older history: {error}"), self.tick));
+                        self.show_toast(format!("Could not read older history: {error}"));
                     }
                 }
             }
-            (JobKind::Gap { start, end }, Loaded::Gap(page)) => match page {
+            Loaded::Gap { start, end, page } => match page {
                 Ok(page) => self.insert_gap(start, end, page)?,
                 Err(error) => {
                     self.prompt_marks
                         .retain(|mark| !(mark.offset == start && mark.gap_end == Some(end)));
-                    self.toast = Some((format!("Could not read history: {error}"), self.tick));
+                    self.show_toast(format!("Could not read history: {error}"));
                 }
             },
-            _ => return Ok(false),
         }
 
         Ok(true)
@@ -504,7 +498,7 @@ impl Repl<'_> {
         match self.collect_history(false) {
             Ok(changed) => changed,
             Err(error) => {
-                self.toast = Some((format!("History failed: {error}"), self.tick));
+                self.show_toast(format!("History failed: {error}"));
                 true
             }
         }
@@ -514,12 +508,7 @@ impl Repl<'_> {
     fn insert_older(&mut self, page: HistoryPage) -> io::Result<()> {
         self.history_before = page.older;
         let added = self.render_at(page.events, 0, 0, None)?;
-        let width = self.transcript_layout.width().max(1);
-        let rows = self.tui.with_lines(|lines| {
-            let mut layout = TranscriptLayout::default();
-            layout.measure(&lines[..added], width);
-            layout.rows()
-        })?;
+        let rows = self.rows_of(0..added)?;
         self.transcript_layout.invalidate();
         self.shift_down(added, rows);
         for mark in &mut self.prompt_marks {
@@ -966,10 +955,7 @@ mod tests {
         );
         // A read of something else is running.
         let (_sender, receiver) = mpsc::channel();
-        repl.history_job = Some(HistoryJob {
-            kind: JobKind::Gap { start: 1, end: 2 },
-            result: receiver,
-        });
+        repl.history_job = Some(receiver);
         repl.older_wanted = true;
 
         repl.start_wanted_page();

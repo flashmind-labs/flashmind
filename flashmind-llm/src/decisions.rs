@@ -294,8 +294,7 @@ impl DecisionProvider for NativeDecisionProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::task::JoinHandle;
+    use crate::test_server::serve_one;
 
     fn request() -> JevRequest {
         serde_json::from_value(json!({
@@ -308,43 +307,6 @@ mod tests {
         })).unwrap()
     }
 
-    async fn server(status: &str, body: Value) -> (String, JoinHandle<String>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/decisions", listener.local_addr().unwrap());
-        let body = body.to_string();
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut data = Vec::new();
-            let mut buffer = [0; 4096];
-            loop {
-                let n = stream.read(&mut buffer).await.unwrap();
-                assert!(n > 0, "request ended before its body arrived");
-                data.extend_from_slice(&buffer[..n]);
-                let text = String::from_utf8_lossy(&data);
-                if let Some(end) = text.find("\r\n\r\n") {
-                    let length: usize = text[..end]
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse().unwrap())
-                        })
-                        .unwrap();
-                    if data.len() >= end + 4 + length {
-                        break;
-                    }
-                }
-            }
-            stream.write_all(response.as_bytes()).await.unwrap();
-            String::from_utf8(data).unwrap()
-        });
-        (endpoint, task)
-    }
-
     #[tokio::test]
     async fn openai_translates_questions_and_preserves_native_answers_and_usage() {
         let body = json!({"model": "test-model", "answers": [
@@ -352,18 +314,15 @@ mod tests {
             {"name": "team", "type": "choice", "choice": "billing", "probabilities": [{"value": "billing", "probability": 0.8}]},
             {"name": "severity", "type": "score", "score": 0.8, "probabilities": [{"value": 1, "label": "high", "probability": 0.8}]}
         ], "usage": {"input_tokens": 50, "output_tokens": 0}});
-        let (endpoint, task) = server("200 OK", body.clone()).await;
+        let server = serve_one(200, "application/json", body.to_string()).await;
         let provider = NativeDecisionProvider::new(DecisionApi::OpenAi, "test-key".into())
             .unwrap()
-            .with_endpoint(endpoint);
+            .with_endpoint(format!("{}/decisions", server.url));
         let response = provider.decide(request()).await.unwrap();
-        let wire = task.await.unwrap();
-        assert!(
-            wire.to_ascii_lowercase()
-                .contains("authorization: bearer test-key")
-        );
-        assert!(!wire.to_ascii_lowercase().contains("x-goog-api-key"));
-        let payload: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let sent = server.request().await;
+        assert!(sent.headers.contains("authorization: bearer test-key"));
+        assert!(!sent.headers.contains("x-goog-api-key"));
+        let payload = sent.body;
         assert_eq!(payload["input"], r#"{"ticket":"Payment failed"}"#);
         let questions = payload["questions"].as_array().unwrap();
         let predicate = questions.iter().find(|v| v["name"] == "urgent").unwrap();
@@ -394,20 +353,17 @@ mod tests {
     #[tokio::test]
     async fn gemini_uses_input_and_api_key_header_and_maps_usage() {
         let body = json!({"answers": {"urgent": {"type": "noul", "noul": 0.9, "confidence": 0.9}}, "usage": {"total_input_tokens": 50, "total_output_tokens": 0, "total_tokens": 50}});
-        let (endpoint, task) = server("200 OK", body.clone()).await;
+        let server = serve_one(200, "application/json", body.to_string()).await;
         let provider = NativeDecisionProvider::new(DecisionApi::Gemini, "test-key".into())
             .unwrap()
-            .with_endpoint(endpoint);
+            .with_endpoint(format!("{}/decisions", server.url));
         let mut input = request();
         input.questions.retain(|name, _| name == "urgent");
         let response = provider.decide(input).await.unwrap();
-        let wire = task.await.unwrap();
-        assert!(
-            wire.to_ascii_lowercase()
-                .contains("x-goog-api-key: test-key")
-        );
-        assert!(!wire.to_ascii_lowercase().contains("authorization:"));
-        let payload: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let sent = server.request().await;
+        assert!(sent.headers.contains("x-goog-api-key: test-key"));
+        assert!(!sent.headers.contains("authorization:"));
+        let payload = sent.body;
         assert_eq!(payload["input"], r#"{"ticket":"Payment failed"}"#);
         assert!(payload.get("state").is_none());
         assert_eq!(payload["questions"]["urgent"]["type"], "noul");
@@ -440,19 +396,16 @@ mod tests {
             },
             "usage": {"input_tokens": 477, "output_tokens": 0}
         });
-        let (endpoint, task) = server("200 OK", body.clone()).await;
+        let server = serve_one(200, "application/json", body.to_string()).await;
         let provider = NativeDecisionProvider::new(DecisionApi::Subq, "test-key".into())
             .unwrap()
-            .with_endpoint(endpoint);
+            .with_endpoint(format!("{}/decisions", server.url));
         let mut input = request();
         input.model = provider.default_model().into();
         let response = provider.decide(input.clone()).await.unwrap();
-        let wire = task.await.unwrap();
-        assert!(
-            wire.to_ascii_lowercase()
-                .contains("authorization: bearer test-key")
-        );
-        let payload: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let sent = server.request().await;
+        assert!(sent.headers.contains("authorization: bearer test-key"));
+        let payload = sent.body;
         assert_eq!(payload["model"], "subq-snap-1.2");
         assert_eq!(payload["state"], json!({"ticket": "Payment failed"}));
         assert_eq!(
@@ -470,16 +423,13 @@ mod tests {
     #[tokio::test]
     async fn errors_do_not_expose_upstream_body() {
         for api in [DecisionApi::OpenAi, DecisionApi::Gemini, DecisionApi::Subq] {
-            let (endpoint, task) = server(
-                "401 Unauthorized",
-                json!({"error": "secret-key and private state"}),
-            )
-            .await;
+            let body = json!({"error": "secret-key and private state"}).to_string();
+            let server = serve_one(401, "application/json", body).await;
             let provider = NativeDecisionProvider::new(api, "test-key".into())
                 .unwrap()
-                .with_endpoint(endpoint);
+                .with_endpoint(format!("{}/decisions", server.url));
             let error = provider.decide(request()).await.unwrap_err();
-            task.await.unwrap();
+            server.request().await;
             assert!(error.to_string().contains("401"));
             assert!(!format!("{error:?}").contains("secret-key"));
             assert!(!format!("{error:?}").contains("private state"));

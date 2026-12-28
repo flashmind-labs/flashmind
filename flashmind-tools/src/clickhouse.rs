@@ -7,8 +7,6 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
 use tracing::debug;
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
@@ -71,10 +69,6 @@ fn value_to_string(v: &Value) -> String {
         Value::Object(o) => format!("{o:?}"),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Args
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Tool
@@ -191,20 +185,8 @@ impl Tool for ClickHouseQueryTool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn click_house_query_args_rejects_unknown_fields() {
-        let error =
-            serde_json::from_value::<db_common::QueryArgs>(json!({"unexpected_parameter": true}))
-                .err()
-                .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown field `unexpected_parameter`")
-        );
-    }
-
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_value_to_string_null() {

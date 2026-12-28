@@ -1,14 +1,15 @@
 use std::io;
-use std::sync::Arc;
 
-use flashmind_core::{Agent, Conversation, EntryKind};
+use flashmind_core::{Agent, Conversation};
 use flashmind_skills::{DiskSkillProvider, SkillProvider};
 use flashmind_tui::Repl;
 use flashmind_tui::styles::{S_AGENT, S_DIM};
 use ratatui::text::{Line, Span};
 use tokio::sync::RwLock;
 
-use super::{context_pct, slash_commands};
+use super::slash_commands;
+use crate::session::entry_counts;
+use crate::usage::context_pct;
 
 pub(super) fn tools(repl: &mut Repl<'_>, agent: &Agent, args: &str) -> io::Result<()> {
     let input = args.trim();
@@ -62,30 +63,10 @@ pub(super) fn context(
     context_window: Option<u32>,
 ) -> io::Result<()> {
     repl.println(Line::default())?;
-    let entries = conversation.entries();
-    let total = entries.len();
-    let mut system = 0usize;
-    let mut user = 0usize;
-    let mut assistant = 0usize;
-    let mut tool = 0usize;
-    let mut developer = 0usize;
-    for e in entries {
-        match &e.kind {
-            EntryKind::SystemPrompt(_) => system += 1,
-            EntryKind::User { .. } => user += 1,
-            EntryKind::Assistant { .. } => assistant += 1,
-            EntryKind::Tool { .. } => tool += 1,
-            EntryKind::Developer { .. } => developer += 1,
-        }
-    }
-    for (label, count) in [
-        ("entries", total),
-        ("  system", system),
-        ("  user", user),
-        ("  assistant", assistant),
-        ("  tool", tool),
-        ("  developer", developer),
-    ] {
+    let counts = entry_counts(conversation);
+    let total = ("entries".to_owned(), conversation.entries().len());
+    let kinds = counts.map(|(name, count)| (format!("  {name}"), count));
+    for (label, count) in std::iter::once(total).chain(kinds) {
         repl.println(Line::from(vec![
             Span::styled(format!("  {label:<12}"), S_DIM),
             Span::raw(count.to_string()),
@@ -113,41 +94,31 @@ pub(super) fn context(
 
 pub(super) async fn skills(
     repl: &mut Repl<'_>,
-    provider: Option<&Arc<RwLock<DiskSkillProvider>>>,
+    provider: &RwLock<DiskSkillProvider>,
 ) -> io::Result<()> {
     use ratatui::style::{Color, Style};
     repl.println(Line::default())?;
-    match provider {
-        None => {
-            repl.println(Line::from(Span::styled(
-                "  Skills not available in this session.",
-                Style::default().fg(Color::Yellow),
-            )))?;
-        }
-        Some(provider) => {
-            let guard = provider.read().await;
-            let skills = guard.list();
-            if skills.is_empty() {
-                let dir = crate::paths::config_dir()
-                    .map(|d| d.join("skills").display().to_string())
-                    .unwrap_or_else(|_| "the skills directory".into());
-                repl.println(Line::from(format!(
-                    "  No skills installed. Add a SKILL.md in {dir}/.",
-                )))?;
-            } else {
-                repl.println(Line::from(Span::styled(
-                    format!("  {} skill(s):", skills.len()),
-                    Style::default().fg(Color::Cyan),
-                )))?;
-                for s in &skills {
-                    let name = &s.meta.name;
-                    let desc = s.meta.description.as_deref().unwrap_or("(no description)");
-                    repl.println(Line::from(vec![
-                        Span::styled(format!("  /{name:<23} "), Style::default().fg(Color::Green)),
-                        Span::raw(desc.to_string()),
-                    ]))?;
-                }
-            }
+    let guard = provider.read().await;
+    let skills = guard.list();
+    if skills.is_empty() {
+        let dir = crate::paths::config_dir()
+            .map(|d| d.join("skills").display().to_string())
+            .unwrap_or_else(|_| "the skills directory".into());
+        repl.println(Line::from(format!(
+            "  No skills installed. Add a SKILL.md in {dir}/.",
+        )))?;
+    } else {
+        repl.println(Line::from(Span::styled(
+            format!("  {} skill(s):", skills.len()),
+            Style::default().fg(Color::Cyan),
+        )))?;
+        for s in &skills {
+            let name = &s.meta.name;
+            let desc = s.meta.description.as_deref().unwrap_or("(no description)");
+            repl.println(Line::from(vec![
+                Span::styled(format!("  /{name:<23} "), Style::default().fg(Color::Green)),
+                Span::raw(desc.to_string()),
+            ]))?;
         }
     }
     repl.println(Line::default())

@@ -42,9 +42,19 @@ pub(crate) fn access_token_of(token: &OAuthTokenResponse) -> Option<String> {
 }
 
 /// Adapts [`McpConfigProvider`] to rmcp's [`CredentialStore`] trait.
+#[derive(Clone)]
 pub(crate) struct ProviderCredentialStore {
-    pub provider: Arc<dyn McpConfigProvider>,
-    pub server_name: String,
+    provider: Arc<dyn McpConfigProvider>,
+    server_name: String,
+}
+
+impl ProviderCredentialStore {
+    pub(crate) fn new(provider: &Arc<dyn McpConfigProvider>, server_name: &str) -> Self {
+        Self {
+            provider: provider.clone(),
+            server_name: server_name.to_string(),
+        }
+    }
 }
 
 #[async_trait]
@@ -83,25 +93,6 @@ impl CredentialStore for ProviderCredentialStore {
             .save_credentials(&self.server_name, &Value::Null)
             .await
             .map_err(|e| AuthError::InternalError(e.to_string()))
-    }
-}
-
-/// Newtype wrapper for passing `Arc<dyn CredentialStore>` where rmcp expects
-/// an owned `impl CredentialStore`.
-pub(crate) struct ArcCredentialStore(pub Arc<dyn CredentialStore>);
-
-#[async_trait]
-impl CredentialStore for ArcCredentialStore {
-    async fn load(&self) -> std::result::Result<Option<StoredCredentials>, AuthError> {
-        self.0.load().await
-    }
-
-    async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
-        self.0.save(credentials).await
-    }
-
-    async fn clear(&self) -> std::result::Result<(), AuthError> {
-        self.0.clear().await
     }
 }
 

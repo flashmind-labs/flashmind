@@ -114,6 +114,35 @@ pub enum ContentPart {
     ToolReference { tool_name: String },
 }
 
+impl ContentPart {
+    /// Text that stands in for an attachment, such as `[Image: image/png]`.
+    /// `None` for text and tool references.
+    pub fn placeholder(&self) -> Option<String> {
+        let (kind, media_type, filename) = match self {
+            Self::Image { media_type, .. } => return Some(format!("[Image: {media_type}]")),
+            Self::ImageUrl { url } => return Some(format!("[Image: {url}]")),
+            Self::VideoUrl { url } => return Some(format!("[Video: {url}]")),
+            Self::Text { .. } | Self::ToolReference { .. } => return None,
+            Self::Document {
+                media_type,
+                filename,
+                ..
+            } => ("Document", media_type, filename),
+            Self::Video {
+                media_type,
+                filename,
+                ..
+            } => ("Video", media_type, filename),
+            Self::Audio {
+                media_type,
+                filename,
+                ..
+            } => ("Audio", media_type, filename),
+        };
+        Some(format!("[{kind}: {filename} ({media_type})]"))
+    }
+}
+
 /// A single message in the LLM API request / response payload.
 ///
 /// For tool results set `tool_call_id` **in addition to** `content` (which holds the tool's output).
@@ -214,38 +243,9 @@ impl Message {
         let parts = self.parts.as_ref().map(|parts| {
             parts
                 .iter()
-                .map(|p| match p {
-                    ContentPart::Image { media_type, .. } => ContentPart::Text {
-                        text: format!("[Image: {}]", media_type),
-                    },
-                    ContentPart::ImageUrl { url } => ContentPart::Text {
-                        text: format!("[Image: {}]", url),
-                    },
-                    ContentPart::Document {
-                        media_type,
-                        filename,
-                        ..
-                    } => ContentPart::Text {
-                        text: format!("[Document: {} ({})]", filename, media_type),
-                    },
-                    ContentPart::Video {
-                        media_type,
-                        filename,
-                        ..
-                    } => ContentPart::Text {
-                        text: format!("[Video: {} ({})]", filename, media_type),
-                    },
-                    ContentPart::VideoUrl { url } => ContentPart::Text {
-                        text: format!("[Video: {}]", url),
-                    },
-                    ContentPart::Audio {
-                        media_type,
-                        filename,
-                        ..
-                    } => ContentPart::Text {
-                        text: format!("[Audio: {} ({})]", filename, media_type),
-                    },
-                    other => other.clone(),
+                .map(|part| match part.placeholder() {
+                    Some(text) => ContentPart::Text { text },
+                    None => part.clone(),
                 })
                 .collect()
         });

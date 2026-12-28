@@ -13,7 +13,6 @@
 //! Each memory's vector per embedding model, so a memory can hold an old
 //! model's vector and a new one's while it moves between them.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use pgvector::Vector;
@@ -21,7 +20,7 @@ use sqlx::postgres::{PgConnection, PgPool, PgRow};
 use sqlx::{Postgres, QueryBuilder, Row};
 
 use crate::error::{FlashmemError, Result};
-use crate::store::{ListQuery, MemoryRecord, MemorySearchResult, MemoryUpdate, NewMemory};
+use crate::store::{ListQuery, MemoryRecord, MemorySearchResult, MemoryUpdate, NewMemory, fuse};
 
 /// Create the extension, tables and indexes if missing. A table from before
 /// `memory_vectors` keeps its `embedding` column, no longer required, until
@@ -475,14 +474,16 @@ pub(crate) async fn list(pool: &PgPool, query: ListQuery) -> Result<Vec<MemoryRe
     rows_to_records(pool, rows).await
 }
 
-/// A matching row before metadata is attached.
-struct Candidate {
-    id: String,
-    content: String,
-    created_at: i64,
-    expires_at: Option<i64>,
-    vec_score: f32,
-    fts_score: f32,
+/// A search result without its metadata.
+fn row_to_result(row: &PgRow, score: f32) -> Result<MemorySearchResult> {
+    Ok(MemorySearchResult {
+        id: Some(row.try_get("id")?),
+        content: row.try_get("content")?,
+        created_at: row.try_get("created_at")?,
+        expires_at: row.try_get("expires_at")?,
+        score,
+        meta: Vec::new(),
+    })
 }
 
 /// The `k` unexpired memories closest to `embedding`, with the vector score
@@ -495,7 +496,7 @@ async fn nearest(
     k: usize,
     now: i64,
     filters: &[(String, String)],
-) -> Result<Vec<Candidate>> {
+) -> Result<Vec<MemorySearchResult>> {
     let mut qb = QueryBuilder::new("SELECT m.id, (v.embedding <-> ");
     qb.push_bind(Vector::from(embedding))
         .push(")::float8 AS distance, m.content, m.created_at, m.expires_at FROM memories m")
@@ -513,14 +514,7 @@ async fn nearest(
         .iter()
         .map(|row| {
             let distance: f64 = row.try_get("distance")?;
-            Ok(Candidate {
-                id: row.try_get("id")?,
-                content: row.try_get("content")?,
-                created_at: row.try_get("created_at")?,
-                expires_at: row.try_get("expires_at")?,
-                vec_score: 1.0 - (distance as f32 / 2.0),
-                fts_score: 0.0,
-            })
+            row_to_result(row, 1.0 - (distance as f32 / 2.0))
         })
         .collect()
 }
@@ -535,36 +529,20 @@ fn ts_query(text: &str) -> String {
         .join(" | ")
 }
 
-/// Attach metadata to the best `limit` candidates, scoring each with `score`.
-async fn finish(
+async fn attach_meta(
     pool: &PgPool,
-    candidates: Vec<Candidate>,
-    limit: usize,
-    score: impl Fn(&Candidate) -> f32,
+    mut results: Vec<MemorySearchResult>,
 ) -> Result<Vec<MemorySearchResult>> {
-    let mut scored: Vec<(Candidate, f32)> = candidates
-        .into_iter()
-        .map(|c| {
-            let s = score(&c);
-            (c, s)
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-    scored.truncate(limit);
-
-    let ids: Vec<String> = scored.iter().map(|(c, _)| c.id.clone()).collect();
+    let ids: Vec<String> = results.iter().filter_map(|r| r.id.clone()).collect();
     let mut meta = fetch_meta(pool, &ids).await?;
-    Ok(scored
-        .into_iter()
-        .map(|(c, score)| MemorySearchResult {
-            meta: meta.remove(&c.id).unwrap_or_default(),
-            id: Some(c.id),
-            content: c.content,
-            created_at: c.created_at,
-            expires_at: c.expires_at,
-            score,
-        })
-        .collect())
+    for result in &mut results {
+        result.meta = result
+            .id
+            .as_ref()
+            .and_then(|id| meta.remove(id))
+            .unwrap_or_default();
+    }
+    Ok(results)
 }
 
 /// Nearest memories by vector distance alone.
@@ -576,8 +554,8 @@ pub(crate) async fn search_vec(
     now: i64,
     filters: &[(String, String)],
 ) -> Result<Vec<MemorySearchResult>> {
-    let candidates = nearest(pool, model, embedding, limit, now, filters).await?;
-    finish(pool, candidates, limit, |c| c.vec_score).await
+    let results = nearest(pool, model, embedding, limit, now, filters).await?;
+    attach_meta(pool, results).await
 }
 
 /// Vector and keyword search combined as in the SQLite backend: keyword
@@ -593,13 +571,9 @@ pub(crate) async fn search_hybrid(
     filters: &[(String, String)],
 ) -> Result<Vec<MemorySearchResult>> {
     let over_limit = limit * 3;
-    let mut candidates: HashMap<String, Candidate> =
-        nearest(pool, model, embedding, over_limit, now, filters)
-            .await?
-            .into_iter()
-            .map(|c| (c.id.clone(), c))
-            .collect();
+    let nearest = nearest(pool, model, embedding, over_limit, now, filters).await?;
 
+    let mut keyword = Vec::new();
     let query = ts_query(text);
     if !query.is_empty() {
         let mut qb = QueryBuilder::new(
@@ -618,36 +592,18 @@ pub(crate) async fn search_hybrid(
         let mut ranked = Vec::with_capacity(rows.len());
         for row in &rows {
             let rank: f64 = row.try_get("rank")?;
-            ranked.push((row, rank));
+            ranked.push((row_to_result(row, 0.0)?, rank));
         }
         let max_rank = ranked.iter().map(|(_, r)| *r).fold(0.0f64, f64::max);
-        for (row, rank) in ranked {
-            let fts_score = if max_rank > 0.0 {
+        for (result, rank) in ranked {
+            let score = if max_rank > 0.0 {
                 (rank / max_rank) as f32
             } else {
                 1.0
             };
-            let id: String = row.try_get("id")?;
-            if let Some(existing) = candidates.get_mut(&id) {
-                existing.fts_score = fts_score;
-            } else {
-                candidates.insert(
-                    id.clone(),
-                    Candidate {
-                        id,
-                        content: row.try_get("content")?,
-                        created_at: row.try_get("created_at")?,
-                        expires_at: row.try_get("expires_at")?,
-                        vec_score: 0.0,
-                        fts_score,
-                    },
-                );
-            }
+            keyword.push((result, score));
         }
     }
 
-    finish(pool, candidates.into_values().collect(), limit, |c| {
-        (c.vec_score + c.fts_score * 0.3).min(1.0)
-    })
-    .await
+    attach_meta(pool, fuse(nearest, keyword, limit)).await
 }

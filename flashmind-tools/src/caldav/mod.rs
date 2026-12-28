@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
-use tokio::sync::RwLock;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, warn};
 
 use crate::oauth::{self, CachedToken};
@@ -68,7 +68,7 @@ pub struct CalDavClient {
     server_url: String,
     auth: CalDavAuth,
     token_path: Option<PathBuf>,
-    token: RwLock<Option<CachedToken>>,
+    token: AsyncMutex<Option<CachedToken>>,
 }
 
 impl CalDavClient {
@@ -89,25 +89,15 @@ impl CalDavClient {
             server_url: config.server_url.clone(),
             auth: config.auth.clone(),
             token_path: config.token_path.clone(),
-            token: RwLock::new(cached),
+            token: AsyncMutex::new(cached),
         })
     }
 
     /// Retrieve a valid OAuth access token, refreshing if necessary.
     ///
-    /// Uses double-checked locking to avoid unnecessary refreshes under
-    /// concurrent access.
+    /// The lock is held during a refresh, so concurrent callers share one.
     async fn access_token(&self) -> Result<String> {
-        {
-            let guard = self.token.read().await;
-            if let Some(tok) = guard.as_ref()
-                && !tok.is_expired()
-            {
-                return Ok(tok.access_token.clone());
-            }
-        }
-
-        let mut guard = self.token.write().await;
+        let mut guard = self.token.lock().await;
         if let Some(tok) = guard.as_ref()
             && !tok.is_expired()
         {
@@ -164,7 +154,7 @@ impl CalDavClient {
 
     /// Invalidate the cached token so the next request triggers a refresh.
     async fn invalidate_token(&self) {
-        let mut guard = self.token.write().await;
+        let mut guard = self.token.lock().await;
         if let Some(tok) = guard.as_mut() {
             tok.expires_at = 0;
         }
@@ -316,7 +306,7 @@ impl CalDavClient {
                 password: "test".into(),
             },
             token_path: None,
-            token: RwLock::new(None),
+            token: AsyncMutex::new(None),
         }
     }
 }

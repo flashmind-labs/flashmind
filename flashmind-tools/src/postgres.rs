@@ -8,8 +8,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
 use tokio::task::JoinHandle;
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
@@ -25,10 +23,6 @@ pub struct PostgresConfig {
     /// A `postgresql://user:pass@host:port/dbname` connection string.
     pub connection_string: String,
 }
-
-// ---------------------------------------------------------------------------
-// Args
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -227,20 +221,8 @@ impl PostgresQueryTool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn postgres_query_args_rejects_unknown_fields() {
-        let error =
-            serde_json::from_value::<db_common::QueryArgs>(json!({"unexpected_parameter": true}))
-                .err()
-                .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown field `unexpected_parameter`")
-        );
-    }
-
     use super::*;
+    use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]

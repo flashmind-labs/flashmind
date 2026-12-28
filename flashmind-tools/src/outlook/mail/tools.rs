@@ -12,7 +12,7 @@ use super::types::{
     CreateDraftResponse, EmailAddressInput, FolderListResponse, MessageBody, MessageListResponse,
     NewMessage, RecipientInput, SendMailRequest, SendMailResponse,
 };
-use crate::outlook::OutlookClient;
+use crate::outlook::{BatchRequest, OutlookClient};
 
 // ---------------------------------------------------------------------------
 // outlook_list_messages
@@ -451,6 +451,45 @@ impl Tool for OutlookCreateDraftTool {
 }
 
 // ---------------------------------------------------------------------------
+// Batch tools (shared helpers)
+// ---------------------------------------------------------------------------
+
+/// Send one request per message and return how many failed.
+async fn run_batch(
+    client: &OutlookClient,
+    message_ids: &[String],
+    method: &str,
+    action: &str,
+    body: Option<Value>,
+) -> anyhow::Result<usize> {
+    let headers = body.as_ref().map(|_| {
+        serde_json::Map::from_iter([("Content-Type".to_string(), json!("application/json"))])
+    });
+    let requests = message_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| BatchRequest {
+            id: i.to_string(),
+            method: method.into(),
+            url: format!("/me/messages/{id}{action}"),
+            body: body.clone(),
+            headers: headers.clone(),
+        })
+        .collect();
+    let responses = client.batch(requests).await?;
+    Ok(responses.iter().filter(|r| r.status >= 400).count())
+}
+
+fn batch_summary(verb: &str, count: usize, failed: usize, target: &str) -> String {
+    if failed == 0 {
+        format!("{verb} {count} messages{target}")
+    } else {
+        let done = count - failed;
+        format!("{verb} {done} of {count} messages{target} ({failed} failed)")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // outlook_batch_update
 // ---------------------------------------------------------------------------
 
@@ -527,42 +566,10 @@ impl Tool for OutlookBatchUpdateTool {
             ));
         }
 
-        let body_val = Value::Object(patch_body);
-        let mut headers = serde_json::Map::new();
-        headers.insert("Content-Type".into(), json!("application/json"));
-
-        let requests: Vec<_> = args
-            .message_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| crate::outlook::BatchRequest {
-                id: i.to_string(),
-                method: "PATCH".into(),
-                url: format!("/me/messages/{id}"),
-                body: Some(body_val.clone()),
-                headers: Some(headers.clone()),
-            })
-            .collect();
-
-        let responses = self.client.batch(requests).await?;
-        let failed: Vec<_> = responses.iter().filter(|r| r.status >= 400).collect();
-
-        let count = args.message_ids.len();
-        if failed.is_empty() {
-            Ok(ToolResult::success(
-                ctx.tool_call_id,
-                format!("Updated {count} messages"),
-            ))
-        } else {
-            Ok(ToolResult::success(
-                ctx.tool_call_id,
-                format!(
-                    "Updated {} of {count} messages ({} failed)",
-                    count - failed.len(),
-                    failed.len()
-                ),
-            ))
-        }
+        let body = Some(Value::Object(patch_body));
+        let failed = run_batch(&self.client, &args.message_ids, "PATCH", "", body).await?;
+        let summary = batch_summary("Updated", args.message_ids.len(), failed, "");
+        Ok(ToolResult::success(ctx.tool_call_id, summary))
     }
 
     fn humanize(&self, args: &Value) -> String {
@@ -627,43 +634,12 @@ impl Tool for OutlookBatchMoveTool {
             ));
         }
 
-        let body_val = json!({ "destinationId": args.destination_folder });
-        let mut headers = serde_json::Map::new();
-        headers.insert("Content-Type".into(), json!("application/json"));
-
-        let requests: Vec<_> = args
-            .message_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| crate::outlook::BatchRequest {
-                id: i.to_string(),
-                method: "POST".into(),
-                url: format!("/me/messages/{id}/move"),
-                body: Some(body_val.clone()),
-                headers: Some(headers.clone()),
-            })
-            .collect();
-
-        let responses = self.client.batch(requests).await?;
-        let failed: Vec<_> = responses.iter().filter(|r| r.status >= 400).collect();
-
-        let count = args.message_ids.len();
         let dest = &args.destination_folder;
-        if failed.is_empty() {
-            Ok(ToolResult::success(
-                ctx.tool_call_id,
-                format!("Moved {count} messages to '{dest}'"),
-            ))
-        } else {
-            Ok(ToolResult::success(
-                ctx.tool_call_id,
-                format!(
-                    "Moved {} of {count} messages to '{dest}' ({} failed)",
-                    count - failed.len(),
-                    failed.len()
-                ),
-            ))
-        }
+        let body = Some(json!({ "destinationId": dest }));
+        let failed = run_batch(&self.client, &args.message_ids, "POST", "/move", body).await?;
+        let target = format!(" to '{dest}'");
+        let summary = batch_summary("Moved", args.message_ids.len(), failed, &target);
+        Ok(ToolResult::success(ctx.tool_call_id, summary))
     }
 
     fn humanize(&self, args: &Value) -> String {
@@ -724,38 +700,9 @@ impl Tool for OutlookBatchDeleteTool {
             ));
         }
 
-        let requests: Vec<_> = args
-            .message_ids
-            .iter()
-            .enumerate()
-            .map(|(i, id)| crate::outlook::BatchRequest {
-                id: i.to_string(),
-                method: "DELETE".into(),
-                url: format!("/me/messages/{id}"),
-                body: None,
-                headers: None,
-            })
-            .collect();
-
-        let responses = self.client.batch(requests).await?;
-        let failed: Vec<_> = responses.iter().filter(|r| r.status >= 400).collect();
-
-        let count = args.message_ids.len();
-        if failed.is_empty() {
-            Ok(ToolResult::success(
-                ctx.tool_call_id,
-                format!("Deleted {count} messages"),
-            ))
-        } else {
-            Ok(ToolResult::success(
-                ctx.tool_call_id,
-                format!(
-                    "Deleted {} of {count} messages ({} failed)",
-                    count - failed.len(),
-                    failed.len()
-                ),
-            ))
-        }
+        let failed = run_batch(&self.client, &args.message_ids, "DELETE", "", None).await?;
+        let summary = batch_summary("Deleted", args.message_ids.len(), failed, "");
+        Ok(ToolResult::success(ctx.tool_call_id, summary))
     }
 
     fn humanize(&self, args: &Value) -> String {
@@ -824,101 +771,29 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
-    #[test]
-    fn outlook_list_messages_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListMessagesArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListMessagesArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
 
     #[test]
-    fn outlook_get_message_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"message_id": "sample"});
-        assert!(serde_json::from_value::<super::GetMessageArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetMessageArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListMessagesArgs>(json!({}));
+        assert_rejects_unknown::<GetMessageArgs>(json!({"message_id": "sample"}));
+        assert_rejects_unknown::<SendMailArgs>(
+            json!({"to": [], "subject": "sample", "body": "sample"}),
+        );
+        assert_rejects_unknown::<CreateDraftArgs>(
+            json!({"to": [], "subject": "sample", "body": "sample"}),
+        );
+        assert_rejects_unknown::<BatchUpdateArgs>(json!({"message_ids": []}));
+        assert_rejects_unknown::<BatchMoveArgs>(
+            json!({"message_ids": [], "destination_folder": "sample"}),
+        );
+        assert_rejects_unknown::<BatchDeleteArgs>(json!({"message_ids": []}));
     }
 
     #[tokio::test]
     async fn outlook_list_folders_rejects_unknown_parameters() {
-        let tool = super::OutlookListFoldersTool {
-            client: std::sync::Arc::new(super::OutlookClient::new_for_test()),
-        };
-        let schema = flashmind_types::Tool::parameters(&tool);
-        assert_eq!(schema["additionalProperties"], false);
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let ctx = flashmind_types::tool::ToolContext::new(
-            "test",
-            serde_json::json!({"unexpected_parameter": true}),
-            None,
-            &cancel,
-        );
-        let error = flashmind_types::Tool::execute(&tool, ctx)
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown argument"), "{error}");
-    }
-
-    #[test]
-    fn outlook_send_mail_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"to": [], "subject": "sample", "body": "sample"});
-        assert!(serde_json::from_value::<super::SendMailArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SendMailArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn outlook_create_draft_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"to": [], "subject": "sample", "body": "sample"});
-        assert!(serde_json::from_value::<super::CreateDraftArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateDraftArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn outlook_batch_update_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"message_ids": []});
-        assert!(serde_json::from_value::<super::BatchUpdateArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::BatchUpdateArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn outlook_batch_move_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"message_ids": [], "destination_folder": "sample"});
-        assert!(serde_json::from_value::<super::BatchMoveArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::BatchMoveArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn outlook_batch_delete_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"message_ids": []});
-        assert!(serde_json::from_value::<super::BatchDeleteArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::BatchDeleteArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        let client = Arc::new(OutlookClient::new_for_test());
+        crate::tests::assert_accepts_no_args(&OutlookListFoldersTool { client }).await;
     }
 }

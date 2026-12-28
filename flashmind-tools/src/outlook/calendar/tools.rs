@@ -551,65 +551,24 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
-    #[test]
-    fn outlook_list_events_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListEventsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListEventsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
 
     #[test]
-    fn outlook_get_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"event_id": "sample"});
-        assert!(serde_json::from_value::<super::GetEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListEventsArgs>(json!({}));
+        assert_rejects_unknown::<GetEventArgs>(json!({"event_id": "sample"}));
+        assert_rejects_unknown::<CreateEventArgs>(
+            json!({"subject": "sample", "start": "sample", "end": "sample"}),
+        );
+        assert_rejects_unknown::<UpdateEventArgs>(json!({"event_id": "sample"}));
+        assert_rejects_unknown::<DeleteEventArgs>(json!({"event_id": "sample"}));
     }
 
-    #[test]
-    fn outlook_create_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"subject": "sample", "start": "sample", "end": "sample"});
-        assert!(serde_json::from_value::<super::CreateEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn outlook_update_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"event_id": "sample"});
-        assert!(serde_json::from_value::<super::UpdateEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::UpdateEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn outlook_delete_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"event_id": "sample"});
-        assert!(serde_json::from_value::<super::DeleteEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::DeleteEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
     #[test]
     fn outlook_update_event_rejects_time_zone_without_times() {
-        let args: super::UpdateEventArgs =
-            serde_json::from_value(serde_json::json!({"event_id": "sample", "time_zone": "UTC"}))
-                .unwrap();
+        let args: UpdateEventArgs =
+            serde_json::from_value(json!({"event_id": "sample", "time_zone": "UTC"})).unwrap();
         assert!(args.validate().is_err());
     }
 }

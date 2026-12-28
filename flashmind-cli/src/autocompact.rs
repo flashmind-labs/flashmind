@@ -1,12 +1,10 @@
 //! Argument parsing for the `/autocompact` command.
 
-use std::mem::take;
-
 use flashmind_core::Agent;
 use flashmind_types::Model;
-use toml_edit::{DocumentMut, Item, KeyMut, Value, value};
+use toml_edit::{DocumentMut, Item, KeyMut, value};
 
-use crate::config::{AutoCompactSettings, Config};
+use crate::config::{AutoCompactSettings, Config, expand_inline_table};
 
 /// What `/autocompact` was asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,19 +183,7 @@ impl AutoCompactCommand {
 }
 
 fn expand_tables(mut key: KeyMut<'_>, item: &mut Item) {
-    if let Item::Value(Value::InlineTable(inline)) = item {
-        let prefix = key.leaf_decor().prefix().cloned();
-        let suffix = inline.decor().suffix().cloned();
-        let mut table = take(inline).into_table();
-        key.leaf_decor_mut().clear();
-        if let Some(prefix) = prefix {
-            table.decor_mut().set_prefix(prefix);
-        }
-        if let Some(suffix) = suffix {
-            table.decor_mut().set_suffix(suffix);
-        }
-        *item = Item::Table(table);
-    }
+    expand_inline_table(&mut key, item);
     if let Some(table) = item.as_table_mut() {
         for (key, child) in table.iter_mut() {
             expand_tables(key, child);

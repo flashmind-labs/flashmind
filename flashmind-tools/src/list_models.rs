@@ -207,7 +207,6 @@ impl Tool for ListModelsTool {
             .transpose()?;
 
         let category_filter = if let Some(ref cat) = args.category {
-            use flashmind_types::llm::ModelCategory;
             match ModelCategory::from_str(cat) {
                 Ok(c) => Some(c),
                 Err(_) => {

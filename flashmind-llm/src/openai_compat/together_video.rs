@@ -163,17 +163,16 @@ pub(crate) fn generate(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
     use super::*;
+    use crate::test_server::serve_one;
     use futures_util::StreamExt;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn sends_native_video_parameters_and_reports_failure() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let url = format!("http://{}/v2/videos", listener.local_addr().unwrap());
+        let failure =
+            r#"{"id":"example-job","status":"failed","error":{"message":"example failure"}}"#;
+        let server = serve_one(200, "application/json", failure.into()).await;
+        let url = format!("{}/v2/videos", server.url);
         let client = reqwest::Client::new();
         let request = VideoGenRequest {
             model: "example/model".into(),
@@ -186,43 +185,18 @@ mod tests {
             input_references: vec![],
             video_references: vec![],
         };
-        let server = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-            }
-            let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-            assert!(headers.starts_with("post /v2/videos http/1.1"));
-            let len: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; len];
-            socket.read_exact(&mut body).await.unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["seconds"], "5");
-            assert_eq!(body["ratio"], "16:9");
-            let response =
-                r#"{"id":"example-job","status":"failed","error":{"message":"example failure"}}"#;
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
-        };
-        let (events, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                generate(
-                    client.post(&url),
-                    client.get(&url),
-                    request,
-                    Default::default()
-                )
-                .collect::<Vec<_>>(),
-                server
-            )
-        })
-        .await
-        .expect("The local endpoint should complete the request.");
+        let events: Vec<_> = generate(
+            client.post(&url),
+            client.get(&url),
+            request,
+            Default::default(),
+        )
+        .collect()
+        .await;
+        let sent = server.request().await;
+        assert!(sent.headers.starts_with("post /v2/videos http/1.1"));
+        assert_eq!(sent.body["seconds"], "5");
+        assert_eq!(sent.body["ratio"], "16:9");
         assert!(events.iter().any(|event| {
             event
                 .as_ref()

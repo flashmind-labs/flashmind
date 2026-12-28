@@ -10,6 +10,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::wire_types::ApiTool;
 use flashmind_types::ModelCapabilities;
 
 // ============================================================================
@@ -115,8 +116,9 @@ pub(super) struct NativeRequest {
     pub model: String,
     pub messages: Vec<NativeMessage>,
     pub stream: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<NativeTool>>,
+    /// Same shape as OpenAI's tool definitions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ApiTool>,
     pub think: bool,
     pub options: NativeOptions,
 }
@@ -136,26 +138,26 @@ pub(super) struct NativeOptions {
     pub num_ctx: Option<u32>,
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "crate::wire_types::serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     pub top_p: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<u32>,
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "crate::wire_types::serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     pub min_p: Option<Decimal>,
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "crate::wire_types::serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     pub presence_penalty: Option<Decimal>,
     /// Maps from config `repetition_penalty` to Ollama's `repeat_penalty`.
     #[serde(
         skip_serializing_if = "Option::is_none",
         rename = "repeat_penalty",
-        serialize_with = "crate::wire_types::serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     pub repetition_penalty: Option<Decimal>,
 }
@@ -181,21 +183,6 @@ pub(super) struct NativeToolCall {
 pub(super) struct NativeFunction {
     pub name: String,
     pub arguments: serde_json::Value,
-}
-
-/// Tool definition in Ollama's native format (same as OpenAI).
-#[derive(Serialize)]
-pub(super) struct NativeTool {
-    #[serde(rename = "type")]
-    pub tool_type: String,
-    pub function: NativeToolFunction,
-}
-
-#[derive(Serialize)]
-pub(super) struct NativeToolFunction {
-    pub name: String,
-    pub description: String,
-    pub parameters: serde_json::Value,
 }
 
 // ============================================================================
@@ -226,6 +213,8 @@ pub(super) struct NativeChunkMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire_types::to_api_tools;
+    use flashmind_types::ToolDefinition;
     use std::str::FromStr;
 
     #[test]
@@ -292,7 +281,7 @@ mod tests {
                 images: None,
             }],
             stream: true,
-            tools: None,
+            tools: vec![],
             think: false,
             options: NativeOptions {
                 temperature: Some(Decimal::from_str("0.7").unwrap()),
@@ -321,7 +310,7 @@ mod tests {
             model: "qwq".into(),
             messages: vec![],
             stream: true,
-            tools: None,
+            tools: vec![],
             think: true,
             options: NativeOptions {
                 temperature: Some(Decimal::from_str("0.5").unwrap()),
@@ -338,6 +327,7 @@ mod tests {
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["think"], true);
         assert_eq!(json["options"]["num_predict"], 4096);
+        assert!(json.get("tools").is_none());
     }
 
     #[test]
@@ -346,13 +336,11 @@ mod tests {
             model: "llama3.2".into(),
             messages: vec![],
             stream: true,
-            tools: Some(vec![NativeTool {
-                tool_type: "function".into(),
-                function: NativeToolFunction {
-                    name: "bash".into(),
-                    description: "Run a command".into(),
-                    parameters: serde_json::json!({"type": "object"}),
-                },
+            tools: to_api_tools(&[ToolDefinition {
+                name: "bash".into(),
+                description: "Run a command".into(),
+                parameters: serde_json::json!({"type": "object"}),
+                deferred: false,
             }]),
             think: false,
             options: NativeOptions {
@@ -370,8 +358,12 @@ mod tests {
         let json = serde_json::to_value(&request).unwrap();
         let tools = json["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["type"], "function");
-        assert_eq!(tools[0]["function"]["name"], "bash");
+        assert_eq!(
+            tools[0],
+            serde_json::json!({"type": "function", "function": {
+                "name": "bash", "description": "Run a command", "parameters": {"type": "object"}
+            }})
+        );
     }
 
     #[test]

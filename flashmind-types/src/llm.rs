@@ -32,13 +32,12 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use rust_decimal::Decimal;
 
-use crate::event::TurnUsage;
 use crate::message::{ContentPart, Message};
 use crate::model::{
     AgentLlmConfig, Model, Provider, ProviderPreferences, ReasoningLevel, ReasoningSummary,
     SamplingParams,
 };
-use crate::session::SessionId;
+use crate::session_id::SessionId;
 
 /// OpenAI-compatible JSON schema for a tool exposed to the LLM.
 ///
@@ -487,22 +486,6 @@ impl TokenUsage {
                 + Decimal::from(self.cache_read_tokens) * cache_read_price
                 + Decimal::from(self.cache_creation_tokens) * cache_write_price,
         )
-    }
-}
-
-impl From<TurnUsage> for TokenUsage {
-    fn from(u: TurnUsage) -> Self {
-        Self {
-            prompt_tokens: u.prompt_tokens,
-            completion_tokens: u.completion_tokens,
-            total_tokens: u.prompt_tokens + u.completion_tokens,
-            cache_read_tokens: u.cache_read_tokens,
-            cache_creation_tokens: u.cache_creation_tokens,
-            reasoning_tokens: 0,
-            billed_usd: None,
-            response_model: None,
-            provider: None,
-        }
     }
 }
 

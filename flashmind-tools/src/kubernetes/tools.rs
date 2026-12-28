@@ -14,12 +14,17 @@ use kube::Client;
 use kube::api::{Api, DeleteParams, ListParams, LogParams, Patch, PatchParams};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::debug;
 
 use flashmind_types::Tool;
 use flashmind_types::tool::{ToolContext, ToolResult, parse_args};
 
 use super::types;
+
+fn text_arg<'a>(args: &'a Value, key: &str, default: &'a str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or(default)
+}
 
 // ---------------------------------------------------------------------------
 // k8s_list_pods
@@ -102,10 +107,7 @@ impl Tool for K8sListPodsTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let ns = args
-            .get("namespace")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.default_namespace);
+        let ns = text_arg(args, "namespace", &self.default_namespace);
         format!("Listing pods in {ns}")
     }
 }
@@ -236,10 +238,7 @@ impl Tool for K8sGetPodTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let name = args
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let name = text_arg(args, "name", "unknown");
         format!("Getting pod {name}")
     }
 }
@@ -339,10 +338,7 @@ impl Tool for K8sPodLogsTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let name = args
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let name = text_arg(args, "name", "unknown");
         format!("Fetching logs for pod {name}")
     }
 }
@@ -433,10 +429,7 @@ impl Tool for K8sListDeploymentsTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let ns = args
-            .get("namespace")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.default_namespace);
+        let ns = text_arg(args, "namespace", &self.default_namespace);
         format!("Listing deployments in {ns}")
     }
 }
@@ -584,10 +577,7 @@ impl Tool for K8sGetDeploymentTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let name = args
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let name = text_arg(args, "name", "unknown");
         format!("Getting deployment {name}")
     }
 }
@@ -713,10 +703,7 @@ impl Tool for K8sListServicesTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let ns = args
-            .get("namespace")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.default_namespace);
+        let ns = text_arg(args, "namespace", &self.default_namespace);
         format!("Listing services in {ns}")
     }
 }
@@ -802,10 +789,7 @@ impl Tool for K8sListEventsTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let ns = args
-            .get("namespace")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.default_namespace);
+        let ns = text_arg(args, "namespace", &self.default_namespace);
         format!("Listing events in {ns}")
     }
 }
@@ -1012,14 +996,8 @@ impl Tool for K8sDeleteResourceTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let kind = args
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("resource");
-        let name = args
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let kind = text_arg(args, "kind", "resource");
+        let name = text_arg(args, "name", "unknown");
         format!("Deleting {kind}/{name}")
     }
 }
@@ -1108,10 +1086,7 @@ impl Tool for K8sScaleDeploymentTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let name = args
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let name = text_arg(args, "name", "unknown");
         let replicas = args.get("replicas").and_then(|v| v.as_i64()).unwrap_or(0);
         format!("Scaling {name} to {replicas} replicas")
     }
@@ -1136,6 +1111,15 @@ struct ExecInPodArgs {
     namespace: Option<String>,
     container: Option<String>,
     command: Vec<String>,
+}
+
+/// Everything a stream of an exec prints, or nothing when it is not attached.
+async fn read_output(stream: Option<impl AsyncRead + Unpin>) -> anyhow::Result<String> {
+    let mut buf = Vec::new();
+    if let Some(mut stream) = stream {
+        stream.read_to_end(&mut buf).await?;
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[async_trait]
@@ -1197,37 +1181,12 @@ impl Tool for K8sExecInPodTool {
 
         let mut attached = api.exec(&args.name, &args.command, &ap).await?;
 
-        // Collect output.
-        let stdout = if let Some(stdout_reader) = attached.stdout() {
-            let mut buf = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(
-                &mut tokio::io::BufReader::new(stdout_reader),
-                &mut buf,
-            )
-            .await?;
-            String::from_utf8_lossy(&buf).into_owned()
-        } else {
-            String::new()
-        };
-
-        let stderr = if let Some(stderr_reader) = attached.stderr() {
-            let mut buf = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(
-                &mut tokio::io::BufReader::new(stderr_reader),
-                &mut buf,
-            )
-            .await?;
-            String::from_utf8_lossy(&buf).into_owned()
-        } else {
-            String::new()
-        };
+        let stdout = read_output(attached.stdout()).await?;
+        let stderr = read_output(attached.stderr()).await?;
 
         attached.join().await?;
 
-        let mut out = String::new();
-        if !stdout.is_empty() {
-            out.push_str(&stdout);
-        }
+        let mut out = stdout;
         if !stderr.is_empty() {
             if !out.is_empty() {
                 out.push('\n');
@@ -1242,10 +1201,7 @@ impl Tool for K8sExecInPodTool {
     }
 
     fn humanize(&self, args: &Value) -> String {
-        let name = args
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let name = text_arg(args, "name", "unknown");
         let cmd = args
             .get("command")
             .and_then(|v| v.as_array())
@@ -1264,122 +1220,70 @@ impl Tool for K8sExecInPodTool {
 mod parameter_regression_tests {
     #[test]
     fn k8s_list_pods_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListPodsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListPodsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ListPodsArgs>(serde_json::json!({}));
     }
 
     #[test]
     fn k8s_get_pod_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"name": "sample"});
-        assert!(serde_json::from_value::<super::GetPodArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetPodArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::GetPodArgs>(
+            serde_json::json!({"name": "sample"}),
+        );
     }
 
     #[test]
     fn k8s_pod_logs_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"name": "sample"});
-        assert!(serde_json::from_value::<super::PodLogsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::PodLogsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::PodLogsArgs>(
+            serde_json::json!({"name": "sample"}),
+        );
     }
 
     #[test]
     fn k8s_list_deployments_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListDeploymentsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListDeploymentsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ListDeploymentsArgs>(serde_json::json!({}));
     }
 
     #[test]
     fn k8s_get_deployment_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"name": "sample"});
-        assert!(serde_json::from_value::<super::GetDeploymentArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetDeploymentArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::GetDeploymentArgs>(
+            serde_json::json!({"name": "sample"}),
+        );
     }
 
     #[test]
     fn k8s_list_services_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListServicesArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListServicesArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ListServicesArgs>(serde_json::json!({}));
     }
 
     #[test]
     fn k8s_list_events_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListEventsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListEventsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ListEventsArgs>(serde_json::json!({}));
     }
 
     #[test]
     fn k8s_apply_manifest_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"manifest": "sample"});
-        assert!(serde_json::from_value::<super::ApplyManifestArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ApplyManifestArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ApplyManifestArgs>(
+            serde_json::json!({"manifest": "sample"}),
+        );
     }
 
     #[test]
     fn k8s_delete_resource_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"kind": "sample", "name": "sample"});
-        assert!(serde_json::from_value::<super::DeleteResourceArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::DeleteResourceArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::DeleteResourceArgs>(
+            serde_json::json!({"kind": "sample", "name": "sample"}),
+        );
     }
 
     #[test]
     fn k8s_scale_deployment_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"name": "sample", "replicas": 1});
-        assert!(serde_json::from_value::<super::ScaleDeploymentArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ScaleDeploymentArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ScaleDeploymentArgs>(
+            serde_json::json!({"name": "sample", "replicas": 1}),
+        );
     }
 
     #[test]
     fn k8s_exec_in_pod_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"name": "sample", "command": []});
-        assert!(serde_json::from_value::<super::ExecInPodArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ExecInPodArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ExecInPodArgs>(
+            serde_json::json!({"name": "sample", "command": []}),
+        );
     }
 }

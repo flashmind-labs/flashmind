@@ -125,13 +125,43 @@ async fn embedding_dim(embedder: &dyn EmbeddingProvider) -> Result<usize> {
     })
 }
 
-/// `filters` as the owned pairs the backends take.
-#[cfg(feature = "postgres")]
-fn owned_pairs(filters: &[(&str, &str)]) -> Vec<(String, String)> {
-    filters
+/// Metadata pairs as the owned pairs the backends take.
+fn owned_pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
+}
+
+/// The `limit` highest scores, best first.
+fn best(
+    results: impl Iterator<Item = MemorySearchResult>,
+    limit: usize,
+) -> Vec<MemorySearchResult> {
+    let mut results: Vec<_> = results.collect();
+    results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+    results.truncate(limit);
+    results
+}
+
+/// The best `limit` of the `nearest` memories, scored by vector, and the
+/// `keyword` matches, each with a keyword score from 0 to 1 beside a result
+/// scored 0. Adds 0.3 of the keyword score to the vector score, capped at 1.
+pub(crate) fn fuse(
+    nearest: Vec<MemorySearchResult>,
+    keyword: Vec<(MemorySearchResult, f32)>,
+    limit: usize,
+) -> Vec<MemorySearchResult> {
+    let mut merged: HashMap<_, _> = nearest.into_iter().map(|r| (r.id.clone(), r)).collect();
+    for (result, score) in keyword {
+        let id = result.id.clone();
+        merged.entry(id).or_insert(result).score += score * 0.3;
+    }
+    let capped = merged.into_values().map(|mut result| {
+        result.score = result.score.min(1.0);
+        result
+    });
+    best(capped, limit)
 }
 
 /// Vector memory store backed by SQLite with sqlite-vec and FTS5, or by
@@ -352,12 +382,14 @@ impl MemoryStore {
     pub fn records(&self) -> ListBuilder<'_> {
         ListBuilder {
             store: self,
-            filters: Vec::new(),
-            contains: None,
-            cursor: None,
-            after: None,
-            before: None,
-            limit: 100,
+            query: ListQuery {
+                filters: Vec::new(),
+                contains: None,
+                cursor: None,
+                after: None,
+                before: None,
+                limit: 100,
+            },
         }
     }
 
@@ -401,10 +433,7 @@ impl MemoryStore {
                 "delete_matching needs at least one filter".into(),
             ));
         }
-        let filters: Vec<(String, String)> = filters
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        let filters = owned_pairs(filters);
         let count = match &self.backend {
             #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => sqlite::delete_matching(conn, filters).await,
@@ -443,11 +472,7 @@ impl MemoryStore {
         let changes = MemoryUpdate {
             content: new_content.map(str::to_string),
             embedding,
-            meta: new_meta.map(|m| {
-                m.iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect()
-            }),
+            meta: new_meta.map(owned_pairs),
             expires_at,
         };
 
@@ -494,12 +519,14 @@ impl MemoryStore {
     ) -> Result<Vec<MemoryRecord>> {
         ListBuilder {
             store: self,
-            filters: Vec::new(),
-            contains: filter.map(str::to_string),
-            cursor,
-            after,
-            before,
-            limit,
+            query: ListQuery {
+                filters: Vec::new(),
+                contains: filter.map(str::to_string),
+                cursor,
+                after,
+                before,
+                limit,
+            },
         }
         .await
     }
@@ -648,11 +675,7 @@ impl MemoryStore {
             }
         }
 
-        let mut merged: Vec<_> = id_to_result.into_values().collect();
-        merged.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
-        merged.truncate(limit);
-
-        Ok(merged)
+        Ok(best(id_to_result.into_values(), limit))
     }
 }
 
@@ -845,43 +868,40 @@ impl<'a> IntoFuture for SimilarBuilder<'a> {
 /// Builder for listing memories newest first. Finish with `.await`.
 pub struct ListBuilder<'a> {
     store: &'a MemoryStore,
-    filters: Vec<(String, String)>,
-    contains: Option<String>,
-    cursor: Option<i64>,
-    after: Option<i64>,
-    before: Option<i64>,
-    limit: usize,
+    query: ListQuery,
 }
 
 impl<'a> ListBuilder<'a> {
     /// Only list memories with this metadata key-value pair.
     pub fn filter(mut self, key: &str, value: &str) -> Self {
-        self.filters.push((key.to_string(), value.to_string()));
+        self.query
+            .filters
+            .push((key.to_string(), value.to_string()));
         self
     }
 
     /// Only list memories whose content contains `text`.
     pub fn contains(mut self, text: &str) -> Self {
-        self.contains = Some(text.to_string());
+        self.query.contains = Some(text.to_string());
         self
     }
 
     /// Only list memories created at or after `ts`.
     pub fn after(mut self, ts: i64) -> Self {
-        self.after = Some(ts);
+        self.query.after = Some(ts);
         self
     }
 
     /// Only list memories created before `ts`; pass the last `created_at`
     /// seen to page.
     pub fn before(mut self, ts: i64) -> Self {
-        self.before = Some(ts);
+        self.query.before = Some(ts);
         self
     }
 
     /// Maximum number of records to return (default: 100).
     pub fn limit(mut self, limit: usize) -> Self {
-        self.limit = limit;
+        self.query.limit = limit;
         self
     }
 }
@@ -891,21 +911,12 @@ impl<'a> IntoFuture for ListBuilder<'a> {
     type IntoFuture = BoxFuture<'a, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let query = ListQuery {
-            filters: self.filters,
-            contains: self.contains,
-            cursor: self.cursor,
-            after: self.after,
-            before: self.before,
-            limit: self.limit,
-        };
-        let store = self.store;
         Box::pin(async move {
-            match &store.backend {
+            match &self.store.backend {
                 #[cfg(feature = "sqlite")]
-                Backend::Sqlite(conn) => sqlite::list(conn, query).await,
+                Backend::Sqlite(conn) => sqlite::list(conn, self.query).await,
                 #[cfg(feature = "postgres")]
-                Backend::Postgres(pool) => pg::list(pool, query).await,
+                Backend::Postgres(pool) => pg::list(pool, self.query).await,
             }
         })
     }
@@ -916,14 +927,14 @@ impl<'a> IntoFuture for ListBuilder<'a> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::embeddings::EmbeddingProvider;
     use async_trait::async_trait;
     #[cfg(feature = "sqlite")]
     use tempfile::tempdir;
 
-    struct ConstantEmbedder;
+    pub(crate) struct ConstantEmbedder;
 
     #[async_trait]
     impl EmbeddingProvider for ConstantEmbedder {
@@ -939,8 +950,7 @@ mod tests {
     }
 
     #[cfg(feature = "sqlite")]
-    async fn sqlite_store(embedder: Arc<dyn EmbeddingProvider>) -> MemoryStore {
-        crate::test_util::register_sqlite_vec();
+    pub(crate) async fn sqlite_store(embedder: Arc<dyn EmbeddingProvider>) -> MemoryStore {
         let dir = tempdir().unwrap();
         let store = MemoryStore::connect(&dir.path().join("test.db"), embedder)
             .await

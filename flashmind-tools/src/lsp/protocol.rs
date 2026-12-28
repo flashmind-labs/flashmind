@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -211,6 +212,40 @@ pub(crate) fn symbol_kind_name(kind: u32) -> &'static str {
         .and_then(|index| NAMES.get(index as usize))
         .copied()
         .unwrap_or("symbol")
+}
+
+/// One `path:line:column: severity: message` line per diagnostic, up to `limit`.
+pub(super) fn render_diagnostics(path: &Path, diagnostics: &[Diagnostic], limit: usize) -> String {
+    if diagnostics.is_empty() {
+        return "No diagnostics reported.".into();
+    }
+    let mut output = diagnostics
+        .iter()
+        .take(limit)
+        .map(|diagnostic| {
+            let severity = match diagnostic.severity {
+                Some(1) => "error",
+                Some(2) => "warning",
+                Some(3) => "information",
+                _ => "hint",
+            };
+            format!(
+                "{}:{}:{}: {severity}: {}",
+                path.display(),
+                u64::from(diagnostic.range.start.line) + 1,
+                u64::from(diagnostic.range.start.character) + 1,
+                diagnostic.message
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if diagnostics.len() > limit {
+        output.push_str(&format!(
+            "\n... {} more diagnostics",
+            diagnostics.len() - limit
+        ));
+    }
+    output
 }
 
 #[cfg(test)]

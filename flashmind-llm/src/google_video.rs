@@ -13,8 +13,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use url::Url;
 
 use crate::http::{http_client, streaming_http_client};
-use crate::image_edit::{endpoint, load_data_uri};
-use crate::media_download::{DOWNLOAD_RETRY, Media, download, fetch};
+use crate::media_download::{DOWNLOAD_RETRY, Media, download, endpoint, fetch, load_data_uri};
 use crate::video_progress::{JobProgress, Poller};
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);

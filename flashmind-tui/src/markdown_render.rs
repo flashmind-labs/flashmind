@@ -13,6 +13,7 @@ use comfy_table::{Attribute, Cell, ContentArrangement, Table};
 use nu_ansi_term::{Color, Style};
 use ratatui::text::Line;
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use crate::markdown::{
@@ -292,39 +293,21 @@ fn render_block(out: &mut String, block: &DocBlock, width: u16, reflow: bool) {
         }
 
         DocBlock::BulletList(items) => {
-            let indent = "  ";
-            let avail = prose_width.saturating_sub(indent.len());
             for item in items {
-                let rendered = render_inline(item);
-                let wrapped = wrap_text(&rendered, avail);
-                for (i, line) in wrapped.split('\n').enumerate() {
-                    if i == 0 {
-                        out.push_str("- ");
-                    } else {
-                        out.push_str(indent);
-                    }
-                    out.push_str(line);
-                    out.push('\n');
-                }
+                push_list_item(out, "- ", "  ", item, prose_width);
             }
             out.push('\n');
         }
 
         DocBlock::OrderedList(start, items) => {
-            let indent = "    ";
-            let avail = prose_width.saturating_sub(indent.len());
             for (i, item) in items.iter().enumerate() {
-                let rendered = render_inline(item);
-                let wrapped = wrap_text(&rendered, avail);
-                for (j, line) in wrapped.split('\n').enumerate() {
-                    if j == 0 {
-                        out.push_str(&format!("{:>2}. ", start + i));
-                    } else {
-                        out.push_str(indent);
-                    }
-                    out.push_str(line);
-                    out.push('\n');
-                }
+                push_list_item(
+                    out,
+                    &format!("{:>2}. ", start + i),
+                    "    ",
+                    item,
+                    prose_width,
+                );
             }
             out.push('\n');
         }
@@ -353,6 +336,15 @@ fn render_block(out: &mut String, block: &DocBlock, width: u16, reflow: bool) {
     }
 }
 
+fn push_list_item(out: &mut String, marker: &str, indent: &str, item: &str, width: usize) {
+    let wrapped = wrap_text(&render_inline(item), width.saturating_sub(indent.len()));
+    for (i, line) in wrapped.split('\n').enumerate() {
+        out.push_str(if i == 0 { marker } else { indent });
+        out.push_str(line);
+        out.push('\n');
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Inline rendering
 // ---------------------------------------------------------------------------
@@ -366,55 +358,30 @@ fn render_inline_with_style(text: &str, base: Style) -> String {
     let mut out = String::with_capacity(text.len());
 
     for token in tokens {
-        match token {
+        let (style, text): (Style, Cow<'_, str>) = match token {
             InlineToken::Text(t) => {
                 let t = maybe_latex(t);
-                if let Some(style) = detect_severity_pattern(&t) {
-                    let style = Style {
-                        is_italic: base.is_italic,
-                        ..style
-                    };
-                    out.push_str(&style.paint(t.as_ref()).to_string());
-                } else {
-                    out.push_str(&base.paint(t.as_ref()).to_string());
-                }
+                let style = detect_severity_pattern(&t).map_or(base, |style| Style {
+                    is_italic: base.is_italic,
+                    ..style
+                });
+                (style, t)
             }
-            InlineToken::Bold(t) => {
-                let t = maybe_latex(t);
-                let styled = base.bold().paint(t.as_ref());
-                out.push_str(&styled.to_string());
-            }
-            InlineToken::Italic(t) => {
-                let t = maybe_latex(t);
-                let styled = base.italic().paint(t.as_ref());
-                out.push_str(&styled.to_string());
-            }
-            InlineToken::Strike(t) => {
-                let t = maybe_latex(t);
-                let styled = base.blink().paint(t.as_ref());
-                out.push_str(&styled.to_string());
-            }
-            InlineToken::Code(t) => {
-                let styled = base.fg(Color::Rgb(166, 190, 207)).paint(t);
-                out.push_str(&styled.to_string());
-            }
+            InlineToken::Bold(t) => (base.bold(), maybe_latex(t)),
+            InlineToken::Italic(t) => (base.italic(), maybe_latex(t)),
+            InlineToken::Strike(t) => (base.blink(), maybe_latex(t)),
+            InlineToken::Code(t) => (base.fg(Color::Rgb(166, 190, 207)), t.into()),
             InlineToken::Link { text, url } => {
-                let label = base.fg(LINK).underline().paint(text);
-                out.push_str(&label.to_string());
-                if !url.is_empty() && url != text {
-                    let dim = base.fg(Color::Fixed(8));
-                    out.push_str(&dim.paint(format!(" ({})", url)).to_string());
+                out.push_str(&base.fg(LINK).underline().paint(text).to_string());
+                if url.is_empty() || url == text {
+                    continue;
                 }
+                (base.fg(Color::Fixed(8)), format!(" ({url})").into())
             }
-            InlineToken::Emoji(name) => {
-                out.push_str(&base.paint(format!(":{name}:")).to_string());
-            }
-            InlineToken::Math(t) => {
-                let converted = latex_to_unicode(t);
-                let styled = base.fg(Color::Yellow).paint(converted);
-                out.push_str(&styled.to_string());
-            }
-        }
+            InlineToken::Emoji(name) => (base, format!(":{name}:").into()),
+            InlineToken::Math(t) => (base.fg(Color::Yellow), latex_to_unicode(t).into()),
+        };
+        out.push_str(&style.paint(text).to_string());
     }
 
     out
@@ -437,16 +404,11 @@ fn heading_style(level: u8) -> Style {
 fn detect_severity_pattern(text: &str) -> Option<Style> {
     let upper = text.to_uppercase();
 
-    if upper.starts_with("ERROR:")
-        || upper.contains("ERROR:")
-        || text.contains("✗")
-        || text.contains("❌")
-    {
+    if upper.contains("ERROR:") || text.contains("✗") || text.contains("❌") {
         return Some(Style::new().fg(Color::Red).bold());
     }
 
-    if upper.starts_with("WARNING:")
-        || upper.contains("WARNING:")
+    if upper.contains("WARNING:")
         || text.contains("⚠")
         || (text.contains("!") && upper.contains("WARN"))
     {
@@ -461,28 +423,13 @@ fn detect_severity_pattern(text: &str) -> Option<Style> {
 // ---------------------------------------------------------------------------
 
 fn highlight_code(code: &str, lang: Option<&str>) -> String {
-    let normalized_lang = lang.map(|s| s.to_lowercase());
-    let lang_name = normalized_lang.as_deref().unwrap_or("plaintext");
-
-    let effective_lang = match lang_name {
-        "rs" | "rust" => "rust",
-        "py" | "python" => "python",
-        "js" | "javascript" | "jsx" => "javascript",
-        "ts" | "typescript" | "tsx" => "typescript",
-        "json" => "json",
-        "sql" => "sql",
-        "sh" | "bash" | "zsh" | "shell" => "shell",
-        "txt" | "text" | "" => "plaintext",
-        _ => lang_name,
-    };
-
-    match effective_lang {
-        "rust" => highlight_rust(code),
-        "python" => highlight_python(code),
-        "javascript" | "typescript" => highlight_js_ts(code),
+    match lang.unwrap_or_default().to_lowercase().as_str() {
+        "rs" | "rust" => highlight_rust(code),
+        "py" | "python" => highlight_python(code),
+        "js" | "javascript" | "jsx" | "ts" | "typescript" | "tsx" => highlight_js_ts(code),
         "json" => highlight_json(code),
         "sql" => highlight_sql(code),
-        "shell" => highlight_shell(code),
+        "sh" | "bash" | "zsh" | "shell" => highlight_shell(code),
         _ => code.to_string(),
     }
 }

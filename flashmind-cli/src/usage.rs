@@ -77,6 +77,14 @@ impl fmt::Display for UsageSummary<'_> {
     }
 }
 
+/// Share of the context window `used` takes, as a whole percentage.
+pub(crate) fn context_pct(used: u32, context_window: u32) -> u64 {
+    if context_window == 0 {
+        return 0;
+    }
+    u64::from(used) * 100 / u64::from(context_window)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

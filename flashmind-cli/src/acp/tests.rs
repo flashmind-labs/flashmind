@@ -360,7 +360,7 @@ impl Opener for Scripted {
             agent,
             conversation: crate::session::new_conversation("You are a test."),
             system_instructions: SystemInstructions::default(),
-            saved: Some(saved),
+            saved,
             subagents: None,
             tool_sync: None,
             jobs: Some(jobs),
@@ -2833,7 +2833,7 @@ impl Opener for PersistentScript {
                 opened.agent.llm_mut().reasoning = level;
             }
         }
-        opened.saved = Some(saved);
+        opened.saved = saved;
         Ok(opened)
     }
 }

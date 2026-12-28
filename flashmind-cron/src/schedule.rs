@@ -29,13 +29,7 @@ impl CronSchedule {
     /// POSIX semantics: when both day_of_month and day_of_week are restricted
     /// (not wildcards), the schedule fires if EITHER matches (OR logic).
     pub fn matches(&self, dt: &DateTime<Utc>) -> bool {
-        self.matches_components(
-            dt.minute(),
-            dt.hour(),
-            dt.day(),
-            dt.month(),
-            dt.weekday().num_days_from_sunday(),
-        )
+        self.matches_in_tz(dt, Tz::UTC)
     }
 
     /// Returns true if the given UTC datetime, converted to the given timezone,
@@ -56,41 +50,7 @@ impl CronSchedule {
     /// Returns `None` if no match is found within 2 years (guards against
     /// impossible schedules like Feb 31).
     pub fn next_after(&self, after: &DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let limit = *after + chrono::Duration::days(366 * 2);
-        let mut dt = *after + chrono::Duration::minutes(1);
-        // Snap to start of minute
-        dt = Utc
-            .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), 0)
-            .single()?;
-
-        while dt <= limit {
-            if !self.expr.month.contains(dt.month()) {
-                dt = advance_month(dt)?;
-                continue;
-            }
-            if !self.day_matches_components(dt.day(), dt.weekday().num_days_from_sunday()) {
-                dt = advance_day(dt)?;
-                continue;
-            }
-            if !self.expr.hour.contains(dt.hour()) {
-                dt = advance_hour(dt)?;
-                continue;
-            }
-            if self.expr.minute.contains(dt.minute()) {
-                return Some(dt);
-            }
-            if let Some(next_min) = next_set_value(&self.expr.minute, dt.minute() + 1) {
-                dt = Utc
-                    .with_ymd_and_hms(dt.year(), dt.month(), dt.day(), dt.hour(), next_min, 0)
-                    .single()?;
-                if dt <= limit {
-                    return Some(dt);
-                }
-            }
-            dt = advance_hour(dt)?;
-        }
-
-        None
+        self.next_after_in_tz(after, Tz::UTC)
     }
 
     /// Compute the next UTC datetime after `after` that matches this schedule
@@ -108,15 +68,15 @@ impl CronSchedule {
 
         while to_utc(ndt, tz).is_none_or(|u| u <= limit) {
             if !self.expr.month.contains(ndt.month()) {
-                ndt = advance_month_naive(ndt)?;
+                ndt = advance_month(ndt)?;
                 continue;
             }
             if !self.day_matches_components(ndt.day(), ndt.weekday().num_days_from_sunday()) {
-                ndt = advance_day_naive(ndt)?;
+                ndt = advance_day(ndt)?;
                 continue;
             }
             if !self.expr.hour.contains(ndt.hour()) {
-                ndt = advance_hour_naive(ndt)?;
+                ndt = advance_hour(ndt)?;
                 continue;
             }
             if self.expr.minute.contains(ndt.minute()) {
@@ -138,7 +98,7 @@ impl CronSchedule {
                     return Some(utc);
                 }
             }
-            ndt = advance_hour_naive(ndt)?;
+            ndt = advance_hour(ndt)?;
         }
 
         None
@@ -187,32 +147,7 @@ pub(crate) fn to_utc(ndt: NaiveDateTime, tz: Tz) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-// --- UTC helpers ---
-
-fn advance_month(dt: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let (year, month) = if dt.month() == 12 {
-        (dt.year() + 1, 1)
-    } else {
-        (dt.year(), dt.month() + 1)
-    };
-    Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0).single()
-}
-
-fn advance_day(dt: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let next = dt + chrono::Duration::days(1);
-    Utc.with_ymd_and_hms(next.year(), next.month(), next.day(), 0, 0, 0)
-        .single()
-}
-
-fn advance_hour(dt: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let next = dt + chrono::Duration::hours(1);
-    Utc.with_ymd_and_hms(next.year(), next.month(), next.day(), next.hour(), 0, 0)
-        .single()
-}
-
-// --- Naive (local time) helpers ---
-
-fn advance_month_naive(dt: NaiveDateTime) -> Option<NaiveDateTime> {
+fn advance_month(dt: NaiveDateTime) -> Option<NaiveDateTime> {
     let (year, month) = if dt.month() == 12 {
         (dt.year() + 1, 1)
     } else {
@@ -221,12 +156,12 @@ fn advance_month_naive(dt: NaiveDateTime) -> Option<NaiveDateTime> {
     NaiveDate::from_ymd_opt(year, month, 1)?.and_hms_opt(0, 0, 0)
 }
 
-fn advance_day_naive(dt: NaiveDateTime) -> Option<NaiveDateTime> {
+fn advance_day(dt: NaiveDateTime) -> Option<NaiveDateTime> {
     let next = dt + chrono::Duration::days(1);
     NaiveDate::from_ymd_opt(next.year(), next.month(), next.day())?.and_hms_opt(0, 0, 0)
 }
 
-fn advance_hour_naive(dt: NaiveDateTime) -> Option<NaiveDateTime> {
+fn advance_hour(dt: NaiveDateTime) -> Option<NaiveDateTime> {
     let next = dt + chrono::Duration::hours(1);
     NaiveDate::from_ymd_opt(next.year(), next.month(), next.day())?.and_hms_opt(next.hour(), 0, 0)
 }
@@ -471,15 +406,24 @@ mod tests {
     }
 
     #[test]
-    fn test_next_after_in_tz_utc_fallback_equivalent() {
-        // With UTC timezone, next_after_in_tz should produce the same result as next_after
-        let sched = CronSchedule::parse("30 14 * * *").unwrap();
-        let utc_tz: Tz = "UTC".parse().unwrap();
-        let after = utc(2025, 6, 15, 14, 0);
-
-        let next_utc = sched.next_after(&after).unwrap();
-        let next_tz = sched.next_after_in_tz(&after, utc_tz).unwrap();
-        assert_eq!(next_utc, next_tz);
+    fn test_next_after_uses_utc_fields_and_drops_seconds() {
+        let after = utc(2025, 6, 15, 14, 0) + chrono::Duration::seconds(45);
+        for (expr, expected) in [
+            ("30 14 * * *", utc(2025, 6, 15, 14, 30)),
+            ("0 14 * * *", utc(2025, 6, 16, 14, 0)),
+            ("* * * * *", utc(2025, 6, 15, 14, 1)),
+            ("0 0 1 1 *", utc(2026, 1, 1, 0, 0)),
+            ("15,45 23 * * MON", utc(2025, 6, 16, 23, 15)),
+        ] {
+            let sched = CronSchedule::parse(expr).unwrap();
+            assert_eq!(
+                sched.next_after_in_tz(&after, Tz::UTC),
+                Some(expected),
+                "{expr}"
+            );
+            assert_eq!(sched.next_after(&after), Some(expected), "{expr}");
+            assert!(sched.matches(&expected), "{expr}");
+        }
     }
 
     #[test]

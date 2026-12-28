@@ -712,52 +712,6 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    pub(crate) struct CapturedRequest {
-        pub headers: String,
-        pub body: serde_json::Value,
-    }
-
-    pub(crate) struct TestEndpoint {
-        pub url: String,
-        pub request: tokio::task::JoinHandle<CapturedRequest>,
-    }
-
-    pub(crate) async fn http_endpoint(
-        status: u16,
-        content_type: &str,
-        body: String,
-    ) -> TestEndpoint {
-        use std::net::Ipv4Addr;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let content_type = content_type.to_owned();
-        let request = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-            }
-            let headers = String::from_utf8(headers).unwrap();
-            let length = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().unwrap())
-                })
-                .unwrap_or(0);
-            let mut bytes = vec![0; length];
-            socket.read_exact(&mut bytes).await.unwrap();
-            let captured = CapturedRequest {
-                headers,
-                body: serde_json::from_slice(&bytes).unwrap(),
-            };
-            socket.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-            captured
-        });
-        TestEndpoint { url, request }
-    }
-
     pub(crate) const CONTENT: &str =
         "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
     pub(crate) const FINISH: &str =

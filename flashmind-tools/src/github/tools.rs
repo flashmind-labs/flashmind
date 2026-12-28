@@ -15,6 +15,28 @@ use flashmind_types::tool::{ToolContext, ToolResult, parse_args};
 use super::GitHubClient;
 use super::types::*;
 
+/// The GitHub tools: the read tools, plus the write tools unless `readonly`.
+pub(crate) fn service_tools(c: Arc<GitHubClient>, readonly: bool) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(GitHubListReposTool { client: c.clone() }),
+        Arc::new(GitHubSearchIssuesTool { client: c.clone() }),
+        Arc::new(GitHubGetIssueTool { client: c.clone() }),
+        Arc::new(GitHubListPrsTool { client: c.clone() }),
+        Arc::new(GitHubGetPrTool { client: c.clone() }),
+        Arc::new(GitHubListNotificationsTool { client: c.clone() }),
+    ];
+    if !readonly {
+        let write_tools: [Arc<dyn Tool>; 4] = [
+            Arc::new(GitHubCreateIssueTool { client: c.clone() }),
+            Arc::new(GitHubCommentOnIssueTool { client: c.clone() }),
+            Arc::new(GitHubCommentOnPrTool { client: c.clone() }),
+            Arc::new(GitHubMergePrTool { client: c.clone() }),
+        ];
+        tools.extend(write_tools);
+    }
+    tools
+}
+
 // ---------------------------------------------------------------------------
 // github_list_repos
 // ---------------------------------------------------------------------------
@@ -1027,19 +1049,7 @@ mod tests {
 
     #[test]
     fn parameters_are_objects() {
-        let c = make_client();
-        let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(GitHubListReposTool { client: c.clone() }),
-            Box::new(GitHubSearchIssuesTool { client: c.clone() }),
-            Box::new(GitHubGetIssueTool { client: c.clone() }),
-            Box::new(GitHubCreateIssueTool { client: c.clone() }),
-            Box::new(GitHubCommentOnIssueTool { client: c.clone() }),
-            Box::new(GitHubListPrsTool { client: c.clone() }),
-            Box::new(GitHubGetPrTool { client: c.clone() }),
-            Box::new(GitHubCommentOnPrTool { client: c.clone() }),
-            Box::new(GitHubMergePrTool { client: c.clone() }),
-            Box::new(GitHubListNotificationsTool { client: c.clone() }),
-        ];
+        let tools = service_tools(make_client(), false);
 
         for tool in &tools {
             let params = tool.parameters();
@@ -1086,115 +1096,32 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
-    #[test]
-    fn github_list_repos_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListReposArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListReposArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
 
     #[test]
-    fn github_search_issues_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"query": "sample"});
-        assert!(serde_json::from_value::<super::SearchIssuesArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SearchIssuesArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn github_get_issue_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"owner": "sample", "repo": "sample", "number": 1});
-        assert!(serde_json::from_value::<super::GetIssueArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetIssueArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn github_create_issue_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"owner": "sample", "repo": "sample", "title": "sample"});
-        assert!(serde_json::from_value::<super::CreateIssueArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateIssueArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn github_comment_on_issue_rejects_unknown_parameters() {
-        let mut args =
-            serde_json::json!({"owner": "sample", "repo": "sample", "number": 1, "body": "sample"});
-        assert!(serde_json::from_value::<super::CommentOnIssueArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CommentOnIssueArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn github_list_prs_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"owner": "sample", "repo": "sample"});
-        assert!(serde_json::from_value::<super::ListPrsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListPrsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn github_get_pr_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"owner": "sample", "repo": "sample", "number": 1});
-        assert!(serde_json::from_value::<super::GetPrArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetPrArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn github_comment_on_pr_rejects_unknown_parameters() {
-        let mut args =
-            serde_json::json!({"owner": "sample", "repo": "sample", "number": 1, "body": "sample"});
-        assert!(serde_json::from_value::<super::CommentOnPrArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CommentOnPrArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn github_merge_pr_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"owner": "sample", "repo": "sample", "number": 1});
-        assert!(serde_json::from_value::<super::MergePrArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::MergePrArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn github_list_notifications_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListNotificationsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListNotificationsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListReposArgs>(json!({}));
+        assert_rejects_unknown::<SearchIssuesArgs>(json!({"query": "sample"}));
+        assert_rejects_unknown::<GetIssueArgs>(
+            json!({"owner": "sample", "repo": "sample", "number": 1}),
+        );
+        assert_rejects_unknown::<CreateIssueArgs>(
+            json!({"owner": "sample", "repo": "sample", "title": "sample"}),
+        );
+        assert_rejects_unknown::<CommentOnIssueArgs>(
+            json!({"owner": "sample", "repo": "sample", "number": 1, "body": "sample"}),
+        );
+        assert_rejects_unknown::<ListPrsArgs>(json!({"owner": "sample", "repo": "sample"}));
+        assert_rejects_unknown::<GetPrArgs>(
+            json!({"owner": "sample", "repo": "sample", "number": 1}),
+        );
+        assert_rejects_unknown::<CommentOnPrArgs>(
+            json!({"owner": "sample", "repo": "sample", "number": 1, "body": "sample"}),
+        );
+        assert_rejects_unknown::<MergePrArgs>(
+            json!({"owner": "sample", "repo": "sample", "number": 1}),
+        );
+        assert_rejects_unknown::<ListNotificationsArgs>(json!({}));
     }
 }

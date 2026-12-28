@@ -60,6 +60,7 @@ pub mod message;
 pub mod model;
 pub mod reasoning;
 pub mod session;
+mod session_id;
 pub mod stream;
 pub mod tool;
 pub mod utils;

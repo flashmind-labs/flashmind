@@ -38,10 +38,7 @@ pub struct CronCreateTool {
 impl CronCreateTool {
     /// Create a new instance backed by the given registry.
     pub fn new(registry: Arc<CronRegistry>) -> Self {
-        Self {
-            registry,
-            extra_metadata: json!({}),
-        }
+        Self::with_metadata(registry, json!({}))
     }
 
     /// Create a new instance that merges extra fields into every job's metadata.
@@ -402,10 +399,7 @@ pub struct ScheduleOnceTool {
 impl ScheduleOnceTool {
     /// Create a new instance backed by the given registry.
     pub fn new(registry: Arc<CronRegistry>) -> Self {
-        Self {
-            registry,
-            extra_metadata: json!({}),
-        }
+        Self::with_metadata(registry, json!({}))
     }
 
     /// Create a new instance that merges extra fields into every job's metadata.

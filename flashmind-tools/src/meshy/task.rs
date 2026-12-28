@@ -1,17 +1,15 @@
 //! A tool for one Meshy task endpoint: submit, wait, and save the result files.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
 
 use anyhow::bail;
 use async_trait::async_trait;
-use flashmind_llm::three_d::ThreeDClient;
+use flashmind_llm::three_d::{MeshyV2Task, ThreeDClient};
 use serde_json::{Map, Value, json};
-use url::Url;
 
 use super::files::{FileKind, inline_local_files};
-use super::paid::{FETCH, Started, paid_secs, settle, summary};
-use crate::three_d::download;
+use crate::three_d::delivery::Delivery;
+use crate::three_d::paid::{FETCH, Started, paid_secs, settle};
 use crate::{Tool, ToolContext, ToolResult};
 
 /// Where a tool sends its task.
@@ -20,13 +18,6 @@ pub(super) enum Route {
     V2(&'static str),
     /// `product` and `stage` arguments pick the Creative Lab endpoint, which has its own API.
     CreativeLab,
-}
-
-/// A finished task: its files and other results are fields of `output`.
-struct Finished {
-    id: String,
-    credits: Option<u64>,
-    output: Value,
 }
 
 /// Static description of one Meshy task tool.
@@ -62,45 +53,31 @@ pub(super) const CREATIVE_LAB_PRODUCTS: [&str; 9] = [
 /// A Meshy task endpoint exposed as a tool.
 pub struct MeshyTaskTool {
     client: ThreeDClient,
-    output_dir: PathBuf,
+    delivery: Delivery,
     spec: &'static TaskSpec,
     schema: Value,
-    links: bool,
 }
 
 impl MeshyTaskTool {
-    pub(super) fn new(client: ThreeDClient, output_dir: PathBuf, spec: &'static TaskSpec) -> Self {
+    pub(super) fn new(client: ThreeDClient, delivery: Delivery, spec: &'static TaskSpec) -> Self {
         Self {
             client,
-            output_dir,
+            delivery,
             spec,
             schema: (spec.schema)(),
-            links: true,
         }
-    }
-
-    /// Leave out the saved paths, for a host that takes the result's files itself.
-    pub(super) fn without_links(mut self) -> Self {
-        self.links = false;
-        self
     }
 
     async fn run(
         &self,
         mut args: Map<String, Value>,
         started: impl Fn(&str),
-    ) -> anyhow::Result<Finished> {
+    ) -> anyhow::Result<MeshyV2Task> {
         match self.spec.route {
             Route::V2(endpoint) => {
-                let task = self
-                    .client
+                self.client
                     .meshy_run(endpoint, Value::Object(args), &mut |id| started(id))
-                    .await?;
-                Ok(Finished {
-                    id: task.id,
-                    credits: task.consumed_credits,
-                    output: task.output,
-                })
+                    .await
             }
             Route::CreativeLab => {
                 let path = creative_lab_path(&mut args)?;
@@ -108,78 +85,13 @@ impl MeshyTaskTool {
                     .client
                     .meshy_task(&path, Value::Object(args), |id| started(id))
                     .await?;
-                Ok(Finished {
+                Ok(MeshyV2Task {
                     id: task.id,
-                    credits: task.consumed_credits,
+                    consumed_credits: task.consumed_credits,
                     output: task.task,
                 })
             }
         }
-    }
-}
-
-/// Where a task's files go.
-struct Target<'a> {
-    client: &'a ThreeDClient,
-    output_dir: &'a PathBuf,
-    /// The start of each file's name.
-    name: &'a str,
-    /// Result fields worth reporting besides files.
-    extras: &'a [&'a str],
-    links: bool,
-    started: &'a Started,
-}
-
-impl Target<'_> {
-    /// Download every result file and describe the outcome.
-    async fn report(&self, ctx: &ToolContext<'_>, output: &Finished) -> anyhow::Result<ToolResult> {
-        let dir = ctx
-            .working_dir
-            .map_or_else(|| self.output_dir.clone(), |dir| dir.join(self.output_dir));
-        let found = result_files(&output.output);
-        if !found.is_empty() {
-            tokio::fs::create_dir_all(&dir).await?;
-        }
-        let stem = format!(
-            "{}_{}",
-            self.name,
-            &uuid::Uuid::new_v4().simple().to_string()[..8]
-        );
-        let mut text = summary(&output.id, output.credits);
-        text.push('\n');
-        let mut lost = false;
-        let mut saved = Vec::new();
-        for (label, url) in found {
-            let path = dir.join(format!("{stem}_{label}.{}", extension(&url)));
-            match download(ctx, self.client, &url, &path).await {
-                Ok(()) => {
-                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-                    if self.links {
-                        let _ = writeln!(text, "- {label}: [{name}]({})", path.display());
-                    }
-                    saved.push(path);
-                }
-                Err(error) if ctx.cancel_token().is_cancelled() => {
-                    return Err(error.context(self.started.recover(&output.id)));
-                }
-                Err(error) => {
-                    lost = true;
-                    let _ = writeln!(text, "- {label}: download failed: {error}");
-                }
-            }
-        }
-        if lost {
-            let _ = writeln!(text, "{}.", self.started.recover(&output.id));
-        }
-        for key in self.extras {
-            if let Some(value) = output.output.get(*key).filter(|value| !value.is_null()) {
-                let _ = writeln!(text, "{key}: {value}");
-            }
-        }
-        if self.links && !saved.is_empty() {
-            text.push_str("Include a file's link in your response to send it.");
-        }
-        Ok(ToolResult::success(ctx.tool_call_id, text.trim_end()).with_files(saved))
     }
 }
 
@@ -225,59 +137,23 @@ impl Tool for MeshyTaskTool {
 
         let started = Started::with(lab);
         let work = self.run(args, |id| started.add(&ctx, id));
-        let output = settle(&ctx, &self.client, &started, work).await?;
-        let target = Target {
-            client: &self.client,
-            output_dir: &self.output_dir,
-            name: self.spec.name,
-            extras: self.spec.extras,
-            links: self.links,
-            started: &started,
-        };
-        target.report(&ctx, &output).await
+        let task = settle(&ctx, &self.client, &started, work).await?;
+        let TaskSpec { name, extras, .. } = self.spec;
+        self.delivery
+            .report(&ctx, &self.client, &started, name, extras, &task)
+            .await
     }
-}
-
-/// Every file of the finished Meshy task `id`, for a result with more than one.
-pub(crate) async fn report_all(
-    ctx: &ToolContext<'_>,
-    client: &ThreeDClient,
-    started: &Started,
-    id: &str,
-    output_dir: &PathBuf,
-    links: bool,
-) -> anyhow::Result<ToolResult> {
-    let task = client.meshy_finish(id, |_| {}).await?;
-    let finished = Finished {
-        id: task.id,
-        credits: task.consumed_credits,
-        output: task.output,
-    };
-    let target = Target {
-        client,
-        output_dir,
-        name: "model",
-        extras: &[],
-        links,
-        started,
-    };
-    target.report(ctx, &finished).await
 }
 
 /// Gets the files of a Meshy task started earlier, which costs nothing.
 pub struct MeshyFetchTool {
     client: ThreeDClient,
-    output_dir: PathBuf,
-    links: bool,
+    delivery: Delivery,
 }
 
 impl MeshyFetchTool {
-    pub(super) fn new(client: ThreeDClient, output_dir: PathBuf, links: bool) -> Self {
-        Self {
-            client,
-            output_dir,
-            links,
-        }
+    pub(super) fn new(client: ThreeDClient, delivery: Delivery) -> Self {
+        Self { client, delivery }
     }
 }
 
@@ -324,8 +200,7 @@ impl Tool for MeshyFetchTool {
         let work = async {
             let Some(product) = product else {
                 let shown = |percent| ctx.progress(&format!("Meshy: {percent}%"));
-                let task = self.client.meshy_finish(&id, shown).await?;
-                return anyhow::Ok((task.consumed_credits, task.output));
+                return self.client.meshy_finish(&id, shown).await;
             };
             let mut args = Map::new();
             args.insert("product".into(), json!(product));
@@ -333,29 +208,21 @@ impl Tool for MeshyFetchTool {
                 args.insert("stage".into(), json!(stage));
             }
             let path = creative_lab_path(&mut args)?;
-            let task = self.client.meshy_task_result(&path, &id).await?;
-            Ok((task["consumed_credits"].as_u64(), task))
+            let output = self.client.meshy_task_result(&path, &id).await?;
+            Ok(MeshyV2Task {
+                id,
+                consumed_credits: output["consumed_credits"].as_u64(),
+                output,
+            })
         };
-        let (credits, output) = tokio::select! {
+        let task = tokio::select! {
             biased;
             () = ctx.cancel_token().cancelled() => bail!("{} cancelled", self.name()),
             done = work => done?,
         };
-        let finished = Finished {
-            id,
-            credits,
-            output,
-        };
-        let started = Started::new();
-        let target = Target {
-            client: &self.client,
-            output_dir: &self.output_dir,
-            name: "model",
-            extras: &[],
-            links: self.links,
-            started: &started,
-        };
-        target.report(&ctx, &finished).await
+        self.delivery
+            .report(&ctx, &self.client, &Started::new(), "model", &[], &task)
+            .await
     }
 }
 
@@ -401,64 +268,13 @@ fn creative_lab_path(args: &mut Map<String, Value>) -> anyhow::Result<String> {
     }
 }
 
-/// Downloadable files in a finished task, as `(label, url)`.
-fn result_files(task: &Value) -> Vec<(String, Url)> {
-    let mut found = Vec::new();
-    let mut add = |label: String, value: &Value| {
-        if let Some(url) = value
-            .as_str()
-            .filter(|url| !url.is_empty())
-            .and_then(|url| Url::parse(url).ok())
-        {
-            found.push((label, url));
-        }
-    };
-    for (key, value) in task["model_urls"].as_object().into_iter().flatten() {
-        add(label(key), value);
-    }
-    for (index, value) in task["image_urls"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        add(format!("image{}", index + 1), value);
-    }
-    add("depth_map".into(), &task["depth_map_url"]);
-    for (key, value) in task["low_poly"]["model_urls"]
-        .as_object()
-        .into_iter()
-        .flatten()
-    {
-        add(format!("low_poly_{}", label(key)), value);
-    }
-    add("motion".into(), &task["motion_url"]);
-    add("rigged".into(), &task["rigged_character_glb_url"]);
-    add("animated".into(), &task["animation_glb_url"]);
-    found
-}
-
-fn label(key: &str) -> String {
-    key.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
-}
-
-/// File extension from the URL path, or `bin`.
-fn extension(url: &Url) -> String {
-    url.path_segments()
-        .and_then(|mut segments| segments.next_back())
-        .and_then(|name| name.rsplit_once('.'))
-        .map(|(_, ext)| ext)
-        .filter(|ext| {
-            (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
-        })
-        .map_or_else(|| "bin".to_owned(), str::to_ascii_lowercase)
-}
-
 #[cfg(test)]
 mod tests {
+    use flashmind_llm::three_d::ThreeDProvider;
+    use tokio::net::TcpListener;
+
     use super::*;
+    use crate::three_d::test_server::{listen, serve};
 
     #[test]
     fn creative_lab_routes_by_product_and_stage() {
@@ -512,100 +328,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn result_files_cover_models_images_and_depth_maps() {
-        let task = json!({
-            "model_urls": {"glb": "https://x.test/m.glb?sig=1", "3mf": "", "bundle_zip": "https://x.test/b.zip"},
-            "image_urls": ["https://x.test/i.png"],
-            "depth_map_url": "https://x.test/d.png",
-            "thumbnail_url": "https://x.test/t.png",
-        });
-        let files: Vec<_> = result_files(&task)
-            .into_iter()
-            .map(|(label, url)| (label, extension(&url)))
-            .collect();
-        for expected in [
-            ("bundle_zip", "zip"),
-            ("glb", "glb"),
-            ("image1", "png"),
-            ("depth_map", "png"),
-        ] {
-            assert!(
-                files.contains(&(expected.0.to_owned(), expected.1.to_owned())),
-                "{expected:?} in {files:?}"
-            );
-        }
-        assert_eq!(files.len(), 4);
-        assert_eq!(
-            extension(&Url::parse("https://x.test/noext").unwrap()),
-            "bin"
-        );
-    }
-
-    /// Serve one canned JSON reply per entry and return the request bodies.
-    async fn serve(
-        listener: tokio::net::TcpListener,
-        replies: Vec<(&'static str, Value)>,
-    ) -> Vec<Value> {
-        serve_some(&listener, replies).await
-    }
-
-    async fn serve_some(
-        listener: &tokio::net::TcpListener,
-        replies: Vec<(&'static str, Value)>,
-    ) -> Vec<Value> {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let mut bodies = Vec::new();
-        for (request_line, reply) in replies {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut first = String::new();
-            reader.read_line(&mut first).await.unwrap();
-            assert!(first.starts_with(request_line), "{first}");
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse::<usize>().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).await.unwrap();
-            bodies.push(if length == 0 {
-                Value::Null
-            } else {
-                serde_json::from_slice(&body).unwrap()
-            });
-            let reply = reply.to_string();
-            reader
-                .get_mut()
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                        reply.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-        }
-        bodies
-    }
-
-    async fn tool_for(name: &str, listener: &tokio::net::TcpListener) -> MeshyTaskTool {
-        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    async fn tool_for(name: &str) -> (MeshyTaskTool, TcpListener) {
+        let (client, listener) = listen(ThreeDProvider::Meshy).await;
         let spec = super::super::specs::TASKS
             .iter()
             .find(|spec| spec.name == name)
             .unwrap();
-        let client = ThreeDClient::new(flashmind_llm::three_d::ThreeDProvider::Meshy, "key")
-            .unwrap()
-            .with_base_url(base);
-        MeshyTaskTool::new(client, "out".into(), spec)
+        let tool = MeshyTaskTool::new(client, Delivery::linked("out".into()), spec);
+        (tool, listener)
     }
 
     fn text(result: &ToolResult) -> String {
@@ -624,13 +354,12 @@ mod tests {
     #[tokio::test]
     async fn retexture_inlines_the_local_model_defaults_to_glb_and_reports_failed_downloads() {
         use tokio_util::sync::CancellationToken;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tool = tool_for("retexture_3d", &listener).await;
+        let (tool, listener) = tool_for("retexture_3d").await;
         let dir = tempfile::tempdir().unwrap();
         let working_dir = dir.path().to_path_buf();
         std::fs::write(working_dir.join("hero.glb"), b"glTF").unwrap();
         let server = serve(
-            listener,
+            &listener,
             vec![
                 ("POST /openapi/v2/retexture ", json!({"id": "task-1"})),
                 (
@@ -640,7 +369,7 @@ mod tests {
             ],
         );
         let cancel = CancellationToken::new();
-        let (result, bodies) = tokio::join!(
+        let (result, requests) = tokio::join!(
             tool.execute(ToolContext::new(
                 "call",
                 json!({"model_url": "hero.glb", "texture_prompt": "rusty"}),
@@ -657,7 +386,7 @@ mod tests {
         assert!(result.contains("glb: download failed"), "{result}");
         assert!(result.contains("fetch_3d with task_id task-1"), "{result}");
         assert_eq!(
-            bodies[0],
+            requests[0].body,
             json!({
                 "model_url": "data:model/gltf-binary;base64,Z2xURg==",
                 "texture_prompt": "rusty",
@@ -676,10 +405,9 @@ mod tests {
         use tokio_util::sync::CancellationToken;
         let cancel = CancellationToken::new();
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tool = tool_for("analyze_printability_3d", &listener).await;
+        let (tool, listener) = tool_for("analyze_printability_3d").await;
         let server = serve(
-            listener,
+            &listener,
             vec![
                 ("POST /openapi/v2/print/analyze ", json!({"id": "a"})),
                 (
@@ -688,7 +416,7 @@ mod tests {
                 ),
             ],
         );
-        let (result, bodies) = tokio::join!(
+        let (result, requests) = tokio::join!(
             tool.execute(ToolContext::new(
                 "call",
                 json!({"input_task_id": "src", "printer_type": "fdm"}),
@@ -703,14 +431,13 @@ mod tests {
             "{result}"
         );
         assert_eq!(
-            bodies[0],
+            requests[0].body,
             json!({"input_task_id": "src", "printer_type": "fdm"})
         );
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tool = tool_for("creative_lab_3d", &listener).await;
+        let (tool, listener) = tool_for("creative_lab_3d").await;
         let server = serve(
-            listener,
+            &listener,
             vec![
                 (
                     "POST /openapi/creative-lab/keycap/v1/prototype ",
@@ -722,7 +449,7 @@ mod tests {
                 ),
             ],
         );
-        let (result, bodies) = tokio::join!(
+        let (result, requests) = tokio::join!(
             tool.execute(ToolContext::new(
                 "call",
                 json!({"product": "keycap", "stage": "prototype", "image_url": "https://example.com/i.png"}),
@@ -736,14 +463,16 @@ mod tests {
             result.contains("candidate_ids: [\"c1\",\"c2\"]"),
             "{result}"
         );
-        assert_eq!(bodies[0], json!({"image_url": "https://example.com/i.png"}));
+        assert_eq!(
+            requests[0].body,
+            json!({"image_url": "https://example.com/i.png"})
+        );
     }
 
     #[tokio::test]
     async fn unknown_and_missing_arguments_fail_before_any_request() {
         use tokio_util::sync::CancellationToken;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tool = tool_for("convert_3d", &listener).await;
+        let (tool, _listener) = tool_for("convert_3d").await;
         let cancel = CancellationToken::new();
         for args in [
             json!({"input_task_id": "x"}),
@@ -759,8 +488,7 @@ mod tests {
     async fn stopped_while(status: &str) -> (String, usize) {
         use crate::ToolRegistry;
         use tokio_util::sync::CancellationToken;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tool = tool_for("remesh_3d", &listener).await;
+        let (tool, listener) = tool_for("remesh_3d").await;
         let cancel = CancellationToken::new();
         let task = json!({"status": status});
         let mut replies = vec![
@@ -777,10 +505,10 @@ mod tests {
         let tool = registry.get("remesh_3d").unwrap();
         let server = async {
             let first = replies.drain(..2).collect();
-            serve_some(&listener, first).await;
+            serve(&listener, first).await;
             cancel.cancel();
             let rest = replies.len();
-            serve_some(&listener, replies).await;
+            serve(&listener, replies).await;
             rest
         };
         let (result, asked) = tokio::join!(tool.execute(ctx), server);
@@ -858,11 +586,10 @@ mod tests {
     /// A rig is paid for and its motion fails: the error must not hide the rig.
     #[tokio::test]
     async fn a_failure_late_in_a_chain_names_what_was_paid() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = tool_for("remesh_3d", &listener).await.client;
-        let tool = crate::three_d::AnimateThreeDTool::hosted(client, "out".into());
+        let (client, listener) = listen(ThreeDProvider::Meshy).await;
+        let tool = crate::three_d::AnimateThreeDTool::new(client, Delivery::hosted("out".into()));
         let server = serve(
-            listener,
+            &listener,
             vec![
                 ("POST /openapi/v2/rigging ", json!({"id": "rig-1"})),
                 (

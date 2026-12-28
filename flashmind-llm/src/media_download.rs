@@ -1,15 +1,17 @@
-//! Download of generated media, which the user has already paid for.
+//! Download of generated media, which the user has already paid for, and loading of images.
 
 use std::time::Duration;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, header};
 use tokio::time::sleep;
 use url::Url;
 
 pub(crate) const DOWNLOAD_RETRY: Duration = Duration::from_secs(5);
 const DOWNLOAD_ATTEMPTS: u32 = 5;
+const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 /// A generated file and its MIME type.
 pub(crate) struct Media {
@@ -83,4 +85,97 @@ pub(crate) async fn fetch(client: &Client, url: &str) -> anyhow::Result<Media> {
     let url = Url::parse(url).map_err(|_| anyhow::anyhow!("invalid download URL"))?;
     ensure!(url.scheme() == "https", "download URL must use HTTPS");
     download(&client.get(url), DOWNLOAD_RETRY).await
+}
+
+/// An input or generated image of at most 20 MiB.
+pub(crate) struct Image {
+    pub(crate) media_type: String,
+    pub(crate) data: Vec<u8>,
+}
+
+pub(crate) fn data_image(value: &str) -> Result<Image> {
+    let (metadata, encoded) = value.split_once(',').context("invalid image data URL")?;
+    let mime = metadata
+        .strip_prefix("data:")
+        .and_then(|value| value.strip_suffix(";base64"))
+        .context("expected base64 image data URL")?;
+    ensure!(
+        matches!(mime, "image/png" | "image/jpeg" | "image/webp"),
+        "unsupported image type {mime}"
+    );
+    ensure!(
+        encoded.len() <= (MAX_IMAGE_BYTES / 3 + 1) * 4,
+        "image exceeds 20 MiB"
+    );
+    let data = STANDARD.decode(encoded).context("invalid image data")?;
+    ensure!(data.len() <= MAX_IMAGE_BYTES, "image exceeds 20 MiB");
+    Ok(Image {
+        media_type: mime.into(),
+        data,
+    })
+}
+
+pub(crate) async fn load_image(client: &Client, value: &str) -> Result<Image> {
+    if value.starts_with("data:") {
+        return data_image(value);
+    }
+    let url = Url::parse(value).context("invalid image URL")?;
+    ensure!(url.scheme() == "https", "image URL must use HTTPS");
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| error.without_url())
+        .context("image download failed")?
+        .error_for_status()
+        .map_err(|error| error.without_url())
+        .context("image download failed")?;
+    let media_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    ensure!(
+        matches!(
+            media_type.as_str(),
+            "image/png" | "image/jpeg" | "image/webp"
+        ),
+        "unsupported image type {media_type}"
+    );
+    let mut data = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk
+            .map_err(|error| error.without_url())
+            .context("cannot read image")?;
+        ensure!(
+            chunk.len() <= MAX_IMAGE_BYTES.saturating_sub(data.len()),
+            "image exceeds 20 MiB"
+        );
+        data.extend_from_slice(&chunk);
+    }
+    Ok(Image { media_type, data })
+}
+
+/// Load an image as its MIME type and base64 data.
+pub(crate) async fn load_data_uri(client: &Client, value: &str) -> Result<(String, String)> {
+    let image = load_image(client, value).await?;
+    Ok((image.media_type, STANDARD.encode(image.data)))
+}
+
+pub(crate) fn endpoint(base: &Url, segments: &[&str]) -> Result<Url> {
+    let mut url = base.clone();
+    let mut path = url
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("invalid API base URL"))?;
+    path.pop_if_empty();
+    for segment in segments {
+        path.push(segment);
+    }
+    drop(path);
+    Ok(url)
 }

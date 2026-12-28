@@ -436,18 +436,7 @@ impl EventRenderer {
     }
 
     /// Set the terminal width for right-aligned elapsed times.
-    ///
-    /// Also regenerates any separator lines in the buffer to match the new
-    /// width, so resize redraws show full-width horizontal rules.
     pub fn set_width(&mut self, width: usize) {
-        #[cfg(test)]
-        if width != self.width {
-            for line in &mut self.lines {
-                if is_separator_line(line) {
-                    *line = make_separator(width);
-                }
-            }
-        }
         self.width = width;
     }
 
@@ -732,11 +721,8 @@ impl EventRenderer {
                 actions
             }
             AgentEvent::Compacted(summary) => {
-                let mut actions = self.flush();
-                actions.extend(self.end_reasoning());
+                let mut actions = self.finish_reply();
                 self.clear_running_tool();
-                self.reply_open = false;
-                self.in_tool_run = false;
                 actions.push(RenderAction::Append(Line::default()));
                 actions.push(RenderAction::Append(Line::from(Span::styled(
                     "[Context compacted.]",
@@ -1023,18 +1009,6 @@ impl EventRenderer {
         &self.lines
     }
 
-    /// Push an arbitrary line into the buffer.
-    #[cfg(test)]
-    pub fn push_line(&mut self, line: Line<'static>) {
-        self.lines.push(line);
-    }
-
-    /// Clear accumulated lines.
-    #[cfg(test)]
-    pub fn clear_lines(&mut self) {
-        self.lines.clear();
-    }
-
     pub(crate) fn clear_transcript(&mut self) {
         #[cfg(test)]
         self.lines.clear();
@@ -1166,7 +1140,7 @@ fn finished_tool_output(
             );
             let hidden = all.len().saturating_sub(FAILURE_PREVIEW);
             if hidden > 0 {
-                collapsed.push(tool_body(&expand_hint(hidden, true), S_TOOL_FAIL));
+                collapsed.push(tool_body(&expand_hint(hidden), S_TOOL_FAIL));
             }
         }
     }
@@ -1192,37 +1166,30 @@ fn diff_lines(path: &str, diff: &[DiffLine]) -> Vec<Line<'static>> {
         .max()
         .unwrap_or(0);
     // Right-aligned line numbers in a dim gutter, then the sign and the text.
-    let gutter = |line: u64| {
+    let row = |line: u64, content: Span<'static>| {
         let number = if line == 0 {
             String::new()
         } else {
             line.to_string()
         };
-        vec![
+        Line::from(vec![
             Span::raw("    "),
             Span::styled(format!("{number:>number_width$} "), S_DIMMER),
-        ]
+            content,
+        ])
     };
     let render_line = |line: &DiffLine| match line {
         DiffLine::Added { content, line } => {
-            let mut spans = gutter(*line);
-            spans.push(Span::raw(format!("+{content}")));
-            Line::from(spans).style(S_DIFF_BLOCK_OK)
+            row(*line, Span::raw(format!("+{content}"))).style(S_DIFF_BLOCK_OK)
         }
         DiffLine::Removed { content, line } => {
-            let mut spans = gutter(*line);
-            spans.push(Span::raw(format!("-{content}")));
-            Line::from(spans).style(S_DIFF_BLOCK_DEL)
+            row(*line, Span::raw(format!("-{content}"))).style(S_DIFF_BLOCK_DEL)
         }
         DiffLine::Context { content, line } if content.is_empty() && *line == 0 => {
-            let mut spans = gutter(0);
-            spans.push(Span::styled("\u{2026}", S_DIM));
-            Line::from(spans)
+            row(0, Span::styled("\u{2026}", S_DIM))
         }
         DiffLine::Context { content, line } => {
-            let mut spans = gutter(*line);
-            spans.push(Span::styled(format!(" {content}"), S_DIFF_CONTEXT));
-            Line::from(spans)
+            row(*line, Span::styled(format!(" {content}"), S_DIFF_CONTEXT))
         }
     };
     if diff.len() > 100 {
@@ -1236,20 +1203,6 @@ fn diff_lines(path: &str, diff: &[DiffLine]) -> Vec<Line<'static>> {
         lines.extend(diff.iter().map(render_line));
     }
     lines
-}
-
-#[cfg(test)]
-fn is_separator_line(line: &Line<'_>) -> bool {
-    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    !text.is_empty() && text.chars().all(|c| c == '\u{2500}')
-}
-
-#[cfg(test)]
-fn make_separator(width: usize) -> Line<'static> {
-    Line::from(Span::styled(
-        "\u{2500}".repeat(width.saturating_sub(1)),
-        S_DIM,
-    ))
 }
 
 fn dim_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
@@ -1342,7 +1295,7 @@ fn tool_block(
     );
     let hidden = rest.len().saturating_sub(shown);
     if hidden > 0 {
-        lines.push(tool_body(&expand_hint(hidden, true), S_HINT));
+        lines.push(tool_body(&expand_hint(hidden), S_HINT));
     }
     lines
 }
@@ -1441,13 +1394,16 @@ pub(crate) fn format_cost(cost: Decimal) -> String {
 }
 
 /// Placeholder for output hidden while tool output is collapsed.
-pub(crate) fn expand_hint(hidden: usize, more: bool) -> String {
+pub(crate) fn expand_hint(hidden: usize) -> String {
     let noun = if hidden == 1 { "line" } else { "lines" };
-    if more {
-        format!("... {hidden} more {noun} (ctrl+o to expand)")
-    } else {
-        format!("{hidden} {noun} (ctrl+o to expand)")
-    }
+    format!("... {hidden} more {noun} (ctrl+o to expand)")
+}
+
+fn output_row(text: impl Into<String>, style: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::raw(COMMAND_OUTPUT_PREFIX),
+        Span::styled(text.into(), style),
+    ])
 }
 
 fn command_tail<'a>(lines: impl Iterator<Item = &'a str>, style: Style) -> Vec<Line<'static>> {
@@ -1456,20 +1412,12 @@ fn command_tail<'a>(lines: impl Iterator<Item = &'a str>, style: Style) -> Vec<L
     let mut tail = Vec::new();
     if skip > 0 {
         let noun = if skip == 1 { "line" } else { "lines" };
-        tail.push(Line::from(vec![
-            Span::raw(COMMAND_OUTPUT_PREFIX),
-            Span::styled(
-                format!("... {skip} earlier {noun} (ctrl+o to expand)"),
-                S_HINT,
-            ),
-        ]));
+        tail.push(output_row(
+            format!("... {skip} earlier {noun} (ctrl+o to expand)"),
+            S_HINT,
+        ));
     }
-    tail.extend(all[skip..].iter().map(|line| {
-        Line::from(vec![
-            Span::raw(COMMAND_OUTPUT_PREFIX),
-            Span::styled((*line).to_owned(), style),
-        ])
-    }));
+    tail.extend(all[skip..].iter().map(|line| output_row(*line, style)));
     tail
 }
 
@@ -1485,19 +1433,11 @@ fn read_head(content: &str, style: Style) -> Vec<Line<'static>> {
     let mut head: Vec<Line<'static>> = content
         .lines()
         .take(READ_HEAD)
-        .map(|line| {
-            Line::from(vec![
-                Span::raw(COMMAND_OUTPUT_PREFIX),
-                Span::styled(line.to_owned(), style),
-            ])
-        })
+        .map(|line| output_row(line, style))
         .collect();
     let hidden = content.lines().count().saturating_sub(READ_HEAD);
     if hidden > 0 {
-        head.push(Line::from(vec![
-            Span::raw(COMMAND_OUTPUT_PREFIX),
-            Span::styled(expand_hint(hidden, true), S_HINT),
-        ]));
+        head.push(output_row(expand_hint(hidden), S_HINT));
     }
     head
 }

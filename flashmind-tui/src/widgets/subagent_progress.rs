@@ -119,32 +119,14 @@ impl SubagentProgress {
 
     /// Render the progress section as styled lines.
     pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
-        self.lines_for_model(width, None)
-    }
-
-    pub(crate) fn lines_for_model(
-        &self,
-        width: u16,
-        parent_model: Option<&str>,
-    ) -> Vec<Line<'static>> {
-        self.lines_at(width, Instant::now(), parent_model)
+        self.lines_with_info(width, &[])
     }
 
     pub(crate) fn lines_with_info(&self, width: u16, infos: &[SubagentInfo]) -> Vec<Line<'static>> {
-        self.lines_at_with_info(width, Instant::now(), infos)
+        self.lines_at(width, Instant::now(), infos)
     }
 
-    fn lines_at(&self, width: u16, now: Instant, parent_model: Option<&str>) -> Vec<Line<'static>> {
-        let _ = parent_model;
-        self.lines_at_with_info(width, now, &[])
-    }
-
-    fn lines_at_with_info(
-        &self,
-        width: u16,
-        now: Instant,
-        infos: &[SubagentInfo],
-    ) -> Vec<Line<'static>> {
+    fn lines_at(&self, width: u16, now: Instant, infos: &[SubagentInfo]) -> Vec<Line<'static>> {
         if self.entries.is_empty() {
             return Vec::new();
         }
@@ -259,16 +241,11 @@ mod tests {
             model: Some("openrouter:example/reviewer".parse().unwrap()),
             event: Box::new(AgentEvent::TextDelta(String::new())),
         });
-        let header = progress.lines_for_model(80, Some("example/parent"))[1].to_string();
+        let header = progress.lines(80)[1].to_string();
         assert!(header.contains("abcdef12  ·  example/reviewer"));
         assert!(header.ends_with(" 0s"));
-        assert!(
-            progress.lines_for_model(80, Some("example/reviewer"))[1]
-                .to_string()
-                .contains("example/reviewer")
-        );
         for width in 0..100 {
-            for line in progress.lines_for_model(width, Some("example/parent")) {
+            for line in progress.lines(width) {
                 assert!(line.width() <= width as usize, "{width}: {line:?}");
             }
         }
@@ -444,8 +421,8 @@ mod tests {
         ));
         let now = Instant::now();
         assert_ne!(
-            progress.lines_at(80, now, None),
-            progress.lines_at(80, now + Duration::from_secs(60), None),
+            progress.lines_at(80, now, &[]),
+            progress.lines_at(80, now + Duration::from_secs(60), &[]),
         );
     }
 
@@ -474,7 +451,7 @@ mod tests {
                     },
                 ));
             }
-            let lines = progress.lines_at(80, now, None);
+            let lines = progress.lines_at(80, now, &[]);
             assert_eq!(lines.len(), if completed { 4 } else { 3 });
             assert_eq!(progress.height(), lines.len());
             if completed {
@@ -491,7 +468,7 @@ mod tests {
                         arguments: Default::default(),
                     },
                 ));
-                assert_eq!(progress.lines_at(80, now, None), lines);
+                assert_eq!(progress.lines_at(80, now, &[]), lines);
                 assert_eq!(progress.height(), lines.len());
             }
         }

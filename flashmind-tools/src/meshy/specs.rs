@@ -97,7 +97,7 @@ pub(super) static TASKS: &[TaskSpec] = &[
         name: "analyze_printability_3d",
         description: "Check whether a 3D model can be printed with Meshy, for free: watertightness, holes, non-manifold edges and, if printer_type or a print size is given, thin walls. Reports the printability report.",
         route: Route::V2("print/analyze"),
-        schema: analyze,
+        schema: printability,
         files: &[("model_url", Model)],
         default_glb: false,
         defaults: &[],
@@ -107,7 +107,7 @@ pub(super) static TASKS: &[TaskSpec] = &[
         name: "repair_printability_3d",
         description: "Repair a 3D model so it prints, with Meshy for 10 credits: closes holes and fixes topology, and thickens thin walls when printer_type is given. Saves the repaired model and reports the repair report.",
         route: Route::V2("print/repair"),
-        schema: repair,
+        schema: printability,
         files: &[("model_url", Model)],
         default_glb: false,
         defaults: &[],
@@ -315,11 +315,7 @@ fn print_size() -> Value {
     })
 }
 
-fn analyze() -> Value {
-    object(vec![model_input(ANY_MODEL), print_size()], &[])
-}
-
-fn repair() -> Value {
+fn printability() -> Value {
     object(vec![model_input(ANY_MODEL), print_size()], &[])
 }
 

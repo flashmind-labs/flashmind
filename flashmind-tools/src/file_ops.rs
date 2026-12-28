@@ -215,86 +215,69 @@ impl Tool for FileReadTool {
         tracing::debug!(path = %resolved_path.display(), original = %args.path, "file_read requested");
 
         // Output size is enforced generically by enforce_output_limits() in tool_exec.rs
-        {
+        let protected = {
             let _step = info_span!(target: "prompt_trace", "step",
                 step = "read",
                 detail = format!("protected_check path={}", resolved_path.display()).as_str(),
             )
             .entered();
-
-            if self.protected.is_read_protected(&resolved_path) {
+            let protected = self.protected.is_read_protected(&resolved_path);
+            if protected {
                 tracing::warn!(path = %resolved_path.display(), "file_read blocked: protected path");
-                metrics::counter!("tools.file.reads").increment(1);
-                metrics::histogram!("tools.file.read.duration_seconds")
-                    .record(start.elapsed().as_secs_f64());
-                return Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    format!("Error: Cannot read protected file: {}", args.path),
-                ));
             }
-        }
-
-        match tokio::fs::read_to_string(&resolved_path)
-            .instrument(info_span!(target: "prompt_trace", "step",
-                step = "read",
-                detail = format!("path={}", resolved_path.display()).as_str(),
-            ))
-            .await
-        {
-            Ok(content) => {
-                let bytes = content.len();
-                tracing::debug!(path = %resolved_path.display(), bytes, "file_read success");
-                metrics::counter!("tools.file.reads").increment(1);
-                metrics::histogram!("tools.file.read.duration_seconds")
-                    .record(start.elapsed().as_secs_f64());
-                metrics::histogram!("tools.file.read.bytes").record(bytes as f64);
-
-                // Check line count and truncate if needed
-                let line_count = content.lines().count();
-                const MAX_LINES: usize = 10_000;
-
-                let output = if line_count > MAX_LINES {
-                    let truncated: String = content
-                        .lines()
-                        .take(MAX_LINES)
-                        .enumerate()
-                        .map(|(i, line)| {
-                            if args.show_lines == Some(true) {
-                                format!("{:4} | {}", i + 1, line)
-                            } else {
-                                line.to_owned()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    format!(
-                        "[File truncated to {} lines. Use read_lines with from_line/to_line to read more.]\n\n{}",
-                        MAX_LINES, truncated
-                    )
-                } else if args.show_lines == Some(true) {
-                    content
-                        .lines()
-                        .enumerate()
-                        .map(|(i, line)| format!("{:4} | {}", i + 1, line))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    content
-                };
-
-                Ok(ToolResult::success(ctx.tool_call_id, output))
-            }
-            Err(e) => {
-                tracing::debug!(path = %resolved_path.display(), error = %e, "file_read failed");
-                metrics::counter!("tools.file.reads").increment(1);
-                metrics::histogram!("tools.file.read.duration_seconds")
-                    .record(start.elapsed().as_secs_f64());
-                Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    format!("Error reading file: {}", e),
+            protected
+        };
+        let content = if protected {
+            Err(format!("Error: Cannot read protected file: {}", args.path))
+        } else {
+            tokio::fs::read_to_string(&resolved_path)
+                .instrument(info_span!(target: "prompt_trace", "step",
+                    step = "read",
+                    detail = format!("path={}", resolved_path.display()).as_str(),
                 ))
-            }
+                .await
+                .map_err(|e| {
+                    tracing::debug!(path = %resolved_path.display(), error = %e, "file_read failed");
+                    format!("Error reading file: {e}")
+                })
+        };
+        metrics::counter!("tools.file.reads").increment(1);
+        metrics::histogram!("tools.file.read.duration_seconds")
+            .record(start.elapsed().as_secs_f64());
+        let content = match content {
+            Ok(content) => content,
+            Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, error)),
+        };
+        let bytes = content.len();
+        tracing::debug!(path = %resolved_path.display(), bytes, "file_read success");
+        metrics::histogram!("tools.file.read.bytes").record(bytes as f64);
+
+        const MAX_LINES: usize = 10_000;
+        let truncated = content.lines().count() > MAX_LINES;
+        let show_lines = args.show_lines == Some(true);
+        let mut output = if truncated || show_lines {
+            content
+                .lines()
+                .take(MAX_LINES)
+                .enumerate()
+                .map(|(i, line)| {
+                    if show_lines {
+                        format!("{:4} | {line}", i + 1)
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            content
+        };
+        if truncated {
+            output = format!(
+                "[File truncated to {MAX_LINES} lines. Use read_lines with from_line/to_line to read more.]\n\n{output}"
+            );
         }
+        Ok(ToolResult::success(ctx.tool_call_id, output))
     }
 
     fn humanize(&self, args: &serde_json::Value) -> String {
@@ -899,9 +882,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("large.txt");
         std::fs::write(&file, "example\n".repeat(10_001)).unwrap();
-        let tool = FileReadTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_tool(dir.path());
         let result =
             crate::tests::execute_tool(&tool, "test", json!({"path":file,"show_lines":true}))
                 .await
@@ -915,9 +896,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("example.txt");
         std::fs::write(&file, "original").unwrap();
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         for range in [json!({"from_line":1}), json!({"to_line":1})] {
             let mut args = json!({"path":file,"content":"replacement"});
             args.as_object_mut()
@@ -1000,6 +979,36 @@ mod tests {
         Arc::new(ProtectedPaths::new(dir))
     }
 
+    fn read_tool(dir: &Path) -> FileReadTool {
+        FileReadTool {
+            protected: make_protected(dir),
+        }
+    }
+
+    fn write_tool(dir: &Path) -> FileWriteTool {
+        FileWriteTool {
+            protected: make_protected(dir),
+        }
+    }
+
+    fn delete_tool(dir: &Path) -> FileDeleteTool {
+        FileDeleteTool {
+            protected: make_protected(dir),
+        }
+    }
+
+    fn read_lines_tool(dir: &Path) -> ReadLinesTool {
+        ReadLinesTool {
+            protected: make_protected(dir),
+        }
+    }
+
+    async fn run(tool: &dyn Tool, args: Value) -> ToolResult {
+        crate::tests::execute_tool(tool, "test-id", args)
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn absolute_paths_in_workspace_can_be_read() {
         let dir = tempdir().unwrap();
@@ -1034,14 +1043,9 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "hello world").unwrap();
 
-        let tool = FileReadTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_tool(dir.path());
         let args = json!({ "path": file_path.to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(result.output().contains("hello world"));
     }
@@ -1051,17 +1055,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("output.txt");
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "content": "test content"
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "test content");
     }
@@ -1072,17 +1071,12 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, "original").unwrap();
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         let args = json!({
             "path": config_path.to_str().unwrap(),
             "content": "hacked"
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
         assert!(result.output().contains("protected"));
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "original");
@@ -1094,14 +1088,9 @@ mod tests {
         let file_path = dir.path().join("to_delete.txt");
         std::fs::write(&file_path, "delete me").unwrap();
 
-        let tool = FileDeleteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = delete_tool(dir.path());
         let args = json!({ "path": file_path.to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(!file_path.exists());
     }
@@ -1114,10 +1103,7 @@ mod tests {
 
         let tool = FileListTool;
         let args = json!({ "path": dir.path().to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(result.output().contains("a.txt"));
         assert!(result.output().contains("b.txt"));
@@ -1129,18 +1115,13 @@ mod tests {
         let file_path = dir.path().join("lines.txt");
         std::fs::write(&file_path, "line1\nline2\nline3\nline4\nline5").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 2,
             "to_line": 4
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(result.output().contains("line2"));
         assert!(result.output().contains("line3"));
@@ -1155,18 +1136,13 @@ mod tests {
         let file_path = dir.path().join("lines.txt");
         std::fs::write(&file_path, "line1\nline2\nline3").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 2,
             "to_line": 100
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(result.output().contains("line2"));
         assert!(result.output().contains("line3"));
@@ -1178,18 +1154,13 @@ mod tests {
         let file_path = dir.path().join("lines.txt");
         std::fs::write(&file_path, "line1\nline2\nline3").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 3,
             "to_line": 1
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
     }
 
@@ -1199,18 +1170,13 @@ mod tests {
         let file_path = dir.path().join("lines.txt");
         std::fs::write(&file_path, "line1\nline2").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 0,
             "to_line": 2
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
     }
 
@@ -1220,18 +1186,13 @@ mod tests {
         let file_path = dir.path().join("lines.txt");
         std::fs::write(&file_path, "line1\nline2").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 10,
             "to_line": 20
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
     }
 
@@ -1242,18 +1203,13 @@ mod tests {
         let content: String = (1..=50).map(|i| format!("line{}\n", i)).collect();
         std::fs::write(&file_path, &content).unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 42,
             "to_line": 42
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         // Line number should be right-aligned in 6 chars
         assert!(result.output().contains("    42 | line42"));
@@ -1314,14 +1270,9 @@ mod tests {
     #[tokio::test]
     async fn test_file_read_nonexistent() {
         let dir = tempdir().unwrap();
-        let tool = FileReadTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_tool(dir.path());
         let args = json!({ "path": dir.path().join("nonexistent.txt").to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
         assert!(result.output().contains("Error reading file"));
     }
@@ -1332,14 +1283,9 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, "secret").unwrap();
 
-        let tool = FileReadTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_tool(dir.path());
         let args = json!({ "path": config_path.to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
         assert!(result.output().contains("protected"));
     }
@@ -1350,14 +1296,9 @@ mod tests {
         let file_path = dir.path().join("empty.txt");
         std::fs::write(&file_path, "").unwrap();
 
-        let tool = FileReadTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_tool(dir.path());
         let args = json!({ "path": file_path.to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert_eq!(result.output(), "");
     }
@@ -1368,13 +1309,9 @@ mod tests {
         let file_path = dir.path().join("binary.bin");
         std::fs::write(&file_path, [0xFF, 0xFE, 0x00, 0x01]).unwrap();
 
-        let tool = FileReadTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_tool(dir.path());
         let args = json!({ "path": file_path.to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         // read_to_string fails on invalid UTF-8
         assert!(!result.is_success());
@@ -1387,14 +1324,9 @@ mod tests {
         let file_path = dir.path().join("unicode.txt");
         std::fs::write(&file_path, "héllo wörld 🌍 日本語").unwrap();
 
-        let tool = FileReadTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_tool(dir.path());
         let args = json!({ "path": file_path.to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(result.output().contains("héllo wörld 🌍 日本語"));
     }
@@ -1406,17 +1338,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let nested_path = dir.path().join("a/b/c/deep.txt");
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         let args = json!({
             "path": nested_path.to_str().unwrap(),
             "content": "deep content"
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert_eq!(
             std::fs::read_to_string(&nested_path).unwrap(),
@@ -1430,9 +1357,7 @@ mod tests {
         let file_path = dir.path().join("replace.txt");
         std::fs::write(&file_path, "line1\nline2\nline3\nline4\nline5").unwrap();
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         // Replace lines 2-3 with new content
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1440,10 +1365,7 @@ mod tests {
             "from_line": 2,
             "to_line": 3
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         let content = std::fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "line1\nnew2\nnew3\nnew_extra\nline4\nline5");
@@ -1455,9 +1377,7 @@ mod tests {
         let file_path = dir.path().join("replace.txt");
         std::fs::write(&file_path, "aaa\nbbb\nccc").unwrap();
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         // Replace just line 2
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1465,10 +1385,7 @@ mod tests {
             "from_line": 2,
             "to_line": 2
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         let content = std::fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "aaa\nBBB\nccc");
@@ -1480,19 +1397,14 @@ mod tests {
         let file_path = dir.path().join("replace.txt");
         std::fs::write(&file_path, "line1\nline2").unwrap();
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "content": "x",
             "from_line": 5,
             "to_line": 2
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
         assert!(result.output().contains("Invalid line range"));
     }
@@ -1503,17 +1415,12 @@ mod tests {
         let file_path = dir.path().join("overwrite.txt");
         std::fs::write(&file_path, "old content").unwrap();
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "content": "new content"
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "new content");
     }
@@ -1523,14 +1430,9 @@ mod tests {
     #[tokio::test]
     async fn test_file_delete_nonexistent() {
         let dir = tempdir().unwrap();
-        let tool = FileDeleteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = delete_tool(dir.path());
         let args = json!({ "path": dir.path().join("ghost.txt").to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
         assert!(result.output().contains("Error deleting file"));
     }
@@ -1541,14 +1443,9 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, "data").unwrap();
 
-        let tool = FileDeleteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = delete_tool(dir.path());
         let args = json!({ "path": config_path.to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
         assert!(result.output().contains("protected"));
         // File should still exist
@@ -1563,10 +1460,7 @@ mod tests {
 
         let tool = FileListTool;
         let args = json!({ "path": dir.path().to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert_eq!(result.output(), "");
     }
@@ -1576,9 +1470,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let tool = FileListTool;
         let args = json!({ "path": dir.path().join("nope").to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         // Now returns success with empty output since recursive collects all dirs
         assert!(
@@ -1594,10 +1486,7 @@ mod tests {
 
         let tool = FileListTool;
         let args = json!({ "path": dir.path().to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(result.output().contains("[file] file.txt"));
         assert!(result.output().contains("[dir] subdir"));
@@ -1612,10 +1501,7 @@ mod tests {
 
         let tool = FileListTool;
         let args = json!({ "path": dir.path().to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         let output = result.output();
         let lines: Vec<&str> = output.lines().collect();
@@ -1633,18 +1519,13 @@ mod tests {
         let file_path = dir.path().join("lines.txt");
         std::fs::write(&file_path, "alpha\nbeta\ngamma").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 2,
             "to_line": 2
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(result.output().contains("beta"));
         assert!(!result.output().contains("alpha"));
@@ -1659,18 +1540,13 @@ mod tests {
         let file_path = dir.path().join("lines.txt");
         std::fs::write(&file_path, "one\ntwo\nthree").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 1,
             "to_line": 3
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(result.output().contains("one"));
         assert!(result.output().contains("two"));
@@ -1681,18 +1557,13 @@ mod tests {
     #[tokio::test]
     async fn test_read_lines_nonexistent_file() {
         let dir = tempdir().unwrap();
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": dir.path().join("nope.txt").to_str().unwrap(),
             "from_line": 1,
             "to_line": 5
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
         assert!(result.output().contains("Error reading "));
         assert!(result.output().contains("nope.txt"));
@@ -1704,18 +1575,13 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, "secret=true").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": config_path.to_str().unwrap(),
             "from_line": 1,
             "to_line": 1
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
         assert!(result.output().contains("protected"));
     }
@@ -1726,18 +1592,13 @@ mod tests {
         let file_path = dir.path().join("lines.txt");
         std::fs::write(&file_path, "line1\nline2").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 1,
             "to_line": 0
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(!result.is_success());
         assert!(result.output().contains("line numbers must be >= 1"));
     }
@@ -1748,18 +1609,13 @@ mod tests {
         let file_path = dir.path().join("lines.txt");
         std::fs::write(&file_path, "aaa\nbbb\nccc\nddd\neee").unwrap();
 
-        let tool = ReadLinesTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_lines_tool(dir.path());
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "from_line": 3,
             "to_line": 5
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         // Verify line numbers are present and correct
         let output = result.output();
@@ -1778,9 +1634,7 @@ mod tests {
         let file_path = dir.path().join("replace.txt");
         std::fs::write(&file_path, "line1\nline2\nline3").unwrap();
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         // Replace last line
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1788,10 +1642,7 @@ mod tests {
             "from_line": 3,
             "to_line": 3
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         let content = std::fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "line1\nline2\nNEW_LAST");
@@ -1803,9 +1654,7 @@ mod tests {
         let file_path = dir.path().join("replace.txt");
         std::fs::write(&file_path, "line1\nline2\nline3").unwrap();
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         // Replace first line
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1813,10 +1662,7 @@ mod tests {
             "from_line": 1,
             "to_line": 1
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         let content = std::fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "NEW_FIRST\nline2\nline3");
@@ -1827,9 +1673,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("new.txt");
 
-        let tool = FileWriteTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = write_tool(dir.path());
         // Line-range on nonexistent file should use empty content as base
         let args = json!({
             "path": file_path.to_str().unwrap(),
@@ -1837,10 +1681,7 @@ mod tests {
             "from_line": 1,
             "to_line": 1
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         let content = std::fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "inserted");
@@ -1853,18 +1694,13 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "line one\nline two\nline three").unwrap();
 
-        let tool = FileReadTool {
-            protected: make_protected(dir.path()),
-        };
+        let tool = read_tool(dir.path());
         // Use absolute path since there's no working_dir in this test helper
         let args = json!({
             "path": file_path.to_str().unwrap(),
             "show_lines": true
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         // Check output contains line numbers (format may vary slightly)
         assert!(result.output().contains("1") && result.output().contains("line one"));
@@ -1883,10 +1719,7 @@ mod tests {
             "path": dir.path().to_str().unwrap(),
             "recursive": true
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
-
+        let result = run(&tool, args).await;
         assert!(result.is_success());
         assert!(result.output().contains("file1.txt"));
         assert!(result.output().contains("subdir"));
@@ -1903,9 +1736,7 @@ mod tests {
 
         // Without include_hidden (default false)
         let args = json!({ "path": dir.path().to_str().unwrap() });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
         assert!(result.output().contains("visible.txt"));
         assert!(!result.output().contains(".hidden"));
 
@@ -1914,9 +1745,7 @@ mod tests {
             "path": dir.path().to_str().unwrap(),
             "include_hidden": true
         });
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
         assert!(result.output().contains("visible.txt"));
         assert!(result.output().contains(".hidden"));
     }

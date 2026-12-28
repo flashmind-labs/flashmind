@@ -154,24 +154,9 @@ impl ScreenState {
         }
         let removed = entries.len();
         self.lines.splice(entries, lines.iter().cloned());
-        if lines.len() != removed {
-            for fold in &mut self.folds[fold_index + 1..] {
-                fold.start = if lines.len() > removed {
-                    fold.start + (lines.len() - removed)
-                } else {
-                    fold.start - (removed - lines.len())
-                };
-            }
+        for fold in &mut self.folds[fold_index + 1..] {
+            fold.start = fold.start + lines.len() - removed;
         }
-    }
-
-    fn set_tools_expanded(&mut self, expanded: bool) {
-        self.rewrite_folds(|fold| {
-            if !matches!(fold.output, FoldOutput::Reasoning(_)) {
-                fold.expanded = expanded;
-            }
-        });
-        self.tools_expanded = expanded;
     }
 
     fn rewrite_folds(&mut self, mut update: impl FnMut(&mut Fold)) {
@@ -235,7 +220,7 @@ impl Tui {
     }
 
     /// Set the transcript aside so older history can be rendered on its own
-    /// with the usual calls. [`Self::finish_prepend`] puts it back behind
+    /// with the usual calls. [`Self::finish_splice`] puts it back behind
     /// what was rendered.
     pub(crate) fn begin_prepend(&self) -> io::Result<()> {
         let mut state = self.lock_state()?;
@@ -483,7 +468,13 @@ impl Tui {
     /// Switch every tool block in the transcript between collapsed and
     /// expanded output.
     pub fn set_tools_expanded(&self, expanded: bool) -> io::Result<()> {
-        self.lock_state()?.set_tools_expanded(expanded);
+        let mut state = self.lock_state()?;
+        state.rewrite_folds(|fold| {
+            if !matches!(fold.output, FoldOutput::Reasoning(_)) {
+                fold.expanded = expanded;
+            }
+        });
+        state.tools_expanded = expanded;
         Ok(())
     }
 

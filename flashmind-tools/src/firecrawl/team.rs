@@ -19,44 +19,24 @@ impl FirecrawlAccountTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountArgs {
     action: String,
-    #[serde(default)]
     by_api_key: Option<bool>,
-    #[serde(default)]
     endpoint: Option<String>,
-    #[serde(default)]
     limit: Option<u64>,
-    #[serde(default)]
     cursor: Option<String>,
-    #[serde(default)]
     job_id: Option<String>,
-    #[serde(default)]
     rating: Option<String>,
-    #[serde(default)]
     issues: Option<Vec<String>>,
-    #[serde(default)]
     tags: Option<Vec<String>>,
-    #[serde(default)]
     note: Option<String>,
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     valuable_sources: Option<Vec<String>>,
-    #[serde(default)]
     missing_content: Option<Vec<String>>,
-    #[serde(default)]
     query_suggestions: Option<String>,
 }
 
@@ -108,57 +88,20 @@ impl Tool for FirecrawlAccountTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: AccountArgs = ctx.parse_args(self.name())?;
-        let tags = Tags {
-            error: "firecrawl_account",
-            log: "firecrawl_account",
-        };
+        let tags = Tags::new("firecrawl_account");
 
-        let body_text = match args.action.as_str() {
-            "credit_usage" => match self
-                .api
-                .get(
-                    "/team/credit-usage",
-                    &[],
-                    tags,
-                    "GET /team/credit-usage".into(),
-                )
-                .await?
-            {
-                Ok(text) => text,
-                Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-            },
+        let reply = match args.action.as_str() {
+            "credit_usage" => self.api.get("/team/credit-usage", &[], tags).await?,
             "credit_usage_historical" => {
                 let mut query = Vec::new();
                 if let Some(by_key) = args.by_api_key {
                     query.push(("byApiKey", by_key.to_string()));
                 }
-                match self
-                    .api
-                    .get(
-                        "/team/credit-usage/historical",
-                        &query,
-                        tags,
-                        "GET /team/credit-usage/historical".into(),
-                    )
+                self.api
+                    .get("/team/credit-usage/historical", &query, tags)
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
             }
-            "queue_status" => match self
-                .api
-                .get(
-                    "/team/queue-status",
-                    &[],
-                    tags,
-                    "GET /team/queue-status".into(),
-                )
-                .await?
-            {
-                Ok(text) => text,
-                Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-            },
+            "queue_status" => self.api.get("/team/queue-status", &[], tags).await?,
             "activity" => {
                 let mut query = Vec::new();
                 if let Some(ep) = args.endpoint {
@@ -170,23 +113,9 @@ impl Tool for FirecrawlAccountTool {
                 if let Some(cursor) = args.cursor {
                     query.push(("cursor", cursor));
                 }
-                match self
-                    .api
-                    .get("/team/activity", &query, tags, "GET /team/activity".into())
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
+                self.api.get("/team/activity", &query, tags).await?
             }
-            "active_crawls" => match self
-                .api
-                .get("/crawl/active", &[], tags, "GET /crawl/active".into())
-                .await?
-            {
-                Ok(text) => text,
-                Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-            },
+            "active_crawls" => self.api.get("/crawl/active", &[], tags).await?,
             "feedback" => {
                 let mut body = Map::new();
                 insert_opt(&mut body, "endpoint", args.endpoint);
@@ -197,8 +126,7 @@ impl Tool for FirecrawlAccountTool {
                 insert_opt(&mut body, "note", args.note);
                 insert_opt(&mut body, "url", args.url);
                 insert_opt(&mut body, "missingContent", args.missing_content);
-                match self
-                    .api
+                self.api
                     .post(
                         "/feedback",
                         &Value::Object(body),
@@ -206,10 +134,6 @@ impl Tool for FirecrawlAccountTool {
                         "POST /feedback".into(),
                     )
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
             }
             "search_feedback" => {
                 let job_id = args.job_id.ok_or_else(|| {
@@ -224,16 +148,15 @@ impl Tool for FirecrawlAccountTool {
                 insert_opt(&mut body, "missingContent", args.missing_content);
                 insert_opt(&mut body, "querySuggestions", args.query_suggestions);
                 let path = format!("/search/{job_id}/feedback");
-                match self
-                    .api
+                self.api
                     .post(&path, &Value::Object(body), tags, format!("POST {path}"))
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
             }
             other => anyhow::bail!("firecrawl_account: unsupported action '{other}'"),
+        };
+        let body_text = match reply {
+            Ok(text) => text,
+            Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
         };
 
         let val: Value = serde_json::from_str(&body_text)
@@ -279,7 +202,9 @@ mod tests {
         ])
         .await;
 
-        let tool = FirecrawlAccountTool::with_base_url("key".into(), server.base_url);
+        let tool = FirecrawlAccountTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
 
         let r1 = crate::tests::execute_tool(&tool, "c1", json!({"action": "credit_usage"}))
             .await

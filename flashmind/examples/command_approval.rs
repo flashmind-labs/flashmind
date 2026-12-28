@@ -127,51 +127,12 @@ async fn main() {
 
     // First turn: the LLM calls `exec` with a command not in the allow-list.
     // The stream yields an Interrupt event and stops.
-    let mut pending_approval: Option<(String, String)> = None;
-    {
-        let cancel = CancellationToken::new();
-        let s = agent.start(
-            &mut conversation,
-            cancel,
-            AgentInput::user("List files in /tmp"),
-            None,
-        );
-        tokio::pin!(s);
-
-        while let Some(event) = s.next().await {
-            match event {
-                AgentEvent::TextDelta(t) => print!("{t}"),
-                AgentEvent::ToolStart {
-                    name, humanized, ..
-                } => println!("[tool:start] {name} — {humanized}"),
-                AgentEvent::ToolResult {
-                    name,
-                    output,
-                    success,
-                    ..
-                } => println!("[tool:done]  {name} → {output} (ok={success})"),
-                AgentEvent::Interrupted {
-                    tool_call_id,
-                    payload,
-                    ..
-                } => {
-                    if let Some(approval) = payload
-                        .as_ref()
-                        .and_then(|p| p.as_any().downcast_ref::<CommandApproval>())
-                    {
-                        println!(
-                            "[interrupt]  Command '{}' needs approval — auto-approving.",
-                            approval.command
-                        );
-                        pending_approval = Some((tool_call_id.clone(), approval.command.clone()));
-                    }
-                }
-                AgentEvent::Done(resp) => println!("\n\n[done] {resp}"),
-                _ => {}
-            }
-        }
-    }
-    // Stream dropped — borrows released.
+    let pending_approval = run_turn(
+        &mut agent,
+        &mut conversation,
+        AgentInput::user("List files in /tmp"),
+    )
+    .await;
 
     // Handle the approval: add pattern to allow-list, inject tool result, resume.
     if let Some((tool_call_id, command)) = pending_approval {
@@ -183,25 +144,51 @@ async fn main() {
 
         println!("\n--- Resuming after approval ---\n");
 
-        let cancel = CancellationToken::new();
-        let s = agent.start(&mut conversation, cancel, AgentInput::Resume, None);
-        tokio::pin!(s);
+        run_turn(&mut agent, &mut conversation, AgentInput::Resume).await;
+    }
+}
 
-        while let Some(event) = s.next().await {
-            match event {
-                AgentEvent::TextDelta(t) => print!("{t}"),
-                AgentEvent::ToolStart {
-                    name, humanized, ..
-                } => println!("[tool:start] {name} — {humanized}"),
-                AgentEvent::ToolResult {
-                    name,
-                    output,
-                    success,
-                    ..
-                } => println!("[tool:done]  {name} → {output} (ok={success})"),
-                AgentEvent::Done(resp) => println!("\n\n[done] {resp}"),
-                _ => {}
+/// Print one turn. Returns the call ID and command of an interrupted call.
+async fn run_turn(
+    agent: &mut Agent,
+    conversation: &mut Conversation,
+    input: AgentInput,
+) -> Option<(String, String)> {
+    let mut pending_approval = None;
+    let s = agent.start(conversation, CancellationToken::new(), input, None);
+    tokio::pin!(s);
+
+    while let Some(event) = s.next().await {
+        match event {
+            AgentEvent::TextDelta(t) => print!("{t}"),
+            AgentEvent::ToolStart {
+                name, humanized, ..
+            } => println!("[tool:start] {name} — {humanized}"),
+            AgentEvent::ToolResult {
+                name,
+                output,
+                success,
+                ..
+            } => println!("[tool:done]  {name} → {output} (ok={success})"),
+            AgentEvent::Interrupted {
+                tool_call_id,
+                payload,
+                ..
+            } => {
+                if let Some(approval) = payload
+                    .as_ref()
+                    .and_then(|p| p.as_any().downcast_ref::<CommandApproval>())
+                {
+                    println!(
+                        "[interrupt]  Command '{}' needs approval — auto-approving.",
+                        approval.command
+                    );
+                    pending_approval = Some((tool_call_id, approval.command.clone()));
+                }
             }
+            AgentEvent::Done(resp) => println!("\n\n[done] {resp}"),
+            _ => {}
         }
     }
+    pending_approval
 }

@@ -277,7 +277,7 @@ impl Updates {
     }
 }
 
-fn chunk(text: &str) -> ContentChunk {
+pub(super) fn chunk(text: &str) -> ContentChunk {
     ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
 }
 
@@ -293,7 +293,7 @@ fn notice(text: &str) -> ContentChunk {
     chunk
 }
 
-fn text_content(text: &str) -> ToolCallContent {
+pub(super) fn text_content(text: &str) -> ToolCallContent {
     ToolCallContent::from(ContentBlock::Text(TextContent::new(text)))
 }
 

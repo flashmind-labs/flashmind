@@ -104,12 +104,8 @@ async fn transcribe(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
     use crate::http::http_client_builder;
+    use crate::test_server::serve_one;
 
     use super::*;
 
@@ -135,63 +131,9 @@ mod tests {
         }
     }
 
-    async fn read_body(stream: &mut TcpStream) -> Value {
-        let mut bytes = Vec::new();
-        let mut buffer = [0; 4096];
-        let body_start = loop {
-            let count = stream.read(&mut buffer).await.unwrap();
-            assert_ne!(count, 0, "request must contain headers");
-            bytes.extend_from_slice(&buffer[..count]);
-            assert!(bytes.len() < 65536, "test request must be bounded");
-            if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                break end + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&bytes[..body_start]);
-        let length: usize = headers
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length: ")
-                    .map(str::to_owned)
-            })
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(length < 65536, "test body must be bounded");
-        while bytes.len() - body_start < length {
-            let count = stream.read(&mut buffer).await.unwrap();
-            assert_ne!(count, 0, "request must contain its full body");
-            bytes.extend_from_slice(&buffer[..count]);
-        }
-        let body: Value = serde_json::from_slice(&bytes[body_start..]).unwrap();
-        body
-    }
-
     #[tokio::test]
     async fn forwards_options_and_preserves_the_complete_response() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let body = read_body(&mut stream).await;
-            assert_eq!(
-                body,
-                json!({
-                    "model": "example/transcribe",
-                    "input_audio": {"data": STANDARD.encode(b"example audio"), "format":"mp3"},
-                    "language": "en",
-                    "response_format": "verbose_json",
-                    "timestamp_granularities": ["segment", "word"],
-                    "provider": {"options": {"azure": {"diarization": {"enabled": true}}}},
-                })
-            );
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{TRANSCRIPT}",
-                TRANSCRIPT.len(),
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
-        };
+        let server = serve_one(200, "application/json", TRANSCRIPT.into()).await;
         let client = http_client_builder().no_proxy().build().unwrap();
         let options = TranscriptionOptions {
             timestamp_granularities: vec![
@@ -204,15 +146,20 @@ mod tests {
             .unwrap(),
             ..Default::default()
         };
-        let (_, response) = tokio::join!(
-            server,
-            transcribe(
-                client.post(format!("http://{address}/")),
-                request(),
-                options
-            ),
+        let response = transcribe(client.post(&server.url), request(), options)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.request().await.body,
+            json!({
+                "model": "example/transcribe",
+                "input_audio": {"data": STANDARD.encode(b"example audio"), "format":"mp3"},
+                "language": "en",
+                "response_format": "verbose_json",
+                "timestamp_granularities": ["segment", "word"],
+                "provider": {"options": {"azure": {"diarization": {"enabled": true}}}},
+            })
         );
-        let response = response.unwrap();
         assert_eq!(response.text, "Hello. Hi.");
         assert_eq!(
             serde_json::to_value(response).unwrap(),
@@ -222,27 +169,20 @@ mod tests {
 
     #[tokio::test]
     async fn reports_provider_errors_without_falling_back_to_plain_text() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let body = read_body(&mut stream).await;
-            assert_eq!(body["response_format"], "verbose_json");
-            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 24\r\nConnection: close\r\n\r\nverbose_json unsupported").await.unwrap();
-        };
+        let server = serve_one(400, "text/plain", "verbose_json unsupported".into()).await;
         let client = http_client_builder().no_proxy().build().unwrap();
-        let (_, response) = tokio::join!(
-            server,
-            transcribe(
-                client.post(format!("http://{address}/")),
-                request(),
-                TranscriptionOptions {
-                    verbose_json: true,
-                    ..Default::default()
-                },
-            )
+        let options = TranscriptionOptions {
+            verbose_json: true,
+            ..Default::default()
+        };
+        let error = transcribe(client.post(&server.url), request(), options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            server.request().await.body["response_format"],
+            "verbose_json"
         );
-        let error = response.unwrap_err().to_string();
         assert!(error.contains("400 Bad Request"), "{error}");
         assert!(error.contains("verbose_json unsupported"), "{error}");
     }

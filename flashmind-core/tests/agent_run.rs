@@ -1,90 +1,19 @@
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use flashmind_core::{
     Agent, AgentRun, CancellationToken, Checkpoint, Conversation, ConversationEntry, RunBoundary,
 };
-use flashmind_types::tool::ToolResult;
 use flashmind_types::{
     AgentEvent, AgentInput, CompletionRequest, CompletionStream, FinishReason, LlmProvider,
-    Message, Provider, StreamEvent, TokenUsage, Tool, ToolCall, ToolContext, ToolRegistry,
+    Message, Provider, StreamEvent, TokenUsage, ToolCall,
 };
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 
-struct ScriptedProvider {
-    responses: Mutex<VecDeque<Vec<StreamEvent>>>,
-    requests: Mutex<Vec<CompletionRequest>>,
-}
+use common::setup;
 
-#[async_trait]
-impl LlmProvider for ScriptedProvider {
-    fn name(&self) -> &str {
-        "example"
-    }
-
-    fn provider(&self) -> Provider {
-        Provider::Ollama
-    }
-
-    fn complete(&self, request: CompletionRequest) -> CompletionStream {
-        self.requests.lock().unwrap().push(request);
-        let response = self
-            .responses
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("The test supplies every expected model response.");
-        Box::pin(stream::iter(response.into_iter().map(Ok)))
-    }
-}
-
-struct ChangeTool(Arc<Mutex<Vec<Value>>>);
-
-#[async_trait]
-impl Tool for ChangeTool {
-    fn name(&self) -> &str {
-        "change"
-    }
-
-    fn description(&self) -> &str {
-        "Change example state."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({"type": "object", "properties": {"text": {"type": "string"}}})
-    }
-
-    async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        self.0.lock().unwrap().push(ctx.args);
-        Ok(ToolResult::success(
-            ctx.tool_call_id,
-            "Changed example state.",
-        ))
-    }
-}
-
-struct Setup {
-    agent: Agent,
-    provider: Arc<ScriptedProvider>,
-    executed: Arc<Mutex<Vec<Value>>>,
-}
-
-fn setup(responses: Vec<Vec<StreamEvent>>) -> Setup {
-    let provider = Arc::new(ScriptedProvider {
-        responses: Mutex::new(responses.into()),
-        requests: Mutex::new(Vec::new()),
-    });
-    let executed = Arc::new(Mutex::new(Vec::new()));
-    let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(ChangeTool(executed.clone())));
-    Setup {
-        agent: Agent::builder(provider.clone()).tools(tools).build_sync(),
-        provider,
-        executed,
-    }
-}
+mod common;
 
 struct Step {
     events: Vec<AgentEvent>,

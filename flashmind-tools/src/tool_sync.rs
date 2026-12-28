@@ -8,7 +8,7 @@ use crate::mcp::session::{ServerInstructions, SessionMcp, SessionServerConfig};
 use anyhow::Result;
 #[cfg(feature = "mcp")]
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use flashmind_types::{Tool, tool::ToolRegistry};
 #[cfg(any(feature = "subagent", feature = "js"))]
@@ -17,7 +17,11 @@ use tokio::sync::RwLock;
 #[cfg(feature = "mcp")]
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::builder::PendingTools;
+/// Shared queue for tools that should be registered on the next sync.
+///
+/// Used by auth tools (Google, Outlook) to dynamically add service tools
+/// after a successful OAuth flow.
+pub type PendingTools = Arc<Mutex<Vec<Arc<dyn Tool>>>>;
 
 // ---------------------------------------------------------------------------
 

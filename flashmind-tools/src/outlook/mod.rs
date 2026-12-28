@@ -12,9 +12,9 @@ pub mod mail;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::RwLock;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, warn};
 
 use serde::Deserialize;
@@ -71,6 +71,27 @@ pub struct OutlookConfig {
     pub token_path: PathBuf,
 }
 
+/// Scopes the registered tools ask for when the config names none.
+pub(crate) fn scopes(readonly: bool) -> &'static [&'static str] {
+    if readonly {
+        &[
+            "offline_access",
+            "Mail.Read",
+            "Calendars.Read",
+            "Contacts.Read",
+        ]
+    } else {
+        &[
+            "offline_access",
+            "Mail.Read",
+            "Mail.Send",
+            "Calendars.ReadWrite",
+            "Contacts.Read",
+            "Contacts.ReadWrite",
+        ]
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
@@ -82,7 +103,7 @@ pub struct OutlookClient {
     http: Client,
     credentials: auth::OutlookCredentials,
     token_path: PathBuf,
-    token: RwLock<Option<CachedToken>>,
+    token: AsyncMutex<Option<CachedToken>>,
 }
 
 impl OutlookClient {
@@ -101,21 +122,12 @@ impl OutlookClient {
             http: http_client(),
             credentials,
             token_path: config.token_path,
-            token: RwLock::new(cached),
+            token: AsyncMutex::new(cached),
         })
     }
 
     async fn access_token(&self) -> Result<String> {
-        {
-            let guard = self.token.read().await;
-            if let Some(tok) = guard.as_ref()
-                && !tok.is_expired()
-            {
-                return Ok(tok.access_token.clone());
-            }
-        }
-
-        let mut guard = self.token.write().await;
+        let mut guard = self.token.lock().await;
         if let Some(tok) = guard.as_ref()
             && !tok.is_expired()
         {
@@ -187,85 +199,58 @@ impl OutlookClient {
 
     async fn batch_post<B: Serialize, T: DeserializeOwned>(&self, body: &B) -> Result<T> {
         const BATCH_URL: &str = "https://graph.microsoft.com/v1.0/$batch";
-        let token = self.access_token().await?;
-
         let resp = self
-            .http
-            .post(BATCH_URL)
-            .bearer_auth(&token)
-            .json(body)
-            .send()
+            .send(reqwest::Method::POST, BATCH_URL, Some(body))
             .await?;
-
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            debug!("got 401, forcing token refresh and retrying");
-            {
-                let mut guard = self.token.write().await;
-                *guard = None;
-            }
-            let new_token = self.access_token().await?;
-            let retry_resp = self
-                .http
-                .post(BATCH_URL)
-                .bearer_auth(&new_token)
-                .json(body)
-                .send()
-                .await?;
-            let status = retry_resp.status();
-            let text = retry_resp.text().await?;
-            if !status.is_success() {
-                bail!("Microsoft Graph API error ({}): {}", status, text);
-            }
-            return serde_json::from_str(&text).context("parsing Graph API batch response");
-        }
-
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            bail!("Microsoft Graph API error ({}): {}", status, text);
-        }
+        let text = Self::check(resp).await?.text().await?;
         serde_json::from_str(&text).context("parsing Graph API batch response")
     }
 
     /// Send an authenticated DELETE request (expects 204 No Content on success).
     pub async fn delete(&self, path: &str) -> Result<()> {
-        let token = self.access_token().await?;
-        let url = format!("{BASE_URL}/{path}");
-
         let resp = self
-            .http
-            .request(reqwest::Method::DELETE, &url)
-            .bearer_auth(&token)
-            .send()
+            .send(
+                reqwest::Method::DELETE,
+                &format!("{BASE_URL}/{path}"),
+                None::<&()>,
+            )
             .await?;
+        Self::check(resp).await?;
+        Ok(())
+    }
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            debug!("got 401, forcing token refresh and retrying");
-            {
-                let mut guard = self.token.write().await;
-                *guard = None;
+    /// Send an authenticated request, retrying once with a new token after a 401.
+    async fn send<B: Serialize>(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        body: Option<&B>,
+    ) -> Result<Response> {
+        let build = |token: String| {
+            let req = self.http.request(method.clone(), url).bearer_auth(token);
+            match body {
+                Some(body) => req.json(body),
+                None => req,
             }
-            let new_token = self.access_token().await?;
-            let retry_resp = self
-                .http
-                .request(reqwest::Method::DELETE, &url)
-                .bearer_auth(&new_token)
-                .send()
-                .await?;
-            let status = retry_resp.status();
-            if !status.is_success() && status != reqwest::StatusCode::NO_CONTENT {
-                let text = retry_resp.text().await?;
-                bail!("Microsoft Graph API error ({}): {}", status, text);
-            }
-            return Ok(());
+        };
+
+        let resp = build(self.access_token().await?).send().await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp);
         }
+        debug!("got 401, forcing token refresh and retrying");
+        *self.token.lock().await = None;
+        Ok(build(self.access_token().await?).send().await?)
+    }
 
+    /// Return `resp` on success, or an error with its status and body.
+    async fn check(resp: Response) -> Result<Response> {
         let status = resp.status();
-        if !status.is_success() && status != reqwest::StatusCode::NO_CONTENT {
+        if !status.is_success() {
             let text = resp.text().await?;
             bail!("Microsoft Graph API error ({}): {}", status, text);
         }
-        Ok(())
+        Ok(resp)
     }
 
     async fn request<B: Serialize, T: DeserializeOwned>(
@@ -274,41 +259,10 @@ impl OutlookClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<T> {
-        let token = self.access_token().await?;
-        let url = format!("{BASE_URL}/{path}");
-
-        let mut req = self.http.request(method.clone(), &url).bearer_auth(&token);
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-
-        let resp = req.send().await?;
-
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            debug!("got 401, forcing token refresh and retrying");
-            {
-                let mut guard = self.token.write().await;
-                *guard = None;
-            }
-            let new_token = self.access_token().await?;
-            let mut retry = self.http.request(method, &url).bearer_auth(&new_token);
-            if let Some(b) = body {
-                retry = retry.json(b);
-            }
-            let retry_resp = retry.send().await?;
-            let status = retry_resp.status();
-            let text = retry_resp.text().await?;
-            if !status.is_success() {
-                bail!("Microsoft Graph API error ({}): {}", status, text);
-            }
-            return serde_json::from_str(&text).context("parsing Graph API response");
-        }
-
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            bail!("Microsoft Graph API error ({}): {}", status, text);
-        }
+        let resp = self
+            .send(method, &format!("{BASE_URL}/{path}"), body)
+            .await?;
+        let text = Self::check(resp).await?.text().await?;
         serde_json::from_str(&text).context("parsing Graph API response")
     }
 }
@@ -327,7 +281,7 @@ impl OutlookClient {
             http: http_client(),
             credentials,
             token_path: "/dev/null".into(),
-            token: RwLock::new(None),
+            token: AsyncMutex::new(None),
         }
     }
 }

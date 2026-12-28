@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use reqwest::{Client, Method, Response};
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::fs::{self, File};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -79,7 +79,8 @@ pub struct RigOptions {
 }
 
 /// The kind of character to rig.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RigBody {
     /// A humanoid.
     #[default]
@@ -88,32 +89,15 @@ pub enum RigBody {
     Quadruped,
 }
 
-impl RigBody {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Biped => "biped",
-            Self::Quadruped => "quadruped",
-        }
-    }
-}
-
 /// Quality tier of a Meshy text-to-motion clip.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum MotionMode {
     /// Higher quality, 10 credits.
     #[default]
     Prime,
     /// Faster and cheaper, 3 credits.
     Swift,
-}
-
-impl MotionMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Prime => "prime",
-            Self::Swift => "swift",
-        }
-    }
 }
 
 /// The character to animate.
@@ -516,7 +500,7 @@ impl ThreeDClient {
             consumed = task.consumed_credits;
             (key, source) = ("input_task_id", task.id);
         }
-        let mut body = json!({key: source, "animation_type": options.body.as_str()});
+        let mut body = json!({key: source, "animation_type": options.body});
         if let Some(height) = options.height_meters {
             body["height_meters"] = json!(height);
         }
@@ -579,7 +563,7 @@ impl ThreeDClient {
                 let clip = json!({
                     "prompt": request.prompt,
                     "duration": request.duration_seconds,
-                    "mode": request.mode.as_str(),
+                    "mode": request.mode,
                 });
                 let clip = self.meshy_run("text-to-motion", clip, &mut on_task).await?;
                 consumed = consumed

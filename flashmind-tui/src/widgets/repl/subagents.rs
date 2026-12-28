@@ -69,7 +69,7 @@ impl Repl<'_> {
         };
         let infos = source.list();
         if infos.is_empty() {
-            self.toast = Some(("No active subagents".into(), self.tick));
+            self.show_toast("No active subagents");
             return Ok(());
         }
         let picker = ChoicePicker::new("Subagents".into(), infos.iter().map(choice).collect())
@@ -146,11 +146,11 @@ impl Repl<'_> {
                             Ok(()) => "Model change queued for the next request".into(),
                             Err(error) => error,
                         };
-                        repl.toast = Some((message, repl.tick));
+                        repl.show_toast(message);
                     }
                     KeyAction::Submit { text, images } => match source.send(*id, &text, images) {
                         Ok(()) => repl.pending_inputs.push_back((text, Vec::new())),
-                        Err(error) => repl.toast = Some((error, repl.tick)),
+                        Err(error) => repl.show_toast(error),
                     },
                     KeyAction::ClearScreen => repl.clear_screen()?,
                     _ => {}

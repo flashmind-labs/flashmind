@@ -26,8 +26,9 @@ use flashmind_tui::widgets::{ChoiceOption, ChoicePicker};
 use flashmind_types::{CompletionRequest, LlmProvider, Message, Model, ReasoningLevel};
 
 use crate::config::Config;
-use crate::interactive::{ModelChoice, apply_model, complete_text, slash_commands};
+use crate::interactive::slash_commands;
 use crate::paths::config_dir;
+use crate::provider::{ModelChoice, apply_model, complete_text};
 use crate::setup::run_choice;
 
 // ---------------------------------------------------------------------------

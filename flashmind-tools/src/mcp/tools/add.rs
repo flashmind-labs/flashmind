@@ -93,13 +93,6 @@ impl Tool for McpAddTool {
         validate_transport_args(&ctx.args)?;
         let args: McpAddArgs = ctx.parse_args(self.name())?;
 
-        if args.command.is_none() && args.url.is_none() {
-            return Ok(ToolResult::failure(
-                ctx.tool_call_id,
-                "Must provide either 'command' or 'url'",
-            ));
-        }
-
         let config = McpServerConfig {
             name: args.name.clone(),
             command: args.command,

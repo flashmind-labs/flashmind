@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::mem::take;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,7 +10,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use toml_edit::{Item, Table, Value};
+use toml_edit::{Item, Table};
 use url::Url;
 use uuid::Uuid;
 
@@ -246,19 +245,7 @@ fn ensure_table<'a>(parent: &'a mut Table, name: &str) -> Result<&'a mut Table> 
     let (mut key, item) = parent
         .get_key_value_mut(name)
         .context("missing configuration table")?;
-    if let Item::Value(Value::InlineTable(inline)) = item {
-        let prefix = key.leaf_decor().prefix().cloned();
-        let suffix = inline.decor().suffix().cloned();
-        let mut table = take(inline).into_table();
-        key.leaf_decor_mut().clear();
-        if let Some(prefix) = prefix {
-            table.decor_mut().set_prefix(prefix);
-        }
-        if let Some(suffix) = suffix {
-            table.decor_mut().set_suffix(suffix);
-        }
-        *item = Item::Table(table);
-    }
+    crate::config::expand_inline_table(&mut key, item);
     item.as_table_mut()
         .with_context(|| format!("{name} must be a table"))
 }

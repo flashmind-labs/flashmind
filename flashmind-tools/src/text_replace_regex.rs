@@ -211,6 +211,12 @@ mod tests {
         }
     }
 
+    async fn run(tool: &dyn Tool, args: Value) -> ToolResult {
+        crate::tests::execute_tool(tool, "test-id", args)
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn test_basic_regex_replace_all() {
         let dir = tempdir().unwrap();
@@ -224,9 +230,7 @@ mod tests {
             "replacement": "qux"
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(
             result.is_success(),
@@ -254,9 +258,7 @@ mod tests {
             "count": 2
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(
             result.is_success(),
@@ -280,9 +282,7 @@ mod tests {
             "replacement": "$3/$2/$1"
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(
             result.is_success(),
@@ -309,9 +309,7 @@ mod tests {
             "count": 1
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(
             result.is_success(),
@@ -337,9 +335,7 @@ mod tests {
             "replacement": "NUM"
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(!result.is_success());
         assert!(result.output().contains("Pattern not found"));
@@ -359,9 +355,7 @@ mod tests {
             "replacement": "x"
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(!result.is_success());
         assert!(result.output().contains("Invalid regex pattern"));
@@ -380,9 +374,7 @@ mod tests {
             "replacement": "new_value"
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(!result.is_success());
         assert!(result.output().contains("protected"));
@@ -410,9 +402,7 @@ mod tests {
             "replacement": "FOO"
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(
             result.is_success(),
@@ -441,9 +431,7 @@ mod tests {
             "count": 10
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(
             result.is_success(),
@@ -466,9 +454,7 @@ mod tests {
             "replacement": "bar"
         });
 
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = run(&tool, args).await;
 
         assert!(!result.is_success());
         assert!(result.output().contains("Error reading file"));

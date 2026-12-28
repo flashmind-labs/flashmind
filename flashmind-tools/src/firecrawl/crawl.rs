@@ -8,9 +8,10 @@ use crate::search_cache::{CachedResult, SearchCacheRef};
 use flashmind_types::event::Source;
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
-use super::client::{FirecrawlApi, PollOutcome, ScrapeMetadata, Tags, insert_opt};
-
-const MAX_PAGINATION_PAGES: usize = 20;
+use super::client::{
+    FirecrawlApi, PagesStatus, PollOutcome, ScrapeMetadata, Tags, cached_page, insert_opt,
+    page_sources, push_pages,
+};
 
 // ============================================================================
 // Web Crawl (POST /v2/crawl + GET /v2/crawl/{id})
@@ -29,22 +30,6 @@ impl WebCrawlTool {
             cache,
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String, cache: SearchCacheRef) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-            cache,
-        }
-    }
-
-    async fn fetch_errors(&self, id: &str, tags: Tags) -> String {
-        let path = format!("/crawl/{id}/errors");
-        match self.api.get(&path, &[], tags, format!("GET {path}")).await {
-            Ok(Ok(text)) if !text.trim().is_empty() => format!(" Details: {text}"),
-            _ => String::new(),
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -52,29 +37,17 @@ impl WebCrawlTool {
 struct CrawlArgs {
     url: String,
     limit: Option<u64>,
-    #[serde(default)]
     prompt: Option<String>,
-    #[serde(default)]
     include_paths: Option<Vec<String>>,
-    #[serde(default)]
     exclude_paths: Option<Vec<String>>,
-    #[serde(default)]
     max_discovery_depth: Option<u64>,
-    #[serde(default)]
     sitemap: Option<String>,
-    #[serde(default)]
     ignore_query_parameters: Option<bool>,
-    #[serde(default)]
     crawl_entire_domain: Option<bool>,
-    #[serde(default)]
     allow_external_links: Option<bool>,
-    #[serde(default)]
     allow_subdomains: Option<bool>,
-    #[serde(default)]
     delay: Option<f64>,
-    #[serde(default)]
     max_concurrency: Option<u64>,
-    #[serde(default)]
     scrape_options: Option<Value>,
 }
 
@@ -87,20 +60,8 @@ struct CrawlStartResponse {
 }
 
 #[derive(Deserialize)]
-struct CrawlStatusResponse {
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    next: Option<String>,
-    #[serde(default)]
-    data: Vec<CrawlPage>,
-}
-
-#[derive(Deserialize)]
 struct CrawlPage {
-    #[serde(default)]
     markdown: Option<String>,
-    #[serde(default)]
     metadata: Option<ScrapeMetadata>,
 }
 
@@ -148,10 +109,7 @@ impl Tool for WebCrawlTool {
 
         tracing::debug!(url = %args.url, limit, "web_crawl: starting crawl");
 
-        let tags = Tags {
-            error: "web_crawl",
-            log: "web_crawl",
-        };
+        let tags = Tags::new("web_crawl");
         let mut body = Map::new();
         body.insert("url".into(), json!(args.url));
         body.insert("limit".into(), json!(limit));
@@ -197,6 +155,7 @@ impl Tool for WebCrawlTool {
 
         tracing::debug!(crawl_id = %start.id, "web_crawl: job submitted, polling");
 
+        let job = format!("/crawl/{}", start.id);
         let status_resp = match self
             .api
             .poll(
@@ -204,13 +163,13 @@ impl Tool for WebCrawlTool {
                 &start.id,
                 tags,
                 ctx.cancel_token(),
-                |r: &CrawlStatusResponse| &r.status,
+                |r: &PagesStatus<CrawlPage>| &r.status,
             )
             .await?
         {
             PollOutcome::Completed(status_resp) => status_resp,
             PollOutcome::Failed(_) => {
-                let err_detail = self.fetch_errors(&start.id, tags).await;
+                let err_detail = self.api.job_errors(&job, tags).await;
                 tracing::error!(crawl_id = %start.id, "web_crawl: crawl failed");
                 return Ok(ToolResult::failure(
                     ctx.tool_call_id,
@@ -233,75 +192,27 @@ impl Tool for WebCrawlTool {
             }
         };
 
-        let mut pages = status_resp.data;
-        let mut next = status_resp.next;
-        let mut hops = 0usize;
-        while let Some(next_url) = next.take() {
-            if hops >= MAX_PAGINATION_PAGES || pages.len() >= limit as usize {
-                break;
-            }
-            hops += 1;
-            let detail = format!("GET /crawl/{} page={}", start.id, hops + 1);
-            match self.api.get_next_url(&next_url, tags, detail).await {
-                Ok(Ok(page_text)) => {
-                    match serde_json::from_str::<CrawlStatusResponse>(&page_text) {
-                        Ok(more) => {
-                            pages.extend(more.data);
-                            next = more.next;
-                        }
-                        Err(e) => {
-                            tracing::warn!(err = %e, "web_crawl: failed to parse paginated crawl page");
-                            break;
-                        }
-                    }
-                }
-                Ok(Err(msg)) => {
-                    tracing::warn!(msg = %msg, "web_crawl: pagination request rejected");
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(err = %e, "web_crawl: pagination request failed");
-                    break;
-                }
-            }
-        }
+        let pages = self
+            .api
+            .collect_pages(&job, status_resp, limit as usize, tags, "crawl page")
+            .await;
 
         tracing::debug!(pages = pages.len(), "web_crawl: completed");
 
-        let cached: Vec<CachedResult> = pages
-            .iter()
+        let pages: Vec<CachedResult> = pages
+            .into_iter()
             .map(|p| {
-                let title = p
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.title.clone())
-                    .unwrap_or_else(|| "Untitled".into());
-                let url = p
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.source_url.clone().or_else(|| m.url.clone()))
-                    .unwrap_or_else(|| "unknown".into());
-                CachedResult {
-                    title,
-                    url,
-                    description: p.metadata.as_ref().and_then(|m| m.description.clone()),
-                    markdown: p.markdown.clone(),
-                }
+                let description = p.metadata.as_ref().and_then(|m| m.description.clone());
+                cached_page(p.metadata.as_ref(), description, p.markdown)
             })
             .collect();
-
-        let sources: Vec<Source> = cached
-            .iter()
-            .filter(|c| c.url != "unknown")
-            .take(20)
-            .map(|c| Source {
-                url: c.url.clone(),
-                title: Some(c.title.clone()),
-            })
-            .collect();
-
-        let cache_id = self.cache.write().await.store_crawl(&args.url, cached);
-        let output = format_crawl_results_truncated(&pages, &cache_id);
+        let sources = page_sources(&pages);
+        let cache_id = self
+            .cache
+            .write()
+            .await
+            .store_crawl(&args.url, pages.clone());
+        let output = format_crawl_results(&pages, &cache_id);
 
         Ok(ToolResult::success(ctx.tool_call_id, output).with_sources(sources))
     }
@@ -312,9 +223,7 @@ impl Tool for WebCrawlTool {
     }
 }
 
-fn format_crawl_results_truncated(pages: &[CrawlPage], cache_id: &str) -> String {
-    const MAX_BODY_LINES: usize = 100;
-
+fn format_crawl_results(pages: &[CachedResult], cache_id: &str) -> String {
     if pages.is_empty() {
         return "No pages crawled.".into();
     }
@@ -323,38 +232,7 @@ fn format_crawl_results_truncated(pages: &[CrawlPage], cache_id: &str) -> String
         "# Crawl Results ({} pages, id: {cache_id}, use web_search_read to access full content)\n\n",
         pages.len()
     );
-
-    for (i, page) in pages.iter().enumerate() {
-        if i > 0 {
-            output.push_str("\n\n---\n\n");
-        }
-
-        let title = page
-            .metadata
-            .as_ref()
-            .and_then(|m| m.title.as_deref())
-            .unwrap_or("Untitled");
-        let url = page
-            .metadata
-            .as_ref()
-            .and_then(|m| m.source_url.as_deref().or(m.url.as_deref()))
-            .unwrap_or("unknown");
-
-        output.push_str(&format!("## {title} ({url})\n\n"));
-
-        if let Some(ref md) = page.markdown {
-            let lines: Vec<&str> = md.lines().collect();
-            if lines.len() > MAX_BODY_LINES {
-                let truncated: String = lines[..MAX_BODY_LINES].join("\n");
-                output.push_str(&format!(
-                    "{truncated}\n---\n[truncated ({} lines total). Use web_search_read(id=\"{cache_id}\", index={i}) for full content]",
-                    lines.len()
-                ));
-            } else {
-                output.push_str(md);
-            }
-        }
-    }
+    push_pages(&mut output, pages, cache_id);
     output
 }
 
@@ -373,34 +251,19 @@ impl WebMapTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MapArgs {
     url: String,
-    #[serde(default)]
     search: Option<String>,
-    #[serde(default)]
     limit: Option<u64>,
-    #[serde(default)]
     sitemap: Option<String>,
-    #[serde(default)]
     include_subdomains: Option<bool>,
-    #[serde(default)]
     ignore_query_parameters: Option<bool>,
-    #[serde(default)]
     ignore_cache: Option<bool>,
-    #[serde(default)]
     timeout: Option<u64>,
-    #[serde(default)]
     location: Option<Value>,
 }
 
@@ -408,7 +271,6 @@ struct MapArgs {
 struct MapResponse {
     #[serde(default)]
     success: bool,
-    #[serde(default)]
     warning: Option<String>,
     #[serde(default)]
     links: Vec<MapLink>,
@@ -418,9 +280,7 @@ struct MapResponse {
 struct MapLink {
     #[serde(default)]
     url: String,
-    #[serde(default)]
     title: Option<String>,
-    #[serde(default)]
     description: Option<String>,
 }
 
@@ -476,10 +336,7 @@ impl Tool for WebMapTool {
         insert_opt(&mut body, "timeout", args.timeout);
         insert_opt(&mut body, "location", args.location);
 
-        let tags = Tags {
-            error: "web_map",
-            log: "web_map",
-        };
+        let tags = Tags::new("web_map");
         let detail = format!("POST /map url={} limit={}", args.url, limit);
         let body_text = match self
             .api
@@ -596,19 +453,18 @@ mod tests {
 
     #[test]
     fn test_format_crawl_empty_and_results() {
-        assert_eq!(
-            format_crawl_results_truncated(&[], "c_000001"),
-            "No pages crawled."
-        );
-        let pages = vec![CrawlPage {
-            markdown: Some("# Hello\nWorld".into()),
-            metadata: Some(ScrapeMetadata {
-                source_url: Some("https://example.com".into()),
-                title: Some("Example".into()),
-                ..Default::default()
-            }),
-        }];
-        let result = format_crawl_results_truncated(&pages, "c_000001");
+        assert_eq!(format_crawl_results(&[], "c_000001"), "No pages crawled.");
+        let metadata = ScrapeMetadata {
+            source_url: Some("https://example.com".into()),
+            title: Some("Example".into()),
+            ..Default::default()
+        };
+        let pages = [cached_page(
+            Some(&metadata),
+            None,
+            Some("# Hello\nWorld".into()),
+        )];
+        let result = format_crawl_results(&pages, "c_000001");
         assert!(result.contains("Example"));
         assert!(result.contains("https://example.com"));
         assert!(result.contains("# Hello"));
@@ -625,7 +481,7 @@ mod tests {
                 "metadata": {"title": ["Main Title", "Alt Title"], "sourceURL": "https://example.com"}
             }]
         }"#;
-        let resp: CrawlStatusResponse = serde_json::from_str(body).unwrap();
+        let resp: PagesStatus<CrawlPage> = serde_json::from_str(body).unwrap();
         assert_eq!(resp.status, "completed");
         assert_eq!(
             resp.data[0].metadata.as_ref().unwrap().title.as_deref(),
@@ -689,7 +545,10 @@ mod tests {
             }
         });
 
-        let tool = WebCrawlTool::with_base_url("key".into(), base_url, test_cache());
+        let tool = WebCrawlTool {
+            api: FirecrawlApi::with_base_url("key".into(), base_url),
+            cache: test_cache(),
+        };
         let res = crate::tests::execute_tool(
             &tool,
             "c1",
@@ -726,7 +585,9 @@ mod tests {
         )])
         .await;
 
-        let tool = WebMapTool::with_base_url("key".into(), server.base_url);
+        let tool = WebMapTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
         let res = crate::tests::execute_tool(
             &tool,
             "c1",

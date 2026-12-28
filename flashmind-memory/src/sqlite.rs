@@ -2,18 +2,16 @@
 //! embeddings and FTS5 for keyword search. The schema is in
 //! [`schema`](crate::schema).
 
-use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use rusqlite::types::{ToSql, Type};
-use rusqlite::{Error as SqliteError, Row, params};
+use rusqlite::{Error as SqliteError, Row, params, params_from_iter};
 use tokio_rusqlite::Connection;
 
 use crate::error::{FlashmemError, Result};
 use crate::schema;
-use crate::store::{ListQuery, MemoryRecord, MemorySearchResult, MemoryUpdate, NewMemory};
+use crate::store::{ListQuery, MemoryRecord, MemorySearchResult, MemoryUpdate, NewMemory, fuse};
 
 /// Open the database at `db_path`, creating parent directories and the
 /// schema on first run.
@@ -91,32 +89,25 @@ fn fts_query(text: &str) -> String {
         .join(" OR ")
 }
 
-/// A vector match before metadata is attached.
-struct VecRow {
-    id: String,
-    score: f32,
-    content: String,
-    created_at: i64,
-    expires_at: Option<i64>,
+/// A search result without its metadata, from a row of ID, rank, content,
+/// creation and expiry times.
+fn row_to_result(row: &Row, score: f32) -> rusqlite::Result<MemorySearchResult> {
+    Ok(MemorySearchResult {
+        id: Some(row.get(0)?),
+        content: row.get(2)?,
+        created_at: row.get(3)?,
+        expires_at: row.get(4)?,
+        score,
+        meta: Vec::new(),
+    })
 }
 
-/// A keyword match from the FTS5 index.
-struct FtsRow {
-    id: String,
-    bm25: f64,
-    content: String,
-    created_at: i64,
-    expires_at: Option<i64>,
-}
-
-/// A hybrid search match before metadata is attached.
-struct Candidate {
-    id: String,
-    content: String,
-    created_at: i64,
-    expires_at: Option<i64>,
-    vec_score: f32,
-    fts_score: f32,
+fn attach_meta(conn: &rusqlite::Connection, results: &mut [MemorySearchResult]) {
+    for result in results {
+        if let Some(id) = &result.id {
+            result.meta = fetch_meta(conn, id);
+        }
+    }
 }
 
 /// The `k` unexpired memories closest to `bytes`. With metadata filters the
@@ -128,16 +119,10 @@ fn nearest(
     k: usize,
     now: i64,
     filters: &[(String, String)],
-) -> rusqlite::Result<Vec<VecRow>> {
+) -> rusqlite::Result<Vec<MemorySearchResult>> {
     let map = |row: &Row| {
         let distance: f32 = row.get(1)?;
-        Ok(VecRow {
-            id: row.get(0)?,
-            score: 1.0 - (distance / 2.0),
-            content: row.get(2)?,
-            created_at: row.get(3)?,
-            expires_at: row.get(4)?,
-        })
+        row_to_result(row, 1.0 - (distance / 2.0))
     };
     if filters.is_empty() {
         let mut stmt = conn.prepare(
@@ -164,9 +149,8 @@ fn nearest(
          ORDER BY distance
          LIMIT ?3"
     );
-    let refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let mut stmt = conn.prepare(&sql)?;
-    stmt.query_map(refs.as_slice(), map)?.collect()
+    stmt.query_map(params_from_iter(&params), map)?.collect()
 }
 
 fn validate_memory_prefix(prefix: &str) -> rusqlite::Result<()> {
@@ -284,20 +268,19 @@ pub(crate) async fn delete_matching(
     conn.call(move |conn| {
         let mut params: Vec<Box<dyn ToSql>> = Vec::new();
         let conditions = meta_conditions(&filters, &mut params).join(" AND ");
-        let refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
         let tx = conn.transaction()?;
         tx.execute(
             &format!(
                 "DELETE FROM memories_vec WHERE id IN \
                  (SELECT m.id FROM memories m WHERE {conditions})"
             ),
-            refs.as_slice(),
+            params_from_iter(&params),
         )?;
         let count = tx.execute(
             &format!(
                 "DELETE FROM memories WHERE id IN (SELECT m.id FROM memories m WHERE {conditions})"
             ),
-            refs.as_slice(),
+            params_from_iter(&params),
         )?;
         tx.commit()?;
         Ok(count)
@@ -456,11 +439,9 @@ pub(crate) async fn list(conn: &Connection, query: ListQuery) -> Result<Vec<Memo
         );
         params.push(Box::new(query.limit as i64));
 
-        let refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
-
         let mut stmt = conn.prepare(&sql)?;
         let records = stmt
-            .query_map(refs.as_slice(), |row| row_to_record(conn, row))?
+            .query_map(params_from_iter(&params), |row| row_to_record(conn, row))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(records)
     })
@@ -478,17 +459,8 @@ pub(crate) async fn search_vec(
 ) -> Result<Vec<MemorySearchResult>> {
     conn.call(move |conn| {
         let bytes = embedding_to_bytes(&embedding);
-        let results = nearest(conn, &bytes, limit, now, &filters)?
-            .into_iter()
-            .map(|row| MemorySearchResult {
-                meta: fetch_meta(conn, &row.id),
-                id: Some(row.id),
-                content: row.content,
-                created_at: row.created_at,
-                expires_at: row.expires_at,
-                score: row.score,
-            })
-            .collect();
+        let mut results = nearest(conn, &bytes, limit, now, &filters)?;
+        attach_meta(conn, &mut results);
         Ok(results)
     })
     .await
@@ -513,22 +485,9 @@ pub(crate) async fn search_hybrid(
     conn.call(move |conn| {
         let bytes = embedding_to_bytes(&embedding);
 
-        let mut candidates: HashMap<String, Candidate> =
-            nearest(conn, &bytes, over_limit, now, &filters)?
-                .into_iter()
-                .map(|row| {
-                    let candidate = Candidate {
-                        id: row.id.clone(),
-                        content: row.content,
-                        created_at: row.created_at,
-                        expires_at: row.expires_at,
-                        vec_score: row.score,
-                        fts_score: 0.0,
-                    };
-                    (row.id, candidate)
-                })
-                .collect();
+        let nearest = nearest(conn, &bytes, over_limit, now, &filters)?;
 
+        let mut keyword = Vec::new();
         if !fts.is_empty() {
             let mut params: Vec<Box<dyn ToSql>> =
                 vec![Box::new(fts), Box::new(now), Box::new(over_limit as i64)];
@@ -536,7 +495,6 @@ pub(crate) async fn search_hybrid(
                 .into_iter()
                 .map(|c| format!(" AND {c}"))
                 .collect();
-            let refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
             let mut stmt = conn.prepare(&format!(
                 "SELECT m.id, bm25(memories_fts) as score, m.content, m.created_at, m.expires_at
                  FROM memories m
@@ -544,62 +502,28 @@ pub(crate) async fn search_hybrid(
                  WHERE memories_fts MATCH ?1 AND (m.expires_at IS NULL OR m.expires_at > ?2){conditions}
                  ORDER BY score LIMIT ?3",
             ))?;
-            let rows: Vec<FtsRow> = stmt
-                .query_map(refs.as_slice(), |row| {
-                    Ok(FtsRow {
-                        id: row.get(0)?,
-                        bm25: row.get(1)?,
-                        content: row.get(2)?,
-                        created_at: row.get(3)?,
-                        expires_at: row.get(4)?,
-                    })
+            let rows = stmt
+                .query_map(params_from_iter(&params), |row| {
+                    Ok((row_to_result(row, 0.0)?, row.get::<_, f64>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
-            let min_bm25 = rows.iter().map(|r| r.bm25).fold(0.0f64, f64::min);
-            let max_bm25 = rows.iter().map(|r| r.bm25).fold(0.0f64, f64::max);
+            let min_bm25 = rows.iter().map(|r| r.1).fold(0.0f64, f64::min);
+            let max_bm25 = rows.iter().map(|r| r.1).fold(0.0f64, f64::max);
             let range = min_bm25 - max_bm25;
-            for row in rows {
-                let fts_score = if range < 0.0 {
-                    ((row.bm25 - max_bm25) / range) as f32
+            for (result, bm25) in rows {
+                let score = if range < 0.0 {
+                    ((bm25 - max_bm25) / range) as f32
                 } else {
                     1.0
                 };
-                candidates
-                    .entry(row.id)
-                    .and_modify(|c| c.fts_score = fts_score)
-                    .or_insert_with_key(|id| Candidate {
-                        id: id.clone(),
-                        content: row.content,
-                        created_at: row.created_at,
-                        expires_at: row.expires_at,
-                        vec_score: 0.0,
-                        fts_score,
-                    });
+                keyword.push((result, score));
             }
         }
 
-        let mut scored: Vec<(Candidate, f32)> = candidates
-            .into_values()
-            .map(|c| {
-                let score = (c.vec_score + c.fts_score * 0.3).min(1.0);
-                (c, score)
-            })
-            .collect();
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-        scored.truncate(limit);
-
-        Ok(scored
-            .into_iter()
-            .map(|(c, score)| MemorySearchResult {
-                meta: fetch_meta(conn, &c.id),
-                id: Some(c.id),
-                content: c.content,
-                created_at: c.created_at,
-                expires_at: c.expires_at,
-                score,
-            })
-            .collect())
+        let mut results = fuse(nearest, keyword, limit);
+        attach_meta(conn, &mut results);
+        Ok(results)
     })
     .await
     .map_err(Into::into)

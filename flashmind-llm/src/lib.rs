@@ -77,6 +77,14 @@ pub(crate) mod video_progress;
     feature = "elevenlabs-agents"
 ))]
 pub mod voice;
+#[cfg(any(
+    feature = "mistral-realtime",
+    feature = "elevenlabs-realtime",
+    feature = "openai-realtime",
+    feature = "gemini-live",
+    feature = "elevenlabs-agents"
+))]
+pub(crate) mod websocket;
 pub mod wire_types;
 
 use std::collections::HashMap;

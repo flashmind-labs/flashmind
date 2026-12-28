@@ -6,10 +6,10 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::RwLock;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, warn};
 
 use crate::oauth::{self, CachedToken};
@@ -49,7 +49,7 @@ pub struct GoogleClient {
     base_url: &'static str,
     scope: &'static str,
     config: GoogleConfig,
-    token: RwLock<Option<CachedToken>>,
+    token: AsyncMutex<Option<CachedToken>>,
 }
 
 impl GoogleClient {
@@ -62,21 +62,12 @@ impl GoogleClient {
             base_url,
             scope,
             config,
-            token: RwLock::new(cached),
+            token: AsyncMutex::new(cached),
         })
     }
 
     async fn access_token(&self) -> Result<String> {
-        {
-            let guard = self.token.read().await;
-            if let Some(tok) = guard.as_ref()
-                && !tok.is_expired()
-            {
-                return Ok(tok.access_token.clone());
-            }
-        }
-
-        let mut guard = self.token.write().await;
+        let mut guard = self.token.lock().await;
         if let Some(tok) = guard.as_ref()
             && !tok.is_expired()
         {
@@ -145,86 +136,53 @@ impl GoogleClient {
 
     /// Send an authenticated POST request that returns no content (204).
     pub async fn post_no_content<B: Serialize + Sync>(&self, path: &str, body: &B) -> Result<()> {
-        let token = self.access_token().await?;
-        let url = format!("{}/{path}", self.base_url);
-
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .json(body)
-            .send()
-            .await?;
-
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            debug!("got 401, forcing token refresh and retrying");
-            {
-                let mut guard = self.token.write().await;
-                *guard = None;
-            }
-            let new_token = self.access_token().await?;
-            let retry_resp = self
-                .http
-                .post(&url)
-                .bearer_auth(&new_token)
-                .json(body)
-                .send()
-                .await?;
-            let status = retry_resp.status();
-            if !status.is_success() && status != reqwest::StatusCode::NO_CONTENT {
-                let text = retry_resp.text().await?;
-                bail!("Google API error ({}): {}", status, text);
-            }
-            return Ok(());
-        }
-
-        let status = resp.status();
-        if !status.is_success() && status != reqwest::StatusCode::NO_CONTENT {
-            let text = resp.text().await?;
-            bail!("Google API error ({}): {}", status, text);
-        }
+        let resp = self.send(reqwest::Method::POST, path, Some(body)).await?;
+        Self::check(resp).await?;
         Ok(())
     }
 
     /// Send an authenticated DELETE request (expects 204 No Content on success).
     pub async fn delete(&self, path: &str) -> Result<()> {
-        let token = self.access_token().await?;
-        let url = format!("{}/{path}", self.base_url);
-
         let resp = self
-            .http
-            .request(reqwest::Method::DELETE, &url)
-            .bearer_auth(&token)
-            .send()
+            .send(reqwest::Method::DELETE, path, None::<&()>)
             .await?;
+        Self::check(resp).await?;
+        Ok(())
+    }
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            debug!("got 401, forcing token refresh and retrying");
-            {
-                let mut guard = self.token.write().await;
-                *guard = None;
+    /// Send an authenticated request, retrying once with a new token after a 401.
+    async fn send<B: Serialize>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<Response> {
+        let url = format!("{}/{path}", self.base_url);
+        let build = |token: String| {
+            let req = self.http.request(method.clone(), &url).bearer_auth(token);
+            match body {
+                Some(body) => req.json(body),
+                None => req,
             }
-            let new_token = self.access_token().await?;
-            let retry_resp = self
-                .http
-                .request(reqwest::Method::DELETE, &url)
-                .bearer_auth(&new_token)
-                .send()
-                .await?;
-            let status = retry_resp.status();
-            if !status.is_success() && status != reqwest::StatusCode::NO_CONTENT {
-                let text = retry_resp.text().await?;
-                bail!("Google API error ({}): {}", status, text);
-            }
-            return Ok(());
+        };
+
+        let resp = build(self.access_token().await?).send().await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp);
         }
+        debug!("got 401, forcing token refresh and retrying");
+        *self.token.lock().await = None;
+        Ok(build(self.access_token().await?).send().await?)
+    }
 
+    /// Return `resp` on success, or an error with its status and body.
+    async fn check(resp: Response) -> Result<Response> {
         let status = resp.status();
-        if !status.is_success() && status != reqwest::StatusCode::NO_CONTENT {
+        if !status.is_success() {
             let text = resp.text().await?;
             bail!("Google API error ({}): {}", status, text);
         }
-        Ok(())
+        Ok(resp)
     }
 
     async fn request<B: Serialize, T: DeserializeOwned>(
@@ -233,41 +191,8 @@ impl GoogleClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<T> {
-        let token = self.access_token().await?;
-        let url = format!("{}/{path}", self.base_url);
-
-        let mut req = self.http.request(method.clone(), &url).bearer_auth(&token);
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-
-        let resp = req.send().await?;
-
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            debug!("got 401, forcing token refresh and retrying");
-            {
-                let mut guard = self.token.write().await;
-                *guard = None;
-            }
-            let new_token = self.access_token().await?;
-            let mut retry = self.http.request(method, &url).bearer_auth(&new_token);
-            if let Some(b) = body {
-                retry = retry.json(b);
-            }
-            let retry_resp = retry.send().await?;
-            let status = retry_resp.status();
-            let text = retry_resp.text().await?;
-            if !status.is_success() {
-                bail!("Google API error ({}): {}", status, text);
-            }
-            return serde_json::from_str(&text).context("parsing Google API response");
-        }
-
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            bail!("Google API error ({}): {}", status, text);
-        }
+        let resp = self.send(method, path, body).await?;
+        let text = Self::check(resp).await?.text().await?;
         serde_json::from_str(&text).context("parsing Google API response")
     }
 }
@@ -294,7 +219,7 @@ impl GoogleClient {
                 },
                 token_path: "/dev/null".into(),
             },
-            token: RwLock::new(None),
+            token: AsyncMutex::new(None),
         }
     }
 }

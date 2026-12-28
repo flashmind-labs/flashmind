@@ -33,8 +33,10 @@ use flashmind_types::{
     TokenUsage, ToolCall, ToolDefinition,
 };
 
-use crate::agent::DEFAULT_KEEP_RECENT_TOKENS;
-use crate::compaction::{COMPACTION_PROMPT, COMPACTION_PROMPT_ITERATIVE, NATIVE_COMPACTION_PROMPT};
+use crate::compaction_defaults::{
+    COMPACTION_PROMPT, COMPACTION_PROMPT_ITERATIVE, DEFAULT_KEEP_RECENT_TOKENS,
+    NATIVE_COMPACTION_PROMPT,
+};
 
 const NATIVE_COMPACTION_TAG: &str = "native_compaction";
 
@@ -179,38 +181,40 @@ pub struct ConversationEntry {
 }
 
 impl ConversationEntry {
+    fn new(kind: EntryKind) -> Self {
+        Self {
+            kind,
+            timestamp: Utc::now(),
+        }
+    }
+
+    fn developer(
+        content: impl Into<String>,
+        tag: Option<&str>,
+        metadata: Option<serde_json::Value>,
+    ) -> Self {
+        Self::new(EntryKind::Developer {
+            content: content.into(),
+            tag: tag.map(str::to_owned),
+            metadata,
+        })
+    }
+
     // -- Convenience constructors ------------------------------------------
 
     /// Create a system prompt entry (`Role::System` in wire format).
     pub fn system(content: impl Into<String>) -> Self {
-        Self {
-            kind: EntryKind::SystemPrompt(content.into()),
-            timestamp: Utc::now(),
-        }
+        Self::new(EntryKind::SystemPrompt(content.into()))
     }
 
     /// Create a developer/system-message entry. Maps to `Role::Developer` in wire format.
     pub fn system_message(content: impl Into<String>) -> Self {
-        Self {
-            kind: EntryKind::Developer {
-                content: content.into(),
-                tag: None,
-                metadata: None,
-            },
-            timestamp: Utc::now(),
-        }
+        Self::developer(content, None, None)
     }
 
     /// Create a reminder entry that prepends context to the next user turn.
     pub fn reminder(content: impl Into<String>) -> Self {
-        Self {
-            kind: EntryKind::Developer {
-                content: content.into(),
-                tag: Some("reminder".into()),
-                metadata: None,
-            },
-            timestamp: Utc::now(),
-        }
+        Self::developer(content, Some("reminder"), None)
     }
 
     /// Create the reminder that asks the model to carry on after compaction
@@ -222,26 +226,13 @@ impl ConversationEntry {
             content.push_str("\n\nThe user's request, verbatim:\n\n");
             content.push_str(request);
         }
-        Self {
-            kind: EntryKind::Developer {
-                content,
-                tag: Some("reminder".into()),
-                metadata: request.map(|request| serde_json::json!({ "continues": request })),
-            },
-            timestamp: Utc::now(),
-        }
+        let metadata = request.map(|request| serde_json::json!({ "continues": request }));
+        Self::developer(content, Some("reminder"), metadata)
     }
 
     /// The request a continuation note repeats, if this entry is one.
     fn continued_request(&self) -> Option<&str> {
-        match &self.kind {
-            EntryKind::Developer {
-                tag: Some(tag),
-                metadata: Some(metadata),
-                ..
-            } if tag == "reminder" => metadata["continues"].as_str(),
-            _ => None,
-        }
+        self.tagged("reminder")?["continues"].as_str()
     }
 
     /// Create a plain-text user message.
@@ -251,13 +242,10 @@ impl ConversationEntry {
 
     /// Create a user message with multimodal attachments (images, documents, etc.).
     pub fn user_with_parts(content: impl Into<String>, parts: Vec<ContentPart>) -> Self {
-        Self {
-            kind: EntryKind::User {
-                content: content.into(),
-                parts: if parts.is_empty() { None } else { Some(parts) },
-            },
-            timestamp: Utc::now(),
-        }
+        Self::new(EntryKind::User {
+            content: content.into(),
+            parts: (!parts.is_empty()).then_some(parts),
+        })
     }
 
     /// Create a plain assistant response.
@@ -276,21 +264,14 @@ impl ConversationEntry {
         tool_calls: Vec<ToolCall>,
         reasoning: Option<String>,
     ) -> Self {
-        Self {
-            kind: EntryKind::Assistant {
-                content: content.into(),
-                tool_calls: if tool_calls.is_empty() {
-                    None
-                } else {
-                    Some(tool_calls)
-                },
-                reasoning: reasoning.filter(|r| !r.is_empty()),
-                reasoning_details: ReasoningDetails::default(),
-                reasoning_model: None,
-                reasoning_prefix: None,
-            },
-            timestamp: Utc::now(),
-        }
+        Self::new(EntryKind::Assistant {
+            content: content.into(),
+            tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+            reasoning: reasoning.filter(|r| !r.is_empty()),
+            reasoning_details: ReasoningDetails::default(),
+            reasoning_model: None,
+            reasoning_prefix: None,
+        })
     }
 
     /// Attach complete reasoning state and its source model for safe replay.
@@ -379,38 +360,23 @@ impl ConversationEntry {
             Cow::Borrowed(_) => output,
             Cow::Owned(kept) => kept,
         };
-        Self {
-            kind: EntryKind::Tool {
-                call_id: call_id.into(),
-                output,
-                parts,
-            },
-            timestamp: Utc::now(),
-        }
+        Self::new(EntryKind::Tool {
+            call_id: call_id.into(),
+            output,
+            parts,
+        })
     }
 
     /// Create a memory injection entry with search score metadata.
     pub fn memory(content: impl Into<String>, id: impl Into<String>, score: f64) -> Self {
-        Self {
-            kind: EntryKind::Developer {
-                content: content.into(),
-                tag: Some("memory".into()),
-                metadata: Some(serde_json::json!({"id": id.into(), "score": score})),
-            },
-            timestamp: Utc::now(),
-        }
+        let metadata = serde_json::json!({"id": id.into(), "score": score});
+        Self::developer(content, Some("memory"), Some(metadata))
     }
 
     /// Create an agent progress entry for subagent status updates.
     pub fn agent_progress(id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            kind: EntryKind::Developer {
-                content: content.into(),
-                tag: Some("agent_progress".into()),
-                metadata: Some(serde_json::json!({"id": id.into()})),
-            },
-            timestamp: Utc::now(),
-        }
+        let metadata = serde_json::json!({"id": id.into()});
+        Self::developer(content, Some("agent_progress"), Some(metadata))
     }
 
     /// Create a compaction summary checkpoint for earlier history.
@@ -421,54 +387,30 @@ impl ConversationEntry {
     /// Create a summary checkpoint that keeps the `kept` entries before it
     /// in the transcript as the start of the active context.
     fn summary_keeping(content: impl Into<String>, kept: usize) -> Self {
-        Self {
-            kind: EntryKind::Developer {
-                content: content.into(),
-                tag: Some("summary".into()),
-                metadata: Some(serde_json::json!({ KEPT_FIELD: kept })),
-            },
-            timestamp: Utc::now(),
-        }
+        let metadata = serde_json::json!({ KEPT_FIELD: kept });
+        Self::developer(content, Some("summary"), Some(metadata))
     }
 
     /// The number of transcript entries just before this checkpoint that stay
     /// in the active context, for a checkpoint that records it.
     pub fn kept(&self) -> Option<usize> {
-        match &self.kind {
-            EntryKind::Developer {
-                tag: Some(tag),
-                metadata: Some(metadata),
-                ..
-            } if tag == "summary" || tag == NATIVE_COMPACTION_TAG => {
-                usize::try_from(metadata.get(KEPT_FIELD)?.as_u64()?).ok()
-            }
-            _ => None,
-        }
+        let metadata = self
+            .tagged("summary")
+            .or_else(|| self.tagged(NATIVE_COMPACTION_TAG))?;
+        usize::try_from(metadata.get(KEPT_FIELD)?.as_u64()?).ok()
     }
 
     /// A transcript line that undoes the last `dropped` entries. It is never
     /// part of the conversation.
     fn rewind(dropped: usize) -> Self {
-        Self {
-            kind: EntryKind::Developer {
-                content: String::new(),
-                tag: Some(REWIND_TAG.into()),
-                metadata: Some(serde_json::json!({ DROPPED_FIELD: dropped })),
-            },
-            timestamp: Utc::now(),
-        }
+        let metadata = serde_json::json!({ DROPPED_FIELD: dropped });
+        Self::developer("", Some(REWIND_TAG), Some(metadata))
     }
 
     /// How many entries a rewind line undoes, if this entry is one.
     pub fn rewound(&self) -> Option<usize> {
-        match &self.kind {
-            EntryKind::Developer {
-                tag: Some(tag),
-                metadata: Some(metadata),
-                ..
-            } if tag == REWIND_TAG => usize::try_from(metadata.get(DROPPED_FIELD)?.as_u64()?).ok(),
-            _ => None,
-        }
+        let metadata = self.tagged(REWIND_TAG)?;
+        usize::try_from(metadata.get(DROPPED_FIELD)?.as_u64()?).ok()
     }
 
     /// Whether this entry is a native compaction checkpoint.
@@ -625,25 +567,20 @@ impl ConversationEntry {
         matches!(self.kind, EntryKind::Developer { .. })
     }
 
-    /// Whether this entry already says what `kind` does.
-    fn kind_matches(&self, kind: &EntryKind) -> bool {
-        match (&self.kind, kind) {
-            (
-                EntryKind::Developer {
-                    content, metadata, ..
-                },
-                EntryKind::Developer {
-                    content: other,
-                    metadata: other_metadata,
-                    ..
-                },
-            ) => content == other && metadata == other_metadata,
-            _ => false,
-        }
-    }
-
     fn has_tag(&self, t: &str) -> bool {
         matches!(&self.kind, EntryKind::Developer { tag: Some(tag), .. } if tag == t)
+    }
+
+    /// The metadata of a developer entry tagged `t`, if it has both.
+    fn tagged(&self, t: &str) -> Option<&serde_json::Value> {
+        match &self.kind {
+            EntryKind::Developer {
+                tag: Some(tag),
+                metadata,
+                ..
+            } if tag == t => metadata.as_ref(),
+            _ => None,
+        }
     }
 
     /// Returns `true` if this entry is a developer message without a tag (`EntryKind::Developer { tag: None, .. }`). This maps to `Role::Developer` in wire format. Distinct from [`Self::is_system`], which checks for the system prompt.
@@ -842,6 +779,11 @@ fn files_touched_block(entries: &[&ConversationEntry]) -> Option<String> {
     Some(out)
 }
 
+/// Whether both name one model at one provider, whatever their aliases.
+fn same_model(a: &Model, b: &Model) -> bool {
+    a.provider == b.provider && a.capability_name() == b.capability_name()
+}
+
 /// Whether an entry past the system-prompt prefix goes into an LLM summary.
 /// Shared by [`Conversation::summarizable_entry_count`] and the compaction
 /// body so the size gate counts exactly what would be summarized.
@@ -858,57 +800,43 @@ fn is_summarizable(e: &ConversationEntry) -> bool {
 
 impl Conversation {
     pub fn interaction_mode(&self) -> InteractionMode {
-        self.entries
+        let Some(saved) = self
+            .entries
             .iter()
-            .find_map(|entry| match &entry.kind {
-                EntryKind::Developer {
-                    tag: Some(tag),
-                    metadata: Some(value),
-                    ..
-                } if tag == "interaction_mode" => match serde_json::from_value(value.clone()) {
-                    Ok(mode) => Some(mode),
-                    Err(error) => {
-                        tracing::warn!(%error, "Invalid saved interaction mode; using Act mode");
-                        Some(InteractionMode::default())
-                    }
-                },
-                _ => None,
-            })
-            .unwrap_or_default()
+            .find_map(|entry| entry.tagged("interaction_mode"))
+        else {
+            return InteractionMode::default();
+        };
+        serde_json::from_value(saved.clone()).unwrap_or_else(|error| {
+            tracing::warn!(%error, "Invalid saved interaction mode; using Act mode");
+            InteractionMode::default()
+        })
     }
 
     /// Replace the mode instruction without growing the conversation on each switch.
     pub fn set_interaction_mode(&mut self, mode: InteractionMode) {
-        let kind = EntryKind::Developer {
-            content: mode.developer_instruction().into(),
-            tag: Some("interaction_mode".into()),
-            metadata: Some(serde_json::json!(mode)),
-        };
-        if let Some(entry) = self
+        let new = ConversationEntry::developer(
+            mode.developer_instruction(),
+            Some("interaction_mode"),
+            Some(serde_json::json!(mode)),
+        );
+        let Some(entry) = self
             .entries
             .iter_mut()
             .find(|entry| entry.is_interaction_mode())
+        else {
+            self.add(new);
+            return;
+        };
+        if entry.content() == new.content()
+            && entry.tagged("interaction_mode") == new.tagged("interaction_mode")
         {
-            if entry.kind_matches(&kind) {
-                return;
-            }
-            entry.kind = kind;
-        } else {
-            self.add(ConversationEntry {
-                kind,
-                timestamp: Utc::now(),
-            });
             return;
         }
+        entry.kind = new.kind;
         // The saved line is the old mode: write the new one after it.
-        if let Some(entry) = self
-            .entries
-            .iter()
-            .find(|entry| entry.is_interaction_mode())
-            .cloned()
-        {
-            self.enqueue(&entry);
-        }
+        let entry = entry.clone();
+        self.enqueue(&entry);
     }
 
     /// Create an empty conversation.
@@ -1162,10 +1090,6 @@ impl Conversation {
 
     /// Remove unused reminders while preserving the input of signed responses.
     pub fn strip_reminders(&mut self) {
-        self.remove_unbound_reminders(None);
-    }
-
-    fn remove_unbound_reminders(&mut self, content: Option<&str>) {
         let bound = self.entries.iter().rposition(|entry| {
             matches!(&entry.kind,
             EntryKind::Assistant { reasoning_details, reasoning_prefix: Some(_), .. }
@@ -1173,9 +1097,7 @@ impl Conversation {
         });
         let mut index = 0;
         self.entries.retain(|entry| {
-            let keep = bound.is_some_and(|bound| index < bound)
-                || !entry.is_reminder()
-                || content.is_some_and(|content| entry.content() != content);
+            let keep = bound.is_some_and(|bound| index < bound) || !entry.is_reminder();
             index += 1;
             keep
         });
@@ -1192,43 +1114,23 @@ impl Conversation {
         self.add(ConversationEntry::reminder(content));
     }
 
-    /// Append this reminder. Earlier copies stay where they are: removing one
-    /// would edit history the provider already cached and re-bill everything
-    /// after it.
-    pub(crate) fn refresh_periodic_reminder(&mut self, content: &str) {
-        self.add(ConversationEntry::reminder(content));
-    }
-
     /// Replace or insert an agent progress entry for the given subagent ID.
     pub fn replace_agent_progress(&mut self, id: impl Into<String>, content: impl Into<String>) {
         let id = id.into();
         self.entries.retain(|e| {
-            !matches!(
-                &e.kind,
-                EntryKind::Developer { tag: Some(t), metadata: Some(m), .. }
-                if t == "agent_progress" && m["id"].as_str() == Some(&id)
-            )
+            e.tagged("agent_progress")
+                .is_none_or(|m| m["id"].as_str() != Some(&id))
         });
         self.add(ConversationEntry::agent_progress(id, content));
     }
 
     /// Collect all memory IDs referenced in this conversation's active entries.
     pub fn memory_ids(&self) -> HashSet<&str> {
-        let mut set = HashSet::new();
-        for entry in &self.entries[self.active_start()..] {
-            if let EntryKind::Developer {
-                tag: Some(t),
-                metadata: Some(m),
-                ..
-            } = &entry.kind
-                && t == "memory"
-                && let Some(id) = m["id"].as_str()
-                && !id.is_empty()
-            {
-                set.insert(id);
-            }
-        }
-        set
+        self.entries[self.active_start()..]
+            .iter()
+            .filter_map(|entry| entry.tagged("memory")?["id"].as_str())
+            .filter(|id| !id.is_empty())
+            .collect()
     }
 
     /// Remove memory entries whose similarity score falls below the threshold.
@@ -1237,19 +1139,7 @@ impl Conversation {
             .entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| {
-                if let EntryKind::Developer {
-                    tag: Some(t),
-                    metadata: Some(m),
-                    ..
-                } = &e.kind
-                    && t == "memory"
-                {
-                    Some((i, m["score"].as_f64().unwrap_or(0.0)))
-                } else {
-                    None
-                }
-            })
+            .filter_map(|(i, e)| Some((i, e.tagged("memory")?["score"].as_f64().unwrap_or(0.0))))
             .collect();
 
         if memory_entries.len() <= keep {
@@ -1299,10 +1189,7 @@ impl Conversation {
             .iter()
             .rposition(|entry| {
                 matches!(&entry.kind, EntryKind::Assistant { reasoning_model, .. }
-                if !reasoning_model.as_ref().is_some_and(|source| {
-                    source.provider == model.provider
-                        && source.capability_name() == model.capability_name()
-                }))
+                if !reasoning_model.as_ref().is_some_and(|source| same_model(source, model)))
             })
             .map_or(0, |index| index + 1)
     }
@@ -1313,6 +1200,13 @@ impl Conversation {
             llm: llm.clone(),
             tools,
         });
+    }
+
+    /// The compaction context, when it was recorded for `model`.
+    fn context_for(&self, model: &Model) -> Option<&CompactionContext> {
+        self.compaction_context
+            .as_ref()
+            .filter(|context| same_model(&context.llm.model, model))
     }
 
     /// Fingerprint the tools and the entries of the active window before
@@ -1354,27 +1248,11 @@ impl Conversation {
                 if index < replay_start {
                     return None;
                 }
-                let EntryKind::Developer {
-                    metadata: Some(metadata),
-                    ..
-                } = &entry.kind
-                else {
-                    return None;
-                };
-                if !entry.has_tag(NATIVE_COMPACTION_TAG) {
-                    return None;
-                }
-                let source: Model = metadata.get("model")?.as_str()?.parse().ok()?;
-                if source.provider != model.provider
-                    || source.capability_name() != model.capability_name()
-                {
-                    return None;
-                }
-                if metadata.get("source_digest")?.as_str()? != self.source_digest(index)? {
-                    return None;
-                }
-                let context = ReasoningDetails::deserialize(metadata.get("context")?).ok()?;
-                Some((index, context))
+                let checkpoint =
+                    NativeCheckpoint::deserialize(entry.tagged(NATIVE_COMPACTION_TAG)?).ok()?;
+                (same_model(&checkpoint.model, model)
+                    && checkpoint.source_digest == self.source_digest(index)?)
+                .then_some((index, checkpoint.context))
             })
     }
 
@@ -1391,48 +1269,32 @@ impl Conversation {
             .and_then(|model| self.native_checkpoint(model))
             .filter(|(index, _)| summary.is_none_or(|summary| *index > summary));
         let mut start = 0;
-        if let Some((index, checkpoint)) = native {
+        let checkpoint = native
+            .map(|(index, context)| (index, Some(context)))
+            .or(summary.map(|index| (index, None)));
+        if let Some((index, native)) = checkpoint {
             msgs.extend(
-                self.entries
+                self.entries[..self.compaction_prefix()]
                     .iter()
-                    .take(self.compaction_prefix())
                     .map(ConversationEntry::to_message),
             );
-            let mut snapshot = Message::assistant("");
-            snapshot.reasoning_details = checkpoint;
-            msgs.push(snapshot);
-            msgs.extend(
-                self.entries[..=index]
-                    .iter()
-                    .filter(|entry| entry.is_interaction_mode())
-                    .map(ConversationEntry::to_message),
-            );
-            start = index + 1;
-        } else if let Some(index) = summary {
-            msgs.extend(
-                self.entries
-                    .iter()
-                    .take(self.compaction_prefix())
-                    .map(ConversationEntry::to_message),
-            );
+            start = index;
+            if let Some(context) = native {
+                let mut snapshot = Message::assistant("");
+                snapshot.reasoning_details = context;
+                msgs.push(snapshot);
+                start = index + 1;
+            }
             msgs.extend(
                 self.entries[..index]
                     .iter()
                     .filter(|entry| entry.is_interaction_mode())
                     .map(ConversationEntry::to_message),
             );
-            start = index;
         }
 
-        let tools = self
-            .compaction_context
-            .as_ref()
-            .filter(|context| {
-                model.is_some_and(|model| {
-                    context.llm.model.provider == model.provider
-                        && context.llm.model.capability_name() == model.capability_name()
-                })
-            })
+        let tools = model
+            .and_then(|model| self.context_for(model))
             .map_or(&[][..], |context| context.tools.as_slice());
         let mut prefix = RequestPrefix::new(tools);
         let mut hashed = 0;
@@ -1708,11 +1570,7 @@ impl Conversation {
 
     fn compaction_request(&self, model: &Model) -> CompletionRequest {
         let messages = self.to_messages_for_model(model);
-        let mut request = if let Some(context) =
-            self.compaction_context.as_ref().filter(|context| {
-                context.llm.model.provider == model.provider
-                    && context.llm.model.capability_name() == model.capability_name()
-            }) {
+        let mut request = if let Some(context) = self.context_for(model) {
             let mut request = CompletionRequest::from_config(&context.llm, messages);
             request.tools = context.tools.clone();
             request
@@ -1765,17 +1623,12 @@ impl Conversation {
         // Everything before the checkpoint is in the transcript. Only the
         // system prompt and the interaction mode stay in memory.
         self.drop_history(self.entries.len());
-        let checkpoint = ConversationEntry {
-            kind: EntryKind::Developer {
-                content: result.summary.clone(),
-                tag: Some(NATIVE_COMPACTION_TAG.into()),
-                metadata: Some(metadata),
-            },
-            timestamp: Utc::now(),
-        };
         self.last_turn_start = turn_start.map(|_| self.entries.len());
-        self.enqueue(&checkpoint);
-        self.entries.push(checkpoint);
+        self.add(ConversationEntry::developer(
+            result.summary.clone(),
+            Some(NATIVE_COMPACTION_TAG),
+            Some(metadata),
+        ));
         self.entries.extend(continuation);
         tracing::info!(provider = provider.name(), model = %model, entries = self.entries.len(), "Native context checkpoint saved");
         Ok(Some(CompactionResult {
@@ -2045,10 +1898,8 @@ impl Conversation {
             .filter(|entry| entry.persists() && !entry.is_interaction_mode())
             .count();
         self.drop_history(keep_from);
-        let checkpoint = ConversationEntry::summary_keeping(summary.clone(), kept);
-        self.enqueue(&checkpoint);
         let summary_index = self.entries.len();
-        self.entries.push(checkpoint);
+        self.add(ConversationEntry::summary_keeping(summary.clone(), kept));
         self.entries.extend(tail);
         self.entries.extend(continuation);
         // A turn that began in the summarized span now starts at the summary.
@@ -2651,20 +2502,6 @@ mod tests {
     }
 
     #[test]
-    fn periodic_reminders_append_without_moving_earlier_copies() {
-        let mut conv = Conversation::new();
-        conv.refresh_periodic_reminder("tool rules");
-        conv.add(ConversationEntry::reminder("continue the reply"));
-        conv.refresh_periodic_reminder("tool rules");
-        let contents: Vec<_> = conv
-            .entries()
-            .iter()
-            .map(ConversationEntry::content)
-            .collect();
-        assert_eq!(contents, ["tool rules", "continue the reply", "tool rules"]);
-    }
-
-    #[test]
     fn test_memory_ids() {
         let mut conv = Conversation::new();
         conv.add(ConversationEntry::memory("fact 1", "id-a", 0.9));
@@ -2832,6 +2669,13 @@ mod tests {
                 }
             }
 
+            fn replying(text: &str) -> Self {
+                Self::new(vec![
+                    Ok(StreamEvent::ContentDelta(text.into())),
+                    Ok(StreamEvent::Finished(FinishReason::Stop)),
+                ])
+            }
+
             fn with_context_window(mut self, window: u32) -> Self {
                 self.context_window = Some(window);
                 self
@@ -2888,10 +2732,7 @@ mod tests {
                 Self {
                     outcome,
                     captured: Mutex::new(Vec::new()),
-                    local: MockProvider::new(vec![
-                        Ok(StreamEvent::ContentDelta("local summary".into())),
-                        Ok(StreamEvent::Finished(FinishReason::Stop)),
-                    ]),
+                    local: MockProvider::replying("local summary"),
                 }
             }
         }
@@ -3258,10 +3099,7 @@ mod tests {
                     .is_empty()
             );
             conv.add(ConversationEntry::tool("call_recent", "recent evidence"));
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("summary");
             conv.compact_with_llm_keeping(&provider, &test_model(), 1)
                 .await
                 .unwrap()
@@ -3308,10 +3146,7 @@ mod tests {
             conv.add(ConversationEntry::assistant("first answer"));
             conv.add(ConversationEntry::user("recent question"));
             conv.add(ConversationEntry::assistant("recent answer"));
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("conversation summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("conversation summary");
             let model = test_model();
             let events: Vec<_> = crate::compaction::compact_manually(&mut conv, &provider, &model)
                 .collect()
@@ -3404,10 +3239,7 @@ mod tests {
             conv.add(ConversationEntry::assistant("hi there"));
 
             // keep_recent_turns=0 so everything is summarized
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("a brief summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("a brief summary");
             let captured = provider.captured();
             let result = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 0)
@@ -3447,10 +3279,7 @@ mod tests {
             conv.add(ConversationEntry::user("recent question"));
             conv.add(ConversationEntry::assistant("recent answer"));
 
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary of old stuff".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("summary of old stuff");
             let captured = provider.captured();
             let result = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 1)
@@ -3503,10 +3332,7 @@ mod tests {
             conv.add(ConversationEntry::tool("c1", "found X"));
             conv.add(ConversationEntry::assistant("here are results"));
 
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("summary");
             let result = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 1)
                 .await;
@@ -3541,10 +3367,7 @@ mod tests {
             // Budget of 10 tokens ≈ 20 chars (CHARS_PER_TOKEN=2). The newest
             // user+assistant pair (~28 chars) already exceeds it, so only the
             // last turn is kept and it snaps to the "recent question" boundary.
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("summary");
             let result = conv
                 .compact_with_llm_keeping_tokens(&provider, &test_model(), 10)
                 .await;
@@ -3567,10 +3390,7 @@ mod tests {
             conv.add(ConversationEntry::user("q"));
             conv.add(ConversationEntry::assistant("a"));
 
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("summary");
             // Huge budget → nothing to summarize.
             let result = conv
                 .compact_with_llm_keeping_tokens(&provider, &test_model(), 1_000_000)
@@ -3578,13 +3398,6 @@ mod tests {
 
             assert!(result.unwrap().is_none());
             assert_eq!(conv.entries().len(), 3);
-        }
-
-        fn summary_provider() -> MockProvider {
-            MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ])
         }
 
         /// A turn stopped after a tool round: the model has more to do.
@@ -3608,7 +3421,11 @@ mod tests {
             mid_task(&mut conv, "c1", "test output");
 
             let result = conv
-                .compact_with_llm_keeping_tokens(&summary_provider(), &test_model(), 0)
+                .compact_with_llm_keeping_tokens(
+                    &MockProvider::replying("summary"),
+                    &test_model(),
+                    0,
+                )
                 .await;
 
             assert!(result.unwrap().is_some());
@@ -3628,14 +3445,22 @@ mod tests {
             let mut conv = Conversation::with_system("sys");
             conv.add(ConversationEntry::user("fix the failing test"));
             mid_task(&mut conv, "c1", "test output");
-            conv.compact_with_llm_keeping_tokens(&summary_provider(), &test_model(), 0)
-                .await
-                .unwrap();
+            conv.compact_with_llm_keeping_tokens(
+                &MockProvider::replying("summary"),
+                &test_model(),
+                0,
+            )
+            .await
+            .unwrap();
             mid_task(&mut conv, "c2", "more output");
 
-            conv.compact_with_llm_keeping_tokens(&summary_provider(), &test_model(), 0)
-                .await
-                .unwrap();
+            conv.compact_with_llm_keeping_tokens(
+                &MockProvider::replying("summary"),
+                &test_model(),
+                0,
+            )
+            .await
+            .unwrap();
 
             let last = conv.entries().last().unwrap();
             assert!(last.is_reminder());
@@ -3654,9 +3479,13 @@ mod tests {
             mid_task(&mut conv, "c1", &"x".repeat(200));
 
             // 10 tokens is about 20 chars; the current turn alone is far over.
-            conv.compact_with_llm_keeping_tokens(&summary_provider(), &test_model(), 10)
-                .await
-                .unwrap();
+            conv.compact_with_llm_keeping_tokens(
+                &MockProvider::replying("summary"),
+                &test_model(),
+                10,
+            )
+            .await
+            .unwrap();
 
             let messages = conv.to_messages();
             assert_eq!(messages.len(), 3);
@@ -3677,9 +3506,13 @@ mod tests {
             mid_task(&mut conv, "c1", &"x".repeat(200));
             conv.add(ConversationEntry::assistant("done"));
 
-            conv.compact_with_llm_keeping_tokens(&summary_provider(), &test_model(), 10)
-                .await
-                .unwrap();
+            conv.compact_with_llm_keeping_tokens(
+                &MockProvider::replying("summary"),
+                &test_model(),
+                10,
+            )
+            .await
+            .unwrap();
 
             let messages = conv.to_messages();
             assert_eq!(messages[1].content, "summary");
@@ -3695,10 +3528,7 @@ mod tests {
             conv.add(ConversationEntry::user("turn 2"));
             conv.add(ConversationEntry::assistant("reply 2"));
 
-            let first = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary 1".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let first = MockProvider::replying("summary 1");
             conv.compact_with_llm_keeping(&first, &test_model(), 1)
                 .await
                 .unwrap()
@@ -3707,10 +3537,7 @@ mod tests {
             conv.add(ConversationEntry::user("turn 3"));
             conv.add(ConversationEntry::assistant("reply 3"));
 
-            let second = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary 2".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let second = MockProvider::replying("summary 2");
             let captured = second.captured();
             conv.compact_with_llm_keeping(&second, &test_model(), 1)
                 .await
@@ -3746,7 +3573,7 @@ mod tests {
             let mut conv = Conversation::with_system("sys");
             conv.add(ConversationEntry::user("turn 1"));
             conv.add(ConversationEntry::assistant("reply 1"));
-            conv.compact_with_llm_keeping(&summary_provider(), &test_model(), 0)
+            conv.compact_with_llm_keeping(&MockProvider::replying("summary"), &test_model(), 0)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3781,7 +3608,7 @@ mod tests {
             ));
             conv.add(ConversationEntry::tool("c1", "x".repeat(500)));
             conv.add(ConversationEntry::assistant("noted"));
-            conv.compact_with_llm_keeping(&summary_provider(), &test_model(), 0)
+            conv.compact_with_llm_keeping(&MockProvider::replying("summary"), &test_model(), 0)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3814,10 +3641,7 @@ mod tests {
             conv.add(ConversationEntry::tool("c1", "contents"));
             conv.add(ConversationEntry::tool("c2", "ok"));
 
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("did the edit".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("did the edit");
             let summary = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 0)
                 .await
@@ -3896,10 +3720,7 @@ mod tests {
             conv.add(ConversationEntry::user("another question"));
             conv.add(ConversationEntry::assistant("another answer"));
 
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("updated summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("updated summary");
             let captured = provider.captured();
             let result = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 1)
@@ -3942,10 +3763,7 @@ mod tests {
             conv.add(ConversationEntry::memory("keep me", "m1", 0.9));
             conv.add(ConversationEntry::user("hi"));
 
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("   ".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("   ");
             let result = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 0)
                 .await;
@@ -3970,10 +3788,7 @@ mod tests {
             conv.add(ConversationEntry::tool("c1", "file1\nfile2"));
             conv.add(ConversationEntry::assistant("done"));
 
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("summary");
             let captured = provider.captured();
             let _ = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 0)
@@ -4012,10 +3827,7 @@ mod tests {
             let mut conv = Conversation::with_system("sys");
             conv.add(ConversationEntry::user("hi"));
 
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("summary");
             let captured = provider.captured();
             let _ = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 0)
@@ -4039,10 +3851,7 @@ mod tests {
             let mut conv = Conversation::with_system("sys");
             conv.add(ConversationEntry::user("question"));
             conv.add(ConversationEntry::assistant("answer"));
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ]);
+            let provider = MockProvider::replying("summary");
             conv.compact_with_llm_keeping(&provider, &test_model(), 0)
                 .await
                 .unwrap();
@@ -4086,11 +3895,7 @@ mod tests {
             conv.add(ConversationEntry::user("recent prompt"));
             conv.add(ConversationEntry::assistant("recent reply"));
 
-            let provider = MockProvider::new(vec![
-                Ok(StreamEvent::ContentDelta("summary".into())),
-                Ok(StreamEvent::Finished(FinishReason::Stop)),
-            ])
-            .with_context_window(4_000);
+            let provider = MockProvider::replying("summary").with_context_window(4_000);
             let captured = provider.captured();
             let _ = conv
                 .compact_with_llm_keeping(&provider, &test_model(), 0)

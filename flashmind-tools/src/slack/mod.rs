@@ -11,11 +11,10 @@ pub mod types;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::RwLock;
 use tracing::debug;
 
 use crate::oauth::{self, CachedToken};
@@ -66,7 +65,7 @@ pub struct SlackConfig {
 pub struct SlackClient {
     http: Client,
     config: SlackConfig,
-    token: RwLock<Option<CachedToken>>,
+    token: Option<CachedToken>,
 }
 
 impl SlackClient {
@@ -77,27 +76,15 @@ impl SlackClient {
         Ok(Self {
             http: http_client(),
             config,
-            token: RwLock::new(cached),
+            token: cached,
         })
     }
 
-    async fn access_token(&self) -> Result<String> {
-        // Fast path: read lock
-        {
-            let guard = self.token.read().await;
-            if let Some(tok) = guard.as_ref()
-                && !tok.is_expired()
-            {
-                return Ok(tok.access_token.clone());
-            }
-        }
-
-        // Slow path: write lock with double-check
-        let guard = self.token.write().await;
-        if let Some(tok) = guard.as_ref()
+    fn access_token(&self) -> Result<&str> {
+        if let Some(tok) = &self.token
             && !tok.is_expired()
         {
-            return Ok(tok.access_token.clone());
+            return Ok(&tok.access_token);
         }
 
         bail!(
@@ -118,36 +105,10 @@ impl SlackClient {
         method: &str,
         params: &[(&str, &str)],
     ) -> Result<T> {
-        let token = self.access_token().await?;
-        let url = format!("{BASE_URL}/{method}");
-
+        let token = self.access_token()?;
         debug!("Slack GET {method}");
-
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&token)
-            .query(params)
-            .send()
-            .await
-            .context("Slack API request failed")?;
-
-        let text = resp.text().await.context("reading Slack response body")?;
-        let wrapper: SlackApiResponse<T> =
-            serde_json::from_str(&text).context("parsing Slack API response")?;
-
-        if !wrapper.ok {
-            let error = wrapper.error.unwrap_or_else(|| "unknown_error".into());
-            if error == "token_expired" || error == "invalid_auth" || error == "token_revoked" {
-                bail!(
-                    "Slack API error: {error}. Your token is no longer valid — \
-                     please re-authenticate using the slack_auth tool."
-                );
-            }
-            bail!("Slack API error: {error}");
-        }
-
-        Ok(wrapper.data)
+        let req = self.http.get(format!("{BASE_URL}/{method}"));
+        Self::send(req.bearer_auth(token).query(params)).await
     }
 
     /// Send an authenticated POST request with a JSON body to a Slack API method.
@@ -155,20 +116,15 @@ impl SlackClient {
     /// Slack always returns HTTP 200 — errors are signalled via the `ok` field
     /// in the JSON response body.
     pub async fn api_post<T: DeserializeOwned>(&self, method: &str, body: &Value) -> Result<T> {
-        let token = self.access_token().await?;
-        let url = format!("{BASE_URL}/{method}");
-
+        let token = self.access_token()?;
         debug!("Slack POST {method}");
+        let req = self.http.post(format!("{BASE_URL}/{method}"));
+        Self::send(req.bearer_auth(token).json(body)).await
+    }
 
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .json(body)
-            .send()
-            .await
-            .context("Slack API request failed")?;
-
+    /// Send `req` and unwrap the `ok` envelope of the response.
+    async fn send<T: DeserializeOwned>(req: RequestBuilder) -> Result<T> {
+        let resp = req.send().await.context("Slack API request failed")?;
         let text = resp.text().await.context("reading Slack response body")?;
         let wrapper: SlackApiResponse<T> =
             serde_json::from_str(&text).context("parsing Slack API response")?;
@@ -202,7 +158,7 @@ impl SlackClient {
                 credentials,
                 token_path: "/dev/null".into(),
             },
-            token: RwLock::new(None),
+            token: None,
         }
     }
 }

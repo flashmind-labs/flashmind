@@ -11,28 +11,15 @@ use serde_json::Value;
 use tracing::info;
 
 use flashmind_types::Tool;
-use flashmind_types::tool::{InterruptPayload, ToolContext, ToolResult};
+use flashmind_types::tool::{ToolContext, ToolResult};
 
 use super::SlackConfig;
 use super::auth;
-use crate::oauth::{self, AuthArgs};
-
-#[derive(Debug)]
-struct OAuthInterrupt {
-    message: String,
-}
-
-impl InterruptPayload for OAuthInterrupt {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn display_output(&self) -> String {
-        self.message.clone()
-    }
-}
-
-use crate::builder::PendingTools;
+use crate::oauth::{
+    self,
+    code_flow::{AuthArgs, OAuthInterrupt},
+};
+use crate::tool_sync::PendingTools;
 
 // ---------------------------------------------------------------------------
 // Tool
@@ -115,52 +102,9 @@ impl Tool for SlackAuthTool {
 
 impl SlackAuthTool {
     fn register_service_tools(&self) -> Result<()> {
-        use super::SlackClient;
-        use super::tools::*;
-
-        let client = Arc::new(SlackClient::new(self.config.clone())?);
-        let readonly = self.readonly;
-
-        let mut tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(SlackListChannelsTool {
-                client: client.clone(),
-            }),
-            Arc::new(SlackReadChannelTool {
-                client: client.clone(),
-            }),
-            Arc::new(SlackReadThreadTool {
-                client: client.clone(),
-            }),
-            Arc::new(SlackSearchMessagesTool {
-                client: client.clone(),
-            }),
-        ];
-
-        if !readonly {
-            tools.push(Arc::new(SlackSendMessageTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(SlackAddReactionTool {
-                client: client.clone(),
-            }));
-        }
-
-        let mut pending = self.pending_tools.lock().unwrap();
-        pending.extend(tools);
+        let client = Arc::new(super::SlackClient::new(self.config.clone())?);
+        let tools = super::tools::service_tools(client, self.readonly);
+        self.pending_tools.lock().unwrap().extend(tools);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod parameter_regression_tests {
-    #[test]
-    fn slack_auth_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::AuthArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::AuthArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
     }
 }

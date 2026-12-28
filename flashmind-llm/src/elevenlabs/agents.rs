@@ -21,25 +21,22 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tokio_rustls::TlsConnector;
 use url::Url;
 use yawc::close::CloseCode;
-use yawc::{Frame, OpCode, Options, TcpWebSocket, WebSocket};
+use yawc::{Frame, HttpRequestBuilder, OpCode, TcpWebSocket};
 
 use super::provider::DEFAULT_BASE_URL;
-use crate::http::send_websocket_messages;
-use crate::http::{http_client_builder, websocket_tls_config};
+use crate::http::{http_client_builder, send_websocket_messages};
 use crate::voice::{
     COMMAND_QUEUE, EVENT_QUEUE, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig,
     VoiceTool,
 };
+use crate::websocket::{self, CLOSE_TIMEOUT, HANDSHAKE_TIMEOUT};
 
 /// Name of the agent made by [`create_voice_agent`].
 const AGENT_NAME: &str = "Beep voice";
 /// Input rate used when the metadata names none.
 const DEFAULT_RATE: u32 = 16_000;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const VOICE_PAGE_SIZE: u32 = 100;
 const MAX_VOICE_PAGES: usize = 10;
@@ -69,17 +66,8 @@ pub async fn elevenlabs_agent(
     let client = http_client()?;
     let url = signed_url(&client, api_key, agent_id).await?;
 
-    let connect = WebSocket::connect(url)
-        .with_connector(TlsConnector::from(websocket_tls_config()))
-        .with_options(
-            Options::default()
-                .with_low_latency_compression()
-                .with_no_delay(),
-        );
-    let mut socket = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
-        .await
-        .context("timed out connecting to ElevenLabs Agents")?
-        .context("connecting to ElevenLabs Agents")?;
+    let upgrade = HttpRequestBuilder::new();
+    let mut socket = websocket::connect(url, upgrade, "ElevenLabs Agents").await?;
 
     socket
         .send(Frame::text(agent_initiation_data(&config).to_string()))

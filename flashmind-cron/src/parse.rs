@@ -105,35 +105,25 @@ pub struct CronExpr {
 // Named value lookups
 // ---------------------------------------------------------------------------
 
-fn month_name(s: &str) -> Option<u32> {
-    match s.to_ascii_uppercase().as_str() {
-        "JAN" => Some(1),
-        "FEB" => Some(2),
-        "MAR" => Some(3),
-        "APR" => Some(4),
-        "MAY" => Some(5),
-        "JUN" => Some(6),
-        "JUL" => Some(7),
-        "AUG" => Some(8),
-        "SEP" => Some(9),
-        "OCT" => Some(10),
-        "NOV" => Some(11),
-        "DEC" => Some(12),
-        _ => None,
-    }
+const MONTHS: [&str; 12] = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+];
+const DAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+/// The value of `name`, when the first of `names` stands for `first`.
+fn named_value(names: &[&str], first: u32, name: &str) -> Option<u32> {
+    (first..)
+        .zip(names)
+        .find(|(_, known)| known.eq_ignore_ascii_case(name))
+        .map(|(value, _)| value)
 }
 
-fn day_name(s: &str) -> Option<u32> {
-    match s.to_ascii_uppercase().as_str() {
-        "SUN" => Some(0),
-        "MON" => Some(1),
-        "TUE" => Some(2),
-        "WED" => Some(3),
-        "THU" => Some(4),
-        "FRI" => Some(5),
-        "SAT" => Some(6),
-        _ => None,
-    }
+fn month_name(name: &str) -> Option<u32> {
+    named_value(&MONTHS, 1, name)
+}
+
+fn day_name(name: &str) -> Option<u32> {
+    named_value(&DAYS, 0, name)
 }
 
 // ---------------------------------------------------------------------------

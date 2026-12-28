@@ -3,12 +3,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use flashmind_core::Agent;
 use flashmind_llm::image_edit::{ImageEditBackend, ImageEditProvider};
 use flashmind_llm::{
     AnthropicProvider, ElevenLabsProvider, MistralProvider, OllamaProvider, OpenAiCompatProfile,
     OpenAiProvider, OpenRouterProvider,
 };
-use flashmind_types::{LlmProvider, Model, ModelPricing, Provider};
+use flashmind_memory::session::SessionSummary;
+use flashmind_types::{CompletionRequest, LlmProvider, Model, ModelPricing, Provider, StreamEvent};
+use futures_util::StreamExt;
 
 use crate::Cli;
 use crate::config::Config;
@@ -268,6 +271,127 @@ pub async fn fetch_pricing(provider: &Arc<dyn LlmProvider>, model: &Model) -> Mo
     pricing
 }
 
+pub(crate) fn configured_providers(config: &Config) -> Vec<(&str, Provider)> {
+    let mut providers = Vec::new();
+    if config.ollama_url.is_some() || cfg!(target_os = "macos") || cfg!(target_os = "linux") {
+        providers.push(("Ollama", Provider::Ollama));
+    }
+    if config.api_key_for(&Provider::OpenRouter).is_some() {
+        providers.push(("OpenRouter", Provider::OpenRouter));
+    }
+    if config.api_key_for(&Provider::Anthropic).is_some() {
+        providers.push(("Anthropic", Provider::Anthropic));
+    }
+    if config.api_key_for(&Provider::OpenAi).is_some()
+        || config
+            .providers
+            .get("openai")
+            .is_some_and(|entry| entry.chat_auth.is_some())
+    {
+        providers.push(("OpenAI", Provider::OpenAi));
+    }
+    if config.api_key_for(&Provider::Mistral).is_some() {
+        providers.push(("Mistral", Provider::Mistral));
+    }
+    let elevenlabs = Provider::Custom("elevenlabs".into());
+    if config.api_key_for(&elevenlabs).is_some()
+        && config.compatible_provider("elevenlabs").is_none()
+    {
+        providers.push(("ElevenLabs", elevenlabs));
+    }
+    for (label, name) in [
+        ("Moonshot", "moonshot"),
+        ("Kimi Code", "kimi-code"),
+        ("Z.ai", "zai"),
+        ("Boundless", "boundless"),
+        ("SubQ", "subq"),
+        ("Venice", "venice"),
+        ("Groq", "groq"),
+        ("Together", "together"),
+        ("Fireworks", "fireworks"),
+        ("DeepSeek", "deepseek"),
+    ] {
+        let provider = Provider::Custom(name.into());
+        if config.api_key_for(&provider).is_some() && config.compatible_provider(name).is_none() {
+            providers.push((label, provider));
+        }
+    }
+    providers.extend(
+        config
+            .compatible_providers()
+            .filter(|(name, _)| matches!(name.parse::<Provider>(), Ok(Provider::Custom(_))))
+            .map(|(name, _)| (name.as_str(), Provider::Custom(name.clone()))),
+    );
+    providers
+}
+
+/// The active model with what the session needs to know about it.
+pub(crate) struct ModelChoice {
+    pub(crate) model: Model,
+    pub(crate) pricing: ModelPricing,
+    pub(crate) context_window: Option<u32>,
+}
+
+pub(crate) fn resume_model(
+    cli: &crate::Cli,
+    config: &Config,
+    session: &SessionSummary,
+) -> Result<Model> {
+    if cli.model.is_some() {
+        return resolve_model(cli, config);
+    }
+    match session.model.as_deref().map(str::parse).transpose()? {
+        Some(model) => Ok(model),
+        None => resolve_model(cli, config),
+    }
+}
+
+/// Parse a `provider:name` model string, swap the agent's provider/model, and
+/// return the new model with its pricing and context window. Shared by the
+/// `/model` command and agent switching.
+pub(crate) async fn apply_model(
+    agent: &mut Agent,
+    model_str: &str,
+    config: &Config,
+) -> Result<ModelChoice> {
+    let model: Model = model_str
+        .parse()
+        .with_context(|| format!("invalid model format: {model_str}"))?;
+    let provider = if model.provider == agent.provider().provider() {
+        agent.provider_arc().clone()
+    } else {
+        build_provider(&model.provider, config)?
+    };
+    let pricing = fetch_pricing(&provider, &model).await;
+    let context_window = agent.switch_model(provider, model.clone()).await;
+    crate::autocompact::apply_settings(agent, config);
+
+    Ok(ModelChoice {
+        model,
+        pricing,
+        context_window,
+    })
+}
+
+/// Run a one-off completion and return its text with surrounding whitespace
+/// and quotes removed. Stream errors are skipped.
+pub(crate) async fn complete_text(
+    provider: &Arc<dyn LlmProvider>,
+    request: CompletionRequest,
+) -> String {
+    let stream = provider.complete(request);
+    tokio::pin!(stream);
+
+    let mut text = String::new();
+    while let Some(event) = stream.next().await {
+        if let Ok(StreamEvent::ContentDelta(delta)) = event {
+            text.push_str(&delta);
+        }
+    }
+
+    text.trim().trim_matches('"').trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,7 +492,7 @@ mod tests {
                 "{name}"
             );
             assert!(
-                crate::interactive::configured_providers(&config)
+                configured_providers(&config)
                     .iter()
                     .any(|(_, configured)| *configured == provider),
                 "{name}"

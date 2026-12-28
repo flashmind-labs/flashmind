@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::file_diff::diff_vec;
-use crate::file_ops::resolve_path;
+use crate::file_ops::{number_lines, resolve_path};
 use crate::protected::ProtectedPaths;
 use flashmind_types::tool::ToolContext;
 use flashmind_types::tool::{Tool, ToolResult};
@@ -232,25 +232,20 @@ pub fn apply_edits(content: &str, edits: &[TextEdit]) -> Result<AppliedEdits, St
             return Err(format!("{label}old_string must not be empty."));
         }
         let starts = overlapping_matches(&current, &edit.old_string);
-        match starts.len() {
-            0 => {
-                if let Some((next, count)) = fuzzy_replace(
-                    &current,
-                    &edit.old_string,
-                    &edit.new_string,
-                    edit.replace_all,
-                ) {
-                    replacements += count;
-                    current = next;
-                    continue;
-                }
-                return Err(format!(
+        let (next, count) = match starts.len() {
+            0 => fuzzy_replace(
+                &current,
+                &edit.old_string,
+                &edit.new_string,
+                edit.replace_all,
+            )
+            .ok_or_else(|| {
+                format!(
                     "{label}old_string not found.\n{}",
                     nearest_lines(&current, &edit.old_string)
-                ));
-            }
-            1 => {}
-            count if !edit.replace_all => {
+                )
+            })?,
+            count if count > 1 && !edit.replace_all => {
                 let lines: Vec<String> = starts
                     .iter()
                     .take(10)
@@ -261,20 +256,30 @@ pub fn apply_edits(content: &str, edits: &[TextEdit]) -> Result<AppliedEdits, St
                     lines.join(", ")
                 ));
             }
-            _ => {}
-        }
-        if edit.replace_all {
-            replacements += current.matches(&edit.old_string).count();
-            current = current.replace(&edit.old_string, &edit.new_string);
-        } else {
-            replacements += 1;
-            current = current.replacen(&edit.old_string, &edit.new_string, 1);
-        }
+            _ => replace_exact(
+                &current,
+                &edit.old_string,
+                &edit.new_string,
+                edit.replace_all,
+            ),
+        };
+        replacements += count;
+        current = next;
     }
     Ok(AppliedEdits {
         content: current,
         replacements,
     })
+}
+
+/// Replace the first occurrence of `old`, or with `all` every one, and count
+/// the replacements. The caller has checked that `old` occurs.
+fn replace_exact(content: &str, old: &str, new: &str, all: bool) -> (String, usize) {
+    if all {
+        (content.replace(old, new), content.matches(old).count())
+    } else {
+        (content.replacen(old, new, 1), 1)
+    }
 }
 
 /// Safe fallback matching when exact substring replacement finds 0 matches:
@@ -298,71 +303,48 @@ fn fuzzy_replace(
         let crlf_new = new_string.replace('\n', "\r\n");
         let starts = overlapping_matches(content, &crlf_old);
         if starts.len() == 1 || (replace_all && !starts.is_empty()) {
-            let count = if replace_all {
-                content.matches(&crlf_old).count()
-            } else {
-                1
-            };
-            let next = if replace_all {
-                content.replace(&crlf_old, &crlf_new)
-            } else {
-                content.replacen(&crlf_old, &crlf_new, 1)
-            };
-            return Some((next, count));
+            return Some(replace_exact(content, &crlf_old, &crlf_new, replace_all));
         }
     }
 
-    let line_spans = line_byte_spans(content);
-    let old_lines: Vec<&str> = split_match_lines(old_string);
-    if old_lines.is_empty() || old_lines.len() > line_spans.len() {
+    let search = LineSearch {
+        content,
+        spans: line_byte_spans(content),
+        old_lines: split_match_lines(old_string),
+        new_string,
+        crlf: content.contains("\r\n"),
+        old_trailing_nl: old_string.ends_with('\n'),
+    };
+    if search.old_lines.len() > search.spans.len() {
         // Still allow escape-normalized fallback if old_string is a single
         // line with literal `\n` escapes.
-        if !replace_all && let Some(res) = try_escape_normalized(content, old_string, new_string) {
-            return Some(res);
-        }
-        return None;
+        return if replace_all {
+            None
+        } else {
+            try_escape_normalized(content, old_string, new_string)
+        };
     }
-    let old_trailing_nl = old_string.ends_with('\n');
-    let line_ending = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
 
     // 2. Trailing-whitespace-insensitive line match.
-    let mut trimmed_end_hits = Vec::new();
-    for start in 0..=line_spans.len() - old_lines.len() {
-        let all_match = old_lines.iter().enumerate().all(|(offset, wanted)| {
-            let (s, text_end, _) = line_spans[start + offset];
-            content[s..text_end].trim_end() == wanted.trim_end()
-        });
-        if all_match {
-            trimmed_end_hits.push(start);
-        }
-    }
-    if trimmed_end_hits.len() == 1 || (replace_all && !trimmed_end_hits.is_empty()) {
+    let hits = search.window_hits(|line, wanted| line.trim_end() == wanted.trim_end());
+    if hits.len() == 1 || (replace_all && !hits.is_empty()) {
         // Apply from last to first so earlier byte ranges stay valid.
+        let len = search.old_lines.len();
         let mut out = content.to_owned();
-        let mut applied = 0usize;
+        let mut applied = 0;
         let mut prev_start = usize::MAX;
-        for &start in trimmed_end_hits.iter().rev() {
-            if start + old_lines.len() > prev_start {
-                continue;
+        for start in hits.into_iter().rev() {
+            if start + len <= prev_start {
+                prev_start = start;
+                search.splice(&mut out, start, len, new_string);
+                applied += 1;
             }
-            prev_start = start;
-            let (byte_start, byte_end) =
-                span_bounds(&line_spans, start, old_lines.len(), old_trailing_nl);
-            let replacement = format_replacement(new_string, line_ending, old_trailing_nl);
-            out.replace_range(byte_start..byte_end, &replacement);
-            applied += 1;
         }
-        if applied > 0 {
-            return Some((out, applied));
-        }
+        return Some((out, applied));
     }
 
     // Remaining strategies are unique-match-only and require non-blank content.
-    if replace_all || !old_lines.iter().any(|l| !l.trim().is_empty()) {
+    if replace_all || search.old_lines.iter().all(|line| line.trim().is_empty()) {
         return None;
     }
 
@@ -372,129 +354,119 @@ fn fuzzy_replace(
         |a, b| normalize_unicode_punct(a.trim()) == normalize_unicode_punct(b.trim()),
         |a, b| collapse_ws(&normalize_unicode_punct(a)) == collapse_ws(&normalize_unicode_punct(b)),
     ];
-    for matcher in line_matchers {
-        if let Some(res) = unique_line_window_replace(
-            content,
-            &line_spans,
-            &old_lines,
-            new_string,
-            line_ending,
-            old_trailing_nl,
-            matcher,
-        ) {
-            return Some(res);
-        }
-    }
-
-    // 6. Blank-line-insensitive unique block match (>= 2 non-blank lines).
-    if let Some(res) = blank_line_insensitive_replace(
-        content,
-        &line_spans,
-        &old_lines,
-        new_string,
-        line_ending,
-        old_trailing_nl,
-    ) {
-        return Some(res);
-    }
-
-    // 7. Escape-normalized match (literal `\n` / `\t` in old_string).
-    try_escape_normalized(content, old_string, new_string)
+    line_matchers
+        .into_iter()
+        .find_map(|matcher| search.replace_unique_window(matcher))
+        // 6. Blank-line-insensitive unique block match (>= 2 non-blank lines).
+        .or_else(|| search.replace_ignoring_blank_lines())
+        // 7. Escape-normalized match (literal `\n` / `\t` in old_string).
+        .or_else(|| try_escape_normalized(content, old_string, new_string))
 }
 
-fn unique_line_window_replace(
-    content: &str,
-    line_spans: &[(usize, usize, usize)],
-    old_lines: &[&str],
-    new_string: &str,
-    line_ending: &str,
+/// A line-by-line search for the old text of an edit in `content`.
+struct LineSearch<'a> {
+    content: &'a str,
+    /// See [`line_byte_spans`].
+    spans: Vec<(usize, usize, usize)>,
+    old_lines: Vec<&'a str>,
+    new_string: &'a str,
+    /// `content` has CRLF line endings.
+    crlf: bool,
+    /// The old text ends in a newline, so the match includes one too.
     old_trailing_nl: bool,
-    matches_line: impl Fn(&str, &str) -> bool,
-) -> Option<(String, usize)> {
-    let mut hits = Vec::new();
-    for start in 0..=line_spans.len() - old_lines.len() {
-        let all_match = old_lines.iter().enumerate().all(|(offset, wanted)| {
-            let (s, text_end, _) = line_spans[start + offset];
-            matches_line(&content[s..text_end], wanted)
-        });
-        if all_match {
-            hits.push(start);
-            if hits.len() > 1 {
-                return None;
-            }
-        }
-    }
-    let [start] = hits.as_slice() else {
-        return None;
-    };
-    let start = *start;
-    let first_non_empty = old_lines.iter().position(|l| !l.trim().is_empty())?;
-    let old_indent = leading_whitespace(old_lines[first_non_empty]);
-    let (s, text_end, _) = line_spans[start + first_non_empty];
-    let target_indent = leading_whitespace(&content[s..text_end]);
-    let reindented = reindent_block(new_string, old_indent, target_indent);
-    let (byte_start, byte_end) = span_bounds(line_spans, start, old_lines.len(), old_trailing_nl);
-    let replacement = format_replacement(&reindented, line_ending, old_trailing_nl);
-    let mut out = content.to_owned();
-    out.replace_range(byte_start..byte_end, &replacement);
-    Some((out, 1))
 }
 
-fn blank_line_insensitive_replace(
-    content: &str,
-    line_spans: &[(usize, usize, usize)],
-    old_lines: &[&str],
-    new_string: &str,
-    line_ending: &str,
-    old_trailing_nl: bool,
-) -> Option<(String, usize)> {
-    let wanted: Vec<&str> = old_lines
-        .iter()
-        .copied()
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    if wanted.len() < 2 {
-        return None;
+impl<'a> LineSearch<'a> {
+    fn line(&self, index: usize) -> &'a str {
+        let (start, text_end, _) = self.spans[index];
+        &self.content[start..text_end]
     }
-    let file_non_blank: Vec<(usize, &str)> = line_spans
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &(s, text_end, _))| {
-            let line = &content[s..text_end];
-            (!line.trim().is_empty()).then_some((idx, line))
-        })
-        .collect();
-    if wanted.len() > file_non_blank.len() {
-        return None;
+
+    /// First lines of every run of lines that matches `old_lines`.
+    fn window_hits(&self, matches_line: impl Fn(&str, &str) -> bool) -> Vec<usize> {
+        (0..=self.spans.len() - self.old_lines.len())
+            .filter(|start| {
+                self.old_lines
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, wanted)| matches_line(self.line(start + offset), wanted))
+            })
+            .collect()
     }
-    let mut hits = Vec::new();
-    for pos in 0..=file_non_blank.len() - wanted.len() {
-        let all_match = wanted.iter().enumerate().all(|(offset, w)| {
-            normalize_unicode_punct(file_non_blank[pos + offset].1.trim())
-                == normalize_unicode_punct(w.trim())
-        });
-        if all_match {
-            let first_line_idx = file_non_blank[pos].0;
-            let last_line_idx = file_non_blank[pos + wanted.len() - 1].0;
-            hits.push((first_line_idx, last_line_idx));
-            if hits.len() > 1 {
-                return None;
-            }
+
+    fn replace_unique_window(
+        &self,
+        matches_line: impl Fn(&str, &str) -> bool,
+    ) -> Option<(String, usize)> {
+        let [start] = self.window_hits(matches_line)[..] else {
+            return None;
+        };
+        let indented = self.old_lines.iter().position(|l| !l.trim().is_empty())?;
+        Some(self.replace_block(
+            start,
+            self.old_lines.len(),
+            self.old_lines[indented],
+            self.line(start + indented),
+        ))
+    }
+
+    fn replace_ignoring_blank_lines(&self) -> Option<(String, usize)> {
+        let wanted: Vec<&str> = self
+            .old_lines
+            .iter()
+            .copied()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if wanted.len() < 2 {
+            return None;
         }
+        let non_blank: Vec<usize> = (0..self.spans.len())
+            .filter(|&index| !self.line(index).trim().is_empty())
+            .collect();
+        let mut hits = non_blank.windows(wanted.len()).filter(|window| {
+            window.iter().zip(&wanted).all(|(&index, w)| {
+                normalize_unicode_punct(self.line(index).trim())
+                    == normalize_unicode_punct(w.trim())
+            })
+        });
+        let (Some(window), None) = (hits.next(), hits.next()) else {
+            return None;
+        };
+        let (first, last) = (window[0], window[window.len() - 1]);
+        Some(self.replace_block(first, last - first + 1, wanted[0], self.line(first)))
     }
-    let [(first_idx, last_idx)] = hits.as_slice() else {
-        return None;
-    };
-    let old_indent = leading_whitespace(wanted[0]);
-    let (s, text_end, _) = line_spans[*first_idx];
-    let target_indent = leading_whitespace(&content[s..text_end]);
-    let reindented = reindent_block(new_string, old_indent, target_indent);
-    let len = *last_idx - *first_idx + 1;
-    let (byte_start, byte_end) = span_bounds(line_spans, *first_idx, len, old_trailing_nl);
-    let replacement = format_replacement(&reindented, line_ending, old_trailing_nl);
-    let mut out = content.to_owned();
-    out.replace_range(byte_start..byte_end, &replacement);
-    Some((out, 1))
+
+    /// Replace `len` lines from `start` with the new text, moved from the
+    /// indentation of `old_line` to that of `file_line`.
+    fn replace_block(
+        &self,
+        start: usize,
+        len: usize,
+        old_line: &str,
+        file_line: &str,
+    ) -> (String, usize) {
+        let reindented = reindent_block(
+            self.new_string,
+            leading_whitespace(old_line),
+            leading_whitespace(file_line),
+        );
+        let mut out = self.content.to_owned();
+        self.splice(&mut out, start, len, &reindented);
+        (out, 1)
+    }
+
+    /// Put `text` in place of `len` lines from `start` in `out`, a copy of
+    /// `content` that is unchanged up to the end of those lines.
+    fn splice(&self, out: &mut String, start: usize, len: usize, text: &str) {
+        let (_, text_end, line_end) = self.spans[start + len - 1];
+        let end = if self.old_trailing_nl {
+            line_end
+        } else {
+            text_end
+        };
+        let replacement = format_replacement(text, self.crlf, self.old_trailing_nl);
+        out.replace_range(self.spans[start].0..end, &replacement);
+    }
 }
 
 fn try_escape_normalized(
@@ -506,9 +478,6 @@ fn try_escape_normalized(
         return None;
     }
     let unescaped_old = old_string.replace("\\n", "\n").replace("\\t", "\t");
-    if unescaped_old == old_string {
-        return None;
-    }
     let starts = overlapping_matches(content, &unescaped_old);
     if starts.len() != 1 {
         return None;
@@ -533,44 +502,23 @@ fn normalize_unicode_punct(text: &str) -> String {
 }
 
 fn collapse_ws(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_ws = false;
-    for ch in text.trim().chars() {
-        if ch.is_whitespace() {
-            if !in_ws {
-                out.push(' ');
-                in_ws = true;
-            }
-        } else {
-            out.push(ch);
-            in_ws = false;
-        }
-    }
-    out
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// For each line in `content`, returns `(start, end_without_eol, end_with_eol)`.
 fn line_byte_spans(content: &str) -> Vec<(usize, usize, usize)> {
-    let mut spans = Vec::new();
     let mut start = 0;
-    let bytes = content.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            let text_end = if i > start && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            spans.push((start, text_end, i + 1));
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < bytes.len() {
-        spans.push((start, bytes.len(), bytes.len()));
-    }
-    spans
+    content
+        .split_inclusive('\n')
+        .map(|line| {
+            let text = line
+                .strip_suffix('\n')
+                .map_or(line, |text| text.strip_suffix('\r').unwrap_or(text));
+            let line_start = start;
+            start += line.len();
+            (line_start, line_start + text.len(), start)
+        })
+        .collect()
 }
 
 fn split_match_lines(text: &str) -> Vec<&str> {
@@ -584,19 +532,7 @@ fn split_match_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-fn span_bounds(
-    spans: &[(usize, usize, usize)],
-    start: usize,
-    len: usize,
-    include_trailing_nl: bool,
-) -> (usize, usize) {
-    let byte_start = spans[start].0;
-    let last = spans[start + len - 1];
-    let byte_end = if include_trailing_nl { last.2 } else { last.1 };
-    (byte_start, byte_end)
-}
-
-fn format_replacement(text: &str, line_ending: &str, include_trailing_nl: bool) -> String {
+fn format_replacement(text: &str, crlf: bool, include_trailing_nl: bool) -> String {
     let normalized = text.replace("\r\n", "\n");
     let body = if include_trailing_nl {
         normalized
@@ -606,7 +542,7 @@ fn format_replacement(text: &str, line_ending: &str, include_trailing_nl: bool) 
             .unwrap_or(&normalized)
             .to_owned()
     };
-    if line_ending == "\r\n" {
+    if crlf {
         body.replace('\n', "\r\n")
     } else {
         body
@@ -623,7 +559,7 @@ fn reindent_block(text: &str, old_indent: &str, target_indent: &str) -> String {
         return text.to_owned();
     }
     let trailing_nl = text.ends_with('\n');
-    let mut lines: Vec<String> = split_match_lines(text)
+    let mut out = split_match_lines(text)
         .into_iter()
         .map(|line| {
             if line.trim().is_empty() {
@@ -633,12 +569,11 @@ fn reindent_block(text: &str, old_indent: &str, target_indent: &str) -> String {
                 format!("{target_indent}{rest}")
             }
         })
-        .collect();
-    let mut out = lines.join("\n");
+        .collect::<Vec<String>>()
+        .join("\n");
     if trailing_nl {
         out.push('\n');
     }
-    lines.clear();
     out
 }
 
@@ -702,17 +637,13 @@ pub fn nearest_lines(content: &str, needle: &str) -> String {
             .all(|(line, want)| line.trim() == *want);
     let first = start.saturating_sub(2);
     let last = (end + 2).min(lines.len());
-    let shown: String = lines[first..last]
-        .iter()
-        .enumerate()
-        .map(|(i, line)| format!("{:>6} | {line}\n", first + i + 1))
-        .collect();
+    let shown = number_lines(first + 1, &lines[first..last]);
     let note = if same_when_trimmed {
         "These lines match except for indentation or trailing spaces; copy them exactly."
     } else {
         "Closest lines in the file:"
     };
-    format!("{note}\n{shown}")
+    format!("{note}\n{shown}\n")
 }
 
 fn bigrams(line: &str) -> Vec<(char, char)> {
@@ -760,6 +691,7 @@ mod tests {
     }
 
     use super::*;
+    use std::path::Path;
     use tempfile::tempdir;
 
     fn edit(old: &str, new: &str) -> TextEdit {
@@ -768,6 +700,17 @@ mod tests {
             new_string: new.into(),
             replace_all: false,
         }
+    }
+
+    /// Runs `str_replace` on `path`, with `dir` as the protected base directory.
+    async fn replace(dir: &Path, path: &Path, old: &str, new: &str) -> ToolResult {
+        let tool = StrReplaceTool {
+            protected: Arc::new(ProtectedPaths::new(dir)),
+        };
+        let args = json!({"path": path, "old_string": old, "new_string": new});
+        crate::tests::execute_tool(&tool, "test-id", args)
+            .await
+            .unwrap()
     }
 
     #[test]
@@ -807,19 +750,7 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "hello world").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "world",
-            "new_string": "rust"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "world", "rust").await;
 
         assert!(result.is_success());
         assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "hello rust");
@@ -831,19 +762,7 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "hello world").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "notfound",
-            "new_string": "something"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "notfound", "something").await;
 
         assert!(!result.is_success());
         assert!(result.output().contains("Pattern not found"));
@@ -855,19 +774,7 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "hello hello hello").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "hello",
-            "new_string": "hi"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "hello", "hi").await;
 
         assert!(result.is_success());
     }
@@ -878,19 +785,13 @@ mod tests {
         let file_path = dir.path().join("test.rs");
         std::fs::write(&file_path, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "    println!(\"hello\");",
-            "new_string": "    println!(\"world\");\n    println!(\"extra\");"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(
+            dir.path(),
+            &file_path,
+            "    println!(\"hello\");",
+            "    println!(\"world\");\n    println!(\"extra\");",
+        )
+        .await;
 
         assert!(result.is_success());
         let content = std::fs::read_to_string(&file_path).unwrap();
@@ -905,19 +806,7 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "keep this remove_me and this").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": " remove_me",
-            "new_string": ""
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, " remove_me", "").await;
 
         assert!(result.is_success());
         assert_eq!(
@@ -932,19 +821,7 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "price is $100.00 (USD)").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "$100.00 (USD)",
-            "new_string": "€85.50 (EUR)"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "$100.00 (USD)", "€85.50 (EUR)").await;
 
         assert!(result.is_success());
         assert_eq!(
@@ -959,19 +836,7 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "hello 🌍 world").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "🌍",
-            "new_string": "🚀"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "🌍", "🚀").await;
 
         assert!(result.is_success());
         assert_eq!(
@@ -985,19 +850,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let file_path = dir.path().join("nonexistent.txt");
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "foo",
-            "new_string": "bar"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "foo", "bar").await;
 
         assert!(!result.is_success());
         assert!(result.output().contains("Error reading file"));
@@ -1009,19 +862,7 @@ mod tests {
         let file_path = dir.path().join("config.toml");
         std::fs::write(&file_path, "key = \"value\"").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "value",
-            "new_string": "new_value"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "value", "new_value").await;
 
         assert!(!result.is_success());
         assert!(result.output().contains("protected"));
@@ -1038,20 +879,14 @@ mod tests {
         let file_path = dir.path().join("test.py");
         std::fs::write(&file_path, "    if True:\n        pass\n").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
         // Exact indentation must match
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "    if True:\n        pass",
-            "new_string": "    if True:\n        return 42"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(
+            dir.path(),
+            &file_path,
+            "    if True:\n        pass",
+            "    if True:\n        return 42",
+        )
+        .await;
 
         assert!(result.is_success());
         assert_eq!(
@@ -1066,20 +901,14 @@ mod tests {
         let file_path = dir.path().join("test.py");
         std::fs::write(&file_path, "    if True:\n        pass\n").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
         // Wrong indentation — should not match
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "if True:\n    pass",
-            "new_string": "if True:\n    return 42"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(
+            dir.path(),
+            &file_path,
+            "if True:\n    pass",
+            "if True:\n    return 42",
+        )
+        .await;
 
         assert!(!result.is_success());
         assert!(result.output().contains("Pattern not found"));
@@ -1092,19 +921,13 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(&file_path, "fn main() {}").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "fn main() {}",
-            "new_string": "fn main() {\n    println!(\"hi\");\n}"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(
+            dir.path(),
+            &file_path,
+            "fn main() {}",
+            "fn main() {\n    println!(\"hi\");\n}",
+        )
+        .await;
 
         assert!(result.is_success());
         let content = std::fs::read_to_string(&file_path).unwrap();
@@ -1117,20 +940,8 @@ mod tests {
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "aaa").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
         // "aa" appears at positions 0 and 1 (overlapping)
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "aa",
-            "new_string": "bb"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "aa", "bb").await;
 
         assert!(result.is_success());
     }
@@ -1142,19 +953,7 @@ mod tests {
         let original = "line 1\nline 2\nline 3\nline 4\nline 5\n";
         std::fs::write(&file_path, original).unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "line 3",
-            "new_string": "LINE THREE"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "line 3", "LINE THREE").await;
 
         assert!(result.is_success());
         assert_eq!(
@@ -1177,19 +976,13 @@ fn other() {}
 "#;
         std::fs::write(&file_path, content).unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "fn old_function() {\n    let x = 1;\n    let y = 2;\n    x + y\n}",
-            "new_string": "fn new_function() -> i32 {\n    42\n}"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(
+            dir.path(),
+            &file_path,
+            "fn old_function() {\n    let x = 1;\n    let y = 2;\n    x + y\n}",
+            "fn new_function() -> i32 {\n    42\n}",
+        )
+        .await;
 
         assert!(result.is_success());
         let new_content = std::fs::read_to_string(&file_path).unwrap();
@@ -1204,19 +997,7 @@ fn other() {}
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "foo bar baz").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "bar",
-            "new_string": "qux"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(dir.path(), &file_path, "bar", "qux").await;
 
         assert!(result.is_success());
         assert_eq!(result.output(), "OK");
@@ -1228,19 +1009,13 @@ fn other() {}
         let file_path = dir.path().join("test.txt");
         std::fs::write(&file_path, "actual file content here").unwrap();
 
-        let tool = StrReplaceTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-        };
-
-        let args = json!({
-            "path": file_path.to_str().unwrap(),
-            "old_string": "actual file contents here",
-            "new_string": "replacement"
-        });
-
-        let result = crate::tests::execute_tool(&tool, "test-id", args)
-            .await
-            .unwrap();
+        let result = replace(
+            dir.path(),
+            &file_path,
+            "actual file contents here",
+            "replacement",
+        )
+        .await;
 
         assert!(!result.is_success());
         assert!(
@@ -1256,11 +1031,7 @@ fn other() {}
         let src = "fn main() {\n    let x = 1;\n    let y = 2;\n}\n";
         let applied = apply_edits(
             src,
-            &[TextEdit {
-                old_string: "let x = 1;\nlet y = 2;".into(),
-                new_string: "let x = 10;\nlet y = 20;".into(),
-                replace_all: false,
-            }],
+            &[edit("let x = 1;\nlet y = 2;", "let x = 10;\nlet y = 20;")],
         )
         .unwrap();
         assert_eq!(
@@ -1270,81 +1041,39 @@ fn other() {}
 
         // Trailing whitespace mismatch succeeds uniquely.
         let trailing = "alpha   \nbeta\n";
-        let applied = apply_edits(
-            trailing,
-            &[TextEdit {
-                old_string: "alpha\nbeta".into(),
-                new_string: "gamma\nbeta".into(),
-                replace_all: false,
-            }],
-        )
-        .unwrap();
+        let applied = apply_edits(trailing, &[edit("alpha\nbeta", "gamma\nbeta")]).unwrap();
         assert_eq!(applied.content, "gamma\nbeta\n");
 
         // CRLF file with LF old_string preserves CRLF.
         let crlf = "one\r\ntwo\r\nthree\r\n";
-        let applied = apply_edits(
-            crlf,
-            &[TextEdit {
-                old_string: "one\ntwo".into(),
-                new_string: "ONE\nTWO".into(),
-                replace_all: false,
-            }],
-        )
-        .unwrap();
+        let applied = apply_edits(crlf, &[edit("one\ntwo", "ONE\nTWO")]).unwrap();
         assert_eq!(applied.content, "ONE\r\nTWO\r\nthree\r\n");
 
         // Ambiguous indentation-only match still fails safely.
         let dup = "    x = 1\n        x = 1\n";
-        assert!(
-            apply_edits(
-                dup,
-                &[TextEdit {
-                    old_string: "x = 1".into(),
-                    new_string: "x = 2".into(),
-                    replace_all: false,
-                }]
-            )
-            .is_err()
-        );
+        assert!(apply_edits(dup, &[edit("x = 1", "x = 2")]).is_err());
 
         // Smart quotes / unicode dashes normalize uniquely.
         let quotes = "let msg = \"hello - world\";\n";
         let applied = apply_edits(
             quotes,
-            &[TextEdit {
-                old_string: "let msg = \u{201C}hello \u{2014} world\u{201D};".into(),
-                new_string: "let msg = \"hi\";".into(),
-                replace_all: false,
-            }],
+            &[edit(
+                "let msg = \u{201C}hello \u{2014} world\u{201D};",
+                "let msg = \"hi\";",
+            )],
         )
         .unwrap();
         assert_eq!(applied.content, "let msg = \"hi\";\n");
 
         // Collapsed internal whitespace matches uniquely.
         let spaced = "    let   value   =   42;\n";
-        let applied = apply_edits(
-            spaced,
-            &[TextEdit {
-                old_string: "let value = 42;".into(),
-                new_string: "let value = 99;".into(),
-                replace_all: false,
-            }],
-        )
-        .unwrap();
+        let applied = apply_edits(spaced, &[edit("let value = 42;", "let value = 99;")]).unwrap();
         assert_eq!(applied.content, "    let value = 99;\n");
 
         // Blank-line-insensitive block match preserves indentation.
         let blanks = "    fn a() {\n        step1();\n\n        step2();\n    }\n";
-        let applied = apply_edits(
-            blanks,
-            &[TextEdit {
-                old_string: "step1();\nstep2();".into(),
-                new_string: "step1();\nstep3();".into(),
-                replace_all: false,
-            }],
-        )
-        .unwrap();
+        let applied =
+            apply_edits(blanks, &[edit("step1();\nstep2();", "step1();\nstep3();")]).unwrap();
         assert_eq!(
             applied.content,
             "    fn a() {\n        step1();\n        step3();\n    }\n"
@@ -1352,15 +1081,8 @@ fn other() {}
 
         // Literal escaped `\n` in old_string unescapes when unique.
         let multi = "first()\nsecond()\n";
-        let applied = apply_edits(
-            multi,
-            &[TextEdit {
-                old_string: "first()\\nsecond()".into(),
-                new_string: "first()\\nthird()".into(),
-                replace_all: false,
-            }],
-        )
-        .unwrap();
+        let applied =
+            apply_edits(multi, &[edit("first()\\nsecond()", "first()\\nthird()")]).unwrap();
         assert_eq!(applied.content, "first()\nthird()\n");
     }
 }

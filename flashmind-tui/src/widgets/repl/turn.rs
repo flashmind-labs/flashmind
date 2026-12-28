@@ -290,20 +290,10 @@ impl<'a> Repl<'a> {
                 });
             }
             AgentEvent::ToolResult { id, .. }
-                if self
-                    .foreground_command
-                    .as_ref()
-                    .is_some_and(|command| command.id == *id) =>
-            {
-                self.foreground_command = None;
-            }
-            AgentEvent::Interrupted { tool_call_id, .. }
-                if self
-                    .foreground_command
-                    .as_ref()
-                    .is_some_and(|command| command.id == *tool_call_id) =>
-            {
-                self.foreground_command = None;
+            | AgentEvent::Interrupted {
+                tool_call_id: id, ..
+            } => {
+                self.foreground_command.take_if(|command| command.id == *id);
             }
             AgentEvent::Done(_) | AgentEvent::Cancelled | AgentEvent::Error(_) => {
                 self.foreground_command = None;
@@ -629,7 +619,7 @@ impl<'a> Repl<'a> {
     pub(super) fn background_command(&mut self) {
         if let Some(command) = self.foreground_command.take() {
             command.request.request();
-            self.toast = Some(("Moving command to background".into(), self.tick));
+            self.show_toast("Moving command to background");
         }
     }
 

@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 use futures_util::{Stream, StreamExt};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
-use rust_decimal::Decimal;
 
 use flashmind_core::subagent::Notifications;
 use flashmind_core::{
@@ -32,18 +31,22 @@ use flashmind_tui::{CommandInfo, Repl, Tui};
 use flashmind_types::llm::TokenUsage;
 use flashmind_types::utils::truncate_utf8;
 use flashmind_types::{
-    AgentEvent, AgentInput, CompletionRequest, ContentPart, InteractionMode, LlmProvider, Model,
-    ModelCategory, ModelPricing, Provider, ReasoningLevel, RequestUsage, SessionId, StreamEvent,
+    AgentEvent, AgentInput, ContentPart, InteractionMode, LlmProvider, Model, ModelCategory,
+    ModelPricing, Provider, ReasoningLevel, RequestUsage, SessionId,
 };
 use tokio::sync::RwLock;
 
 use crate::autocompact::AutoCompactCommand;
 use crate::config::Config;
 use crate::metadata::{MetadataLoader, ModelMetadata};
-use crate::provider::{build_provider, fetch_pricing};
+use crate::prompt::{current_git_branch, prompt_input};
+use crate::provider::{
+    ModelChoice, apply_model, build_provider, configured_providers, resume_model,
+};
 use crate::session::{
-    Before, Undone, answer_open_tool_calls, append_unsaved, append_unsaved_offset,
-    format_session_age, load_conversation_from, new_session_key, read_page, read_span, record_tool,
+    Before, Undone, answer_open_tool_calls, append_unsaved, format_session_age,
+    load_conversation_from, new_session_key, read_page, read_span, record_tool, skill_message,
+    skill_prompt, summary_cost, summary_totals, summary_usage,
 };
 use crate::session_title::{PendingTitle, TitleWriter};
 use crate::setup::{run_choice, run_choice_action};
@@ -51,7 +54,7 @@ use crate::terminal_title::TerminalTitle;
 use crate::tools::AlwaysOnSkills;
 use flashmind_types::SessionUsage;
 
-use crate::usage::{ModelPriceSummary, UsageSummary};
+use crate::usage::{ModelPriceSummary, UsageSummary, context_pct};
 
 /// Show the newest page of the saved transcript, and let the screen read
 /// older ones as it is scrolled back.
@@ -263,19 +266,15 @@ pub(crate) fn slash_commands() -> Vec<CommandInfo> {
 }
 
 async fn build_available_commands(
-    skill_provider: &Option<Arc<RwLock<DiskSkillProvider>>>,
+    skill_provider: &RwLock<DiskSkillProvider>,
     agents: &crate::agents::AgentStore,
 ) -> Vec<CommandInfo> {
     let mut extras = Vec::new();
-    if let Some(provider) = skill_provider {
-        let guard = provider.read().await;
-        for skill in guard.list() {
-            let description = skill.meta.description.clone().unwrap_or_default();
-            extras.push(CommandInfo::new(
-                format!("/{}", skill.meta.name),
-                description,
-            ));
-        }
+    for skill in skill_provider.read().await.list() {
+        extras.push(CommandInfo::new(
+            format!("/{}", skill.meta.name),
+            skill.meta.description.clone().unwrap_or_default(),
+        ));
     }
     for def in agents.list() {
         extras.push(CommandInfo::new(
@@ -309,39 +308,20 @@ fn order_commands(mut builtin: Vec<CommandInfo>, extras: Vec<CommandInfo>) -> Ve
 // Status bar helpers
 // ---------------------------------------------------------------------------
 
-/// Detect the current git branch by shelling out to `git`.
-/// Returns `None` if not in a git repo or git is unavailable.
-pub(crate) fn current_git_branch(cwd: Option<&Path>) -> Option<String> {
-    let mut command = std::process::Command::new("git");
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    let output = command
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 /// Refresh the status bar with full state (used after turns and model/thinking changes).
 fn refresh_status(
     repl: &mut Repl<'_>,
     active: &ModelChoice,
     thinking: ReasoningLevel,
-    cost: Decimal,
-    cwd: Option<&Path>,
+    usage: &SessionUsage,
+    agent: &Agent,
 ) {
+    let cwd = agent.working_dir();
     repl.set_status(StatusInfo {
         working_dir: cwd.map(Path::to_path_buf),
         model: active.model.name().to_string(),
         thinking: Some(thinking),
-        cost: Some(cost),
+        cost: Some(usage.total_cost),
         context: active
             .context_window
             .and_then(|cw| repl.last_usage().map(|u| (u.prompt_tokens, cw))),
@@ -350,10 +330,16 @@ fn refresh_status(
 }
 
 /// Reset the status bar for new or cleared sessions.
-fn reset_status(repl: &mut Repl<'_>, model: &str, thinking: ReasoningLevel, cwd: Option<&Path>) {
+fn reset_status(
+    repl: &mut Repl<'_>,
+    active: &ModelChoice,
+    thinking: ReasoningLevel,
+    agent: &Agent,
+) {
+    let cwd = agent.working_dir();
     repl.set_status(StatusInfo {
         working_dir: cwd.map(Path::to_path_buf),
-        model: model.to_string(),
+        model: active.model.name().to_string(),
         thinking: Some(thinking),
         cost: None,
         context: None,
@@ -492,25 +478,6 @@ fn shell_note(cmdline: &str, status: &str, captured: VecDeque<String>) -> String
 // One-shot mode
 // ---------------------------------------------------------------------------
 
-/// A prompt as the agent's input, with the files and searches its
-/// @mentions name attached as context.
-pub(crate) fn prompt_input(cwd: &Path, prompt: String) -> AgentInput {
-    let mentions = crate::mention::extract_mentions(&prompt);
-    let mut context = crate::mention::build_context_block(cwd, &mentions);
-    let searches = crate::mention::extract_content_searches(&prompt);
-    if let Some(search_ctx) = crate::mention::build_search_context_block(cwd, &searches) {
-        context = Some(match context {
-            Some(c) => format!("{c}\n{search_ctx}"),
-            None => search_ctx,
-        });
-    }
-    AgentInput::User {
-        content: prompt,
-        context,
-        parts: None,
-    }
-}
-
 /// What a `--prompt` run asks and how it reports.
 pub struct OneShot<'a> {
     pub prompt: String,
@@ -565,7 +532,7 @@ pub async fn run_oneshot(
     let mut result: Result<String> = Ok(String::new());
     while let Some(input) = inputs.pop_front() {
         let mut run = AgentRun::new(conversation, input, None);
-        append_unsaved(store, key, conversation, None).await?;
+        append_unsaved(store, key, conversation).await?;
         result = async {
             loop {
                 let boundary = {
@@ -578,7 +545,7 @@ pub async fn run_oneshot(
                 };
                 match boundary {
                     RunBoundary::Checkpoint(_) => {
-                        append_unsaved(store, key, conversation, None).await?
+                        append_unsaved(store, key, conversation).await?;
                     }
                     RunBoundary::Tools(calls) => {
                         let mut interrupted = false;
@@ -590,7 +557,7 @@ pub async fn run_oneshot(
                                     ToolBatchEvent::Completed { tool, .. } => {
                                         interrupted |= tool.result.is_interrupt();
                                         let events = record_tool(tool, conversation);
-                                        append_unsaved(store, key, conversation, None).await?;
+                                        append_unsaved(store, key, conversation).await?;
                                         for event in events {
                                             render(event)?;
                                         }
@@ -636,7 +603,7 @@ pub async fn run_oneshot(
         if result.is_err() {
             answer_open_tool_calls(conversation, "The turn ended before this tool completed.");
         }
-        append_unsaved(store, key, conversation, None).await?;
+        append_unsaved(store, key, conversation).await?;
         match &result {
             Ok(content) => render(AgentEvent::Done(content.clone()))?,
             Err(error) => render(AgentEvent::Error(error.to_string()))?,
@@ -737,20 +704,10 @@ pub async fn run_resume(
     }
 
     let model = resume_model(cli, config, session)?;
-    let crate::Startup {
-        mut agent,
-        subagents,
-        tool_sync,
-        skill_provider,
-        system_prompt,
-        reasoning,
-        pricing,
-        context_window,
-        always_skills,
-        ..
-    } = crate::start_session(cli, config, &model, &std::env::current_dir()?, true).await?;
+    let mut startup =
+        crate::start_session(cli, config, &model, &std::env::current_dir()?, true).await?;
 
-    let mut conversation = load_conversation_from(store, &chat_key, &system_prompt).await?;
+    let mut conversation = load_conversation_from(store, &chat_key, &startup.system_prompt).await?;
 
     // Restore running cost and last token usage from session metadata so the
     // status bar and cost accumulator pick up where the previous session left
@@ -759,31 +716,21 @@ pub async fn run_resume(
     let last_usage = summary_usage(session);
 
     run_interactive(
-        &mut agent,
+        &mut startup,
         &mut conversation,
         store,
         config,
         SessionState {
-            subagents,
             writer,
             session_key: chat_key.clone(),
-            model: model.clone(),
-            reasoning,
-            pricing,
-            context_window,
-            system_prompt,
-            skip_banner: false,
             ephemeral: false,
-            skill_provider: Some(skill_provider),
             usage,
             last_usage,
-            always_skills,
             titles: TitleWriter::new(cli, config)?,
         },
-        &tool_sync,
     )
     .await?;
-    tool_sync.shutdown().await;
+    startup.tool_sync.shutdown().await;
 
     Ok(())
 }
@@ -791,108 +738,6 @@ pub async fn run_resume(
 // ---------------------------------------------------------------------------
 // Interactive REPL
 // ---------------------------------------------------------------------------
-
-pub(crate) fn configured_providers(config: &Config) -> Vec<(&str, Provider)> {
-    let mut providers = Vec::new();
-    if config.ollama_url.is_some() || cfg!(target_os = "macos") || cfg!(target_os = "linux") {
-        providers.push(("Ollama", Provider::Ollama));
-    }
-    if config.api_key_for(&Provider::OpenRouter).is_some() {
-        providers.push(("OpenRouter", Provider::OpenRouter));
-    }
-    if config.api_key_for(&Provider::Anthropic).is_some() {
-        providers.push(("Anthropic", Provider::Anthropic));
-    }
-    if config.api_key_for(&Provider::OpenAi).is_some()
-        || config
-            .providers
-            .get("openai")
-            .is_some_and(|entry| entry.chat_auth.is_some())
-    {
-        providers.push(("OpenAI", Provider::OpenAi));
-    }
-    if config.api_key_for(&Provider::Mistral).is_some() {
-        providers.push(("Mistral", Provider::Mistral));
-    }
-    let elevenlabs = Provider::Custom("elevenlabs".into());
-    if config.api_key_for(&elevenlabs).is_some()
-        && config.compatible_provider("elevenlabs").is_none()
-    {
-        providers.push(("ElevenLabs", elevenlabs));
-    }
-    for (label, name) in [
-        ("Moonshot", "moonshot"),
-        ("Kimi Code", "kimi-code"),
-        ("Z.ai", "zai"),
-        ("Boundless", "boundless"),
-        ("SubQ", "subq"),
-        ("Venice", "venice"),
-        ("Groq", "groq"),
-        ("Together", "together"),
-        ("Fireworks", "fireworks"),
-        ("DeepSeek", "deepseek"),
-    ] {
-        let provider = Provider::Custom(name.into());
-        if config.api_key_for(&provider).is_some() && config.compatible_provider(name).is_none() {
-            providers.push((label, provider));
-        }
-    }
-    providers.extend(
-        config
-            .compatible_providers()
-            .filter(|(name, _)| matches!(name.parse::<Provider>(), Ok(Provider::Custom(_))))
-            .map(|(name, _)| (name.as_str(), Provider::Custom(name.clone()))),
-    );
-    providers
-}
-
-/// The active model with what the session needs to know about it.
-pub(crate) struct ModelChoice {
-    pub(crate) model: Model,
-    pub(crate) pricing: ModelPricing,
-    pub(crate) context_window: Option<u32>,
-}
-
-pub(crate) fn resume_model(
-    cli: &crate::Cli,
-    config: &Config,
-    session: &SessionSummary,
-) -> Result<Model> {
-    if cli.model.is_some() {
-        return crate::provider::resolve_model(cli, config);
-    }
-    match session.model.as_deref().map(str::parse).transpose()? {
-        Some(model) => Ok(model),
-        None => crate::provider::resolve_model(cli, config),
-    }
-}
-
-/// Parse a `provider:name` model string, swap the agent's provider/model, and
-/// return the new model with its pricing and context window. Shared by the
-/// `/model` command and agent switching.
-pub(crate) async fn apply_model(
-    agent: &mut Agent,
-    model_str: &str,
-    config: &Config,
-) -> Result<ModelChoice> {
-    let model: Model = model_str
-        .parse()
-        .with_context(|| format!("invalid model format: {model_str}"))?;
-    let provider = if model.provider == agent.provider().provider() {
-        agent.provider_arc().clone()
-    } else {
-        build_provider(&model.provider, config)?
-    };
-    let pricing = fetch_pricing(&provider, &model).await;
-    let context_window = agent.switch_model(provider, model.clone()).await;
-    crate::autocompact::apply_settings(agent, config);
-
-    Ok(ModelChoice {
-        model,
-        pricing,
-        context_window,
-    })
-}
 
 fn cancellable_compaction<'a>(
     conversation: &'a mut Conversation,
@@ -1049,22 +894,13 @@ async fn handle_model_command(
 }
 
 pub struct SessionState {
-    pub subagents: Arc<AgentManager>,
     pub writer: Option<SessionWriter>,
     pub session_key: String,
-    pub model: Model,
-    pub reasoning: ReasoningLevel,
-    pub pricing: ModelPricing,
-    pub context_window: Option<u32>,
-    pub system_prompt: String,
-    pub skip_banner: bool,
     pub ephemeral: bool,
-    pub skill_provider: Option<Arc<RwLock<DiskSkillProvider>>>,
     /// Cumulative usage restored on resume.
     pub usage: SessionUsage,
     /// Last token usage to restore (status bar + context display).
     pub last_usage: Option<TokenUsage>,
-    pub always_skills: AlwaysOnSkills,
     /// Writes the title of a session that has none from its next prompt.
     pub titles: TitleWriter,
 }
@@ -1188,7 +1024,7 @@ async fn prepare_retry(
         } else {
             format!("{original}\n\n{extra}")
         };
-        append_unsaved(store, session_key, conversation, None).await?;
+        append_unsaved(store, session_key, conversation).await?;
         repl.clear_transcript()?;
         replay_history(repl, store, session_key)?;
         conversation.add(ConversationEntry::user(&retry_msg));
@@ -1217,14 +1053,17 @@ async fn compact_conversation(
 }
 
 pub async fn run_interactive(
-    agent: &mut Agent,
+    startup: &mut crate::Startup,
     conversation: &mut Conversation,
     store: &SessionStore,
     config: &Config,
     state: SessionState,
-    tool_sync: &flashmind_tools::tool_sync::ToolSync,
 ) -> Result<()> {
     use flashmind_tui::{ReplConfig, ReplEvent};
+
+    let agent = &mut startup.agent;
+    let skill_provider = &startup.skill_provider;
+    let always_skills = &startup.always_skills;
 
     let presence = crate::presence::Presence::open(
         &state.session_key,
@@ -1241,16 +1080,11 @@ pub async fn run_interactive(
     let mut session_config = config.clone();
     let config = &mut session_config;
 
-    let mut skill_context = if let Some(provider) = &state.skill_provider {
-        let provider = provider.read().await;
-        crate::tools::skill_instructions(
-            &crate::tools::skill_index(&*provider, config, &state.always_skills.loaded),
-            agent.tools().contains("skill_load"),
-        )
-    } else {
-        String::new()
-    };
-    skill_context.push_str(&state.always_skills.prompt);
+    let mut skill_context = crate::tools::skill_instructions(
+        &crate::tools::skill_index(&*skill_provider.read().await, config, &always_skills.loaded),
+        agent.tools().contains("skill_load"),
+    );
+    skill_context.push_str(&always_skills.prompt);
     let agent_store = crate::agents::AgentStore::open()?;
     skill_context.push_str(&agent_store.instructions(agent.tools().contains("delegate")));
     let terminal_title = TerminalTitle::new();
@@ -1290,7 +1124,7 @@ pub async fn run_interactive(
         prompt: "▸".to_string(),
         greeting: None,
         history_file,
-        available_commands: build_available_commands(&state.skill_provider, &agent_store).await,
+        available_commands: build_available_commands(skill_provider, &agent_store).await,
         mention_provider: Some(mention_provider),
         argument_provider: Some(model_completion.clone()),
         stream_chars_per_second: config
@@ -1306,7 +1140,7 @@ pub async fn run_interactive(
     let mut repl = Repl::new(repl_config).with_tui(&tui);
     terminal_title.set(&mut repl, initial_task);
     repl.set_subagent_source(Arc::new(crate::subagents::SubagentConversations::new(
-        state.subagents.clone(),
+        startup.subagents.clone(),
     )));
     repl.enable_subagent_progress();
     repl.set_expand_reasoning(false)?;
@@ -1324,15 +1158,15 @@ pub async fn run_interactive(
     }
     let mut session_key = state.session_key;
     let children = Arc::new(crate::session::ChildSaver::new(store.clone(), &session_key));
-    state.subagents.set_child_transcripts(children.clone());
+    startup.subagents.set_child_transcripts(children.clone());
     let mut active = ModelChoice {
-        model: state.model,
-        pricing: state.pricing,
-        context_window: state.context_window,
+        model: agent.llm().model.clone(),
+        pricing: startup.pricing.clone(),
+        context_window: startup.context_window,
     };
     store.update_model(&session_key, &active.model).await?;
-    let mut current_reasoning = state.reasoning;
-    let mut system_prompt = state.system_prompt;
+    let mut current_reasoning = startup.reasoning;
+    let mut system_prompt = startup.system_prompt.clone();
     let mut turn_count: usize = 0;
 
     // Default agent state, captured so `/agents reset` can restore it after a
@@ -1344,12 +1178,7 @@ pub async fn run_interactive(
     repl.set_mode(conversation.interaction_mode());
     conversation.set_interaction_mode(repl.mode());
 
-    if !state.skip_banner {
-        tui.append_lines(&banner_lines(
-            agent.tools().list().len(),
-            &state.always_skills,
-        ))?;
-    }
+    tui.append_lines(&banner_lines(agent.tools().list().len(), always_skills))?;
     replay_history(&mut repl, store, &session_key)?;
 
     // Restore running cost and last token usage from the session state (resume).
@@ -1357,13 +1186,7 @@ pub async fn run_interactive(
     if let Some(ref u) = state.last_usage {
         repl.set_usage(u.prompt_tokens, u.completion_tokens);
     }
-    refresh_status(
-        &mut repl,
-        &active,
-        current_reasoning,
-        usage.total_cost,
-        agent.working_dir(),
-    );
+    refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
     repl.draw_input()?;
 
     let mut metadata = MetadataLoader::start(agent);
@@ -1373,7 +1196,7 @@ pub async fn run_interactive(
         .filter(|provider| !matches!(provider, Provider::Custom(name) if name == "elevenlabs"));
     let mut catalog_tasks = model_completion.start(providers, config);
 
-    let mut notifications = Notifications::new(state.subagents);
+    let mut notifications = Notifications::new(startup.subagents.clone());
     loop {
         let cwd = agent.working_dir().unwrap_or(Path::new(".")).to_path_buf();
         repl.set_mention_provider(Arc::new(crate::mention::CwdMentionProvider::new(
@@ -1384,13 +1207,7 @@ pub async fn run_interactive(
             metadata.discard_if_changed(agent);
             if let Some(result) = metadata.try_ready() {
                 apply_metadata(result, agent, &mut active, &mut current_reasoning);
-                refresh_status(
-                    repl,
-                    &active,
-                    current_reasoning,
-                    usage.total_cost,
-                    agent.working_dir(),
-                );
+                refresh_status(repl, &active, current_reasoning, &usage, agent);
                 repl.draw_input()?;
             }
             while let Some(result) = catalog_tasks.try_join_next() {
@@ -1456,7 +1273,7 @@ pub async fn run_interactive(
                             Ok(mode) => {
                                 repl.set_mode(mode);
                                 conversation.set_interaction_mode(mode);
-                                append_unsaved(store, &session_key, conversation, None).await?;
+                                append_unsaved(store, &session_key, conversation).await?;
                                 repl.println(Line::from(format!("  {mode} mode")))?;
                             }
                             Err(_) => repl.println(Line::from("  Usage: /mode [read|act]"))?,
@@ -1509,13 +1326,7 @@ pub async fn run_interactive(
                             store.update_model(&session_key, &active.model).await?;
                             agent.llm_mut().reasoning = default_reasoning;
                             current_reasoning = default_reasoning;
-                            refresh_status(
-                                &mut repl,
-                                &active,
-                                current_reasoning,
-                                usage.total_cost,
-                                agent.working_dir(),
-                            );
+                            refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
                             repl.println(Line::from(Span::styled(
                                 "  Reset to default agent",
                                 S_AGENT,
@@ -1531,7 +1342,7 @@ pub async fn run_interactive(
                     };
                     if changed {
                         repl.set_available_commands(
-                            build_available_commands(&state.skill_provider, &agent_store).await,
+                            build_available_commands(skill_provider, &agent_store).await,
                         );
                     }
                     continue;
@@ -1542,13 +1353,7 @@ pub async fn run_interactive(
                     {
                         active = choice;
                         store.update_model(&session_key, &active.model).await?;
-                        refresh_status(
-                            &mut repl,
-                            &active,
-                            current_reasoning,
-                            usage.total_cost,
-                            agent.working_dir(),
-                        );
+                        refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
                     }
                     continue;
                 }
@@ -1559,7 +1364,7 @@ pub async fn run_interactive(
                         let labels: Vec<_> = levels.iter().map(|level| level.label()).collect();
                         let mut picker = ChoicePicker::new(
                             format!("Thinking (current: {current_reasoning})"),
-                            plain_options(&labels),
+                            crate::setup::options(&labels),
                         );
                         run_choice(&mut tui, &mut picker)?
                             .and_then(|resp| levels.get(resp.selected).copied())
@@ -1580,13 +1385,7 @@ pub async fn run_interactive(
                     if let Some(level) = level {
                         agent.llm_mut().reasoning = level;
                         current_reasoning = level;
-                        refresh_status(
-                            &mut repl,
-                            &active,
-                            current_reasoning,
-                            usage.total_cost,
-                            agent.working_dir(),
-                        );
+                        refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
                         repl.println(Line::from(Span::styled(
                             format!("  Thinking: {level}"),
                             S_AGENT,
@@ -1606,7 +1405,7 @@ pub async fn run_interactive(
                     persist_cost_usage(store, &session_key, &usage, repl.last_usage()).await?;
                     repl.clear_transcript()?;
                     if conversation.summarizable_entry_count() > 0 {
-                        append_unsaved(store, &session_key, conversation, None).await?;
+                        append_unsaved(store, &session_key, conversation).await?;
                     }
                     config.session_auto_compact = None;
                     crate::autocompact::apply_settings(agent, config);
@@ -1624,12 +1423,7 @@ pub async fn run_interactive(
                     terminal_title.set(&mut repl, "");
                     turn_count = 0;
                     usage = SessionUsage::default();
-                    reset_status(
-                        &mut repl,
-                        active.model.name(),
-                        current_reasoning,
-                        agent.working_dir(),
-                    );
+                    reset_status(&mut repl, &active, current_reasoning, agent);
                     repl.println(Line::from(Span::styled("  New session started", S_AGENT)))?;
                     continue;
                 }
@@ -1644,20 +1438,15 @@ pub async fn run_interactive(
                             .is_some_and(|e| e.is_system()),
                     );
                     conversation.truncate(system);
-                    append_unsaved(store, &session_key, conversation, None).await?;
+                    append_unsaved(store, &session_key, conversation).await?;
                     use_transcript(&mut repl, store, &session_key, None);
                     *conversation = crate::session::new_conversation(&system_prompt);
                     conversation.set_interaction_mode(repl.mode());
                     terminal_title.set(&mut repl, title.current().unwrap_or(""));
                     turn_count = 0;
                     usage = SessionUsage::default();
-                    append_unsaved(store, &session_key, conversation, None).await?;
-                    reset_status(
-                        &mut repl,
-                        active.model.name(),
-                        current_reasoning,
-                        agent.working_dir(),
-                    );
+                    append_unsaved(store, &session_key, conversation).await?;
+                    reset_status(&mut repl, &active, current_reasoning, agent);
                     persist_cost_usage(store, &session_key, &usage, repl.last_usage()).await?;
                     repl.println(Line::from(Span::styled("  Conversation cleared", S_AGENT)))?;
                     continue;
@@ -1673,7 +1462,7 @@ pub async fn run_interactive(
                         continue;
                     }
                     if undo_conversation(conversation) {
-                        append_unsaved(store, &session_key, conversation, None).await?;
+                        append_unsaved(store, &session_key, conversation).await?;
                         turn_count = conversation
                             .entries()
                             .iter()
@@ -1681,13 +1470,7 @@ pub async fn run_interactive(
                             .count();
                         repl.clear_transcript()?;
                         replay_history(&mut repl, store, &session_key)?;
-                        refresh_status(
-                            &mut repl,
-                            &active,
-                            current_reasoning,
-                            usage.total_cost,
-                            agent.working_dir(),
-                        );
+                        refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
                         repl.println(Line::from("  Last user message and replies removed."))?;
                     } else {
                         repl.println(Line::from("  Nothing to undo."))?;
@@ -1697,7 +1480,7 @@ pub async fn run_interactive(
                 "compact" | "retry" => {
                     let resume = if cmd == "compact" {
                         compact_conversation(agent, conversation, &mut repl).await?;
-                        append_unsaved(store, &session_key, conversation, None).await?;
+                        append_unsaved(store, &session_key, conversation).await?;
                         steer(&mut repl, conversation)?
                     } else {
                         prepare_retry(
@@ -1727,15 +1510,9 @@ pub async fn run_interactive(
                             &mut notifications,
                         )
                         .await?;
-                        tool_sync.sync(agent.tools_mut()).await;
-                        refresh_status(
-                            &mut repl,
-                            &active,
-                            current_reasoning,
-                            usage.total_cost,
-                            agent.working_dir(),
-                        );
-                        append_unsaved(store, &session_key, conversation, None).await?;
+                        startup.tool_sync.sync(agent.tools_mut()).await;
+                        refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
+                        append_unsaved(store, &session_key, conversation).await?;
                     }
                     continue;
                 }
@@ -1748,7 +1525,7 @@ pub async fn run_interactive(
                     }
                     persist_cost_usage(store, &session_key, &usage, repl.last_usage()).await?;
                     if conversation.summarizable_entry_count() > 0 {
-                        append_unsaved(store, &session_key, conversation, None).await?;
+                        append_unsaved(store, &session_key, conversation).await?;
                     }
                     // Load every directory's sessions so /resume can switch
                     // across working directories; tabs scope the view in-UI.
@@ -1828,13 +1605,7 @@ pub async fn run_interactive(
                             if let Some(u) = summary_usage(chosen.summary) {
                                 repl.set_usage(u.prompt_tokens, u.completion_tokens);
                             }
-                            refresh_status(
-                                &mut repl,
-                                &active,
-                                current_reasoning,
-                                usage.total_cost,
-                                agent.working_dir(),
-                            );
+                            refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
                             repl.clear_transcript()?;
                             replay_history(&mut repl, store, &session_key)?;
                             let title = chosen
@@ -1846,7 +1617,7 @@ pub async fn run_interactive(
                                 format!("  Switched to: {title}"),
                                 S_AGENT,
                             )))?;
-                            for line in always_skill_lines(&state.always_skills) {
+                            for line in always_skill_lines(always_skills) {
                                 repl.println(line)?;
                             }
                         }
@@ -1897,7 +1668,7 @@ pub async fn run_interactive(
                     } else {
                         args.trim().to_string()
                     };
-                    append_unsaved(store, &session_key, conversation, None).await?;
+                    append_unsaved(store, &session_key, conversation).await?;
                     let written = match crate::session::export_transcript(store, &session_key).await
                     {
                         Ok(output) => std::fs::write(cwd.join(&path), &output).map_err(Into::into),
@@ -1917,7 +1688,7 @@ pub async fn run_interactive(
                     continue;
                 }
                 "fork" => {
-                    append_unsaved(store, &session_key, conversation, None).await?;
+                    append_unsaved(store, &session_key, conversation).await?;
                     let new_key = new_session_key();
                     let new_writer = store.claim_writer(&new_key)?;
                     let count = store.branch(&session_key, &new_key).await?;
@@ -1957,7 +1728,7 @@ pub async fn run_interactive(
                     continue;
                 }
                 "skills" => {
-                    display::skills(&mut repl, state.skill_provider.as_ref()).await?;
+                    display::skills(&mut repl, skill_provider).await?;
                     continue;
                 }
                 "status" => {
@@ -2030,33 +1801,15 @@ pub async fn run_interactive(
                         if let Some(r) = applied.reasoning {
                             current_reasoning = r;
                         }
-                        refresh_status(
-                            &mut repl,
-                            &active,
-                            current_reasoning,
-                            usage.total_cost,
-                            agent.working_dir(),
-                        );
+                        refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
                         if args.trim().is_empty() {
                             continue;
                         }
                         text = args.trim().to_string();
-                    } else if let Some(provider) = &state.skill_provider {
-                        let guard = provider.read().await;
-                        if let Some(skill) = guard.get(cmd) {
-                            let skill = skill.clone();
-                            drop(guard);
-                            let body = &skill.body;
-                            conversation.add(ConversationEntry::system_message(format!(
-                                "<skill name=\"{cmd}\">\n{body}\n</skill>"
-                            )));
-                            invoked_skill = Some(skill);
-                            text = if args.trim().is_empty() {
-                                format!("Run the /{cmd} skill.")
-                            } else {
-                                args.trim().to_string()
-                            };
-                        }
+                    } else if let Some(skill) = skill_provider.read().await.get(cmd).cloned() {
+                        conversation.add(skill_message(cmd, &skill.body));
+                        text = skill_prompt(cmd, args);
+                        invoked_skill = Some(skill);
                     }
                 }
             }
@@ -2126,9 +1879,7 @@ pub async fn run_interactive(
             }
             // The prompt is saved now, so the screen can read it back after
             // it has dropped it.
-            if let Some(offset) =
-                append_unsaved_offset(store, &session_key, conversation, None).await?
-            {
+            if let Some(offset) = append_unsaved(store, &session_key, conversation).await? {
                 repl.mark_prompt_offset(offset);
             }
         }
@@ -2160,22 +1911,14 @@ pub async fn run_interactive(
         if let Some(path) = agent.working_dir() {
             store.update_working_dir(&session_key, path).await?;
         }
-        tool_sync.sync(agent.tools_mut()).await;
-        repl.set_available_commands(
-            build_available_commands(&state.skill_provider, &agent_store).await,
-        );
+        startup.tool_sync.sync(agent.tools_mut()).await;
+        repl.set_available_commands(build_available_commands(skill_provider, &agent_store).await);
         turn_count += 1;
 
-        refresh_status(
-            &mut repl,
-            &active,
-            current_reasoning,
-            usage.total_cost,
-            agent.working_dir(),
-        );
+        refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
 
         conversation.set_interaction_mode(repl.mode());
-        append_unsaved(store, &session_key, conversation, None).await?;
+        append_unsaved(store, &session_key, conversation).await?;
 
         // Metadata for a session the first turn created. The title is left
         // alone: it may already be written.
@@ -2200,7 +1943,7 @@ pub async fn run_interactive(
             .any(|entry| entry.is_user() || entry.is_summary())
     {
         conversation.set_interaction_mode(repl.mode());
-        append_unsaved(store, &session_key, conversation, None).await?;
+        append_unsaved(store, &session_key, conversation).await?;
     }
     persist_cost_usage(store, &session_key, &usage, repl.last_usage()).await?;
 
@@ -2284,12 +2027,7 @@ async fn run_turn_loop(
         };
 
         if matches!(boundary, Ok(RunBoundary::Checkpoint(_))) || rendered.is_err() {
-            run_checkpoint(
-                repl,
-                &cancel,
-                append_unsaved(accounting.store, accounting.session_key, conversation, None),
-            )
-            .await?;
+            save_turn(repl, &cancel, &accounting, conversation).await?;
             save_accounted_usage(repl, &cancel, &accounting).await?;
         }
         let cancelled = rendered?;
@@ -2297,12 +2035,7 @@ async fn run_turn_loop(
             run.finish(conversation);
             answer_open_tool_calls(conversation, "Cancelled by user.");
             mark_cancelled_turn(conversation);
-            run_checkpoint(
-                repl,
-                &cancel,
-                append_unsaved(accounting.store, accounting.session_key, conversation, None),
-            )
-            .await?;
+            save_turn(repl, &cancel, &accounting, conversation).await?;
             finish_cancelled_turn(repl)?;
             if resume_queued_turn(repl, conversation, &mut cancel)? {
                 run = AgentRun::new(conversation, AgentInput::Resume, None);
@@ -2317,24 +2050,9 @@ async fn run_turn_loop(
                 sync_workspace_context(agent, conversation);
                 notifications.deliver(conversation);
                 steer(repl, conversation)?;
-                run_checkpoint(
-                    repl,
-                    &cancel,
-                    append_unsaved(accounting.store, accounting.session_key, conversation, None),
-                )
-                .await?;
+                save_turn(repl, &cancel, &accounting, conversation).await?;
                 while steer(repl, conversation)? {
-                    run_checkpoint(
-                        repl,
-                        &cancel,
-                        append_unsaved(
-                            accounting.store,
-                            accounting.session_key,
-                            conversation,
-                            None,
-                        ),
-                    )
-                    .await?;
+                    save_turn(repl, &cancel, &accounting, conversation).await?;
                 }
             }
             Ok(RunBoundary::Checkpoint(_)) => {}
@@ -2353,17 +2071,7 @@ async fn run_turn_loop(
                     if cancel.is_cancelled() {
                         mark_cancelled_turn(conversation);
                     }
-                    run_checkpoint(
-                        repl,
-                        &cancel,
-                        append_unsaved(
-                            accounting.store,
-                            accounting.session_key,
-                            conversation,
-                            None,
-                        ),
-                    )
-                    .await?;
+                    save_turn(repl, &cancel, &accounting, conversation).await?;
                     if cancel.is_cancelled() {
                         finish_cancelled_turn(repl)?;
                         if resume_queued_turn(repl, conversation, &mut cancel)? {
@@ -2376,43 +2084,18 @@ async fn run_turn_loop(
                     break;
                 }
                 if steer(repl, conversation)? {
-                    run_checkpoint(
-                        repl,
-                        &cancel,
-                        append_unsaved(
-                            accounting.store,
-                            accounting.session_key,
-                            conversation,
-                            None,
-                        ),
-                    )
-                    .await?;
+                    save_turn(repl, &cancel, &accounting, conversation).await?;
                 }
             }
             Ok(RunBoundary::Settling) => {
                 let delivered = notifications.deliver(conversation);
                 if steer(repl, conversation)? || delivered {
-                    run_checkpoint(
-                        repl,
-                        &cancel,
-                        append_unsaved(
-                            accounting.store,
-                            accounting.session_key,
-                            conversation,
-                            None,
-                        ),
-                    )
-                    .await?;
+                    save_turn(repl, &cancel, &accounting, conversation).await?;
                     run.continue_turn();
                 }
             }
             Ok(RunBoundary::Done(_)) => {
-                run_checkpoint(
-                    repl,
-                    &cancel,
-                    append_unsaved(accounting.store, accounting.session_key, conversation, None),
-                )
-                .await?;
+                save_turn(repl, &cancel, &accounting, conversation).await?;
                 repl.finish_turn()?;
                 if let Some(balance) = crate::credits::fetch(agent.provider()).await {
                     let summary = crate::credits::CreditSummary {
@@ -2430,12 +2113,7 @@ async fn run_turn_loop(
             Err(error) => {
                 run.finish(conversation);
                 answer_open_tool_calls(conversation, "The turn ended before this tool completed.");
-                run_checkpoint(
-                    repl,
-                    &cancel,
-                    append_unsaved(accounting.store, accounting.session_key, conversation, None),
-                )
-                .await?;
+                save_turn(repl, &cancel, &accounting, conversation).await?;
                 save_accounted_usage(repl, &cancel, &accounting).await?;
                 repl.emit_event(&AgentEvent::Error(error.to_string()))?;
                 repl.finish_turn()?;
@@ -2627,6 +2305,17 @@ async fn run_checkpoint<T>(
     Ok(value)
 }
 
+/// Save what the turn added to the conversation.
+async fn save_turn(
+    repl: &mut Repl<'_>,
+    cancel: &CancellationToken,
+    accounting: &UsageAccounting<'_>,
+    conversation: &mut Conversation,
+) -> Result<()> {
+    let save = append_unsaved(accounting.store, accounting.session_key, conversation);
+    run_checkpoint(repl, cancel, save).await.map(drop)
+}
+
 /// Save the running cost and last token usage so a resumed session restores
 /// them.
 async fn persist_cost_usage(
@@ -2755,7 +2444,7 @@ async fn run_tool_batch(
                     ToolBatchEvent::Completed { tool, .. } => {
                         *interrupted |= tool.result.is_interrupt();
                         let events = record_tool(tool, conversation);
-                        *saved = append_unsaved(store, key, conversation, None).await;
+                        *saved = append_unsaved(store, key, conversation).await.map(drop);
                         if saved.is_err() {
                             return;
                         }
@@ -2780,29 +2469,6 @@ async fn run_tool_batch(
         .await
         .map_err(io::Error::other)?;
     Ok(interrupted)
-}
-
-// ---------------------------------------------------------------------------
-// One-off completions
-// ---------------------------------------------------------------------------
-
-/// Run a one-off completion and return its text with surrounding whitespace
-/// and quotes removed. Stream errors are skipped.
-pub(crate) async fn complete_text(
-    provider: &Arc<dyn LlmProvider>,
-    request: CompletionRequest,
-) -> String {
-    let stream = provider.complete(request);
-    tokio::pin!(stream);
-
-    let mut text = String::new();
-    while let Some(event) = stream.next().await {
-        if let Ok(StreamEvent::ContentDelta(delta)) = event {
-            text.push_str(&delta);
-        }
-    }
-
-    text.trim().trim_matches('"').trim().to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -2942,27 +2608,6 @@ fn session_picker(
     picker
 }
 
-/// Running cost saved with a session, stored as a decimal string.
-fn summary_cost(s: &SessionSummary) -> Option<Decimal> {
-    s.total_cost.as_deref().and_then(|c| c.parse().ok())
-}
-
-pub(crate) fn summary_totals(summary: &SessionSummary) -> SessionUsage {
-    summary.total_usage.clone().unwrap_or_else(|| SessionUsage {
-        total_cost: summary_cost(summary).unwrap_or_default(),
-        tokens_unknown: true,
-        cost_unknown: summary_cost(summary).is_none(),
-        ..Default::default()
-    })
-}
-
-/// Last token usage saved with a session, stored as JSON.
-pub(crate) fn summary_usage(s: &SessionSummary) -> Option<TokenUsage> {
-    s.last_usage
-        .as_deref()
-        .and_then(|u| serde_json::from_str(u).ok())
-}
-
 /// Width the session title is padded to in the picker row so the trailing
 /// `N msgs · age` column lines up across rows.
 const SESSION_TITLE_COL: usize = 36;
@@ -2975,66 +2620,6 @@ fn shorten_dir(d: &str) -> String {
     d.strip_prefix(&home)
         .map(|rest| format!("~{rest}"))
         .unwrap_or_else(|| d.to_string())
-}
-
-/// The conversation as Markdown, for `/export`.
-pub(crate) fn export_markdown(conversation: &Conversation) -> String {
-    let mut output = String::new();
-    for entry in conversation.entries() {
-        export_entry(&mut output, entry);
-    }
-    output
-}
-
-/// Add one entry to a markdown export.
-pub(crate) fn export_entry(output: &mut String, entry: &ConversationEntry) {
-    {
-        match &entry.kind {
-            EntryKind::SystemPrompt(s) => {
-                output.push_str("## System Prompt\n\n");
-                output.push_str(s);
-                output.push_str("\n\n---\n\n");
-            }
-            EntryKind::User { content, .. } => {
-                output.push_str("## User\n\n");
-                output.push_str(content);
-                output.push_str("\n\n");
-            }
-            EntryKind::Assistant { content, .. } => {
-                output.push_str("## Assistant\n\n");
-                output.push_str(content);
-                output.push_str("\n\n");
-            }
-            EntryKind::Tool {
-                call_id, output: o, ..
-            } => {
-                output.push_str(&format!("### Tool Result ({call_id})\n\n```\n{o}\n```\n\n"));
-            }
-            EntryKind::Developer { content, tag, .. } => {
-                let tag_str = tag.as_deref().unwrap_or("developer");
-                output.push_str(&format!("### {tag_str}\n\n{content}\n\n"));
-            }
-        }
-    }
-}
-
-/// Share of the context window `used` takes, as a whole percentage.
-pub(crate) fn context_pct(used: u32, context_window: u32) -> u64 {
-    if context_window == 0 {
-        return 0;
-    }
-    u64::from(used) * 100 / u64::from(context_window)
-}
-
-/// Picker options that take no typed input.
-fn plain_options(labels: &[&str]) -> Vec<ChoiceOption> {
-    labels
-        .iter()
-        .map(|label| ChoiceOption {
-            label: (*label).into(),
-            accepts_input: false,
-        })
-        .collect()
 }
 
 /// One-line label for a session row: padded title followed by message count
@@ -3330,7 +2915,8 @@ mod tests {
     }
 
     use super::*;
-    use flashmind_memory::session::SessionSummary;
+    use flashmind_types::CompletionRequest;
+    use rust_decimal::Decimal;
 
     #[test]
     fn requests_are_logged_under_the_model_that_made_them() {
@@ -3367,7 +2953,7 @@ mod tests {
         // A headless test may return a terminal error. The write must still finish.
         let _ = run_checkpoint(&mut repl, &cancel, async {
             tokio::task::yield_now().await;
-            append_unsaved(&store, "example", &mut conversation, None).await
+            append_unsaved(&store, "example", &mut conversation).await
         })
         .await;
         let entries = store.load("example").await.unwrap();
@@ -3488,7 +3074,7 @@ mod tests {
         let mut conversation = Conversation::new();
         conversation.track_saves();
         conversation.add(ConversationEntry::user("Example question"));
-        append_unsaved(&store, key, &mut conversation, None)
+        append_unsaved(&store, key, &mut conversation)
             .await
             .unwrap();
 

@@ -49,7 +49,7 @@ pub(crate) struct Opened {
     pub agent: Agent,
     pub conversation: Conversation,
     pub system_instructions: SystemInstructions,
-    pub saved: Option<Saved>,
+    pub saved: Saved,
     /// Delegated agents, whose results go to the conversation.
     pub subagents: Option<Arc<AgentManager>>,
     pub tool_sync: Option<Arc<ToolSync>>,
@@ -173,10 +173,10 @@ impl Opener for FlshOpener {
                     .header(key)
                     .await?
                     .with_context(|| format!("no saved session {key} in {}", cwd.display()))?;
-                let model = crate::interactive::resume_model(&self.cli, &config, &summary)?;
+                let model = crate::provider::resume_model(&self.cli, &config, &summary)?;
                 saved_usage = Some((
-                    crate::interactive::summary_totals(&summary),
-                    crate::interactive::summary_usage(&summary),
+                    crate::session::summary_totals(&summary),
+                    crate::session::summary_usage(&summary),
                 ));
                 title = summary.title.clone();
                 model
@@ -235,7 +235,7 @@ impl Opener for FlshOpener {
             agent,
             conversation,
             system_instructions,
-            saved: Some(saved),
+            saved,
             subagents: Some(manager),
             tool_sync: Some(Arc::new(tool_sync)),
             jobs: Some(jobs),

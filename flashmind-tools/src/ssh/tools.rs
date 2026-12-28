@@ -123,7 +123,7 @@ impl Tool for SshOpenTool {
         let handle = connect(profile).await?;
         let id = Uuid::new_v4().to_string();
         self.sessions
-            .insert_for_profile(id.clone(), profile.name.clone(), handle);
+            .insert_with_profile(id.clone(), Some(profile.name.clone()), handle);
 
         Ok(ToolResult::success(
             ctx.tool_call_id,
@@ -648,56 +648,36 @@ mod tests {
 mod parameter_regression_tests {
     #[test]
     fn ssh_open_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"profile": "sample"});
-        assert!(serde_json::from_value::<super::OpenArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::OpenArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::OpenArgs>(
+            serde_json::json!({"profile": "sample"}),
+        );
     }
 
     #[test]
     fn ssh_close_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"session_id": "sample"});
-        assert!(serde_json::from_value::<super::CloseArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CloseArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::CloseArgs>(
+            serde_json::json!({"session_id": "sample"}),
+        );
     }
 
     #[test]
     fn ssh_exec_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"profile": "sample", "command": "sample"});
-        assert!(serde_json::from_value::<super::ExecArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ExecArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ExecArgs>(
+            serde_json::json!({"profile": "sample", "command": "sample"}),
+        );
     }
 
     #[test]
     fn ssh_upload_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"profile": "sample", "local_path": "sample", "remote_path": "sample"});
-        assert!(serde_json::from_value::<super::UploadArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::UploadArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::UploadArgs>(
+            serde_json::json!({"profile": "sample", "local_path": "sample", "remote_path": "sample"}),
+        );
     }
 
     #[test]
     fn ssh_download_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"profile": "sample", "remote_path": "sample", "local_path": "sample"});
-        assert!(serde_json::from_value::<super::DownloadArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::DownloadArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::DownloadArgs>(
+            serde_json::json!({"profile": "sample", "remote_path": "sample", "local_path": "sample"}),
+        );
     }
 }

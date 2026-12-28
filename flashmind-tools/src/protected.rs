@@ -44,13 +44,10 @@ pub struct ProtectedPaths {
     protected_strs: Vec<String>,
     pub own_pid: u32,
     pub executable: PathBuf,
-    /// Directory protected except for files matching allowed extensions (used by tests).
-    #[allow(dead_code)]
-    ssh_dir: Option<PathBuf>,
-    /// Pre-canonicalized ssh_dir (computed once at construction).
+    /// The canonical `~/.ssh`, protected except for `.pub` files.
     ssh_dir_canonical: Option<PathBuf>,
-    /// Glob patterns for write-protected paths (e.g. `**/canvases/**/.canvas.toml`).
-    write_protected_globs: Vec<glob::Pattern>,
+    /// Write-protected canvas metadata: `<base>/canvases/**/.canvas.toml`.
+    canvas_configs: Option<glob::Pattern>,
 }
 
 impl ProtectedPaths {
@@ -75,18 +72,12 @@ impl ProtectedPaths {
             paths.push(home.join("Library/LaunchAgents/com.flash.plist"));
         }
 
-        let base_canonical = base_dir
-            .canonicalize()
-            .unwrap_or_else(|_| base_dir.to_path_buf());
         let canvases_glob = format!(
             "{}/**/.canvas.toml",
-            base_canonical.join("canvases").display()
+            canonical_or_same(base_dir).join("canvases").display()
         );
 
-        let ssh_dir = home.map(|h| h.join(".ssh"));
-        let ssh_dir_canonical = ssh_dir
-            .as_ref()
-            .map(|d| d.canonicalize().unwrap_or_else(|_| d.clone()));
+        let ssh_dir_canonical = home.map(|h| canonical_or_same(&h.join(".ssh")));
 
         let mut protected_strs: Vec<String> = Vec::new();
         for p in &paths {
@@ -105,42 +96,37 @@ impl ProtectedPaths {
             protected_strs,
             own_pid: std::process::id(),
             executable,
-            ssh_dir,
             ssh_dir_canonical,
-            write_protected_globs: vec![canvases_glob]
-                .into_iter()
-                .filter_map(|g| glob::Pattern::new(&g).ok())
-                .collect(),
+            canvas_configs: glob::Pattern::new(&canvases_glob).ok(),
         }
+    }
+
+    /// Whether `path` is protected from reads and writes alike, or `None` when
+    /// that depends on the operation. `canonical` is its canonical form.
+    fn always_protected(&self, path: &Path, canonical: &Path) -> Option<bool> {
+        // .env files are secrets, loaded internally by SkillRunner.
+        if is_gitignored(canonical) || canonical.file_name().is_some_and(|f| f == ".env") {
+            return Some(true);
+        }
+        // SSH private keys are protected (not .pub)
+        let ssh = self.ssh_dir_canonical.as_ref()?;
+        (canonical.starts_with(ssh) || path.starts_with(ssh))
+            .then(|| canonical.extension().is_none_or(|ext| ext != "pub"))
     }
 
     /// Check if a path is protected from reads.
     /// Blocks reads on sensitive files: config.toml (API keys), SSH private keys,
     /// and files excluded by `.gitignore`.
     pub fn is_read_protected(&self, path: &Path) -> bool {
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-
-        if is_gitignored(&canonical) {
-            return true;
-        }
-
-        // .env files are always read-protected (secrets loaded internally by SkillRunner)
-        if canonical.file_name().is_some_and(|f| f == ".env") {
-            return true;
-        }
-
-        // SSH private keys are read-protected (not .pub)
-        if let Some(ref ssh_canonical) = self.ssh_dir_canonical
-            && (canonical.starts_with(ssh_canonical) || path.starts_with(ssh_canonical))
-        {
-            let is_pub = canonical.extension().is_some_and(|ext| ext == "pub");
-            return !is_pub;
+        let canonical = canonical_or_same(path);
+        if let Some(protected) = self.always_protected(path, &canonical) {
+            return protected;
         }
 
         // config.toml contains API keys — read-protected
         if canonical.file_name().is_some_and(|f| f == "config.toml") {
             return self.paths.iter().any(|p| {
-                let protected = p.canonicalize().unwrap_or_else(|_| p.clone());
+                let protected = canonical_or_same(p);
                 canonical == protected || path == p.as_path()
             });
         }
@@ -152,42 +138,27 @@ impl ProtectedPaths {
     /// More restrictive than read protection: includes config, SOUL.md, service files,
     /// SSH keys, own executable, canvas metadata, and files excluded by `.gitignore`.
     pub fn is_write_protected(&self, path: &Path) -> bool {
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-
-        if is_gitignored(&canonical) {
-            return true;
+        let canonical = canonical_or_same(path);
+        if let Some(protected) = self.always_protected(path, &canonical) {
+            return protected;
         }
 
-        // .env files are always write-protected
-        if canonical.file_name().is_some_and(|f| f == ".env") {
-            return true;
-        }
-
-        // Glob-based write protection (e.g. canvases/**/.canvas.toml)
         let glob_opts = glob::MatchOptions {
             require_literal_separator: false,
             require_literal_leading_dot: false,
             ..Default::default()
         };
         if self
-            .write_protected_globs
-            .iter()
-            .any(|g| g.matches_path_with(&canonical, glob_opts))
+            .canvas_configs
+            .as_ref()
+            .is_some_and(|g| g.matches_path_with(&canonical, glob_opts))
         {
             return true;
         }
 
-        // SSH dir is write-protected (except .pub)
-        if let Some(ref ssh_canonical) = self.ssh_dir_canonical
-            && (canonical.starts_with(ssh_canonical) || path.starts_with(ssh_canonical))
-        {
-            let is_pub = canonical.extension().is_some_and(|ext| ext == "pub");
-            return !is_pub;
-        }
-
         // All protected paths (config.toml, SOUL.md, executable, service files)
         self.paths.iter().any(|p| {
-            let protected = p.canonicalize().unwrap_or_else(|_| p.clone());
+            let protected = canonical_or_same(p);
             canonical == protected
                 || canonical.starts_with(&protected)
                 || path == p.as_path()
@@ -299,7 +270,7 @@ impl ProtectedPaths {
             }
             let words = command_words(&tokens);
             if let Some(path) = extract_cd_path(words) {
-                cwd = resolve_path(&path, Some(&cwd))
+                cwd = resolve_path(path, Some(&cwd))
                     .to_string_lossy()
                     .into_owned();
                 continue;
@@ -331,7 +302,7 @@ impl ProtectedPaths {
 
             // Track `cd` commands to update effective working directory
             if let Some(cd_path) = extract_cd_path(&tokens) {
-                let resolved = resolve_path(&cd_path, effective_wd.as_deref());
+                let resolved = resolve_path(cd_path, effective_wd.as_deref());
                 effective_wd = Some(resolved.to_string_lossy().to_string());
                 continue;
             }
@@ -358,6 +329,10 @@ impl ProtectedPaths {
 
         None
     }
+}
+
+fn canonical_or_same(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `tokens` without the wrappers that run another command: variable
@@ -662,10 +637,7 @@ fn normalize_path(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             std::path::Component::ParentDir => {
-                // Pop the last component if possible
-                if !components.is_empty() {
-                    components.pop();
-                }
+                components.pop();
             }
             std::path::Component::CurDir => {}
             other => components.push(other),
@@ -685,13 +657,9 @@ fn check_disk_wipe(tokens: &[&str]) -> bool {
 
     // dd with of=/dev/...
     if cmd == "dd" {
-        return tokens.iter().any(|t| {
-            t.starts_with("of=/dev/") && !t.starts_with("of=/dev/null")
-                || t.starts_with("of=/dev/sd")
-                || t.starts_with("of=/dev/nvme")
-                || t.starts_with("of=/dev/vd")
-                || t.starts_with("of=/dev/hd")
-        });
+        return tokens
+            .iter()
+            .any(|t| t.starts_with("of=/dev/") && !t.starts_with("of=/dev/null"));
     }
 
     false
@@ -699,11 +667,10 @@ fn check_disk_wipe(tokens: &[&str]) -> bool {
 
 /// Extract the effective working directory from a `cd` prefix in a command part.
 /// E.g., "cd /home/user" returns Some("/home/user").
-fn extract_cd_path(tokens: &[&str]) -> Option<String> {
-    if tokens.len() >= 2 && tokens[0] == "cd" {
-        Some(tokens[1].to_string())
-    } else {
-        None
+fn extract_cd_path<'a>(tokens: &[&'a str]) -> Option<&'a str> {
+    match tokens {
+        ["cd", path, ..] => Some(path),
+        _ => None,
     }
 }
 
@@ -872,24 +839,12 @@ fn is_forbidden_path(path: &Path) -> bool {
     let path_str = path.to_string_lossy();
     let normalized = path_str.trim_end_matches('/');
 
-    // Check exact match with forbidden dirs
-    for forbidden in FORBIDDEN_DIRS {
-        let forbidden_trimmed = forbidden.trim_end_matches('/');
-        if normalized == forbidden_trimmed {
-            return true;
-        }
-    }
-
-    // Also block the home directory itself (but not subdirectories)
-    if let Some(home) = dirs::home_dir() {
-        let home_str = home.to_string_lossy();
-        let home_trimmed = home_str.trim_end_matches('/');
-        if normalized == home_trimmed {
-            return true;
-        }
-    }
-
-    false
+    // The home directory itself is forbidden, but not its subdirectories.
+    FORBIDDEN_DIRS
+        .iter()
+        .any(|dir| normalized == dir.trim_end_matches('/'))
+        || dirs::home_dir()
+            .is_some_and(|home| normalized == home.to_string_lossy().trim_end_matches('/'))
 }
 
 #[cfg(test)]
@@ -991,7 +946,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let protected = ProtectedPaths::new(dir.path());
 
-        if let Some(ref ssh_dir) = protected.ssh_dir {
+        if let Some(ssh_dir) = dirs::home_dir().map(|home| home.join(".ssh")) {
             // Private keys are read-protected and write-protected
             assert!(protected.is_read_protected(&ssh_dir.join("id_rsa")));
             assert!(protected.is_read_protected(&ssh_dir.join("id_ed25519")));

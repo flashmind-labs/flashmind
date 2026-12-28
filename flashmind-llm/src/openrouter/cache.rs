@@ -11,7 +11,7 @@ use std::mem;
 use crate::wire_types::{ApiCacheControl, ApiContent, ApiContentPart, ApiMessage};
 
 /// What a model family needs to cache a conversation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CacheScheme {
     /// Breakpoint at the end of the leading system messages.
     pub system: Option<ApiCacheControl>,
@@ -35,6 +35,16 @@ pub(super) struct CacheScheme {
     pub notes_as_user: bool,
 }
 
+/// No breakpoints and no hints: what a model family that is not listed gets.
+const NONE: CacheScheme = CacheScheme {
+    system: None,
+    min_system_chars: 0,
+    turn_start: None,
+    tail: None,
+    cache_key: false,
+    notes_as_user: false,
+};
+
 /// Anthropic caches tools, then system, then messages. The one-hour
 /// breakpoint covers the tool definitions and the system prompt, which later
 /// sessions in the same directory share. Longer lifetimes must come first, and
@@ -42,11 +52,9 @@ pub(super) struct CacheScheme {
 /// start, and tail).
 const ANTHROPIC: CacheScheme = CacheScheme {
     system: Some(ApiCacheControl::ONE_HOUR),
-    min_system_chars: 0,
     turn_start: Some(ApiCacheControl::EPHEMERAL),
     tail: Some(ApiCacheControl::EPHEMERAL),
-    cache_key: false,
-    notes_as_user: false,
+    ..NONE
 };
 
 /// Gemini 2.5 and 3 take explicit breakpoints, but OpenRouter uses only the
@@ -64,12 +72,8 @@ const GEMINI_EXPLICIT: CacheScheme = CacheScheme {
 
 /// Gemini 4 caches implicitly only, from the first token that differs.
 const GEMINI: CacheScheme = CacheScheme {
-    system: None,
-    min_system_chars: 0,
-    turn_start: None,
-    tail: None,
-    cache_key: false,
     notes_as_user: true,
+    ..NONE
 };
 
 /// Alibaba's Qwen models cache only with Anthropic-style breakpoints that
@@ -77,21 +81,14 @@ const GEMINI: CacheScheme = CacheScheme {
 const QWEN: CacheScheme = CacheScheme {
     system: Some(ApiCacheControl::EPHEMERAL),
     min_system_chars: 4_096,
-    turn_start: None,
-    tail: None,
-    cache_key: false,
-    notes_as_user: false,
+    ..NONE
 };
 
 /// OpenAI caches automatically. A `cache_control` block would become an
 /// explicit breakpoint, which turns off its automatic ones and bills writes.
 const OPENAI: CacheScheme = CacheScheme {
-    system: None,
-    min_system_chars: 0,
-    turn_start: None,
-    tail: None,
     cache_key: true,
-    notes_as_user: false,
+    ..NONE
 };
 
 /// Model slug prefixes and their scheme; the first match wins. Anything else
@@ -112,8 +109,7 @@ impl CacheScheme {
         SCHEMES
             .iter()
             .find(|(prefix, _)| slug.starts_with(prefix))
-            .map(|(_, scheme)| *scheme)
-            .unwrap_or_default()
+            .map_or(NONE, |(_, scheme)| *scheme)
     }
 
     /// Puts this scheme's breakpoints on `messages`. Returns a top-level
@@ -141,18 +137,13 @@ impl CacheScheme {
         {
             marked_explicit |= mark_message(&mut messages[index], control);
         }
-        let mut marked_tail = false;
-        if let Some(control) = self.tail {
-            for message in messages[leading..].iter_mut().rev() {
-                if message.role == "system" {
-                    continue;
-                }
-                if mark_message(message, control) {
-                    marked_tail = true;
-                    break;
-                }
-            }
-        }
+        let marked_tail = self.tail.is_some_and(|control| {
+            messages[leading..]
+                .iter_mut()
+                .rev()
+                .filter(|message| message.role != "system")
+                .any(|message| mark_message(message, control))
+        });
         self.tail.filter(|_| !marked_tail && !marked_explicit)
     }
 }

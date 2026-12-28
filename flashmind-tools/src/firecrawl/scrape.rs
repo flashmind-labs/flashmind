@@ -10,16 +10,15 @@ use flashmind_types::event::Source;
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
 use super::client::{
-    FirecrawlApi, PollOutcome, ScrapeData, ScrapeMetadata, Tags, deserialize_format_list,
-    insert_opt, normalize_scrape_formats, render_scrape_data,
+    FirecrawlApi, PagesStatus, PollOutcome, ScrapeData, ScrapeMetadata, Tags, cached_page,
+    deserialize_format_list, insert_opt, normalize_scrape_formats, page_sources, push_pages,
+    render_scrape_data,
 };
 
 /// Most URLs `web_extract` reads in parallel per call.
 const MAX_EXTRACT_URLS: usize = 10;
 /// How long Firecrawl gets to load and read one page for `web_extract`.
 const EXTRACT_PAGE_TIMEOUT_MS: u64 = 60_000;
-/// Max pagination hops followed when collecting batch scrape results.
-const MAX_PAGINATION_PAGES: usize = 20;
 
 fn default_scrape_timeout() -> u64 {
     60_000
@@ -40,13 +39,6 @@ impl WebScrapeTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -55,63 +47,39 @@ struct ScrapeArgs {
     url: String,
     #[serde(default, deserialize_with = "deserialize_format_list")]
     formats: Option<Vec<Value>>,
-    #[serde(default)]
     only_main_content: Option<bool>,
-    #[serde(default)]
     only_clean_content: Option<bool>,
-    #[serde(default)]
     include_tags: Option<Vec<String>>,
-    #[serde(default)]
     exclude_tags: Option<Vec<String>>,
-    #[serde(default)]
     wait_for: Option<Value>,
-    #[serde(default)]
     max_age: Option<u64>,
-    #[serde(default)]
     headers: Option<Value>,
-    #[serde(default)]
     mobile: Option<bool>,
-    #[serde(default)]
     viewport: Option<Value>,
-    #[serde(default)]
     color_scheme: Option<String>,
-    #[serde(default)]
     dismiss_cookies: Option<bool>,
-    #[serde(default)]
     dismiss_popups: Option<bool>,
-    #[serde(default)]
     block_ads: Option<bool>,
-    #[serde(default)]
     remove_base64_images: Option<bool>,
-    #[serde(default)]
     proxy: Option<String>,
-    #[serde(default)]
     location: Option<Value>,
-    #[serde(default)]
     parsers: Option<Vec<Value>>,
-    #[serde(default)]
     actions: Option<Vec<Value>>,
-    #[serde(default)]
     profile: Option<Value>,
-    #[serde(default)]
     store_in_cache: Option<bool>,
-    #[serde(default)]
     check_prompt_injection: Option<bool>,
-    #[serde(default)]
     redact_pii: Option<Value>,
-    #[serde(default)]
     zero_data_retention: Option<bool>,
     #[serde(default = "default_scrape_timeout")]
     timeout: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct ScrapeResponse {
     #[serde(default)]
     success: bool,
     #[serde(default)]
     data: ScrapeData,
-    #[serde(default)]
     warning: Option<String>,
 }
 
@@ -227,10 +195,7 @@ impl Tool for WebScrapeTool {
         insert_opt(&mut body, "redactPII", args.redact_pii);
         insert_opt(&mut body, "zeroDataRetention", args.zero_data_retention);
 
-        let tags = Tags {
-            error: "web_scrape",
-            log: "web_scrape",
-        };
+        let tags = Tags::new("web_scrape");
         let detail = format!("POST /scrape url={}", args.url);
         let body_text = match self
             .api
@@ -287,26 +252,15 @@ impl WebExtractTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtractArgs {
     urls: Vec<String>,
-    #[serde(default)]
     schema: Option<Value>,
-    #[serde(default)]
     prompt: Option<String>,
-    #[serde(default)]
     only_main_content: Option<bool>,
-    #[serde(default)]
     timeout: Option<u64>,
 }
 
@@ -317,15 +271,12 @@ struct JsonScrapeResponse {
     success: bool,
     #[serde(default)]
     data: JsonScrapeData,
-    #[serde(default)]
     warning: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 struct JsonScrapeData {
-    #[serde(default)]
     json: Option<Value>,
-    #[serde(default)]
     warning: Option<String>,
 }
 
@@ -357,10 +308,7 @@ impl WebExtractTool {
             "timeout": timeout_ms,
             "onlyMainContent": only_main_content
         });
-        let tags = Tags {
-            error: "web_extract",
-            log: "web_extract",
-        };
+        let tags = Tags::new("web_extract");
         let failed = |error: String| Extracted {
             url: url.clone(),
             data: None,
@@ -523,14 +471,6 @@ impl WebBatchScrapeTool {
             cache,
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String, cache: SearchCacheRef) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-            cache,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -539,23 +479,14 @@ struct BatchScrapeArgs {
     urls: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_format_list")]
     formats: Option<Vec<Value>>,
-    #[serde(default)]
     only_main_content: Option<bool>,
-    #[serde(default)]
     max_concurrency: Option<u64>,
-    #[serde(default)]
     ignore_invalid_urls: Option<bool>,
-    #[serde(default)]
     wait_for: Option<Value>,
-    #[serde(default)]
     max_age: Option<u64>,
-    #[serde(default)]
     proxy: Option<String>,
-    #[serde(default)]
     parsers: Option<Vec<Value>>,
-    #[serde(default)]
     actions: Option<Vec<Value>>,
-    #[serde(default)]
     timeout: Option<u64>,
 }
 
@@ -570,24 +501,10 @@ struct BatchStartResponse {
 }
 
 #[derive(Deserialize)]
-struct BatchStatusResponse {
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    next: Option<String>,
-    #[serde(default)]
-    data: Vec<BatchPage>,
-}
-
-#[derive(Deserialize)]
 struct BatchPage {
-    #[serde(default)]
     markdown: Option<String>,
-    #[serde(default)]
     summary: Option<String>,
-    #[serde(default)]
     json: Option<Value>,
-    #[serde(default)]
     metadata: Option<ScrapeMetadata>,
 }
 
@@ -662,10 +579,7 @@ impl Tool for WebBatchScrapeTool {
         insert_opt(&mut body, "actions", args.actions);
         insert_opt(&mut body, "timeout", args.timeout);
 
-        let tags = Tags {
-            error: "web_batch_scrape",
-            log: "web_batch_scrape",
-        };
+        let tags = Tags::new("web_batch_scrape");
         let detail = format!("POST /batch/scrape urls={}", args.urls.len());
         let body_text = match self
             .api
@@ -685,6 +599,7 @@ impl Tool for WebBatchScrapeTool {
             ));
         }
 
+        let job = format!("/batch/scrape/{}", start.id);
         let first_page = match self
             .api
             .poll(
@@ -692,13 +607,13 @@ impl Tool for WebBatchScrapeTool {
                 &start.id,
                 tags,
                 ctx.cancel_token(),
-                |r: &BatchStatusResponse| &r.status,
+                |r: &PagesStatus<BatchPage>| &r.status,
             )
             .await?
         {
             PollOutcome::Completed(resp) => resp,
             PollOutcome::Failed(_) => {
-                let err_detail = self.fetch_errors(&start.id, tags).await;
+                let err_detail = self.api.job_errors(&job, tags).await;
                 return Ok(ToolResult::failure(
                     ctx.tool_call_id,
                     format!("Batch scrape failed.{err_detail}"),
@@ -724,77 +639,19 @@ impl Tool for WebBatchScrapeTool {
             }
         };
 
-        let mut pages = first_page.data;
-        let mut next = first_page.next;
-        let mut hops = 0usize;
-        while let Some(next_url) = next.take() {
-            if hops >= MAX_PAGINATION_PAGES {
-                break;
-            }
-            hops += 1;
-            let detail = format!("GET /batch/scrape/{} page={}", start.id, hops + 1);
-            match self.api.get_next_url(&next_url, tags, detail).await {
-                Ok(Ok(page_text)) => {
-                    match serde_json::from_str::<BatchStatusResponse>(&page_text) {
-                        Ok(more) => {
-                            pages.extend(more.data);
-                            next = more.next;
-                        }
-                        Err(e) => {
-                            tracing::warn!(err = %e, "web_batch_scrape: failed to parse paginated page");
-                            break;
-                        }
-                    }
-                }
-                Ok(Err(msg)) => {
-                    tracing::warn!(msg = %msg, "web_batch_scrape: pagination request rejected");
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(err = %e, "web_batch_scrape: pagination request failed");
-                    break;
-                }
-            }
-        }
-
-        let cached: Vec<CachedResult> = pages
-            .iter()
-            .map(|p| {
-                let title = p
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.title.clone())
-                    .unwrap_or_else(|| "Untitled".into());
-                let url = p
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.source_url.clone().or_else(|| m.url.clone()))
-                    .unwrap_or_else(|| "unknown".into());
-                let body = page_body_text(p);
-                CachedResult {
-                    title,
-                    url,
-                    description: p.summary.clone(),
-                    markdown: body,
-                }
-            })
+        let pages: Vec<CachedResult> = self
+            .api
+            .collect_pages(&job, first_page, usize::MAX, tags, "page")
+            .await
+            .into_iter()
+            .map(|p| cached_page(p.metadata.as_ref(), p.summary.clone(), page_body_text(&p)))
             .collect();
-
-        let sources: Vec<Source> = cached
-            .iter()
-            .filter(|c| c.url != "unknown")
-            .take(20)
-            .map(|c| Source {
-                url: c.url.clone(),
-                title: Some(c.title.clone()),
-            })
-            .collect();
-
+        let sources = page_sources(&pages);
         let cache_id = self
             .cache
             .write()
             .await
-            .store_crawl(&format!("batch:{}", start.id), cached);
+            .store_crawl(&format!("batch:{}", start.id), pages.clone());
 
         let mut output = format!(
             "# Batch Scrape Results ({} pages, job: {}, id: {}, use web_search_read for full content)\n\n",
@@ -809,35 +666,7 @@ impl Tool for WebBatchScrapeTool {
             ));
         }
 
-        const MAX_BODY_LINES: usize = 100;
-        for (i, page) in pages.iter().enumerate() {
-            if i > 0 {
-                output.push_str("\n\n---\n\n");
-            }
-            let title = page
-                .metadata
-                .as_ref()
-                .and_then(|m| m.title.as_deref())
-                .unwrap_or("Untitled");
-            let url = page
-                .metadata
-                .as_ref()
-                .and_then(|m| m.source_url.as_deref().or(m.url.as_deref()))
-                .unwrap_or("unknown");
-            output.push_str(&format!("## {title} ({url})\n\n"));
-            if let Some(text) = page_body_text(page) {
-                let lines: Vec<&str> = text.lines().collect();
-                if lines.len() > MAX_BODY_LINES {
-                    let truncated: String = lines[..MAX_BODY_LINES].join("\n");
-                    output.push_str(&format!(
-                        "{truncated}\n---\n[truncated ({} lines total). Use web_search_read(id=\"{cache_id}\", index={i}) for full content]",
-                        lines.len()
-                    ));
-                } else {
-                    output.push_str(&text);
-                }
-            }
-        }
+        push_pages(&mut output, &pages, &cache_id);
 
         Ok(ToolResult::success(ctx.tool_call_id, output).with_sources(sources))
     }
@@ -848,16 +677,6 @@ impl Tool for WebBatchScrapeTool {
             .and_then(|v| v.as_array())
             .map_or(0, Vec::len);
         format!("Batch scraping {count} URLs")
-    }
-}
-
-impl WebBatchScrapeTool {
-    async fn fetch_errors(&self, id: &str, tags: Tags) -> String {
-        let path = format!("/batch/scrape/{id}/errors");
-        match self.api.get(&path, &[], tags, format!("GET {path}")).await {
-            Ok(Ok(text)) if !text.trim().is_empty() => format!(" Details: {text}"),
-            _ => String::new(),
-        }
     }
 }
 
@@ -952,7 +771,9 @@ mod tests {
         )])
         .await;
 
-        let tool = WebScrapeTool::with_base_url("key".into(), server.base_url);
+        let tool = WebScrapeTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
         let res = crate::tests::execute_tool(
             &tool,
             "c1",
@@ -997,7 +818,9 @@ mod tests {
         )])
         .await;
 
-        let tool = WebExtractTool::with_base_url("key".into(), server.base_url);
+        let tool = WebExtractTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
         let res = crate::tests::execute_tool(
             &tool,
             "c1",
@@ -1036,7 +859,10 @@ mod tests {
         ])
         .await;
 
-        let tool = WebBatchScrapeTool::with_base_url("key".into(), server.base_url, test_cache());
+        let tool = WebBatchScrapeTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+            cache: test_cache(),
+        };
         let res = crate::tests::execute_tool(
             &tool,
             "c1",

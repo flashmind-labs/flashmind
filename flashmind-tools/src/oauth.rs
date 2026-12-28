@@ -10,26 +10,62 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-#[cfg(any(feature = "github", feature = "slack", feature = "outlook"))]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct AuthArgs {
-    pub(crate) code: Option<String>,
-}
+/// Arguments and interrupt shared by the authorization code auth tools.
+#[cfg(any(
+    feature = "gmail",
+    feature = "google-calendar",
+    feature = "google-contacts",
+    feature = "outlook",
+    feature = "caldav",
+    feature = "github",
+    feature = "slack"
+))]
+pub(crate) mod code_flow {
+    use flashmind_types::tool::InterruptPayload;
+    use serde::Deserialize;
 
-#[cfg(any(feature = "github", feature = "slack", feature = "outlook"))]
-impl AuthArgs {
-    pub(crate) fn parameters() -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "code": {
-                    "type": "string",
-                    "description": "Authorization code from the OAuth redirect (omit to get the auth URL)"
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(crate) struct AuthArgs {
+        pub(crate) code: Option<String>,
+    }
+
+    impl AuthArgs {
+        pub(crate) fn parameters() -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Authorization code from the OAuth redirect (omit to get the auth URL)"
+                    }
                 }
-            }
-        })
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct OAuthInterrupt {
+        pub(crate) message: String,
+    }
+
+    impl InterruptPayload for OAuthInterrupt {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn display_output(&self) -> String {
+            self.message.clone()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn auth_args_reject_unknown_parameters() {
+            crate::tests::assert_rejects_unknown::<super::AuthArgs>(serde_json::json!({}));
+        }
     }
 }
 

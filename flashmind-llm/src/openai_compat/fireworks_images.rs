@@ -45,17 +45,14 @@ pub(crate) fn generate(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
     use super::*;
+    use crate::test_server::{files, serve_one};
     use futures_util::StreamExt;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn sends_ratio_and_returns_png() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let url = format!("http://{}/image", listener.local_addr().unwrap());
+        let server = serve_one(200, "image/png", "example-png".into()).await;
+        let builder = reqwest::Client::new().post(format!("{}/image", server.url));
         let request = ImageGenRequest {
             output_format: None,
             model: "flux-1-schnell-fp8".into(),
@@ -67,44 +64,13 @@ mod tests {
             n: None,
             input_references: Vec::new(),
         };
-        let server = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-            }
-            let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-            assert!(headers.contains("accept: image/png\r\n"));
-            let len: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; len];
-            socket.read_exact(&mut body).await.unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["aspect_ratio"], "3:4");
-            let response = "example-png";
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
-        };
-        let (events, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(
-                generate(
-                    reqwest::Client::new().post(url),
-                    request,
-                    Default::default()
-                )
-                .collect::<Vec<_>>(),
-                server
-            )
-        })
-        .await
-        .expect("The local endpoint should complete the request.");
-        let events: Vec<_> = events
-            .into_iter()
-            .collect::<anyhow::Result<_, _>>()
-            .unwrap();
-        assert!(events.iter().any(|event| matches!(event, StreamEvent::FileAttachment { data, .. } if data == b"example-png")));
+        let events: Vec<_> = generate(builder, request, Default::default())
+            .collect()
+            .await;
+        let sent = server.request().await;
+        assert!(sent.headers.contains("accept: image/png\r\n"));
+        assert_eq!(sent.body["aspect_ratio"], "3:4");
+        assert!(events.iter().all(Result::is_ok));
+        assert_eq!(files(&events), [("image/png", b"example-png".as_slice())]);
     }
 }

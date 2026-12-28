@@ -19,7 +19,7 @@ use flashmind_types::tool::{InterruptPayload, ToolContext, ToolResult};
 use super::client::ComposioClient;
 use super::types::SessionToolkits;
 use super::wrapper::make_composio_tool_wrappers;
-use crate::builder::PendingTools;
+use crate::tool_sync::PendingTools;
 
 // ---------------------------------------------------------------------------
 
@@ -201,14 +201,11 @@ impl Tool for ComposioAuthTool {
 
 #[cfg(test)]
 mod parameter_regression_tests {
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
+
     #[test]
-    fn composio_auth_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::AuthArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::AuthArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<AuthArgs>(json!({}));
     }
 }

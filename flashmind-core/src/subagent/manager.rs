@@ -1,6 +1,5 @@
 //! Spawning, retained conversations, and control of child agents.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,7 +16,9 @@ use crate::agent::{Agent, CompactionOverride};
 use crate::conversation::{Conversation, ConversationEntry};
 
 use super::builder::SpawnBuilder;
-use super::handle::{Activity, AgentHandle, AgentStatus, SessionState, SubagentEvent};
+use super::handle::{
+    Activity, AgentHandle, AgentStatus, Session, SessionState, SubagentEvent, lock,
+};
 
 /// What a [`ChildTranscripts`] is told about an agent when its first
 /// entries are ready.
@@ -129,10 +130,7 @@ impl AgentManager {
 
     /// All conversations in spawn order, including completed agents.
     pub fn conversations(&self) -> Vec<Arc<AgentHandle>> {
-        self.handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        lock(&self.handles).clone()
     }
 
     pub async fn active_count(&self) -> usize {
@@ -201,36 +199,28 @@ impl AgentManager {
         }
 
         let id = Uuid::new_v4();
-        let wake = Arc::new(Notify::new());
-        let state = Arc::new(Mutex::new(SessionState {
-            events: Vec::new(),
-            dropped: 0,
-            retain: self.retains_transcript(),
-            responses: 0,
-            queue: VecDeque::new(),
-            active: false,
-            closed: false,
-            cancel: CancellationToken::new(),
-            model: agent.llm().model.clone(),
-            pending_model: None,
-            pending_provider: None,
-            activity: Activity::new(),
-        }));
-        let status = Arc::new(Mutex::new(AgentStatus::Running { turn: 0 }));
-        let changed = self.changed.clone();
+        let session = Arc::new(Session {
+            id,
+            name: builder.name.clone(),
+            task: builder.task.as_str().into(),
+            event_sender: self.event_sender.clone(),
+            wake: Notify::new(),
+            state: Mutex::new(SessionState::new(
+                agent.llm().model.clone(),
+                self.retains_transcript(),
+            )),
+            status: Arc::new(Mutex::new(AgentStatus::Running { turn: 0 })),
+            changed: self.changed.clone(),
+        });
         let handle = Arc::new(AgentHandle {
             id,
             name: builder.name,
             persona: builder.persona,
             task: builder.task,
-            wake: wake.clone(),
-            event_sender: self.event_sender.clone(),
-            state: state.clone(),
-            status: status.clone(),
-            changed: changed.clone(),
+            session: session.clone(),
         });
         {
-            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handles = lock(&self.handles);
             let active = handles.iter().filter(|h| !h.is_finished()).count();
             if active >= self.max_concurrent {
                 anyhow::bail!(
@@ -250,29 +240,17 @@ impl AgentManager {
             handles.push(handle.clone());
         }
 
-        let save = Arc::new(ChildSave {
-            saver,
-            id,
-            name: handle.name.clone(),
-            task: handle.task.clone(),
-            working_dir: agent.working_dir().map(Path::to_path_buf),
-            state: state.clone(),
-            written: Mutex::new(None),
-        });
-
-        let state_on_panic = state.clone();
         let ctx = SpawnContext {
-            id,
-            task: handle.task.as_str().into(),
-            save,
-            event_sender: self.event_sender.clone(),
+            save: Arc::new(ChildSave {
+                saver,
+                session: session.clone(),
+                working_dir: agent.working_dir().map(Path::to_path_buf),
+                written: Mutex::new(None),
+            }),
+            session: session.clone(),
             agent,
             conversation,
             max_iterations: builder.max_iterations,
-            wake,
-            state,
-            status: status.clone(),
-            changed: changed.clone(),
         };
         tokio::spawn(async move {
             if std::panic::AssertUnwindSafe(run_agent(ctx))
@@ -281,15 +259,15 @@ impl AgentManager {
                 .is_err()
             {
                 {
-                    let mut state = state_on_panic.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = session.state();
                     state.active = false;
                     state.closed = true;
                     state.queue.clear();
-                    *status.lock().unwrap_or_else(|e| e.into_inner()) = AgentStatus::Failed {
+                    session.set_status(AgentStatus::Failed {
                         error: "agent task panicked".into(),
-                    };
+                    });
                 }
-                changed.notify_waiters();
+                session.changed.notify_waiters();
             }
         });
         Ok(id)
@@ -298,17 +276,15 @@ impl AgentManager {
     /// Resolve the most recently spawned agent with a matching name or ID.
     pub async fn resolve(&self, agent: &str) -> anyhow::Result<Uuid> {
         let handles = self.conversations();
-        if let Some(handle) = handles
-            .iter()
-            .rev()
-            .find(|h| h.name.as_deref() == Some(agent) && !h.is_finished())
-        {
-            return Ok(handle.id);
-        }
-        if let Some(handle) = handles
-            .iter()
-            .rev()
-            .find(|h| h.name.as_deref() == Some(agent))
+        let named = || {
+            handles
+                .iter()
+                .rev()
+                .filter(|h| h.name.as_deref() == Some(agent))
+        };
+        if let Some(handle) = named()
+            .find(|h| !h.is_finished())
+            .or_else(|| named().next())
         {
             return Ok(handle.id);
         }
@@ -343,7 +319,7 @@ impl AgentManager {
         if !entry.is_user() {
             anyhow::bail!("a follow-up must be a user message");
         }
-        let handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let handles = lock(&self.handles);
         let handle = handles
             .iter()
             .find(|h| h.id == id)
@@ -409,26 +385,20 @@ impl AgentManager {
 }
 
 struct SpawnContext {
-    id: Uuid,
-    task: Arc<str>,
+    session: Arc<Session>,
     save: Arc<ChildSave>,
-    event_sender: Option<mpsc::UnboundedSender<AgentEvent>>,
     agent: Agent,
     conversation: Conversation,
     max_iterations: Option<usize>,
-    wake: Arc<Notify>,
-    state: Arc<Mutex<SessionState>>,
-    status: Arc<Mutex<AgentStatus>>,
-    changed: Arc<Notify>,
 }
 
-async fn next_message(ctx: &SpawnContext) -> Option<(ConversationEntry, CancellationToken)> {
+async fn next_message(session: &Session) -> Option<(ConversationEntry, CancellationToken)> {
     loop {
-        let notified = ctx.wake.notified();
+        let notified = session.wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         {
-            let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = session.state();
             if let Some(entry) = state.queue.pop_front() {
                 state.active = true;
                 return Some((entry, state.cancel.clone()));
@@ -444,9 +414,10 @@ async fn next_message(ctx: &SpawnContext) -> Option<(ConversationEntry, Cancella
 async fn run_agent(mut ctx: SpawnContext) {
     // Before the first request, so the saved conversation exists while it runs.
     ctx.save.open().await;
-    while let Some((entry, cancel)) = next_message(&ctx).await {
+    let session = ctx.session.clone();
+    while let Some((entry, cancel)) = next_message(&session).await {
         let pending_provider = {
-            let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = session.state();
             state.activity = Activity::new();
             state.record(SubagentEvent::User(entry.clone()));
             state.pending_provider.take()
@@ -458,7 +429,6 @@ async fn run_agent(mut ctx: SpawnContext) {
         let mut outcome = AgentStatus::Completed {
             result: String::new(),
         };
-        let mut saw_cancelled = false;
         let mut turn_count = 0;
         let mut text = RunOfText::default();
         {
@@ -469,7 +439,7 @@ async fn run_agent(mut ctx: SpawnContext) {
                 AgentInput::Resume,
                 ctx.max_iterations,
                 || {
-                    let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = session.state();
                     let provider = state.pending_provider.take();
                     let model = state.pending_model.take();
                     if let Some(model) = &model {
@@ -487,8 +457,7 @@ async fn run_agent(mut ctx: SpawnContext) {
                 match &event {
                     AgentEvent::ToolResult { .. } => {
                         turn_count += 1;
-                        *ctx.status.lock().unwrap_or_else(|e| e.into_inner()) =
-                            AgentStatus::Running { turn: turn_count };
+                        session.set_status(AgentStatus::Running { turn: turn_count });
                     }
                     AgentEvent::Done(text) => {
                         outcome = AgentStatus::Completed {
@@ -500,127 +469,72 @@ async fn run_agent(mut ctx: SpawnContext) {
                             error: error.clone(),
                         }
                     }
-                    AgentEvent::Cancelled => {
-                        saw_cancelled = true;
-                        outcome = AgentStatus::Cancelled;
-                    }
                     _ => {}
                 }
-                {
-                    let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.activity.saw(&event);
-                    if state.retain {
-                        text.keep(&event, &mut state);
-                    }
+                let mut state = session.state();
+                state.activity.saw(&event);
+                if state.retain {
+                    text.keep(&event, &mut state);
                 }
-                if let Some(sender) = &ctx.event_sender {
-                    let _ = sender.send(AgentEvent::SpawnedEvent {
-                        id: ctx.id.to_string(),
-                        task: ctx.task.clone(),
-                        model: Some(
-                            ctx.state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .model
-                                .clone(),
-                        ),
-                        event: Box::new(event),
-                    });
-                }
+                session.emit(&state.model, event);
             }
         }
         ctx.save.flush(&mut ctx.conversation).await;
-        let emit_cancelled = {
-            let mut state = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut state = session.state();
             text.flush(&mut state);
             state.active = false;
             state.responses += 1;
-            let emit = if cancel.is_cancelled() {
+            let cancelled = cancel.is_cancelled();
+            if cancelled {
                 outcome = AgentStatus::Cancelled;
-                if !saw_cancelled {
-                    state.record(SubagentEvent::Agent(AgentEvent::Cancelled));
-                    Some(state.model.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+                state.record(SubagentEvent::Agent(AgentEvent::Cancelled));
+            }
             state.cancel = CancellationToken::new();
-            *ctx.status.lock().unwrap_or_else(|e| e.into_inner()) = if state.queue.is_empty() {
+            session.set_status(if state.queue.is_empty() {
                 outcome
             } else {
                 AgentStatus::Running { turn: 0 }
-            };
-            emit
-        };
-        if let Some(model) = emit_cancelled
-            && let Some(sender) = &ctx.event_sender
-        {
-            let _ = sender.send(AgentEvent::SpawnedEvent {
-                id: ctx.id.to_string(),
-                task: ctx.task.clone(),
-                model: Some(model),
-                event: Box::new(AgentEvent::Cancelled),
             });
+            if cancelled {
+                session.emit(&state.model, AgentEvent::Cancelled);
+            }
         }
-        ctx.changed.notify_waiters();
+        session.changed.notify_waiters();
     }
 }
 
 /// Where one agent's conversation is saved, and whether its header exists.
 struct ChildSave {
     saver: Option<Arc<dyn ChildTranscripts>>,
-    id: Uuid,
-    name: Option<String>,
-    task: String,
+    session: Arc<Session>,
     working_dir: Option<PathBuf>,
-    state: Arc<Mutex<SessionState>>,
     /// The model the saved header names, once the header exists.
     written: Mutex<Option<Model>>,
 }
 
 impl ChildSave {
-    fn model(&self) -> Model {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .model
-            .clone()
-    }
-
-    fn written(&self) -> Option<Model> {
-        self.written
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn set_written(&self, model: Model) {
-        *self.written.lock().unwrap_or_else(|e| e.into_inner()) = Some(model);
-    }
-
     /// Create the saved conversation, unless it exists. A failure is logged
     /// and tried again by the next [`flush`](Self::flush).
     async fn open(&self) {
-        let Some(saver) = self.saver.clone() else {
+        let Some(saver) = &self.saver else {
             return;
         };
-        if self.written().is_some() {
+        if lock(&self.written).is_some() {
             return;
         }
-        let model = self.model();
+        let model = self.session.state().model.clone();
         let info = ChildInfo {
-            id: self.id,
-            name: self.name.as_deref(),
-            task: &self.task,
+            id: self.session.id,
+            name: self.session.name.as_deref(),
+            task: &self.session.task,
             model: &model,
             working_dir: self.working_dir.as_deref(),
         };
         match saver.opened(&info).await {
-            Ok(()) => self.set_written(model),
+            Ok(()) => *lock(&self.written) = Some(model),
             Err(error) => {
-                tracing::warn!(id = %self.id, %error, "could not open the agent's saved conversation");
+                tracing::warn!(id = %self.session.id, %error, "could not open the agent's saved conversation");
             }
         }
     }
@@ -628,19 +542,19 @@ impl ChildSave {
     /// Write what the conversation has not saved yet. A failure is logged
     /// and never ends the agent; the entries wait for the next flush.
     async fn flush(&self, conversation: &mut Conversation) {
-        let Some(saver) = self.saver.clone() else {
+        let Some(saver) = &self.saver else {
             return;
         };
         self.open().await;
-        let Some(written) = self.written() else {
+        let Some(written) = lock(&self.written).clone() else {
             return;
         };
-        let model = self.model();
+        let model = self.session.state().model.clone();
         if model != written {
-            match saver.model_changed(self.id, &model).await {
-                Ok(()) => self.set_written(model),
+            match saver.model_changed(self.session.id, &model).await {
+                Ok(()) => *lock(&self.written) = Some(model),
                 Err(error) => {
-                    tracing::warn!(id = %self.id, %error, "could not save the agent's model");
+                    tracing::warn!(id = %self.session.id, %error, "could not save the agent's model");
                 }
             }
         }
@@ -648,8 +562,8 @@ impl ChildSave {
         if entries.is_empty() {
             return;
         }
-        if let Err(error) = saver.append(self.id, &entries).await {
-            tracing::warn!(id = %self.id, %error, "could not save the agent's conversation");
+        if let Err(error) = saver.append(self.session.id, &entries).await {
+            tracing::warn!(id = %self.session.id, %error, "could not save the agent's conversation");
             conversation.restore_unsaved(entries);
         }
     }
@@ -658,7 +572,7 @@ impl ChildSave {
 impl Drop for ChildSave {
     fn drop(&mut self) {
         if let Some(saver) = &self.saver {
-            saver.closed(self.id);
+            saver.closed(self.session.id);
         }
     }
 }
@@ -1154,20 +1068,7 @@ mod tests {
 
     #[tokio::test]
     async fn retained_transcripts_merge_deltas_and_skip_tool_progress() {
-        let mut state = SessionState {
-            events: Vec::new(),
-            dropped: 0,
-            retain: true,
-            responses: 0,
-            queue: VecDeque::new(),
-            active: false,
-            closed: false,
-            cancel: CancellationToken::new(),
-            model: "ollama:example".parse().unwrap(),
-            pending_model: None,
-            pending_provider: None,
-            activity: Activity::new(),
-        };
+        let mut state = SessionState::new("ollama:example".parse().unwrap(), true);
         let mut text = RunOfText::default();
         for event in [
             AgentEvent::TextDelta("Hel".into()),
@@ -1269,6 +1170,33 @@ mod tests {
                 "Reply: Explain the result.",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_handle_ends_the_task() {
+        let manager = AgentManager::new(1, 1);
+        let id = manager
+            .spawn(SpawnBuilder::new(
+                "Inspect the code.",
+                Arc::new(RecordingProvider::default()),
+            ))
+            .await
+            .unwrap();
+        manager.wait(id).await.unwrap();
+        let handle = manager.conversation(id).unwrap();
+        let session = Arc::downgrade(&handle.session);
+        drop(manager);
+        // A handle held by a caller keeps the idle agent running.
+        tokio::task::yield_now().await;
+        assert!(session.strong_count() > 1);
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

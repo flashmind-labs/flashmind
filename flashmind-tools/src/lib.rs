@@ -244,7 +244,8 @@ pub use worktree::WorktreeTool;
 /// Test helpers for tool implementations.
 #[cfg(test)]
 pub mod tests {
-    use serde_json::Value;
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
     use tokio_util::sync::CancellationToken;
 
     use flashmind_types::tool::{Tool, ToolContext, ToolResult};
@@ -258,6 +259,27 @@ pub mod tests {
         let cancel_token = CancellationToken::new();
         let ctx = ToolContext::new(tool_call_id, args, None, &cancel_token);
         tool.execute(ctx).await
+    }
+
+    /// Assert that `args` parse as `T`, and that one extra field makes them fail.
+    #[track_caller]
+    pub fn assert_rejects_unknown<T: DeserializeOwned>(mut args: Value) {
+        assert!(serde_json::from_value::<T>(args.clone()).is_ok(), "{args}");
+        args["unexpected_parameter"] = json!(true);
+        let error = serde_json::from_value::<T>(args).err().unwrap().to_string();
+        assert!(
+            error.contains("unknown field `unexpected_parameter`"),
+            "{error}"
+        );
+    }
+
+    /// Assert that a tool without parameters rejects any argument.
+    pub async fn assert_accepts_no_args(tool: &dyn Tool) {
+        assert_eq!(tool.parameters()["additionalProperties"], false);
+        let error = execute_tool(tool, "test", json!({"unexpected_parameter": true}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unknown argument"), "{error}");
     }
 
     /// Minimal mock provider for tests that need an `Arc<dyn LlmProvider>`.

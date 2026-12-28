@@ -167,11 +167,15 @@ mod tests {
     use super::*;
     use crate::store::TomlCronStore;
 
-    #[tokio::test]
-    async fn test_registry_create_and_list() {
+    fn registry() -> (tempfile::TempDir, CronRegistry) {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(TomlCronStore::new(dir.path().join("cron.toml")));
-        let registry = CronRegistry::new(store);
+        (dir, CronRegistry::new(store))
+    }
+
+    #[tokio::test]
+    async fn test_registry_create_and_list() {
+        let (_dir, registry) = registry();
 
         let job = registry
             .create(
@@ -190,9 +194,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_rejects_invalid_cron() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(TomlCronStore::new(dir.path().join("cron.toml")));
-        let registry = CronRegistry::new(store);
+        let (_dir, registry) = registry();
 
         let err = registry
             .create(JobSchedule::Cron("99 * * * *".into()), "bad".into(), false)
@@ -203,9 +205,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_rejects_invalid_on_wake_hour() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(TomlCronStore::new(dir.path().join("cron.toml")));
-        let registry = CronRegistry::new(store);
+        let (_dir, registry) = registry();
 
         let err = registry
             .create(
@@ -224,9 +224,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_update() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(TomlCronStore::new(dir.path().join("cron.toml")));
-        let registry = CronRegistry::new(store);
+        let (_dir, registry) = registry();
 
         let mut job = registry
             .create(JobSchedule::Cron("* * * * *".into()), "task".into(), false)
@@ -242,9 +240,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_registry_delete() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(TomlCronStore::new(dir.path().join("cron.toml")));
-        let registry = CronRegistry::new(store);
+        let (_dir, registry) = registry();
 
         let job = registry
             .create(JobSchedule::Cron("* * * * *".into()), "task".into(), false)

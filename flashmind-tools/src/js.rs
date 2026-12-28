@@ -6,9 +6,10 @@
 //! globals: every side effect passes through the live [`ToolRegistry`] (and its
 //! [`ToolGate`](flashmind_types::tool::ToolGate), timeouts, and cancellation).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,9 +28,10 @@ use flashmind_types::tool::{FileDiff, Tool, ToolContext, ToolRegistry, ToolResul
 use flashmind_types::{AgentLlmConfig, ContentPart, LlmProvider, ToolCall};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
-use std::{cell::RefCell, rc::Rc};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
+
+use crate::utils::truncate_utf8;
 
 /// Default JavaScript CPU budget per call, excluding time spent awaiting tools.
 pub const DEFAULT_JS_BUDGET: Duration = Duration::from_secs(30);
@@ -224,7 +226,7 @@ struct JsStore {
 }
 
 impl JsStore {
-    fn set(&mut self, key: String, value: Option<String>) -> std::result::Result<(), String> {
+    fn set(&mut self, key: String, value: Option<String>) -> Result<(), String> {
         let Some(json_str) = value else {
             if let Some(old) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(key.len() + old.len());
@@ -268,9 +270,13 @@ pub struct JsTool {
 impl JsTool {
     /// Create a full-access JS execution tool backed by a shared registry snapshot.
     pub fn new(tools: Arc<RwLock<ToolRegistry>>) -> Self {
+        Self::with_access(tools, JsAccess::Full)
+    }
+
+    fn with_access(tools: Arc<RwLock<ToolRegistry>>, access: JsAccess) -> Self {
         Self {
             tools,
-            access: JsAccess::Full,
+            access,
             budget: DEFAULT_JS_BUDGET,
             store: Arc::new(Mutex::new(JsStore::default())),
         }
@@ -279,12 +285,7 @@ impl JsTool {
     /// Create a read-only JS execution tool restricted to read-only built-in tools.
     pub fn readonly(tools: Arc<RwLock<ToolRegistry>>) -> Self {
         let allowed = READONLY_TOOLS.iter().map(|s| (*s).to_owned()).collect();
-        Self {
-            tools,
-            access: JsAccess::Allowlist(allowed),
-            budget: DEFAULT_JS_BUDGET,
-            store: Arc::new(Mutex::new(JsStore::default())),
-        }
+        Self::with_access(tools, JsAccess::Allowlist(allowed))
     }
 
     /// Create a JS execution tool restricted to an explicit set of canonical tool names.
@@ -296,12 +297,7 @@ impl JsTool {
             .into_iter()
             .filter(|name| !BLOCKED_TOOLS.contains(&name.as_str()))
             .collect();
-        Self {
-            tools,
-            access: JsAccess::Allowlist(allowed),
-            budget: DEFAULT_JS_BUDGET,
-            store: Arc::new(Mutex::new(JsStore::default())),
-        }
+        Self::with_access(tools, JsAccess::Allowlist(allowed))
     }
 
     /// Override the per-call JavaScript CPU time budget (excluding awaited tools).
@@ -366,10 +362,6 @@ impl Tool for JsTool {
         })
     }
 
-    fn concurrent(&self) -> bool {
-        true
-    }
-
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
         let args: JsArgs = ctx.parse_args(self.name())?;
         if args.code.trim().is_empty() {
@@ -389,7 +381,7 @@ impl Tool for JsTool {
             parent_call_id: ctx.tool_call_id.to_owned(),
             registry,
             access,
-            working_dir: Arc::new(Mutex::new(ctx.working_dir.cloned())),
+            working_dir: RefCell::new(ctx.working_dir.cloned()),
             llm: ctx.llm.cloned(),
             provider: ctx.provider.clone(),
             progress_tx: ctx.progress_sender(),
@@ -439,77 +431,53 @@ impl Tool for JsTool {
 /// Tracks active JS CPU time while pausing the clock during awaited Rust tool calls.
 struct CpuBudget {
     limit: Duration,
-    state: Mutex<CpuBudgetState>,
-    expired: AtomicBool,
-}
-
-struct CpuBudgetState {
-    accumulated: Duration,
-    running_since: Option<Instant>,
-    active_tools: usize,
+    accumulated: Cell<Duration>,
+    /// `None` while tools run.
+    running_since: Cell<Option<Instant>>,
+    active_tools: Cell<usize>,
 }
 
 impl CpuBudget {
     fn new(limit: Duration) -> Self {
         Self {
             limit,
-            state: Mutex::new(CpuBudgetState {
-                accumulated: Duration::ZERO,
-                running_since: Some(Instant::now()),
-                active_tools: 0,
-            }),
-            expired: AtomicBool::new(false),
-        }
-    }
-
-    fn enter_tool(&self) {
-        if let Ok(mut s) = self.state.lock() {
-            if s.active_tools == 0
-                && let Some(since) = s.running_since.take()
-            {
-                s.accumulated += since.elapsed();
-            }
-            s.active_tools += 1;
-        }
-    }
-
-    fn leave_tool(&self) {
-        if let Ok(mut s) = self.state.lock() {
-            s.active_tools = s.active_tools.saturating_sub(1);
-            if s.active_tools == 0 && s.running_since.is_none() {
-                s.running_since = Some(Instant::now());
-            }
+            accumulated: Cell::new(Duration::ZERO),
+            running_since: Cell::new(Some(Instant::now())),
+            active_tools: Cell::new(0),
         }
     }
 
     fn is_expired(&self) -> bool {
-        if self.expired.load(Ordering::Relaxed) {
-            return true;
-        }
-        let elapsed = match self.state.lock() {
-            Ok(s) => s.accumulated + s.running_since.map_or(Duration::ZERO, |t| t.elapsed()),
-            Err(_) => return true,
-        };
-        if elapsed >= self.limit {
-            self.expired.store(true, Ordering::Relaxed);
-            return true;
-        }
-        false
+        let running = self
+            .running_since
+            .get()
+            .map_or(Duration::ZERO, |t| t.elapsed());
+        self.accumulated.get() + running >= self.limit
     }
 }
 
+/// Pauses the clock of a [`CpuBudget`] while at least one guard is alive.
 struct ToolClockGuard<'a>(&'a CpuBudget);
 
 impl<'a> ToolClockGuard<'a> {
     fn new(budget: &'a CpuBudget) -> Self {
-        budget.enter_tool();
+        if let Some(since) = budget.running_since.take() {
+            budget
+                .accumulated
+                .set(budget.accumulated.get() + since.elapsed());
+        }
+        budget.active_tools.set(budget.active_tools.get() + 1);
         Self(budget)
     }
 }
 
 impl Drop for ToolClockGuard<'_> {
     fn drop(&mut self) {
-        self.0.leave_tool();
+        let active = self.0.active_tools.get() - 1;
+        self.0.active_tools.set(active);
+        if active == 0 {
+            self.0.running_since.set(Some(Instant::now()));
+        }
     }
 }
 
@@ -517,7 +485,7 @@ struct ScriptEnv {
     parent_call_id: String,
     registry: ToolRegistry,
     access: JsAccess,
-    working_dir: Arc<Mutex<Option<PathBuf>>>,
+    working_dir: RefCell<Option<PathBuf>>,
     llm: Option<AgentLlmConfig>,
     provider: Option<Arc<dyn LlmProvider>>,
     progress_tx: Option<mpsc::UnboundedSender<String>>,
@@ -596,7 +564,7 @@ impl ScriptOutput {
         self.chars += separator;
         let remaining = remaining - separator;
         if line.len() > remaining {
-            let cut = truncate_bytes(&line, remaining);
+            let cut = truncate_utf8(&line, remaining);
             self.chars += cut.len();
             self.lines.push(cut.to_owned());
             self.truncated = true;
@@ -645,21 +613,13 @@ impl ScriptOutcome {
         if text.is_empty() {
             text.push_str("(no output)");
         }
-        let mut res = if self.output.diffs.is_empty() {
-            ToolResult::success(tool_call_id, text)
-        } else {
-            ToolResult::success_with_diffs(tool_call_id, text, self.output.diffs)
-        };
-        if !self.output.sources.is_empty() {
-            res = res.with_sources(self.output.sources);
+        let result = ToolResult::success_with_diffs(tool_call_id, text, self.output.diffs)
+            .with_sources(self.output.sources)
+            .with_files(self.output.files);
+        match self.output.working_dir {
+            Some(dir) => result.with_working_dir(dir),
+            None => result,
         }
-        if !self.output.files.is_empty() {
-            res = res.with_files(self.output.files);
-        }
-        if let Some(dir) = self.output.working_dir {
-            res = res.with_working_dir(dir);
-        }
-        res
     }
 }
 
@@ -672,9 +632,9 @@ impl HostHooks for Hooks {
 
 struct Host {
     env: ScriptEnv,
-    output: Mutex<ScriptOutput>,
+    output: RefCell<ScriptOutput>,
     budget: CpuBudget,
-    counter: AtomicUsize,
+    counter: Cell<usize>,
 }
 
 fn host(ctx: &Context) -> JsResult<Rc<Host>> {
@@ -703,9 +663,7 @@ fn install_host_functions(ctx: &mut Context) -> JsResult<()> {
             1,
             NativeFunction::from_fn_ptr(|_, args, ctx| {
                 let line = arg(args, 0)?;
-                if let Ok(mut out) = host(ctx)?.output.lock() {
-                    out.push_line(line);
-                }
+                host(ctx)?.output.borrow_mut().push_line(line);
                 Ok(JsValue::undefined())
             }),
         ),
@@ -746,12 +704,12 @@ fn install_host_functions(ctx: &mut Context) -> JsResult<()> {
             "__tool_names_json",
             0,
             NativeFunction::from_fn_ptr(|_, _, ctx| {
-                let mut names = BTreeMap::new();
+                let mut names = BTreeSet::new();
                 for (name, _) in host(ctx)?.env.callable_tools() {
-                    names.insert(sanitize_identifier(&name), ());
-                    names.insert(name, ());
+                    names.insert(sanitize_identifier(&name));
+                    names.insert(name);
                 }
-                Ok(JsString::from(json!(names.into_keys().collect::<Vec<_>>()).to_string()).into())
+                Ok(JsString::from(json!(names).to_string()).into())
             }),
         ),
         (
@@ -772,17 +730,11 @@ fn install_host_functions(ctx: &mut Context) -> JsResult<()> {
             3,
             NativeFunction::from_async_fn(async |_, args, ctx| {
                 let h = host(&ctx.borrow())?;
-                let result = execute_nested_tool(
-                    &h.env,
-                    &h.output,
-                    &h.budget,
-                    &h.counter,
-                    &arg(args, 0)?,
-                    &arg(args, 1)?,
-                    &arg(args, 2)?,
-                )
-                .await;
-                Ok(JsString::from(result).into())
+                let (ok, output) =
+                    execute_nested_tool(&h, &arg(args, 0)?, &arg(args, 1)?, &arg(args, 2)?)
+                        .await
+                        .unwrap_or_else(|error| (false, error));
+                Ok(JsString::from(json!({ "ok": ok, "output": output }).to_string()).into())
             }),
         ),
     ] {
@@ -829,8 +781,8 @@ async fn run_script(env: ScriptEnv, code: String) -> ScriptOutcome {
     let h = Rc::new(Host {
         budget: CpuBudget::new(env.budget),
         env,
-        output: Mutex::default(),
-        counter: AtomicUsize::new(0),
+        output: RefCell::default(),
+        counter: Cell::new(0),
     });
     let error = {
         let eval = evaluate(h.clone(), code);
@@ -855,60 +807,45 @@ async fn run_script(env: ScriptEnv, code: String) -> ScriptOutcome {
             }
         }
     };
-    let output = std::mem::take(&mut *h.output.lock().unwrap_or_else(|e| e.into_inner()));
-    ScriptOutcome { output, error }
+    ScriptOutcome {
+        output: h.output.take(),
+        error,
+    }
 }
 
+/// Call a registered tool for the script. Gives whether it succeeded and its
+/// output, or an error when the call was not made.
 async fn execute_nested_tool(
-    env: &ScriptEnv,
-    output: &Mutex<ScriptOutput>,
-    budget: &CpuBudget,
-    counter: &AtomicUsize,
+    host: &Host,
     requested: &str,
     kind: &str,
     payload: &str,
-) -> String {
+) -> Result<(bool, String), String> {
+    let env = &host.env;
     if env.cancel.is_cancelled() {
-        return json!({ "ok": false, "output": "Script cancelled" }).to_string();
+        return Err("Script cancelled".to_owned());
     }
-
-    let Some(canonical) = env.resolve_tool_name(requested) else {
-        return json!({
-            "ok": false,
-            "output": format!("Unknown tool: '{requested}'")
-        })
-        .to_string();
-    };
-
+    let canonical = env
+        .resolve_tool_name(requested)
+        .ok_or_else(|| format!("Unknown tool: '{requested}'"))?;
     if BLOCKED_TOOLS.contains(&canonical.as_str()) {
-        return json!({
-            "ok": false,
-            "output": format!("Recursive call to '{canonical}' is not allowed inside js")
-        })
-        .to_string();
+        return Err(format!(
+            "Recursive call to '{canonical}' is not allowed inside js"
+        ));
     }
-
     if !env.allows(&canonical) {
-        return json!({
-            "ok": false,
-            "output": format!("Tool '{canonical}' is not permitted in read-only js mode")
-        })
-        .to_string();
+        return Err(format!(
+            "Tool '{canonical}' is not permitted in read-only js mode"
+        ));
     }
-
-    let index = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let index = host.counter.get() + 1;
+    host.counter.set(index);
     if index > MAX_TOOL_CALLS {
-        return json!({
-            "ok": false,
-            "output": format!("Exceeded maximum nested tool calls per js script ({MAX_TOOL_CALLS})")
-        })
-        .to_string();
+        return Err(format!(
+            "Exceeded maximum nested tool calls per js script ({MAX_TOOL_CALLS})"
+        ));
     }
-
-    let arguments = match parse_nested_args(&canonical, requested, kind, payload) {
-        Ok(args) => args,
-        Err(msg) => return json!({ "ok": false, "output": msg }).to_string(),
-    };
+    let arguments = parse_nested_args(&canonical, requested, kind, payload)?;
 
     let sub_call = ToolCall {
         id: format!("{}:js:{index}", env.parent_call_id),
@@ -921,7 +858,7 @@ async fn execute_nested_tool(
         let _ = tx.send(format!("[js #{index}] {canonical}: {summary}"));
     }
 
-    let current_dir = env.working_dir.lock().ok().and_then(|g| g.clone());
+    let current_dir = env.working_dir.borrow().clone();
     let mut nested_ctx = ToolContext::new(
         &sub_call.id,
         sub_call.arguments.clone(),
@@ -939,7 +876,7 @@ async fn execute_nested_tool(
     }
 
     // Pause JS CPU time accounting while awaiting the nested Rust tool.
-    let _clock = ToolClockGuard::new(budget);
+    let _clock = ToolClockGuard::new(&host.budget);
     let result = env.registry.execute_in_context(&sub_call, nested_ctx).await;
 
     let (ok, mut text) = if result.is_interrupt() {
@@ -965,27 +902,21 @@ async fn execute_nested_tool(
         text.push_str("[js] non-text media omitted; call the tool directly to view media");
     }
 
-    if let Some(new_dir) = result.working_dir()
-        && let Ok(mut guard) = env.working_dir.lock()
-    {
-        *guard = Some(new_dir.to_path_buf());
+    let mut out = host.output.borrow_mut();
+    out.calls.push(CallRecord {
+        name: canonical,
+        summary,
+        ok,
+    });
+    out.diffs.extend(result.diffs().iter().cloned());
+    out.sources.extend(result.sources().iter().cloned());
+    out.files.extend(result.files().iter().cloned());
+    if let Some(new_dir) = result.working_dir() {
+        *env.working_dir.borrow_mut() = Some(new_dir.to_path_buf());
+        out.working_dir = Some(new_dir.to_path_buf());
     }
 
-    if let Ok(mut out) = output.lock() {
-        out.calls.push(CallRecord {
-            name: canonical,
-            summary,
-            ok,
-        });
-        out.diffs.extend(result.diffs().iter().cloned());
-        out.sources.extend(result.sources().iter().cloned());
-        out.files.extend(result.files().iter().cloned());
-        if let Some(new_dir) = result.working_dir() {
-            out.working_dir = Some(new_dir.to_path_buf());
-        }
-    }
-
-    json!({ "ok": ok, "output": text }).to_string()
+    Ok((ok, text))
 }
 
 fn parse_nested_args(
@@ -993,7 +924,7 @@ fn parse_nested_args(
     requested: &str,
     kind: &str,
     payload: &str,
-) -> std::result::Result<JsonValue, String> {
+) -> Result<JsonValue, String> {
     match kind {
         "empty" => Ok(json!({})),
         "string" => {
@@ -1043,22 +974,11 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     format!("{truncated}…")
 }
 
-fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use flashmind_types::tool::{GateDecision, ToolGate};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct EchoTool;
 

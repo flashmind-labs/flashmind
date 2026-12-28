@@ -102,13 +102,9 @@ impl DelegateTool {
 #[serde(deny_unknown_fields)]
 struct DelegateArgs {
     task: String,
-    #[serde(default)]
     model: Option<Model>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     persona: Option<String>,
-    #[serde(default)]
     system_prompt: Option<String>,
 }
 
@@ -306,7 +302,6 @@ impl AgentStatusTool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatusArgs {
-    #[serde(default)]
     agent: Option<String>,
 }
 

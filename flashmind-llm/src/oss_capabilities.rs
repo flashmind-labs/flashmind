@@ -459,11 +459,6 @@ pub fn get_oss_capabilities(model_id: &str) -> Option<ModelCapabilities> {
 pub fn get_oss_capabilities_or_default(model_id: &str) -> ModelCapabilities {
     get_oss_capabilities(model_id).unwrap_or(ModelCapabilities {
         tool_calling: true,
-        images: false,
-        documents: false,
-        video: false,
-        audio: false,
-        reasoning: false,
         ..Default::default()
     })
 }

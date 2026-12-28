@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_stream::stream;
 use async_trait::async_trait;
@@ -23,7 +23,8 @@ use serde_json::{Map, Value};
 
 use crate::deferred::Native;
 use crate::http::{
-    http_client_builder, send_stream_with_retry, streaming_http_client, wait_for_rate_limit,
+    RequestTimer, error_body, http_client_builder, send_stream_with_retry, streaming_http_client,
+    wait_for_rate_limit,
 };
 use crate::sse::{
     StreamWatchdog, content_filter_error, stream_error_kind, stream_timeouts_for_model,
@@ -127,12 +128,12 @@ struct AnthropicRequest {
     /// Temperature for sampling.
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "crate::wire_types::serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     temperature: Option<Decimal>,
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "crate::wire_types::serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     top_p: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,41 +264,44 @@ enum AnthropicContent {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "type")]
-#[allow(dead_code)] // Variants used for serialization completeness
-enum AnthropicBlock {
-    #[serde(rename = "text")]
+struct AnthropicBlock {
+    #[serde(flatten)]
+    kind: BlockKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<ApiCacheControl>,
+}
+
+impl AnthropicContent {
+    /// Blocks without cache breakpoints.
+    fn blocks(kinds: Vec<BlockKind>) -> Self {
+        let block = |kind| AnthropicBlock {
+            kind,
+            cache_control: None,
+        };
+        Self::Blocks(kinds.into_iter().map(block).collect())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BlockKind {
     Text {
         text: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_control: Option<ApiCacheControl>,
     },
-    #[serde(rename = "tool_use")]
     ToolUse {
         id: String,
         name: String,
         input: serde_json::Value,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_control: Option<ApiCacheControl>,
     },
-    #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
         content: AnthropicToolResultContent,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_control: Option<ApiCacheControl>,
     },
-    #[serde(rename = "image")]
     Image {
         source: AnthropicImageSource,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_control: Option<ApiCacheControl>,
     },
-    #[serde(rename = "document")]
     Document {
         source: AnthropicDocumentSource,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        cache_control: Option<ApiCacheControl>,
     },
 }
 
@@ -440,18 +444,16 @@ fn convert_messages(
                 } else if let Some(ref tool_calls) = msg.tool_calls {
                     let mut blocks = Vec::with_capacity(tool_calls.len() + 1);
                     if !msg.content.is_empty() {
-                        blocks.push(AnthropicBlock::Text {
+                        blocks.push(BlockKind::Text {
                             text: msg.content.clone(),
-                            cache_control: None,
                         });
                     }
-                    blocks.extend(tool_calls.iter().map(|tc| AnthropicBlock::ToolUse {
+                    blocks.extend(tool_calls.iter().map(|tc| BlockKind::ToolUse {
                         id: tc.id.clone(),
                         name: tc.name.clone(),
                         input: tc.arguments.clone(),
-                        cache_control: None,
                     }));
-                    AnthropicContent::Blocks(blocks)
+                    AnthropicContent::blocks(blocks)
                 } else {
                     AnthropicContent::Text(msg.content.clone())
                 };
@@ -478,10 +480,9 @@ fn convert_messages(
                 // Tool results go as user messages in Anthropic format
                 api_messages.push(AnthropicMessage {
                     role: "user",
-                    content: AnthropicContent::Blocks(vec![AnthropicBlock::ToolResult {
+                    content: AnthropicContent::blocks(vec![BlockKind::ToolResult {
                         tool_use_id: msg.tool_call_id.clone().unwrap_or_default(),
                         content,
-                        cache_control: None,
                     }]),
                 });
             }
@@ -494,72 +495,49 @@ fn convert_messages(
             }
             Role::User => {
                 let content = if let Some(ref parts) = msg.parts {
-                    let mut blocks: Vec<AnthropicBlock> = Vec::with_capacity(parts.len() + 1);
+                    let mut blocks = Vec::with_capacity(parts.len() + 1);
                     if !msg.content.is_empty() {
-                        blocks.push(AnthropicBlock::Text {
+                        blocks.push(BlockKind::Text {
                             text: msg.content.clone(),
-                            cache_control: None,
                         });
                     }
                     blocks.extend(parts.iter().map(|p| match p {
-                        ContentPart::Text { text } => AnthropicBlock::Text {
-                            text: text.clone(),
-                            cache_control: None,
-                        },
-                        ContentPart::Image { media_type, data } => AnthropicBlock::Image {
+                        ContentPart::Text { text } => BlockKind::Text { text: text.clone() },
+                        ContentPart::Image { media_type, data } => BlockKind::Image {
                             source: AnthropicImageSource {
                                 source_type: "base64".into(),
                                 media_type: media_type.clone(),
                                 data: Some(data.clone()),
                                 url: None,
                             },
-                            cache_control: None,
                         },
-                        ContentPart::ImageUrl { url } => AnthropicBlock::Image {
+                        ContentPart::ImageUrl { url } => BlockKind::Image {
                             source: AnthropicImageSource {
                                 source_type: "url".into(),
                                 media_type: String::new(),
                                 data: None,
                                 url: Some(url.clone()),
                             },
-                            cache_control: None,
                         },
                         ContentPart::Document {
                             media_type, data, ..
-                        } => AnthropicBlock::Document {
+                        } => BlockKind::Document {
                             source: AnthropicDocumentSource {
                                 source_type: "base64".into(),
                                 media_type: media_type.clone(),
                                 data: data.clone(),
                             },
-                            cache_control: None,
                         },
-                        ContentPart::Video {
-                            media_type,
-                            filename,
-                            ..
-                        } => AnthropicBlock::Text {
-                            text: format!("[Video: {} ({})]", filename, media_type),
-                            cache_control: None,
+                        ContentPart::Video { .. }
+                        | ContentPart::VideoUrl { .. }
+                        | ContentPart::Audio { .. } => BlockKind::Text {
+                            text: p.placeholder().unwrap_or_default(),
                         },
-                        ContentPart::VideoUrl { url } => AnthropicBlock::Text {
-                            text: format!("[Video: {}]", url),
-                            cache_control: None,
-                        },
-                        ContentPart::Audio {
-                            media_type,
-                            filename,
-                            ..
-                        } => AnthropicBlock::Text {
-                            text: format!("[Audio: {} ({})]", filename, media_type),
-                            cache_control: None,
-                        },
-                        ContentPart::ToolReference { tool_name } => AnthropicBlock::Text {
+                        ContentPart::ToolReference { tool_name } => BlockKind::Text {
                             text: format!("[Loaded tool: {tool_name}]"),
-                            cache_control: None,
                         },
                     }));
-                    AnthropicContent::Blocks(blocks)
+                    AnthropicContent::blocks(blocks)
                 } else {
                     AnthropicContent::Text(msg.content.clone())
                 };
@@ -600,27 +578,23 @@ fn mark_message(message: &mut AnthropicMessage, control: ApiCacheControl) -> boo
         AnthropicContent::Text(text) if text.is_empty() => false,
         AnthropicContent::Text(text) => {
             let text = std::mem::take(text);
-            message.content = AnthropicContent::Blocks(vec![AnthropicBlock::Text {
-                text,
+            message.content = AnthropicContent::Blocks(vec![AnthropicBlock {
+                kind: BlockKind::Text { text },
                 cache_control: Some(control),
             }]);
             true
         }
         AnthropicContent::Blocks(blocks) => {
-            for block in blocks.iter_mut().rev() {
-                match block {
-                    AnthropicBlock::Text { text, .. } if text.is_empty() => continue,
-                    AnthropicBlock::Text { cache_control, .. }
-                    | AnthropicBlock::ToolUse { cache_control, .. }
-                    | AnthropicBlock::ToolResult { cache_control, .. }
-                    | AnthropicBlock::Image { cache_control, .. }
-                    | AnthropicBlock::Document { cache_control, .. } => {
-                        *cache_control = Some(control);
-                        return true;
-                    }
-                }
+            let last = blocks
+                .iter_mut()
+                .rev()
+                .find(|block| !matches!(&block.kind, BlockKind::Text { text } if text.is_empty()));
+            if let Some(block) = last {
+                block.cache_control = Some(control);
+                true
+            } else {
+                false
             }
-            false
         }
         AnthropicContent::NativeBlocks(_) => false,
     }
@@ -835,7 +809,7 @@ pub(crate) fn stream_messages(
 ) -> CompletionStream {
     Box::pin(process_sse_stream(
         response,
-        Instant::now(),
+        RequestTimer::start(),
         start_timeout,
         idle_timeout,
     ))
@@ -902,7 +876,7 @@ impl LlmProvider for AnthropicProvider {
         let has_compaction = has_compaction(&request);
 
         Box::pin(stream! {
-            let start = Instant::now();
+            let timer = RequestTimer::start();
             metrics::counter!("llm.requests.started").increment(1);
             let api_request = build_api_request(&request);
 
@@ -924,8 +898,7 @@ impl LlmProvider for AnthropicProvider {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.failed();
 
                     yield Err(anyhow::anyhow!("{} error: Anthropic request failed: {}", provider_str, e));
                     return;
@@ -934,12 +907,11 @@ impl LlmProvider for AnthropicProvider {
 
             if !response.status().is_success() {
                 let status = response.status();
-                let body = match tokio::time::timeout(idle_timeout, response.text()).await {
-                    Ok(text) => text.unwrap_or_default(),
-                    Err(_) => {
-                        metrics::counter!("llm.requests.errors").increment(1);
-                        metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                        yield Err(LlmError::new(LlmErrorKind::StreamError, "LLM error response body timed out").into());
+                let body = match error_body(response, idle_timeout).await {
+                    Ok(body) => body,
+                    Err(error) => {
+                        timer.failed();
+                        yield Err(error.into());
                         return;
                     }
                 };
@@ -948,12 +920,11 @@ impl LlmProvider for AnthropicProvider {
                     provider_str, status, body
                 );
                 yield Err(LlmError::classify(msg).into());
-                metrics::counter!("llm.requests.errors").increment(1);
-                metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                timer.failed();
                 return;
             }
 
-            for await event in process_sse_stream(response, start, start_timeout, idle_timeout) {
+            for await event in process_sse_stream(response, timer, start_timeout, idle_timeout) {
                 yield event;
             }
         })
@@ -1122,6 +1093,11 @@ fn parse_compaction_block(
                 .is_some_and(|text| !text.is_empty()),
         "Native Anthropic compaction returned no signature"
     );
+    let add = |total: u32, count: u32| {
+        total
+            .checked_add(count)
+            .ok_or_else(|| anyhow::anyhow!("Compaction token count overflow"))
+    };
     let mut usage = TokenUsage {
         billed_usd: body
             .pointer("/usage/cost")
@@ -1145,29 +1121,14 @@ fn parse_compaction_block(
         };
         let read = count("cache_read_input_tokens")?;
         let written = count("cache_creation_input_tokens")?;
-        usage.prompt_tokens = usage
-            .prompt_tokens
-            .checked_add(count("input_tokens")?)
-            .and_then(|count| count.checked_add(read))
-            .and_then(|count| count.checked_add(written))
-            .ok_or_else(|| anyhow::anyhow!("Compaction token count overflow"))?;
-        usage.completion_tokens = usage
-            .completion_tokens
-            .checked_add(count("output_tokens")?)
-            .ok_or_else(|| anyhow::anyhow!("Compaction token count overflow"))?;
-        usage.cache_read_tokens = usage
-            .cache_read_tokens
-            .checked_add(read)
-            .ok_or_else(|| anyhow::anyhow!("Compaction token count overflow"))?;
-        usage.cache_creation_tokens = usage
-            .cache_creation_tokens
-            .checked_add(written)
-            .ok_or_else(|| anyhow::anyhow!("Compaction token count overflow"))?;
+        usage.prompt_tokens = [count("input_tokens")?, read, written]
+            .into_iter()
+            .try_fold(usage.prompt_tokens, add)?;
+        usage.completion_tokens = add(usage.completion_tokens, count("output_tokens")?)?;
+        usage.cache_read_tokens = add(usage.cache_read_tokens, read)?;
+        usage.cache_creation_tokens = add(usage.cache_creation_tokens, written)?;
     }
-    usage.total_tokens = usage
-        .prompt_tokens
-        .checked_add(usage.completion_tokens)
-        .ok_or_else(|| anyhow::anyhow!("Compaction token count overflow"))?;
+    usage.total_tokens = add(usage.prompt_tokens, usage.completion_tokens)?;
     Ok(Some(NativeCompaction {
         context: ReasoningDetails::native(NativeReasoningFormat::Anthropic, blocks.clone()),
         summary: summary.to_owned(),
@@ -1177,7 +1138,7 @@ fn parse_compaction_block(
 
 fn process_sse_stream(
     response: Response,
-    start: Instant,
+    timer: RequestTimer,
     start_timeout: Duration,
     idle_timeout: Duration,
 ) -> impl Stream<Item = anyhow::Result<StreamEvent>> {
@@ -1206,7 +1167,7 @@ fn process_sse_stream(
                 Err(error) => {
                     tracing::warn!(
                         waiting_for_output = !watchdog.answer_started(),
-                        elapsed_ms = start.elapsed().as_millis(),
+                        elapsed_ms = timer.elapsed().as_millis(),
                         timeout_secs = watchdog.current_timeout().as_secs_f64(),
                         "Anthropic SSE stream timed out"
                     );
@@ -1217,7 +1178,7 @@ fn process_sse_stream(
             let event = match event {
                 Ok(e) => e,
                 Err(e) => {
-                    tracing::warn!(kind = stream_error_kind(&e), elapsed_ms = start.elapsed().as_millis(), "Anthropic SSE error");
+                    tracing::warn!(kind = stream_error_kind(&e), elapsed_ms = timer.elapsed().as_millis(), "Anthropic SSE error");
                     if let EventStreamError::Transport(error) = e {
                         transport_error = Some(anyhow::Error::new(error));
                         break;
@@ -1371,8 +1332,7 @@ fn process_sse_stream(
         }
 
         if !got_stop {
-            metrics::counter!("llm.requests.errors").increment(1);
-            metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+            timer.failed();
             let error = LlmError::new(
                 LlmErrorKind::StreamError,
                 "Anthropic stream ended before message_stop",
@@ -1385,8 +1345,7 @@ fn process_sse_stream(
         }
 
         metrics::counter!("llm.finish_reason", "reason" => finish_reason.to_string()).increment(1);
-        metrics::counter!("llm.requests.completed").increment(1);
-        metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+        timer.completed();
 
         if let Some(error) = content_filter_error(finish_reason) {
             yield Err(error.into());
@@ -1536,14 +1495,14 @@ mod tests {
     #[tokio::test]
     async fn native_compaction_uses_adaptive_thinking_on_current_claude() {
         let blocks = serde_json::json!([{"type":"compaction","content":"Retain task.","signature":"signed"}]);
-        let endpoint = crate::sse::tests::http_endpoint(
+        let endpoint = crate::test_server::serve_one(
             200,
             "application/json",
             serde_json::json!({"stop_reason":"compaction","content":blocks} ).to_string(),
         )
         .await;
         let mut provider = AnthropicProvider::new("example-key".into());
-        provider.api_url = endpoint.url;
+        provider.api_url = endpoint.url.clone();
         let mut request = CompletionRequest::new(
             "anthropic:claude-opus-4-7".parse().unwrap(),
             vec![Message::user("task")],
@@ -1557,7 +1516,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let captured = endpoint.request.await.unwrap();
+        let captured = endpoint.request().await;
         assert_eq!(
             captured.body["thinking"],
             serde_json::json!({"type":"adaptive"})
@@ -1570,7 +1529,7 @@ mod tests {
     async fn native_compaction_preserves_system_tools_thinking_and_the_signed_result() {
         use serde_json::json;
         let blocks = json!([{"type":"compaction","content":"Retain task and evidence.","signature":"signed-summary","extra":"keep"}]);
-        let endpoint = crate::sse::tests::http_endpoint(200, "application/json", json!({
+        let endpoint = crate::test_server::serve_one(200, "application/json", json!({
             "stop_reason":"compaction","content":blocks,
             "usage":{"input_tokens":0,"output_tokens":0,"iterations":[
                 {"type":"compaction","input_tokens":10,"output_tokens":5,"cache_read_input_tokens":4,"cache_creation_input_tokens":2},
@@ -1578,7 +1537,7 @@ mod tests {
             ]}
         }).to_string()).await;
         let mut provider = AnthropicProvider::new("example-key".into());
-        provider.api_url = endpoint.url;
+        provider.api_url = endpoint.url.clone();
         let original_blocks = vec![
             json!({"type":"thinking","thinking":"Plan","signature":"original-signature"}),
             json!({"type":"tool_use","id":"call_example","name":"lookup","input":{}}),
@@ -1617,7 +1576,7 @@ mod tests {
             .unwrap();
         assert_eq!(compacted.usage.prompt_tokens, 19);
         assert_eq!(compacted.usage.total_tokens, 26);
-        let captured = endpoint.request.await.unwrap();
+        let captured = endpoint.request().await;
         assert!(
             captured
                 .headers
@@ -1642,9 +1601,8 @@ mod tests {
             "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
             "event: message_stop\ndata: {}\n\n"
         );
-        let endpoint =
-            crate::sse::tests::http_endpoint(200, "text/event-stream", stream.into()).await;
-        provider.api_url = endpoint.url;
+        let endpoint = crate::test_server::serve_one(200, "text/event-stream", stream.into()).await;
+        provider.api_url = endpoint.url.clone();
         let mut checkpoint = Message::assistant("");
         checkpoint.reasoning_details = compacted.context;
         let request = CompletionRequest::new(
@@ -1660,7 +1618,7 @@ mod tests {
             events.last(),
             Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
         ));
-        let captured = endpoint.request.await.unwrap();
+        let captured = endpoint.request().await;
         assert_eq!(captured.body["messages"][0]["content"], blocks);
         assert!(
             captured
@@ -1674,9 +1632,9 @@ mod tests {
     async fn native_compaction_declines_unsupported_models_without_hiding_failures() {
         for status in [400, 404, 501, 401, 500] {
             let endpoint =
-                crate::sse::tests::http_endpoint(status, "application/json", "{}".into()).await;
+                crate::test_server::serve_one(status, "application/json", "{}".into()).await;
             let mut provider = AnthropicProvider::new("example-key".into());
-            provider.api_url = endpoint.url;
+            provider.api_url = endpoint.url.clone();
             let result = provider
                 .compact(
                     CompletionRequest::new(
@@ -1691,7 +1649,7 @@ mod tests {
             } else {
                 assert!(result.is_err());
             }
-            endpoint.request.await.unwrap();
+            endpoint.request().await;
         }
         assert!(
             parse_compaction(serde_json::json!({"stop_reason":"refusal","content":[]}))
@@ -1816,7 +1774,7 @@ mod tests {
         let response = crate::sse::tests::response(body, transport_failure).await;
         process_sse_stream(
             response,
-            Instant::now(),
+            RequestTimer::start(),
             DEFAULT_STREAM_START_TIMEOUT,
             DEFAULT_STREAM_IDLE_TIMEOUT,
         )
@@ -2022,6 +1980,101 @@ mod tests {
                 "source": { "type": "base64", "media_type": "image/png", "data": "aW1hZ2U=" },
                 "cache_control": { "type": "ephemeral" }
             })
+        );
+    }
+
+    /// Prompt caching compares bytes, so the order of the fields matters.
+    #[test]
+    fn every_block_kind_keeps_its_serialized_form() {
+        let mut request = deferred_tool_request("anthropic:claude-haiku-4-5");
+        let part = |kind: &str| {
+            let (media_type, filename, data) = (kind.into(), "a.bin".into(), "YQ==".into());
+            match kind {
+                "image/png" => ContentPart::Image { media_type, data },
+                "application/pdf" => ContentPart::Document {
+                    media_type,
+                    filename,
+                    data,
+                },
+                "video/mp4" => ContentPart::Video {
+                    media_type,
+                    filename,
+                    data,
+                },
+                _ => ContentPart::Audio {
+                    media_type,
+                    filename,
+                    data,
+                },
+            }
+        };
+        let mut parts: Vec<_> = ["video/mp4", "audio/wav", "application/pdf", "image/png"]
+            .map(part)
+            .into();
+        parts.extend([
+            ContentPart::VideoUrl {
+                url: "https://example.com/v".into(),
+            },
+            ContentPart::ToolReference {
+                tool_name: "docs".into(),
+            },
+            ContentPart::ImageUrl {
+                url: "https://example.com/i".into(),
+            },
+            ContentPart::Text {
+                text: String::new(),
+            },
+        ]);
+        request
+            .messages
+            .push(Message::user_with_parts("look", parts));
+        request
+            .messages
+            .push(Message::tool_result("call_x", "text"));
+        let document = vec![part("application/pdf")];
+        request
+            .messages
+            .push(Message::user_with_parts("", document));
+        request.messages.push(Message::user(""));
+        let mut api_request = build_api_request(&request);
+        let unmarked = serde_json::to_string(&api_request.messages[3]).unwrap();
+        for message in &mut api_request.messages {
+            mark_message(message, ApiCacheControl::ONE_HOUR);
+        }
+        let marked = serde_json::to_string(&api_request.messages).unwrap();
+        assert_eq!(
+            unmarked,
+            concat!(
+                r#"{"role":"user","content":[{"type":"text","text":"look"},"#,
+                r#"{"type":"text","text":"[Video: a.bin (video/mp4)]"},"#,
+                r#"{"type":"text","text":"[Audio: a.bin (audio/wav)]"},"#,
+                r#"{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"YQ=="}},"#,
+                r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}},"#,
+                r#"{"type":"text","text":"[Video: https://example.com/v]"},"#,
+                r#"{"type":"text","text":"[Loaded tool: docs]"},"#,
+                r#"{"type":"image","source":{"type":"url","url":"https://example.com/i"}},"#,
+                r#"{"type":"text","text":""}]}"#,
+            )
+        );
+        assert_eq!(
+            marked,
+            concat!(
+                r#"[{"role":"user","content":[{"type":"text","text":"find the page","cache_control":{"type":"ephemeral","ttl":"1h"}}]},"#,
+                r#"{"role":"assistant","content":[{"type":"tool_use","id":"call_search","name":"tool_search","input":{"query":"docs"},"cache_control":{"type":"ephemeral","ttl":"1h"}}]},"#,
+                r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_search","content":[{"type":"tool_reference","tool_name":"mcp__docs__search"}],"cache_control":{"type":"ephemeral","ttl":"1h"}}]},"#,
+                r#"{"role":"user","content":[{"type":"text","text":"look"},"#,
+                r#"{"type":"text","text":"[Video: a.bin (video/mp4)]"},"#,
+                r#"{"type":"text","text":"[Audio: a.bin (audio/wav)]"},"#,
+                r#"{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"YQ=="}},"#,
+                r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}},"#,
+                r#"{"type":"text","text":"[Video: https://example.com/v]"},"#,
+                r#"{"type":"text","text":"[Loaded tool: docs]"},"#,
+                r#"{"type":"image","source":{"type":"url","url":"https://example.com/i"},"cache_control":{"type":"ephemeral","ttl":"1h"}},"#,
+                r#"{"type":"text","text":""}]},"#,
+                r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_x","content":"text","cache_control":{"type":"ephemeral","ttl":"1h"}}]},"#,
+                r#"{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"YQ=="},"cache_control":{"type":"ephemeral","ttl":"1h"}}]},"#,
+                r#"{"role":"user","content":""}]"#,
+            )
         );
     }
 

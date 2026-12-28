@@ -2,11 +2,11 @@
 //! and a description of the environment.
 
 use std::path::Path;
-use std::process::Command;
 
 use chrono::Local;
 use flashmind_skills::Skill;
 use flashmind_tools::mcp::session::ServerInstructions;
+use flashmind_types::AgentInput;
 use flashmind_types::tool::ToolRegistry;
 
 pub const USER_UPDATE_REMINDER: &str = "The user has not heard from you in at least five minutes. Give a brief progress update with what you found, what is still uncertain, or what you are checking next.";
@@ -259,25 +259,50 @@ pub fn environment(cwd: &Path) -> String {
         std::env::consts::OS,
         Local::now().format("%Y-%m-%d"),
     );
-    match git_branch(cwd) {
+    match current_git_branch(Some(cwd)) {
         Some(branch) => out.push_str(&format!("\n- Git branch: {branch}")),
         None => out.push_str("\n- Not a git repository"),
     }
     out
 }
 
-/// The current branch of the repository containing `cwd`, if any.
-fn git_branch(cwd: &Path) -> Option<String> {
-    let output = Command::new("git")
+/// Detect the current git branch by shelling out to `git`.
+/// Returns `None` if not in a git repo or git is unavailable.
+pub(crate) fn current_git_branch(cwd: Option<&Path>) -> Option<String> {
+    let mut command = std::process::Command::new("git");
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let output = command
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let branch = String::from_utf8(output.stdout).ok()?.trim().to_string();
-    (!branch.is_empty()).then_some(branch)
+    String::from_utf8(output.stdout)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// A prompt as the agent's input, with the files and searches its
+/// @mentions name attached as context.
+pub(crate) fn prompt_input(cwd: &Path, prompt: String) -> AgentInput {
+    let mentions = crate::mention::extract_mentions(&prompt);
+    let mut context = crate::mention::build_context_block(cwd, &mentions);
+    let searches = crate::mention::extract_content_searches(&prompt);
+    if let Some(search_ctx) = crate::mention::build_search_context_block(cwd, &searches) {
+        context = Some(match context {
+            Some(c) => format!("{c}\n{search_ctx}"),
+            None => search_ctx,
+        });
+    }
+    AgentInput::User {
+        content: prompt,
+        context,
+        parts: None,
+    }
 }
 
 #[cfg(test)]

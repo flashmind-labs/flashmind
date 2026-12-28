@@ -590,69 +590,16 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
-    #[test]
-    fn gcontacts_list_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListContactsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListContactsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
 
     #[test]
-    fn gcontacts_search_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"query": "sample"});
-        assert!(serde_json::from_value::<super::SearchContactsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SearchContactsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gcontacts_get_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"resource_name": "sample"});
-        assert!(serde_json::from_value::<super::GetContactArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetContactArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gcontacts_create_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"given_name": "sample"});
-        assert!(serde_json::from_value::<super::CreateContactArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateContactArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gcontacts_update_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"resource_name": "sample"});
-        assert!(serde_json::from_value::<super::UpdateContactArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::UpdateContactArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gcontacts_delete_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"resource_name": "sample"});
-        assert!(serde_json::from_value::<super::DeleteContactArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::DeleteContactArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListContactsArgs>(json!({}));
+        assert_rejects_unknown::<SearchContactsArgs>(json!({"query": "sample"}));
+        assert_rejects_unknown::<GetContactArgs>(json!({"resource_name": "sample"}));
+        assert_rejects_unknown::<CreateContactArgs>(json!({"given_name": "sample"}));
+        assert_rejects_unknown::<UpdateContactArgs>(json!({"resource_name": "sample"}));
+        assert_rejects_unknown::<DeleteContactArgs>(json!({"resource_name": "sample"}));
     }
 }

@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use flashmind_types::llm::{ReferencePricing, ReferencePricingSource};
 use flashmind_types::{Model, ModelInfo, Provider};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use tokio::sync::OnceCell;
 
 static MISTRAL_CATALOG: OnceCell<HashMap<String, MistralEntry>> = OnceCell::const_new();
@@ -79,17 +79,16 @@ impl MistralEntry {
     }
 }
 
-async fn fetch_mistral_catalog() -> Result<HashMap<String, MistralEntry>> {
+async fn fetch_json<T: DeserializeOwned>(url: &str) -> Result<T> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()?;
-    let catalog: ModelsDevCatalog = client
-        .get("https://models.dev/api.json")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let response = client.get(url).send().await?.error_for_status()?;
+    Ok(response.json().await?)
+}
+
+async fn fetch_mistral_catalog() -> Result<HashMap<String, MistralEntry>> {
+    let catalog: ModelsDevCatalog = fetch_json("https://models.dev/api.json").await?;
     Ok(catalog.mistral.models)
 }
 
@@ -111,41 +110,26 @@ fn model_id(model: &Model) -> Option<String> {
 }
 
 async fn fetch_catalog() -> Result<HashMap<String, ReferencePricing>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    let catalog: Catalog = client
-        .get("https://openrouter.ai/api/v1/models")
-        .send()
+    fetch_json("https://openrouter.ai/api/v1/models")
         .await
-        .context("reference price request failed")?
-        .error_for_status()?
-        .json()
-        .await
-        .context("invalid reference price catalog")?;
-    Ok(parse_catalog(catalog))
+        .map(parse_catalog)
 }
 
 fn parse_catalog(catalog: Catalog) -> HashMap<String, ReferencePricing> {
+    let price = |value: Option<String>| {
+        value?
+            .parse::<Decimal>()
+            .ok()
+            .filter(|price| !price.is_sign_negative())
+    };
     catalog
         .data
         .into_iter()
         .filter_map(|entry| {
             let pricing = entry.pricing?;
-            let prompt = pricing
-                .prompt
-                .as_deref()
-                .and_then(|value| value.parse::<rust_decimal::Decimal>().ok())
-                .filter(|price| !price.is_sign_negative());
-            let completion = pricing
-                .completion
-                .as_deref()
-                .and_then(|value| value.parse::<rust_decimal::Decimal>().ok())
-                .filter(|price| !price.is_sign_negative());
-            if prompt.is_none() && completion.is_none() {
-                return None;
-            }
-            Some((
+            let prompt = price(pricing.prompt);
+            let completion = price(pricing.completion);
+            (prompt.is_some() || completion.is_some()).then_some((
                 entry.id,
                 ReferencePricing {
                     source: ReferencePricingSource::OpenRouter,

@@ -11,7 +11,7 @@ use tokio::sync::Semaphore;
 
 use flashmind_types::tool::{InterruptPayload, Tool, ToolContext, ToolResult};
 
-use super::client::ComposioClient;
+use super::client::{ComposioClient, is_non_transient_composio_error};
 use super::types::{ComposioToolDef, ExecuteResponse};
 
 /// Calls one toolkit runs at once. The model can ask for a hundred in one
@@ -135,15 +135,6 @@ impl Tool for ComposioToolWrapper {
             ctx.args
         };
 
-        let api_key = self.client.api_key();
-        let redact = |s: String| -> String {
-            if !api_key.is_empty() && s.contains(api_key) {
-                s.replace(api_key, "[REDACTED]")
-            } else {
-                s
-            }
-        };
-
         let result = {
             // The semaphore is never closed, so a permit always comes.
             let _permit = self.permits.acquire().await.ok();
@@ -162,23 +153,30 @@ impl Tool for ComposioToolWrapper {
             Ok(resp) => {
                 if resp.successful == Some(false) {
                     let msg = resp.error.unwrap_or_else(|| "tool execution failed".into());
-                    Ok(ToolResult::failure(ctx.tool_call_id, redact(msg)))
+                    Ok(ToolResult::failure(
+                        ctx.tool_call_id,
+                        self.client.redact(msg),
+                    ))
                 } else if let Some(err) = resp.error {
-                    Ok(ToolResult::failure(ctx.tool_call_id, redact(err)))
+                    Ok(ToolResult::failure(
+                        ctx.tool_call_id,
+                        self.client.redact(err),
+                    ))
                 } else {
                     let output = if resp.data.is_string() {
                         resp.data.as_str().unwrap_or_default().to_string()
                     } else {
                         serde_json::to_string_pretty(&resp.data).unwrap_or_default()
                     };
-                    Ok(ToolResult::success(ctx.tool_call_id, redact(output)))
+                    Ok(ToolResult::success(
+                        ctx.tool_call_id,
+                        self.client.redact(output),
+                    ))
                 }
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                if msg.contains("ConnectedAccount_InternalServerError")
-                    || msg.contains("Error decrypting connected account data")
-                {
+                if is_non_transient_composio_error(&msg) {
                     Ok(ToolResult::interrupt(
                         ctx.tool_call_id,
                         Arc::new(ComposioReauthInterrupt {
@@ -188,7 +186,7 @@ impl Tool for ComposioToolWrapper {
                 } else {
                     Ok(ToolResult::failure(
                         ctx.tool_call_id,
-                        redact(format!("Composio error: {msg}")),
+                        self.client.redact(format!("Composio error: {msg}")),
                     ))
                 }
             }

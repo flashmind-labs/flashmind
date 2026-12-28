@@ -1,67 +1,13 @@
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
-use flashmind_core::{Agent, CancellationToken, Conversation, MAX_CONTINUATIONS};
-use flashmind_types::tool::ToolResult;
-use flashmind_types::{
-    AgentEvent, AgentInput, CompletionRequest, CompletionStream, FinishReason, LlmProvider,
-    Provider, Role, StreamEvent, Tool, ToolContext, ToolRegistry,
-};
+use flashmind_core::{CancellationToken, Conversation, MAX_CONTINUATIONS};
+use flashmind_types::{AgentEvent, AgentInput, FinishReason, Role, StreamEvent};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
-struct ScriptedProvider {
-    responses: Mutex<VecDeque<Vec<StreamEvent>>>,
-    requests: Mutex<Vec<CompletionRequest>>,
-}
+use common::{ScriptedProvider, Setup, setup};
 
-#[async_trait]
-impl LlmProvider for ScriptedProvider {
-    fn name(&self) -> &str {
-        "example"
-    }
-
-    fn provider(&self) -> Provider {
-        Provider::Ollama
-    }
-
-    fn complete(&self, request: CompletionRequest) -> CompletionStream {
-        self.requests.lock().unwrap().push(request);
-        let events = self
-            .responses
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(answer);
-        Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)))
-    }
-}
-
-struct RecordingTool(Arc<Mutex<Vec<Value>>>);
-
-#[async_trait]
-impl Tool for RecordingTool {
-    fn name(&self) -> &str {
-        "change"
-    }
-
-    fn description(&self) -> &str {
-        "Change example state."
-    }
-
-    fn parameters(&self) -> Value {
-        json!({"type": "object", "properties": {"text": {"type": "string"}}})
-    }
-
-    async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        self.0.lock().unwrap().push(ctx.args);
-        Ok(ToolResult::success(
-            ctx.tool_call_id,
-            "Changed example state.",
-        ))
-    }
-}
+mod common;
 
 struct Run {
     provider: Arc<ScriptedProvider>,
@@ -70,14 +16,11 @@ struct Run {
 }
 
 async fn run(responses: Vec<Vec<StreamEvent>>) -> Run {
-    let provider = Arc::new(ScriptedProvider {
-        responses: Mutex::new(responses.into()),
-        requests: Mutex::new(Vec::new()),
-    });
-    let executed = Arc::new(Mutex::new(Vec::new()));
-    let mut tools = ToolRegistry::new();
-    tools.register(Arc::new(RecordingTool(executed.clone())));
-    let mut agent = Agent::builder(provider.clone()).tools(tools).build_sync();
+    let Setup {
+        mut agent,
+        provider,
+        executed,
+    } = setup(responses);
     let mut conversation = Conversation::new();
     let events = agent
         .start(

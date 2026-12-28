@@ -1255,100 +1255,60 @@ mod tests {
 mod parameter_regression_tests {
     #[test]
     fn docker_list_containers_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListContainersArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListContainersArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ListContainersArgs>(serde_json::json!({}));
     }
 
     #[test]
     fn docker_inspect_container_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"id": "sample"});
-        assert!(serde_json::from_value::<super::InspectContainerArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::InspectContainerArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::InspectContainerArgs>(
+            serde_json::json!({"id": "sample"}),
+        );
     }
 
     #[test]
     fn docker_container_logs_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"id": "sample"});
-        assert!(serde_json::from_value::<super::ContainerLogsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ContainerLogsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ContainerLogsArgs>(
+            serde_json::json!({"id": "sample"}),
+        );
     }
 
     #[test]
     fn docker_list_images_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListImagesArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListImagesArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ListImagesArgs>(serde_json::json!({}));
     }
 
     #[test]
     fn docker_container_exec_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"id": "sample", "command": "sample"});
-        assert!(serde_json::from_value::<super::ContainerExecArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ContainerExecArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::ContainerExecArgs>(
+            serde_json::json!({"id": "sample", "command": "sample"}),
+        );
     }
 
     #[test]
     fn docker_create_container_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"image": "sample"});
-        assert!(serde_json::from_value::<super::CreateContainerArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateContainerArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::CreateContainerArgs>(
+            serde_json::json!({"image": "sample"}),
+        );
     }
 
     #[test]
     fn docker_stop_container_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"id": "sample"});
-        assert!(serde_json::from_value::<super::StopContainerArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::StopContainerArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::StopContainerArgs>(
+            serde_json::json!({"id": "sample"}),
+        );
     }
 
     #[test]
     fn docker_remove_container_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"id": "sample"});
-        assert!(serde_json::from_value::<super::RemoveContainerArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::RemoveContainerArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::RemoveContainerArgs>(
+            serde_json::json!({"id": "sample"}),
+        );
     }
 
     #[test]
     fn docker_pull_image_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"image": "sample"});
-        assert!(serde_json::from_value::<super::PullImageArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::PullImageArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        crate::tests::assert_rejects_unknown::<super::PullImageArgs>(
+            serde_json::json!({"image": "sample"}),
+        );
     }
 }

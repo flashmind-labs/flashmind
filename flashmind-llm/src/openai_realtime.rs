@@ -5,8 +5,6 @@
 //! input transcription, function tools), then streams `input_audio_buffer.append`
 //! events up and maps server events to [`VoiceEvent`].
 
-use std::time::Duration;
-
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -17,24 +15,21 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tokio_rustls::TlsConnector;
 use url::Url;
 use yawc::close::CloseCode;
-use yawc::{Frame, HttpRequestBuilder, OpCode, Options, TcpWebSocket, WebSocket};
+use yawc::{Frame, HttpRequestBuilder, OpCode, TcpWebSocket};
 
 use crate::http::send_websocket_messages;
-use crate::http::websocket_tls_config;
 use crate::voice::{
     COMMAND_QUEUE, EVENT_QUEUE, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig,
 };
+use crate::websocket::{self, CLOSE_TIMEOUT};
 
 /// Model used when [`VoiceSessionConfig::model`] is empty.
 pub const OPENAI_REALTIME_DEFAULT_MODEL: &str = "gpt-realtime";
 const OPENAI_REALTIME_URL: &str = "wss://api.openai.com/v1/realtime";
 const SAMPLE_RATE: u32 = 24_000;
 const TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Open an OpenAI Realtime voice session.
 pub async fn openai_realtime(
@@ -53,18 +48,8 @@ pub async fn openai_realtime(
         .context("the OpenAI API key is not a valid header value")?;
     auth.set_sensitive(true);
 
-    let connect = WebSocket::connect(url)
-        .with_connector(TlsConnector::from(websocket_tls_config()))
-        .with_options(
-            Options::default()
-                .with_low_latency_compression()
-                .with_no_delay(),
-        )
-        .with_request(HttpRequestBuilder::new().header(AUTHORIZATION, auth));
-    let mut socket = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
-        .await
-        .context("timed out connecting to OpenAI Realtime")?
-        .context("connecting to OpenAI Realtime")?;
+    let upgrade = HttpRequestBuilder::new().header(AUTHORIZATION, auth);
+    let mut socket = websocket::connect(url, upgrade, "OpenAI Realtime").await?;
 
     let update = openai_session_update(&config).to_string();
     socket

@@ -9,9 +9,9 @@ use rmcp::transport::auth::{AuthorizationRequest, OAuthState};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::Host;
-use super::auth::{ArcCredentialStore, AuthOutcome, McpAuthHandler};
+use super::auth::{AuthOutcome, McpAuthHandler, ProviderCredentialStore};
 use super::config::{McpConfigProvider, McpServerConfig};
-use super::transport::{self, McpService, make_credential_store};
+use super::transport::{self, McpService};
 use super::types::{
     McpToolCallResult, McpToolDef, McpToolOp, call_result_from_rmcp, tool_def_from_rmcp,
 };
@@ -132,14 +132,11 @@ impl McpRegistry {
             let name = cfg.name.clone();
             let registry = self.clone();
             tokio::spawn(async move {
-                match registry.ensure_connected(&name).await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        if cfg.cached_tools.is_empty() {
-                            tracing::warn!(server = %name, error = %e, "startup MCP connect failed (no cached tools)");
-                        } else {
-                            tracing::debug!(server = %name, error = %e, "startup MCP connect failed (using cached tools)");
-                        }
+                if let Err(e) = registry.ensure_connected(&name).await {
+                    if cfg.cached_tools.is_empty() {
+                        tracing::warn!(server = %name, error = %e, "startup MCP connect failed (no cached tools)");
+                    } else {
+                        tracing::debug!(server = %name, error = %e, "startup MCP connect failed (using cached tools)");
                     }
                 }
             });
@@ -505,9 +502,9 @@ impl McpRegistry {
             .await
             .context("OAuth metadata discovery failed")?;
 
-        let store = make_credential_store(&self.provider, server_name);
+        let store = ProviderCredentialStore::new(&self.provider, server_name);
         if let OAuthState::Unauthorized(ref mut mgr) = oauth_state {
-            mgr.set_credential_store(ArcCredentialStore(store));
+            mgr.set_credential_store(store);
         }
 
         let mut request = AuthorizationRequest::new(redirect_uri)

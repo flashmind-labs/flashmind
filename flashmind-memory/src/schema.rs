@@ -98,78 +98,31 @@ pub fn init_schema(conn: &Connection, embedding_dim: usize) -> Result<()> {
 /// Migrate data from the legacy schema (source, chat_key, identity, tool_name columns
 /// and tags/memory_tags tables) into the new memory_meta table.
 fn migrate_legacy(conn: &Connection) -> Result<()> {
-    let has_source: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM pragma_table_info('memories') WHERE name = 'source'",
-        [],
-        |row| row.get(0),
-    )?;
-
-    if !has_source {
+    let has_column = |name: &str| -> Result<bool> {
+        conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('memories') WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+    };
+    if !has_column("source")? {
         return Ok(());
     }
 
-    let has_meta: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'memory_meta'",
-        [],
-        |row| row.get(0),
-    )?;
-
-    // memory_meta was just created above, but check if we already migrated
     let already_migrated: bool = conn
         .query_row("SELECT COUNT(*) > 0 FROM memory_meta", [], |row| row.get(0))
         .unwrap_or(false);
-
     if already_migrated {
         return Ok(());
     }
 
-    if !has_meta {
-        return Ok(());
-    }
-
-    // Migrate source column
-    conn.execute_batch(
-        "INSERT OR IGNORE INTO memory_meta (memory_id, key, value)
-         SELECT id, 'source', source FROM memories WHERE source IS NOT NULL;",
-    )?;
-
-    // Migrate chat_key column
-    let has_chat_key: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM pragma_table_info('memories') WHERE name = 'chat_key'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_chat_key {
-        conn.execute_batch(
-            "INSERT OR IGNORE INTO memory_meta (memory_id, key, value)
-             SELECT id, 'chat_key', chat_key FROM memories WHERE chat_key IS NOT NULL;",
-        )?;
-    }
-
-    // Migrate identity column
-    let has_identity: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM pragma_table_info('memories') WHERE name = 'identity'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_identity {
-        conn.execute_batch(
-            "INSERT OR IGNORE INTO memory_meta (memory_id, key, value)
-             SELECT id, 'identity', identity FROM memories WHERE identity IS NOT NULL;",
-        )?;
-    }
-
-    // Migrate tool_name column
-    let has_tool_name: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM pragma_table_info('memories') WHERE name = 'tool_name'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_tool_name {
-        conn.execute_batch(
-            "INSERT OR IGNORE INTO memory_meta (memory_id, key, value)
-             SELECT id, 'tool_name', tool_name FROM memories WHERE tool_name IS NOT NULL;",
-        )?;
+    for column in ["source", "chat_key", "identity", "tool_name"] {
+        if has_column(column)? {
+            conn.execute_batch(&format!(
+                "INSERT OR IGNORE INTO memory_meta (memory_id, key, value)
+                 SELECT id, '{column}', {column} FROM memories WHERE {column} IS NOT NULL;"
+            ))?;
+        }
     }
 
     // Migrate tags from memory_tags join table
@@ -188,4 +141,48 @@ fn migrate_legacy(conn: &Connection) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_columns_and_tags_move_into_meta_once() {
+        crate::register_sqlite_vec();
+        let conn = Connection::open_in_memory().unwrap();
+        // `identity` is missing, as in a table from before that column.
+        conn.execute_batch(
+            "CREATE TABLE memories (
+                 id TEXT PRIMARY KEY, content TEXT NOT NULL, created_at INTEGER NOT NULL,
+                 expires_at INTEGER, source TEXT, chat_key TEXT, tool_name TEXT
+             );
+             CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE memory_tags (memory_id TEXT, tag_id INTEGER);
+             INSERT INTO memories VALUES ('a', 'one', 1, NULL, 'manual', 'chat', NULL);
+             INSERT INTO memories VALUES ('b', 'two', 2, NULL, NULL, NULL, 'search');
+             INSERT INTO tags VALUES (1, 'work');
+             INSERT INTO memory_tags VALUES ('b', 1);",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            init_schema(&conn, 4).unwrap();
+            let rows: Vec<String> = conn
+                .prepare("SELECT memory_id || ' ' || key || ' ' || value FROM memory_meta")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+            assert_eq!(
+                rows,
+                [
+                    "a source manual",
+                    "a chat_key chat",
+                    "b tool_name search",
+                    "b tag work"
+                ]
+            );
+        }
+    }
 }

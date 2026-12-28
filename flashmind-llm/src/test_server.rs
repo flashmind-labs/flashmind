@@ -8,33 +8,64 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use url::Url;
 
 pub(crate) struct Request {
+    /// Request line as it was sent.
+    pub(crate) line: String,
     /// Request line and headers in lower case.
     pub(crate) headers: String,
     /// `Null` when the request has no JSON body.
     pub(crate) body: Value,
 }
 
-/// Runs the stream against one scripted reply per request. `{base}` in a reply
-/// becomes the address of the server. Fails when a reply stays unused.
-pub(crate) async fn run(
-    start: impl FnOnce(Url) -> CompletionStream,
-    replies: Vec<(u16, String)>,
-) -> (Vec<anyhow::Result<StreamEvent>>, Vec<Request>) {
+/// A status with a body. `{base}` in the body becomes the address of the server.
+pub(crate) struct Reply {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+}
+
+impl From<(u16, &'static str, String)> for Reply {
+    fn from((status, content_type, body): (u16, &'static str, String)) -> Self {
+        Self {
+            status,
+            content_type,
+            body,
+        }
+    }
+}
+
+/// Media jobs read the type of their file, and everything else ignores it.
+impl From<(u16, String)> for Reply {
+    fn from((status, body): (u16, String)) -> Self {
+        (status, "video/mp4", body).into()
+    }
+}
+
+pub(crate) struct Server {
+    /// Address without a slash at the end.
+    pub(crate) url: String,
+    task: JoinHandle<Vec<Request>>,
+}
+
+/// Answers one connection with each reply, in order.
+pub(crate) async fn serve<R: Into<Reply>>(replies: Vec<R>) -> Server {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let stream = start(Url::parse(&base).unwrap());
-    let serve = async {
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
+    let replies: Vec<Reply> = replies.into_iter().map(Into::into).collect();
+    let task = tokio::spawn(async move {
         let mut requests = Vec::new();
-        for (status, body) in replies {
+        for reply in replies {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
             }
-            let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+            let head = String::from_utf8(head).unwrap();
+            let headers = head.to_ascii_lowercase();
             let length = headers
                 .lines()
                 .find_map(|line| line.strip_prefix("content-length: "))
@@ -42,23 +73,56 @@ pub(crate) async fn run(
             let mut sent = vec![0; length];
             socket.read_exact(&mut sent).await.unwrap();
             requests.push(Request {
+                line: head.lines().next().unwrap().to_owned(),
                 headers,
                 body: serde_json::from_slice(&sent).unwrap_or_default(),
             });
-            let body = body.replace("{base}", &base);
-            let reply = format!(
-                "HTTP/1.1 {status} Example\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            let body = reply.body.replace("{base}", &base);
+            let answer = format!(
+                "HTTP/1.1 {} Example\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                reply.status,
+                reply.content_type,
                 body.len()
             );
-            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.write_all(answer.as_bytes()).await.unwrap();
         }
         requests
-    };
-    tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(stream.collect::<Vec<_>>(), serve)
-    })
-    .await
-    .expect("the stream must use every scripted reply and then end")
+    });
+    Server { url, task }
+}
+
+/// Answers one request.
+pub(crate) async fn serve_one(status: u16, content_type: &'static str, body: String) -> Server {
+    serve(vec![(status, content_type, body)]).await
+}
+
+impl Server {
+    /// The requests, once every reply was used.
+    pub(crate) async fn requests(self) -> Vec<Request> {
+        tokio::time::timeout(Duration::from_secs(20), self.task)
+            .await
+            .expect("every scripted reply must be used")
+            .unwrap()
+    }
+
+    /// The request to a server from [`serve_one`].
+    pub(crate) async fn request(self) -> Request {
+        self.requests().await.remove(0)
+    }
+}
+
+/// Runs the stream against one scripted reply per request. Fails when a reply
+/// stays unused.
+pub(crate) async fn run<R: Into<Reply>>(
+    start: impl FnOnce(Url) -> CompletionStream,
+    replies: Vec<R>,
+) -> (Vec<anyhow::Result<StreamEvent>>, Vec<Request>) {
+    let server = serve(replies).await;
+    let stream = start(Url::parse(&server.url).unwrap());
+    let events = tokio::time::timeout(Duration::from_secs(20), stream.collect())
+        .await
+        .expect("the stream must end");
+    (events, server.requests().await)
 }
 
 pub(crate) fn files(events: &[anyhow::Result<StreamEvent>]) -> Vec<(&str, &[u8])> {

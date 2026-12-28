@@ -15,6 +15,24 @@ use flashmind_types::tool::{ToolContext, ToolResult, parse_args};
 use super::SlackClient;
 use super::types::*;
 
+/// The Slack tools: the read tools, plus the write tools unless `readonly`.
+pub(crate) fn service_tools(c: Arc<SlackClient>, readonly: bool) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(SlackListChannelsTool { client: c.clone() }),
+        Arc::new(SlackReadChannelTool { client: c.clone() }),
+        Arc::new(SlackReadThreadTool { client: c.clone() }),
+        Arc::new(SlackSearchMessagesTool { client: c.clone() }),
+    ];
+    if !readonly {
+        let write_tools: [Arc<dyn Tool>; 2] = [
+            Arc::new(SlackSendMessageTool { client: c.clone() }),
+            Arc::new(SlackAddReactionTool { client: c.clone() }),
+        ];
+        tools.extend(write_tools);
+    }
+    tools
+}
+
 // ---------------------------------------------------------------------------
 // slack_list_channels
 // ---------------------------------------------------------------------------
@@ -673,15 +691,7 @@ mod tests {
 
     #[test]
     fn parameters_are_objects() {
-        let c = make_client();
-        let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(SlackListChannelsTool { client: c.clone() }),
-            Box::new(SlackReadChannelTool { client: c.clone() }),
-            Box::new(SlackReadThreadTool { client: c.clone() }),
-            Box::new(SlackSearchMessagesTool { client: c.clone() }),
-            Box::new(SlackSendMessageTool { client: c.clone() }),
-            Box::new(SlackAddReactionTool { client: c.clone() }),
-        ];
+        let tools = service_tools(make_client(), false);
 
         for tool in &tools {
             let params = tool.parameters();
@@ -756,70 +766,20 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
-    #[test]
-    fn slack_list_channels_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListChannelsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListChannelsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
 
     #[test]
-    fn slack_read_channel_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"channel": "sample"});
-        assert!(serde_json::from_value::<super::ReadChannelArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ReadChannelArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn slack_read_thread_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"channel": "sample", "thread_ts": "sample"});
-        assert!(serde_json::from_value::<super::ReadThreadArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ReadThreadArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn slack_search_messages_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"query": "sample"});
-        assert!(serde_json::from_value::<super::SearchMessagesArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SearchMessagesArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn slack_send_message_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"channel": "sample", "text": "sample"});
-        assert!(serde_json::from_value::<super::SendMessageArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SendMessageArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn slack_add_reaction_rejects_unknown_parameters() {
-        let mut args =
-            serde_json::json!({"channel": "sample", "timestamp": "sample", "name": "sample"});
-        assert!(serde_json::from_value::<super::AddReactionArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::AddReactionArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListChannelsArgs>(json!({}));
+        assert_rejects_unknown::<ReadChannelArgs>(json!({"channel": "sample"}));
+        assert_rejects_unknown::<ReadThreadArgs>(
+            json!({"channel": "sample", "thread_ts": "sample"}),
+        );
+        assert_rejects_unknown::<SearchMessagesArgs>(json!({"query": "sample"}));
+        assert_rejects_unknown::<SendMessageArgs>(json!({"channel": "sample", "text": "sample"}));
+        assert_rejects_unknown::<AddReactionArgs>(
+            json!({"channel": "sample", "timestamp": "sample", "name": "sample"}),
+        );
     }
 }

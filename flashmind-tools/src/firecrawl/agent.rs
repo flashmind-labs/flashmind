@@ -19,13 +19,6 @@ impl FirecrawlAgentTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 fn default_agent_action() -> String {
@@ -37,35 +30,20 @@ fn default_agent_action() -> String {
 struct AgentArgs {
     #[serde(default = "default_agent_action")]
     action: String,
-    #[serde(default)]
     prompt: Option<String>,
-    #[serde(default)]
     urls: Option<Vec<String>>,
-    #[serde(default)]
     schema: Option<Value>,
-    #[serde(default)]
     max_credits: Option<f64>,
-    #[serde(default)]
     strict_constrain_to_urls: Option<bool>,
-    #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
     effort: Option<String>,
-    #[serde(default)]
     thread_id: Option<String>,
-    #[serde(default)]
     mode: Option<String>,
-    #[serde(default)]
     location: Option<Value>,
-    #[serde(default)]
     safe: Option<bool>,
-    #[serde(default)]
     zero_data_retention: Option<bool>,
-    #[serde(default)]
     job_id: Option<String>,
-    #[serde(default)]
     snapshot_id: Option<String>,
-    #[serde(default)]
     before: Option<String>,
 }
 
@@ -83,11 +61,8 @@ struct AgentStartResponse {
 struct AgentStatusResponse {
     #[serde(default)]
     status: String,
-    #[serde(default)]
     data: Option<Value>,
-    #[serde(default)]
     message: Option<String>,
-    #[serde(default)]
     error: Option<String>,
     #[serde(rename = "creditsUsed", default)]
     credits_used: Option<f64>,
@@ -142,163 +117,124 @@ impl Tool for FirecrawlAgentTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: AgentArgs = ctx.parse_args(self.name())?;
-        let tags = Tags {
-            error: "firecrawl_agent",
-            log: "firecrawl_agent",
-        };
+        let tags = Tags::new("firecrawl_agent");
 
-        match args.action.as_str() {
-            "run" | "start" => {
-                let prompt = args.prompt.ok_or_else(|| {
-                    anyhow::anyhow!("firecrawl_agent: 'prompt' is required for {}", args.action)
-                })?;
-                let mut body = Map::new();
-                body.insert("prompt".into(), json!(prompt));
-                insert_opt(&mut body, "urls", args.urls);
-                insert_opt(&mut body, "schema", args.schema);
-                insert_opt(&mut body, "maxCredits", args.max_credits);
-                insert_opt(
-                    &mut body,
-                    "strictConstrainToURLs",
-                    args.strict_constrain_to_urls,
-                );
-                insert_opt(&mut body, "model", args.model);
-                insert_opt(&mut body, "effort", args.effort);
-                insert_opt(&mut body, "threadId", args.thread_id);
-                insert_opt(&mut body, "mode", args.mode);
-                insert_opt(&mut body, "location", args.location);
-                insert_opt(&mut body, "safe", args.safe);
-                insert_opt(&mut body, "zeroDataRetention", args.zero_data_retention);
+        if matches!(args.action.as_str(), "run" | "start") {
+            let prompt = args.prompt.ok_or_else(|| {
+                anyhow::anyhow!("firecrawl_agent: 'prompt' is required for {}", args.action)
+            })?;
+            let mut body = Map::new();
+            body.insert("prompt".into(), json!(prompt));
+            insert_opt(&mut body, "urls", args.urls);
+            insert_opt(&mut body, "schema", args.schema);
+            insert_opt(&mut body, "maxCredits", args.max_credits);
+            insert_opt(
+                &mut body,
+                "strictConstrainToURLs",
+                args.strict_constrain_to_urls,
+            );
+            insert_opt(&mut body, "model", args.model);
+            insert_opt(&mut body, "effort", args.effort);
+            insert_opt(&mut body, "threadId", args.thread_id);
+            insert_opt(&mut body, "mode", args.mode);
+            insert_opt(&mut body, "location", args.location);
+            insert_opt(&mut body, "safe", args.safe);
+            insert_opt(&mut body, "zeroDataRetention", args.zero_data_retention);
 
-                let body_text = match self
-                    .api
-                    .post("/agent", &Value::Object(body), tags, "POST /agent".into())
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                };
+            let body_text = match self
+                .api
+                .post("/agent", &Value::Object(body), tags, "POST /agent".into())
+                .await?
+            {
+                Ok(text) => text,
+                Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
+            };
 
-                let start: AgentStartResponse = serde_json::from_str(&body_text)
-                    .map_err(|e| anyhow::anyhow!("firecrawl_agent: {e}"))?;
-                if !start.success || start.id.is_empty() {
-                    return Ok(ToolResult::failure(
-                        ctx.tool_call_id,
-                        "Firecrawl did not start the agent job.",
-                    ));
-                }
-
-                if args.action == "start" {
-                    return Ok(ToolResult::success(
-                        ctx.tool_call_id,
-                        serde_json::to_string_pretty(&json!({
-                            "job_id": start.id,
-                            "thread_id": start.thread_id,
-                            "status": "processing"
-                        }))?,
-                    ));
-                }
-
-                match self
-                    .api
-                    .poll(
-                        "/agent",
-                        &start.id,
-                        tags,
-                        ctx.cancel_token(),
-                        |r: &AgentStatusResponse| &r.status,
-                    )
-                    .await?
-                {
-                    PollOutcome::Completed(resp) => {
-                        let out = format_agent_result(&start.id, &resp);
-                        Ok(ToolResult::success(ctx.tool_call_id, out))
-                    }
-                    PollOutcome::Failed(resp) => {
-                        let reason = resp
-                            .error
-                            .or(resp.message)
-                            .unwrap_or_else(|| "Agent job failed.".into());
-                        Ok(ToolResult::failure(
-                            ctx.tool_call_id,
-                            format!("Agent job {} failed: {reason}", start.id),
-                        ))
-                    }
-                    PollOutcome::TimedOut => Ok(ToolResult::failure(
-                        ctx.tool_call_id,
-                        format!(
-                            "Agent job {} is still running after 120s. Check later with firecrawl_agent(action=\"status\", job_id=\"{}\") or cancel it.",
-                            start.id, start.id
-                        ),
-                    )),
-                    PollOutcome::Cancelled => {
-                        self.api.cancel_best_effort("/agent", &start.id, tags).await;
-                        Ok(ToolResult::failure(
-                            ctx.tool_call_id,
-                            format!("Agent job {} was cancelled.", start.id),
-                        ))
-                    }
-                }
+            let start: AgentStartResponse = serde_json::from_str(&body_text)
+                .map_err(|e| anyhow::anyhow!("firecrawl_agent: {e}"))?;
+            if !start.success || start.id.is_empty() {
+                return Ok(ToolResult::failure(
+                    ctx.tool_call_id,
+                    "Firecrawl did not start the agent job.",
+                ));
             }
+
+            if args.action == "start" {
+                return Ok(ToolResult::success(
+                    ctx.tool_call_id,
+                    serde_json::to_string_pretty(&json!({
+                        "job_id": start.id,
+                        "thread_id": start.thread_id,
+                        "status": "processing"
+                    }))?,
+                ));
+            }
+
+            return match self
+                .api
+                .poll(
+                    "/agent",
+                    &start.id,
+                    tags,
+                    ctx.cancel_token(),
+                    |r: &AgentStatusResponse| &r.status,
+                )
+                .await?
+            {
+                PollOutcome::Completed(resp) => {
+                    let out = format_agent_result(&start.id, &resp);
+                    Ok(ToolResult::success(ctx.tool_call_id, out))
+                }
+                PollOutcome::Failed(resp) => {
+                    let reason = resp
+                        .error
+                        .or(resp.message)
+                        .unwrap_or_else(|| "Agent job failed.".into());
+                    Ok(ToolResult::failure(
+                        ctx.tool_call_id,
+                        format!("Agent job {} failed: {reason}", start.id),
+                    ))
+                }
+                PollOutcome::TimedOut => Ok(ToolResult::failure(
+                    ctx.tool_call_id,
+                    format!(
+                        "Agent job {} is still running after 120s. Check later with firecrawl_agent(action=\"status\", job_id=\"{}\") or cancel it.",
+                        start.id, start.id
+                    ),
+                )),
+                PollOutcome::Cancelled => {
+                    self.api.cancel_best_effort("/agent", &start.id, tags).await;
+                    Ok(ToolResult::failure(
+                        ctx.tool_call_id,
+                        format!("Agent job {} was cancelled.", start.id),
+                    ))
+                }
+            };
+        }
+
+        let reply = match args.action.as_str() {
             "status" => {
                 let id = require_job_id(args.job_id, "status")?;
-                let path = format!("/agent/{id}");
-                let body_text = match self
-                    .api
-                    .get(&path, &[], tags, format!("GET {path}"))
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                };
-                let val: Value = serde_json::from_str(&body_text)
-                    .map_err(|e| anyhow::anyhow!("firecrawl_agent: {e}"))?;
-                Ok(ToolResult::success(ctx.tool_call_id, pretty_capped(&val)))
+                self.api.get(&format!("/agent/{id}"), &[], tags).await?
             }
             "cancel" => {
                 let id = require_job_id(args.job_id, "cancel")?;
-                let path = format!("/agent/{id}");
-                let body_text = match self
-                    .api
-                    .delete(&path, tags, format!("DELETE {path}"))
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                };
-                Ok(ToolResult::success(ctx.tool_call_id, body_text))
+                return Ok(
+                    match self.api.delete(&format!("/agent/{id}"), tags).await? {
+                        Ok(text) => ToolResult::success(ctx.tool_call_id, text),
+                        Err(msg) => ToolResult::failure(ctx.tool_call_id, msg),
+                    },
+                );
             }
             "list" => {
-                let mut query = Vec::new();
-                if let Some(before) = args.before {
-                    query.push(("before", before));
-                }
-                let body_text = match self
-                    .api
-                    .get("/agent", &query, tags, "GET /agent".into())
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                };
-                let val: Value = serde_json::from_str(&body_text)
-                    .map_err(|e| anyhow::anyhow!("firecrawl_agent: {e}"))?;
-                Ok(ToolResult::success(ctx.tool_call_id, pretty_capped(&val)))
+                let query: Vec<_> = args.before.map(|v| ("before", v)).into_iter().collect();
+                self.api.get("/agent", &query, tags).await?
             }
             "trace" => {
                 let id = require_job_id(args.job_id, "trace")?;
-                let path = format!("/agent/{id}/trace");
-                let body_text = match self
-                    .api
-                    .get(&path, &[], tags, format!("GET {path}"))
+                self.api
+                    .get(&format!("/agent/{id}/trace"), &[], tags)
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                };
-                let val: Value = serde_json::from_str(&body_text)
-                    .map_err(|e| anyhow::anyhow!("firecrawl_agent: {e}"))?;
-                Ok(ToolResult::success(ctx.tool_call_id, pretty_capped(&val)))
             }
             "snapshot" => {
                 let id = require_job_id(args.job_id, "snapshot")?;
@@ -306,20 +242,17 @@ impl Tool for FirecrawlAgentTool {
                     anyhow::anyhow!("firecrawl_agent: 'snapshot_id' is required for snapshot")
                 })?;
                 let path = format!("/agent/{id}/snapshots/{snap}");
-                let body_text = match self
-                    .api
-                    .get(&path, &[], tags, format!("GET {path}"))
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                };
-                let val: Value = serde_json::from_str(&body_text)
-                    .map_err(|e| anyhow::anyhow!("firecrawl_agent: {e}"))?;
-                Ok(ToolResult::success(ctx.tool_call_id, pretty_capped(&val)))
+                self.api.get(&path, &[], tags).await?
             }
             other => anyhow::bail!("firecrawl_agent: unsupported action '{other}'"),
-        }
+        };
+        let body_text = match reply {
+            Ok(text) => text,
+            Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
+        };
+        let val: Value = serde_json::from_str(&body_text)
+            .map_err(|e| anyhow::anyhow!("firecrawl_agent: {e}"))?;
+        Ok(ToolResult::success(ctx.tool_call_id, pretty_capped(&val)))
     }
 
     fn humanize(&self, args: &Value) -> String {
@@ -395,7 +328,9 @@ mod tests {
         ])
         .await;
 
-        let tool = FirecrawlAgentTool::with_base_url("key".into(), server.base_url);
+        let tool = FirecrawlAgentTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
         let res = crate::tests::execute_tool(
             &tool,
             "c1",
@@ -415,7 +350,9 @@ mod tests {
     #[tokio::test]
     async fn agent_cancel_calls_delete() {
         let server = MockServer::start(vec![(200, json!({"success": true}).to_string())]).await;
-        let tool = FirecrawlAgentTool::with_base_url("key".into(), server.base_url);
+        let tool = FirecrawlAgentTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
         let res =
             crate::tests::execute_tool(&tool, "c1", json!({"action": "cancel", "job_id": "ag-9"}))
                 .await

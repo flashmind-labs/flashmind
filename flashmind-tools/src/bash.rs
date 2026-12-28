@@ -162,18 +162,14 @@ impl ProcessHandle {
 
     fn is_child_of(&self, parent: libc::pid_t) -> io::Result<bool> {
         let stat = std::fs::read_to_string(self.proc_path().join("stat"))?;
-        let parent_pid = stat
-            .rsplit_once(')')
-            .and_then(|(_, fields)| fields.split_whitespace().nth(1))
-            .and_then(|pid| pid.parse::<libc::pid_t>().ok());
-        Ok(parent_pid == Some(parent))
+        Ok(parse_stat(&stat).is_some_and(|(_, ppid, _)| ppid == parent))
     }
 
     /// The process group of the pinned process.
     pub(crate) fn pgrp(&self) -> io::Result<libc::pid_t> {
         let stat = std::fs::read_to_string(self.proc_path().join("stat"))?;
         parse_stat(&stat)
-            .map(|(_, pgrp)| pgrp)
+            .map(|(.., pgrp)| pgrp)
             .ok_or_else(|| io::Error::other("malformed process stat"))
     }
 }
@@ -185,14 +181,15 @@ impl AsRawFd for ProcessHandle {
     }
 }
 
-/// The state letter and process group of a `/proc/<pid>/stat` line. The
+/// The state letter, parent and process group of a `/proc/<pid>/stat` line. The
 /// command name may hold parentheses, so the fields follow the last `)`.
 #[cfg(target_os = "linux")]
-pub(crate) fn parse_stat(stat: &str) -> Option<(char, libc::pid_t)> {
+pub(crate) fn parse_stat(stat: &str) -> Option<(char, libc::pid_t, libc::pid_t)> {
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
     let state = fields.next()?.chars().next()?;
-    let pgrp = fields.nth(1)?.parse().ok()?;
-    Some((state, pgrp))
+    let ppid = fields.next()?.parse().ok()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    Some((state, ppid, pgrp))
 }
 
 #[cfg(target_os = "linux")]
@@ -315,7 +312,7 @@ async fn capture_output<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -349,7 +346,7 @@ struct Output {
     stdout: Capture,
     stderr: Capture,
     /// Set when the caller limited the result with head or tail.
-    preview: Option<OutputPreview>,
+    preview: Option<Capture>,
     /// Every visible line in the order it arrived, for the output file.
     full: String,
     full_cut: bool,
@@ -452,8 +449,12 @@ async fn next_line<R: AsyncBufReadExt + Unpin>(
 /// The output of one stream a command keeps for its result: its start and
 /// its end, each bounded, so a command that prints without end cannot fill
 /// memory and the model still sees how it finished.
-#[derive(Default)]
 struct Capture {
+    /// The most lines kept from the start and from the end.
+    head_limit: usize,
+    tail_limit: usize,
+    /// The most bytes kept from each of them.
+    byte_limit: usize,
     head: String,
     head_lines: usize,
     head_full: bool,
@@ -462,11 +463,31 @@ struct Capture {
     omitted: usize,
 }
 
+impl Default for Capture {
+    fn default() -> Self {
+        Self::new(CAPTURE_LINES, CAPTURE_LINES, CAPTURE_BYTES)
+    }
+}
+
 impl Capture {
+    fn new(head_limit: usize, tail_limit: usize, byte_limit: usize) -> Self {
+        Self {
+            head_limit,
+            tail_limit,
+            byte_limit,
+            head: String::new(),
+            head_lines: 0,
+            head_full: false,
+            tail: VecDeque::new(),
+            tail_bytes: 0,
+            omitted: 0,
+        }
+    }
+
     fn push(&mut self, line: String) {
         if !self.head_full
-            && self.head_lines < CAPTURE_LINES
-            && self.head.len() + line.len() < CAPTURE_BYTES
+            && self.head_lines < self.head_limit
+            && self.head.len() + line.len() < self.byte_limit
         {
             self.head.push_str(&line);
             self.head.push('\n');
@@ -476,7 +497,7 @@ impl Capture {
         self.head_full = true;
         self.tail_bytes += line.len() + 1;
         self.tail.push_back(line);
-        while self.tail_bytes > CAPTURE_BYTES || self.tail.len() > CAPTURE_LINES {
+        while self.tail_bytes > self.byte_limit || self.tail.len() > self.tail_limit {
             let Some(dropped) = self.tail.pop_front() else {
                 break;
             };
@@ -496,39 +517,6 @@ impl Capture {
             output.push('\n');
         }
         output
-    }
-}
-
-struct OutputPreview {
-    head_limit: usize,
-    tail_limit: usize,
-    head: Vec<String>,
-    tail: VecDeque<String>,
-    omitted: usize,
-}
-
-impl OutputPreview {
-    fn push(&mut self, line: String) {
-        if self.head.len() < self.head_limit {
-            self.head.push(line);
-        } else if self.tail_limit > 0 {
-            if self.tail.len() == self.tail_limit {
-                self.tail.pop_front();
-                self.omitted += 1;
-            }
-            self.tail.push_back(line);
-        } else {
-            self.omitted += 1;
-        }
-    }
-
-    fn finish(self) -> String {
-        let mut lines = self.head;
-        if self.omitted > 0 {
-            lines.push(omitted_marker(self.omitted));
-        }
-        lines.extend(self.tail);
-        lines.join("\n")
     }
 }
 
@@ -970,10 +958,6 @@ fn last_top_level_pipe(command: &str) -> Option<usize> {
 
 #[async_trait]
 impl Tool for BashTool {
-    fn concurrent(&self) -> bool {
-        true
-    }
-
     fn name(&self) -> &str {
         "exec"
     }
@@ -1113,13 +1097,8 @@ impl BashTool {
         let head = args.head.unwrap_or(0);
         let tail = args.tail.unwrap_or(0);
         let output = Mutex::new(Output {
-            preview: (args.head.is_some() || args.tail.is_some()).then(|| OutputPreview {
-                head_limit: head,
-                tail_limit: tail,
-                head: Vec::new(),
-                tail: VecDeque::new(),
-                omitted: 0,
-            }),
+            preview: (args.head.is_some() || args.tail.is_some())
+                .then(|| Capture::new(head, tail, usize::MAX)),
             ..Output::default()
         });
 
@@ -1129,16 +1108,11 @@ impl BashTool {
             return Ok((result, None));
         }
 
-        #[cfg(unix)]
-        let cwd_tracker = (ctx.working_dir.is_some() && command_may_change_dir(&args.command))
-            .then(|| TempStateFile::new("cwd"));
-        #[cfg(not(unix))]
-        let cwd_tracker: Option<TempStateFile> = None;
-
-        #[cfg(unix)]
-        let env_tracker = command_may_change_env(&args.command).then(|| TempStateFile::new("env"));
-        #[cfg(not(unix))]
-        let env_tracker: Option<TempStateFile> = None;
+        let cwd_tracker =
+            (cfg!(unix) && ctx.working_dir.is_some() && command_may_change_dir(&args.command))
+                .then(|| TempStateFile::new("cwd"));
+        let env_tracker = (cfg!(unix) && command_may_change_env(&args.command))
+            .then(|| TempStateFile::new("env"));
 
         let shell_script =
             wrap_with_exit_trap(&args.command, cwd_tracker.is_some(), env_tracker.is_some());
@@ -1359,7 +1333,6 @@ struct TempStateFile {
 }
 
 impl TempStateFile {
-    #[cfg(unix)]
     fn new(kind: &str) -> Self {
         Self {
             path: std::env::temp_dir().join(format!("flsh-{kind}-{}.tmp", uuid::Uuid::new_v4())),
@@ -1390,10 +1363,9 @@ impl Drop for TempStateFile {
 
 /// Whether `command` may mutate exported environment variables (`export`,
 /// `unset`, `source`, dot-source `. `, or an assignment with `=`).
-#[cfg(unix)]
 fn command_may_change_env(command: &str) -> bool {
     command.contains('=')
-        || contains_shell_word(command, &[b"export", b"unset", b"source"])
+        || contains_shell_word(command, &["export", "unset", "source"])
         || command.starts_with(". ")
         || command.contains("\n. ")
         || command.contains("; . ")
@@ -1402,37 +1374,14 @@ fn command_may_change_env(command: &str) -> bool {
 }
 
 /// Whether `command` contains a shell directory-change word (`cd`, `pushd`, `popd`).
-#[cfg(unix)]
 fn command_may_change_dir(command: &str) -> bool {
-    contains_shell_word(command, &[b"cd", b"pushd", b"popd"])
+    contains_shell_word(command, &["cd", "pushd", "popd"])
 }
 
-#[cfg(unix)]
-fn contains_shell_word(command: &str, words: &[&[u8]]) -> bool {
-    let bytes = command.as_bytes();
-    for word in words {
-        let mut from = 0;
-        while from + word.len() <= bytes.len() {
-            if let Some(rel) = bytes[from..].windows(word.len()).position(|w| w == *word) {
-                let start = from + rel;
-                let end = start + word.len();
-                let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
-                let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
-                if before_ok && after_ok {
-                    return true;
-                }
-                from = start + 1;
-            } else {
-                break;
-            }
-        }
-    }
-    false
-}
-
-#[cfg(unix)]
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' || byte == b'/'
+fn contains_shell_word(command: &str, words: &[&str]) -> bool {
+    command
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/'))
+        .any(|word| words.contains(&word))
 }
 
 #[cfg(test)]
@@ -1443,13 +1392,7 @@ mod tests {
         let root = tempdir().unwrap();
         let sub = root.path().join("nested");
         std::fs::create_dir(&sub).unwrap();
-        let tool = BashTool {
-            protected: Arc::new(ProtectedPaths::new(root.path())),
-            secrets: vec![],
-            forbidden_cmds: vec![],
-            allowlist: None,
-            env: Default::default(),
-        };
+        let tool = make_tool();
         let cancel = CancellationToken::new();
         let root_path = root.path().to_path_buf();
         let ctx = ToolContext::new(
@@ -1475,13 +1418,7 @@ mod tests {
     #[tokio::test]
     async fn exported_env_persists_and_unset_removes_across_calls() {
         let root = tempdir().unwrap();
-        let tool = BashTool {
-            protected: Arc::new(ProtectedPaths::new(root.path())),
-            secrets: vec![],
-            forbidden_cmds: vec![],
-            allowlist: None,
-            env: Default::default(),
-        };
+        let tool = make_tool();
         let cancel = CancellationToken::new();
         let root_path = root.path().to_path_buf();
 
@@ -1536,13 +1473,7 @@ mod tests {
     #[tokio::test]
     async fn background_child_holding_stdout_does_not_hang_exec() {
         let root = tempdir().unwrap();
-        let tool = BashTool {
-            protected: Arc::new(ProtectedPaths::new(root.path())),
-            secrets: vec![],
-            forbidden_cmds: vec![],
-            allowlist: None,
-            env: Default::default(),
-        };
+        let tool = make_tool();
         let cancel = CancellationToken::new();
         let root_path = root.path().to_path_buf();
 
@@ -1730,14 +1661,8 @@ mod tests {
 
     #[tokio::test]
     async fn cut_lines_still_redact_a_secret_across_the_cut() {
-        let dir = tempdir().unwrap();
-        let tool = BashTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-            secrets: vec!["supersecretapikey123".to_string()],
-            forbidden_cmds: Vec::new(),
-            allowlist: None,
-            env: Default::default(),
-        };
+        let mut tool = make_tool();
+        tool.secrets = vec!["supersecretapikey123".to_string()];
         let command = format!(
             "printf '%{}s%s\\n' '' supersecretapikey123",
             MAX_LINE_BYTES - 4
@@ -2596,14 +2521,8 @@ read -r line <&3"#,
 
     #[tokio::test]
     async fn test_bash_secrets_redacted_in_output() {
-        let dir = tempdir().unwrap();
-        let tool = BashTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-            secrets: vec!["supersecretapikey123".to_string()],
-            forbidden_cmds: Vec::new(),
-            allowlist: None,
-            env: Default::default(),
-        };
+        let mut tool = make_tool();
+        tool.secrets = vec!["supersecretapikey123".to_string()];
         let args = json!({ "command": "echo supersecretapikey123" });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
             .await
@@ -2615,18 +2534,12 @@ read -r line <&3"#,
 
     #[tokio::test]
     async fn test_bash_forbidden_command_blocked() {
-        let dir = tempdir().unwrap();
-        let tool = BashTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-            secrets: Vec::new(),
-            forbidden_cmds: vec![flashmind_types::tool::ForbiddenCmd {
-                command: "^cat".to_string(),
-                reason: "Use file_read tool instead".to_string(),
-                reconsider: false,
-            }],
-            allowlist: None,
-            env: Default::default(),
-        };
+        let mut tool = make_tool();
+        tool.forbidden_cmds.push(ForbiddenCmd {
+            command: "^cat".to_string(),
+            reason: "Use file_read tool instead".to_string(),
+            reconsider: false,
+        });
         let args = json!({ "command": "cat /etc/hosts" });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
             .await
@@ -2637,18 +2550,12 @@ read -r line <&3"#,
 
     #[tokio::test]
     async fn test_bash_forbidden_allows_non_matching() {
-        let dir = tempdir().unwrap();
-        let tool = BashTool {
-            protected: Arc::new(ProtectedPaths::new(dir.path())),
-            secrets: Vec::new(),
-            forbidden_cmds: vec![flashmind_types::tool::ForbiddenCmd {
-                command: "^cat".to_string(),
-                reason: "Use file_read".to_string(),
-                reconsider: false,
-            }],
-            allowlist: None,
-            env: Default::default(),
-        };
+        let mut tool = make_tool();
+        tool.forbidden_cmds.push(ForbiddenCmd {
+            command: "^cat".to_string(),
+            reason: "Use file_read".to_string(),
+            reconsider: false,
+        });
         let args = json!({ "command": "echo hello" });
         let result = crate::tests::execute_tool(&tool, "test-id", args)
             .await

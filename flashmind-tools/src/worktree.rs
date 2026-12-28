@@ -329,24 +329,17 @@ impl WorktreeTool {
                 _ => None,
             };
         let dir = in_repository.then_some(location.dir.as_path());
-        let finish = |notes: Vec<String>, body: String, working_dir: Option<PathBuf>| {
-            let mut output = notes.join("\n");
-            if !output.is_empty() {
-                output.push('\n');
-            }
-            output.push_str(&body);
-            let result = ToolResult::success(ctx.tool_call_id, output);
-            match working_dir {
-                Some(path) => result.with_working_dir(path),
-                None => result,
-            }
-        };
         let target = match args.action {
             Action::List => {
                 for tree in &mut trees {
                     inspect(tree, current.as_deref()).await?;
                 }
-                return Ok(finish(notes, serde_json::to_string_pretty(&trees)?, healed));
+                return Ok(finish(
+                    ctx,
+                    &notes,
+                    &serde_json::to_string_pretty(&trees)?,
+                    healed,
+                ));
             }
             Action::Remove => {
                 let removal = Removal {
@@ -356,14 +349,7 @@ impl WorktreeTool {
                     healed,
                     notes,
                 };
-                return Ok(match self.remove(ctx, args, removal).await? {
-                    Removed::Approval(result) => result,
-                    Removed::Done {
-                        notes,
-                        body,
-                        working_dir,
-                    } => finish(notes, body, working_dir),
-                });
+                return self.remove(ctx, args, removal).await;
             }
             Action::Create => {
                 let name = create_name(args.name, args.path.as_deref(), &root).await?;
@@ -441,19 +427,13 @@ impl WorktreeTool {
             Action::Status | Action::Switch => match (&args.path, &current) {
                 (Some(path), _) => resolve(path, &root, dir).await?,
                 (None, Some(current)) if matches!(args.action, Action::Status) => current.clone(),
-                (None, _) => bail!("{} requires path from list", action_name(&args.action)),
+                (None, _) if matches!(args.action, Action::Status) => {
+                    bail!("status requires path from list")
+                }
+                (None, _) => bail!("switch requires path from list"),
             },
         };
-        let tree = trees
-            .iter_mut()
-            .find(|tree| tree.path == target)
-            .with_context(|| {
-                format!(
-                    "{} is not a worktree of the repository at {}; use a path from list",
-                    target.display(),
-                    root.display()
-                )
-            })?;
+        let tree = find_tree(&mut trees, &target, &root)?;
         if tree.bare && (matches!(args.action, Action::Switch) || args.switch) {
             bail!("cannot switch to a bare repository");
         }
@@ -465,8 +445,9 @@ impl WorktreeTool {
         }
         let body = serde_json::to_string_pretty(tree)?;
         Ok(finish(
-            notes,
-            body,
+            ctx,
+            &notes,
+            &body,
             if switching { Some(target) } else { healed },
         ))
     }
@@ -478,7 +459,7 @@ impl WorktreeTool {
         ctx: &ToolContext<'_>,
         args: Args,
         removal: Removal<'_>,
-    ) -> Result<Removed> {
+    ) -> Result<ToolResult> {
         let Removal {
             trees,
             current,
@@ -498,16 +479,7 @@ impl WorktreeTool {
         if target == root {
             bail!("cannot remove the main checkout {}", root.display());
         }
-        let tree = trees
-            .iter_mut()
-            .find(|tree| tree.path == target)
-            .with_context(|| {
-                format!(
-                    "{} is not a worktree of the repository at {}; use a path from list",
-                    target.display(),
-                    root.display()
-                )
-            })?;
+        let tree = find_tree(trees, &target, &root)?;
         inspect(tree, current).await?;
         if tree.dirty && !args.force {
             bail!(
@@ -535,7 +507,7 @@ impl WorktreeTool {
         if let Some(interrupt) =
             self.approval(ctx, format!("git -C {root:?} {}", command.join(" ")))
         {
-            return Ok(Removed::Approval(interrupt));
+            return Ok(interrupt);
         }
         git(&root, &command).await?;
         let branch = tree.branch.as_deref().map_or_else(String::new, |branch| {
@@ -547,18 +519,47 @@ impl WorktreeTool {
                 "This session worked inside the removed worktree and now works in {}.",
                 root.display()
             ));
-            Ok(Removed::Done {
-                notes,
-                body,
-                working_dir: Some(root),
-            })
+            Ok(finish(ctx, &notes, &body, Some(root)))
         } else {
-            Ok(Removed::Done {
-                notes,
-                body,
-                working_dir: healed,
-            })
+            Ok(finish(ctx, &notes, &body, healed))
         }
+    }
+}
+
+fn find_tree<'a>(
+    trees: &'a mut [Worktree],
+    target: &Path,
+    root: &Path,
+) -> Result<&'a mut Worktree> {
+    trees
+        .iter_mut()
+        .find(|tree| tree.path == target)
+        .with_context(|| {
+            format!(
+                "{} is not a worktree of the repository at {}; use a path from list",
+                target.display(),
+                root.display()
+            )
+        })
+}
+
+/// A successful result: `notes`, one per line, then `body`. The session moves
+/// to `working_dir` when there is one.
+fn finish(
+    ctx: &ToolContext<'_>,
+    notes: &[String],
+    body: &str,
+    working_dir: Option<PathBuf>,
+) -> ToolResult {
+    let mut output = notes.join("\n");
+    if !output.is_empty() {
+        output.push('\n');
+    }
+    output.push_str(body);
+    let result = ToolResult::success(ctx.tool_call_id, output);
+    match working_dir {
+        Some(path) => result.with_working_dir(path),
+        None => result,
     }
 }
 
@@ -571,26 +572,6 @@ struct Removal<'a> {
     /// Where the session moves when its directory was deleted.
     healed: Option<PathBuf>,
     notes: Vec<String>,
-}
-
-enum Removed {
-    /// The command needs approval first.
-    Approval(ToolResult),
-    Done {
-        notes: Vec<String>,
-        body: String,
-        working_dir: Option<PathBuf>,
-    },
-}
-
-fn action_name(action: &Action) -> &'static str {
-    match action {
-        Action::List => "list",
-        Action::Status => "status",
-        Action::Create => "create",
-        Action::Switch => "switch",
-        Action::Remove => "remove",
-    }
 }
 
 #[async_trait]
@@ -611,9 +592,6 @@ impl Tool for WorktreeTool {
             "switch":{"type":"boolean","description":"Also attach this session when creating a worktree; default false."},
             "force":{"type":"boolean","description":"Remove even with uncommitted changes, deleting them; default false."}
         },"required":["action"]})
-    }
-    fn concurrent(&self) -> bool {
-        true
     }
     fn concurrency(
         &self,

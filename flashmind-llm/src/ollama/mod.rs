@@ -17,14 +17,16 @@ use reqwest::{Client, Response};
 use std::collections::HashMap;
 use std::io::Error as IoError;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tokio_util::io::StreamReader;
 use url::Url;
 
 use serde::Deserialize;
 
-use crate::http::{http_client_builder, send_stream_with_retry, streaming_client_builder};
+use crate::http::{
+    RequestTimer, error_body, http_client_builder, send_stream_with_retry, streaming_client_builder,
+};
 use crate::sse::{StreamWatchdog, stream_timeouts_for_model};
 use flashmind_types::{
     CompletionRequest, CompletionStream, FinishReason, LlmError, LlmErrorKind, LlmProvider,
@@ -114,16 +116,7 @@ async fn send_with_retry_helper(
 
     // Handle non-success status codes
     if !status.is_success() {
-        let text = match tokio::time::timeout(idle_timeout, response.text()).await {
-            Ok(text) => text.unwrap_or_default(),
-            Err(_) => {
-                return Err(LlmError::new(
-                    LlmErrorKind::StreamError,
-                    "LLM error response body timed out",
-                )
-                .into());
-            }
-        };
+        let text = error_body(response, idle_timeout).await?;
         return Err(
             LlmError::classify(format!("Ollama native API error {}: {}", status, text)).into(),
         );
@@ -177,11 +170,6 @@ impl LlmProvider for OllamaProvider {
             // Can't reach Ollama — assume capable (matches old supports_tools behavior)
             return ModelCapabilities {
                 tool_calling: true,
-                images: false,
-                documents: false,
-                video: false,
-                audio: false,
-                reasoning: false,
                 ..Default::default()
             };
         };
@@ -196,7 +184,7 @@ impl LlmProvider for OllamaProvider {
         let num_ctx = self.num_ctx;
 
         Box::pin(stream! {
-            let start = Instant::now();
+            let timer = RequestTimer::start();
             metrics::counter!("llm.requests.started").increment(1);
             tracing::debug!(
                 model = %request.model,
@@ -213,7 +201,7 @@ impl LlmProvider for OllamaProvider {
                     tracing::warn!(
                         body_kb = body_bytes / 1024,
                         messages = native_request.messages.len(),
-                        tools = native_request.tools.as_ref().map(|t| t.len()).unwrap_or(0),
+                        tools = native_request.tools.len(),
                         "Large Ollama request payload — may cause parse errors on small models"
                     );
                 }
@@ -222,8 +210,7 @@ impl LlmProvider for OllamaProvider {
             let response = match send_with_retry_helper(&client, &chat_url, &native_request, idle_timeout).await {
                 Ok(r) => r,
                 Err(e) => {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.failed();
                     yield Err(e);
                     return;
                 }
@@ -232,7 +219,7 @@ impl LlmProvider for OllamaProvider {
             for await event in process_ndjson_stream(
                 response,
                 native_request.messages.len(),
-                start,
+                timer,
                 start_timeout,
                 idle_timeout,
             ) {
@@ -292,7 +279,7 @@ impl LlmProvider for OllamaProvider {
 fn process_ndjson_stream(
     response: Response,
     message_count: usize,
-    start: Instant,
+    timer: RequestTimer,
     start_timeout: Duration,
     idle_timeout: Duration,
 ) -> impl Stream<Item = anyhow::Result<StreamEvent>> {
@@ -315,13 +302,12 @@ fn process_ndjson_stream(
                 Ok(Ok(Some(line))) => line,
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => {
-                    tracing::warn!(kind = ?e.kind(), elapsed_ms = start.elapsed().as_millis(), "NDJSON read error");
+                    tracing::warn!(kind = ?e.kind(), elapsed_ms = timer.elapsed().as_millis(), "NDJSON read error");
                     transport_error = Some(anyhow::Error::new(e));
                     break;
                 }
                 Err(error) => {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.failed();
                     yield Err(error.into());
                     return;
                 }
@@ -410,8 +396,7 @@ fn process_ndjson_stream(
         }
 
         if !got_done {
-            metrics::counter!("llm.requests.errors").increment(1);
-            metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+            timer.failed();
             let error = LlmError::new(
                 LlmErrorKind::StreamError,
                 "Ollama stream ended before the completion marker",
@@ -425,8 +410,7 @@ fn process_ndjson_stream(
 
         metrics::counter!("llm.finish_reason", "reason" => finish_reason.to_string()).increment(1);
         yield Ok(StreamEvent::Finished(finish_reason));
-        metrics::counter!("llm.requests.completed").increment(1);
-        metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+        timer.completed();
     }
 }
 
@@ -447,7 +431,7 @@ mod tests {
         process_ndjson_stream(
             response,
             1,
-            Instant::now(),
+            RequestTimer::start(),
             DEFAULT_STREAM_START_TIMEOUT,
             DEFAULT_STREAM_IDLE_TIMEOUT,
         )

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use reqwest::Method;
+use reqwest::{Method, RequestBuilder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -10,13 +10,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info_span};
 use url::Url;
 
+use crate::search_cache::CachedResult;
 use crate::utils::http_client;
+use flashmind_types::event::Source;
 
-pub(super) const FIRECRAWL_BASE_V2: &str = "https://api.firecrawl.dev/v2";
-pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(3);
-pub(super) const JOB_TIMEOUT: Duration = Duration::from_secs(120);
+const FIRECRAWL_BASE_V2: &str = "https://api.firecrawl.dev/v2";
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const JOB_TIMEOUT: Duration = Duration::from_secs(120);
+/// Most `next` links followed for the pages of one job.
+const MAX_PAGINATION_PAGES: usize = 20;
 /// Most characters of a scraped or parsed document handed to the model.
-pub(super) const MAX_SCRAPE_CHARS: usize = 30_000;
+const MAX_SCRAPE_CHARS: usize = 30_000;
 /// Longest wait for a Firecrawl request that sets no `timeout` of its own.
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Added to a request's own `timeout`, for Firecrawl to answer once it gives up.
@@ -75,6 +79,16 @@ pub(super) struct Tags {
     pub(super) log: &'static str,
 }
 
+impl Tags {
+    /// The same name in errors and logs.
+    pub(super) fn new(name: &'static str) -> Self {
+        Self {
+            error: name,
+            log: name,
+        }
+    }
+}
+
 /// How a polled Firecrawl job ended.
 pub(super) enum PollOutcome<T> {
     Completed(T),
@@ -93,14 +107,14 @@ pub(super) struct FirecrawlApi {
     job_timeout: Duration,
 }
 
-struct RequestSpec<'a> {
-    method: Method,
-    url: &'a str,
-    query: Option<&'a [(&'a str, String)]>,
-    body: Option<&'a Value>,
-    wait: Duration,
-    tags: Tags,
-    detail: String,
+/// How long to wait for `body`, which can set its own `timeout` in milliseconds.
+fn request_wait(body: &Value) -> Duration {
+    body.get("timeout")
+        .and_then(Value::as_u64)
+        .map_or(REQUEST_TIMEOUT, |ms| {
+            Duration::from_millis(ms) + REQUEST_MARGIN
+        })
+        .max(REQUEST_TIMEOUT)
 }
 
 impl FirecrawlApi {
@@ -129,58 +143,50 @@ impl FirecrawlApi {
         format!("{}{}", self.base_url, path)
     }
 
-    /// Computes request timeout from an optional JSON `timeout` field (in ms).
-    fn request_wait(body: Option<&Value>) -> Duration {
-        body.and_then(|v| v.get("timeout"))
-            .and_then(Value::as_u64)
-            .map_or(REQUEST_TIMEOUT, |ms| {
-                Duration::from_millis(ms) + REQUEST_MARGIN
-            })
-            .max(REQUEST_TIMEOUT)
+    /// A request to `path`, for [`send`](Self::send).
+    pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client.request(method, self.url(path))
     }
 
-    async fn send_request(
+    /// Send `request` with the API key. The outer error means Firecrawl could
+    /// not be reached, the inner one is its refusal, worded for the model.
+    pub(super) async fn send(
         &self,
-        req_spec: RequestSpec<'_>,
+        request: RequestBuilder,
+        wait: Duration,
+        tags: Tags,
+        detail: String,
     ) -> anyhow::Result<Result<String, String>> {
-        let mut retried = false;
+        let mut request = request.bearer_auth(&self.api_key).timeout(wait);
+        // `None` for a multipart upload, whose body can be sent only once.
+        let mut retry = request.try_clone();
         let response = loop {
-            let mut req = self
-                .client
-                .request(req_spec.method.clone(), req_spec.url)
-                .header("Authorization", format!("Bearer {}", self.api_key))
-                .timeout(req_spec.wait);
-            if let Some(q) = req_spec.query
-                && !q.is_empty()
-            {
-                req = req.query(q);
-            }
-            if let Some(json_body) = req_spec.body {
-                req = req.json(json_body);
-            }
-            let sent = req
+            let sent = request
                 .send()
                 .instrument(info_span!(target: "prompt_trace", "step",
                     step = "api_call",
-                    detail = req_spec.detail.as_str(),
+                    detail = detail.as_str(),
                 ))
                 .await;
-            match sent {
+            let error = match sent {
                 Ok(response) => break response,
-                // A connection that never opened sent nothing, so one more
-                // try cannot run the request twice.
-                Err(e) if e.is_connect() && !retried => {
-                    tracing::warn!(err = %e, "{}: connect failed, retrying", req_spec.tags.log);
-                    retried = true;
-                }
-                Err(e) if e.is_timeout() => {
-                    anyhow::bail!(
-                        "{}: Firecrawl did not answer within {}s",
-                        req_spec.tags.error,
-                        req_spec.wait.as_secs()
-                    )
-                }
-                Err(e) => anyhow::bail!("{}: could not reach Firecrawl: {e}", req_spec.tags.error),
+                Err(error) => error,
+            };
+            // A connection that never opened sent nothing, so one more
+            // try cannot run the request twice.
+            if error.is_connect()
+                && let Some(again) = retry.take()
+            {
+                tracing::warn!(err = %error, "{}: connect failed, retrying", tags.log);
+                request = again;
+            } else if error.is_timeout() {
+                anyhow::bail!(
+                    "{}: Firecrawl did not answer within {}s",
+                    tags.error,
+                    wait.as_secs()
+                )
+            } else {
+                anyhow::bail!("{}: could not reach Firecrawl: {error}", tags.error)
             }
         };
 
@@ -189,9 +195,9 @@ impl FirecrawlApi {
 
         if !status.is_success() {
             if status.as_u16() == 429 {
-                tracing::warn!("{}: rate limited (429)", req_spec.tags.log);
+                tracing::warn!("{}: rate limited (429)", tags.log);
             } else {
-                tracing::error!(status = status.as_u16(), "{}: API error", req_spec.tags.log);
+                tracing::error!(status = status.as_u16(), "{}: API error", tags.log);
             }
             return Ok(Err(api_error(status, &body_text)));
         }
@@ -204,19 +210,10 @@ impl FirecrawlApi {
         path: &str,
         query: &[(&str, String)],
         tags: Tags,
-        detail: String,
     ) -> anyhow::Result<Result<String, String>> {
-        let url = self.url(path);
-        self.send_request(RequestSpec {
-            method: Method::GET,
-            url: &url,
-            query: Some(query),
-            body: None,
-            wait: REQUEST_TIMEOUT,
-            tags,
-            detail,
-        })
-        .await
+        let request = self.request(Method::GET, path).query(query);
+        self.send(request, REQUEST_TIMEOUT, tags, format!("GET {path}"))
+            .await
     }
 
     /// Follow a pagination `next` URL returned by Firecrawl. Refuses URLs that
@@ -238,16 +235,8 @@ impl FirecrawlApi {
                 tags.error
             );
         }
-        self.send_request(RequestSpec {
-            method: Method::GET,
-            url: target.as_str(),
-            query: None,
-            body: None,
-            wait: REQUEST_TIMEOUT,
-            tags,
-            detail,
-        })
-        .await
+        self.send(self.client.get(target), REQUEST_TIMEOUT, tags, detail)
+            .await
     }
 
     pub(super) async fn post(
@@ -257,127 +246,18 @@ impl FirecrawlApi {
         tags: Tags,
         detail: String,
     ) -> anyhow::Result<Result<String, String>> {
-        let url = self.url(path);
-        let wait = Self::request_wait(Some(body));
-        self.send_request(RequestSpec {
-            method: Method::POST,
-            url: &url,
-            query: None,
-            body: Some(body),
-            wait,
-            tags,
-            detail,
-        })
-        .await
-    }
-
-    pub(super) async fn post_with_wait(
-        &self,
-        path: &str,
-        body: &Value,
-        wait: Duration,
-        tags: Tags,
-        detail: String,
-    ) -> anyhow::Result<Result<String, String>> {
-        let url = self.url(path);
-        self.send_request(RequestSpec {
-            method: Method::POST,
-            url: &url,
-            query: None,
-            body: Some(body),
-            wait,
-            tags,
-            detail,
-        })
-        .await
-    }
-
-    pub(super) async fn patch(
-        &self,
-        path: &str,
-        body: &Value,
-        tags: Tags,
-        detail: String,
-    ) -> anyhow::Result<Result<String, String>> {
-        let url = self.url(path);
-        let wait = Self::request_wait(Some(body));
-        self.send_request(RequestSpec {
-            method: Method::PATCH,
-            url: &url,
-            query: None,
-            body: Some(body),
-            wait,
-            tags,
-            detail,
-        })
-        .await
+        let request = self.request(Method::POST, path).json(body);
+        self.send(request, request_wait(body), tags, detail).await
     }
 
     pub(super) async fn delete(
         &self,
         path: &str,
         tags: Tags,
-        detail: String,
     ) -> anyhow::Result<Result<String, String>> {
-        let url = self.url(path);
-        self.send_request(RequestSpec {
-            method: Method::DELETE,
-            url: &url,
-            query: None,
-            body: None,
-            wait: REQUEST_TIMEOUT,
-            tags,
-            detail,
-        })
-        .await
-    }
-
-    pub(super) async fn post_multipart(
-        &self,
-        path: &str,
-        form: reqwest::multipart::Form,
-        wait: Duration,
-        tags: Tags,
-        detail: String,
-    ) -> anyhow::Result<Result<String, String>> {
-        let url = self.url(path);
-        let response = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .timeout(wait)
-            .multipart(form)
-            .send()
-            .instrument(info_span!(target: "prompt_trace", "step",
-                step = "api_call",
-                detail = detail.as_str(),
-            ))
+        let request = self.request(Method::DELETE, path);
+        self.send(request, REQUEST_TIMEOUT, tags, format!("DELETE {path}"))
             .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    anyhow::anyhow!(
-                        "{}: Firecrawl did not answer within {}s",
-                        tags.error,
-                        wait.as_secs()
-                    )
-                } else {
-                    anyhow::anyhow!("{}: could not reach Firecrawl: {e}", tags.error)
-                }
-            })?;
-
-        let status = response.status();
-        let body_text = response.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            if status.as_u16() == 429 {
-                tracing::warn!("{}: rate limited (429)", tags.log);
-            } else {
-                tracing::error!(status = status.as_u16(), "{}: API error", tags.log);
-            }
-            return Ok(Err(api_error(status, &body_text)));
-        }
-
-        Ok(Ok(body_text))
     }
 
     /// Poll the job `id` under `path` until it completes, fails, times out, or
@@ -459,12 +339,124 @@ impl FirecrawlApi {
         }
     }
 
+    /// The pages of a finished job, following its `next` links until there are
+    /// `limit` of them. A link that fails is logged and ends the list.
+    /// `noun` names a page in the log.
+    pub(super) async fn collect_pages<P: DeserializeOwned>(
+        &self,
+        job: &str,
+        first: PagesStatus<P>,
+        limit: usize,
+        tags: Tags,
+        noun: &str,
+    ) -> Vec<P> {
+        let mut pages = first.data;
+        let mut next = first.next;
+        let mut hops = 0usize;
+        while let Some(next_url) = next.take() {
+            if hops >= MAX_PAGINATION_PAGES || pages.len() >= limit {
+                break;
+            }
+            hops += 1;
+            let detail = format!("GET {job} page={}", hops + 1);
+            match self.get_next_url(&next_url, tags, detail).await {
+                Ok(Ok(page_text)) => match serde_json::from_str::<PagesStatus<P>>(&page_text) {
+                    Ok(more) => {
+                        pages.extend(more.data);
+                        next = more.next;
+                    }
+                    Err(e) => {
+                        tracing::warn!(err = %e, "{}: failed to parse paginated {noun}", tags.log);
+                    }
+                },
+                Ok(Err(msg)) => {
+                    tracing::warn!(msg = %msg, "{}: pagination request rejected", tags.log);
+                }
+                Err(e) => {
+                    tracing::warn!(err = %e, "{}: pagination request failed", tags.log);
+                }
+            }
+        }
+        pages
+    }
+
+    /// What Firecrawl says went wrong in `job`, or nothing.
+    pub(super) async fn job_errors(&self, job: &str, tags: Tags) -> String {
+        match self.get(&format!("{job}/errors"), &[], tags).await {
+            Ok(Ok(text)) if !text.trim().is_empty() => format!(" Details: {text}"),
+            _ => String::new(),
+        }
+    }
+
     /// Best-effort cancel of a running job (crawl, batch scrape, or agent).
     pub(super) async fn cancel_best_effort(&self, path: &str, id: &str, tags: Tags) {
-        let cancel_path = format!("{path}/{id}");
-        let detail = format!("DELETE {cancel_path}");
-        if let Err(e) = self.delete(&cancel_path, tags, detail).await {
+        if let Err(e) = self.delete(&format!("{path}/{id}"), tags).await {
             tracing::debug!(err = %e, job_id = %id, "{}: best-effort cancel failed", tags.log);
+        }
+    }
+}
+
+/// Status of a job that returns pages (`/crawl` or `/batch/scrape`).
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "P: DeserializeOwned"))]
+pub(super) struct PagesStatus<P> {
+    #[serde(default)]
+    pub(super) status: String,
+    next: Option<String>,
+    #[serde(default)]
+    pub(super) data: Vec<P>,
+}
+
+/// A page of a job as it is cached and shown.
+pub(super) fn cached_page(
+    metadata: Option<&ScrapeMetadata>,
+    description: Option<String>,
+    markdown: Option<String>,
+) -> CachedResult {
+    let title = metadata.and_then(|m| m.title.clone());
+    let url = metadata.and_then(|m| m.source_url.clone().or_else(|| m.url.clone()));
+    CachedResult {
+        title: title.unwrap_or_else(|| "Untitled".into()),
+        url: url.unwrap_or_else(|| "unknown".into()),
+        description,
+        markdown,
+    }
+}
+
+/// The first pages with a known URL, as sources.
+pub(super) fn page_sources(pages: &[CachedResult]) -> Vec<Source> {
+    pages
+        .iter()
+        .filter(|page| page.url != "unknown")
+        .take(20)
+        .map(|page| Source {
+            url: page.url.clone(),
+            title: Some(page.title.clone()),
+        })
+        .collect()
+}
+
+/// Append `pages` to `output`, cutting long ones with a hint on how to read
+/// the rest from the cache.
+pub(super) fn push_pages(output: &mut String, pages: &[CachedResult], cache_id: &str) {
+    const MAX_BODY_LINES: usize = 100;
+
+    for (i, page) in pages.iter().enumerate() {
+        if i > 0 {
+            output.push_str("\n\n---\n\n");
+        }
+        output.push_str(&format!("## {} ({})\n\n", page.title, page.url));
+        if let Some(text) = &page.markdown {
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() > MAX_BODY_LINES {
+                output.push_str(&format!(
+                    "{}\n---\n[truncated ({} lines total). Use web_search_read(id=\"{cache_id}\", index={i}) for full content]",
+                    lines[..MAX_BODY_LINES].join("\n"),
+                    lines.len()
+                ));
+            } else {
+                output.push_str(text);
+            }
         }
     }
 }
@@ -490,35 +482,27 @@ pub(super) fn deserialize_format_list<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::de;
+    use serde::de::{Error, SeqAccess, Visitor, value::SeqAccessDeserializer};
 
     struct FormatList;
 
-    impl<'de> de::Visitor<'de> for FormatList {
+    impl<'de> Visitor<'de> for FormatList {
         type Value = Option<Vec<Value>>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a format string or array of format strings/objects")
         }
 
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
             Ok(None)
         }
 
-        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
+        fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(vec![v.into()]))
         }
 
-        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(Some(vec![Value::String(v.to_owned())]))
-        }
-
-        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut v = Vec::new();
-            while let Some(item) = seq.next_element::<Value>()? {
-                v.push(item);
-            }
-            Ok(Some(v))
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            Deserialize::deserialize(SeqAccessDeserializer::new(seq)).map(Some)
         }
     }
 
@@ -611,47 +595,31 @@ pub(super) struct ScrapeMetadata {
 /// Shared `/scrape` and `/parse` data payload.
 #[derive(Deserialize, Serialize, Default)]
 pub(super) struct ScrapeData {
-    #[serde(default)]
     pub(super) markdown: Option<String>,
-    #[serde(default)]
     pub(super) summary: Option<String>,
-    #[serde(default)]
     pub(super) html: Option<String>,
     #[serde(rename = "rawHtml", default)]
     pub(super) raw_html: Option<String>,
     #[serde(rename = "rawBase64", default)]
     pub(super) raw_base64: Option<String>,
-    #[serde(default)]
     pub(super) links: Option<Vec<String>>,
     #[serde(rename = "linksWithText", default)]
     pub(super) links_with_text: Option<Value>,
-    #[serde(default)]
     pub(super) images: Option<Value>,
-    #[serde(default)]
     pub(super) emails: Option<Vec<String>>,
     #[serde(rename = "phoneNumbers", default)]
     pub(super) phone_numbers: Option<Vec<String>>,
-    #[serde(default)]
     pub(super) screenshot: Option<String>,
-    #[serde(default)]
     pub(super) answer: Option<String>,
-    #[serde(default)]
     pub(super) highlights: Option<Value>,
-    #[serde(default)]
     pub(super) json: Option<Value>,
-    #[serde(default)]
     pub(super) branding: Option<Value>,
     #[serde(rename = "changeTracking", default)]
     pub(super) change_tracking: Option<Value>,
-    #[serde(default)]
     pub(super) product: Option<Value>,
-    #[serde(default)]
     pub(super) menu: Option<Value>,
-    #[serde(default)]
     pub(super) attributes: Option<Value>,
-    #[serde(default)]
     pub(super) parsed: Option<Value>,
-    #[serde(default)]
     pub(super) warning: Option<String>,
     #[serde(default)]
     pub(super) metadata: ScrapeMetadata,
@@ -694,17 +662,8 @@ pub(super) fn render_scrape_data(
         output.push_str(&format!("**Warning:** {warning}\n\n"));
     }
 
-    if let Some(ref summary) = data.summary {
-        output.push_str("## Summary\n\n");
-        output.push_str(&cap(summary));
-        output.push_str("\n\n");
-    }
-
-    if let Some(ref answer) = data.answer {
-        output.push_str("## Answer\n\n");
-        output.push_str(&cap(answer));
-        output.push_str("\n\n");
-    }
+    push_section(&mut output, "Summary", &data.summary);
+    push_section(&mut output, "Answer", &data.answer);
 
     if let Some(ref highlights) = data.highlights {
         append_json_section(&mut output, "Highlights", highlights);
@@ -716,23 +675,13 @@ pub(super) fn render_scrape_data(
         output.push('\n');
     }
 
-    if let Some(ref html) = data.html {
-        output.push_str("## HTML\n\n```html\n");
-        output.push_str(&cap(html));
-        output.push_str("\n```\n\n");
+    for (heading, html) in [("HTML", &data.html), ("Raw HTML", &data.raw_html)] {
+        if let Some(html) = html {
+            output.push_str(&format!("## {heading}\n\n```html\n{}\n```\n\n", cap(html)));
+        }
     }
 
-    if let Some(ref raw_html) = data.raw_html {
-        output.push_str("## Raw HTML\n\n```html\n");
-        output.push_str(&cap(raw_html));
-        output.push_str("\n```\n\n");
-    }
-
-    if let Some(ref raw_base64) = data.raw_base64 {
-        output.push_str("## Raw Base64\n\n");
-        output.push_str(&cap(raw_base64));
-        output.push_str("\n\n");
-    }
+    push_section(&mut output, "Raw Base64", &data.raw_base64);
 
     if let Some(ref links) = data.links {
         output.push_str(&format!("## Links ({} found)\n\n", links.len()));
@@ -753,24 +702,15 @@ pub(super) fn render_scrape_data(
         append_json_section(&mut output, "Images", images);
     }
 
-    if let Some(ref emails) = data.emails
-        && !emails.is_empty()
-    {
-        output.push_str("## Emails\n\n");
-        for email in emails {
-            output.push_str(&format!("- {email}\n"));
+    for (heading, items) in [
+        ("Emails", &data.emails),
+        ("Phone Numbers", &data.phone_numbers),
+    ] {
+        if let Some(items) = items
+            && !items.is_empty()
+        {
+            output.push_str(&format!("## {heading}\n\n- {}\n\n", items.join("\n- ")));
         }
-        output.push('\n');
-    }
-
-    if let Some(ref phones) = data.phone_numbers
-        && !phones.is_empty()
-    {
-        output.push_str("## Phone Numbers\n\n");
-        for phone in phones {
-            output.push_str(&format!("- {phone}\n"));
-        }
-        output.push('\n');
     }
 
     if let Some(ref screenshot) = data.screenshot {
@@ -794,11 +734,16 @@ pub(super) fn render_scrape_data(
     output
 }
 
+fn push_section(output: &mut String, heading: &str, text: &Option<String>) {
+    if let Some(text) = text {
+        output.push_str(&format!("## {heading}\n\n{}\n\n", cap(text)));
+    }
+}
+
 fn append_json_section(output: &mut String, heading: &str, value: &Value) {
-    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
     output.push_str(&format!(
         "## {heading}\n\n```json\n{}\n```\n\n",
-        cap(&pretty)
+        pretty_capped(value)
     ));
 }
 
@@ -968,10 +913,7 @@ mod tests {
     async fn get_next_url_rejects_different_origin_and_sends_bearer_on_same_origin() {
         let server = test_support::MockServer::start(vec![(200, r#"{"ok":true}"#.into())]).await;
         let api = FirecrawlApi::with_base_url("fc-test-token".into(), server.base_url.clone());
-        let tags = Tags {
-            error: "test",
-            log: "test",
-        };
+        let tags = Tags::new("test");
         let err = api
             .get_next_url("https://evil.invalid/steal", tags, "GET next".into())
             .await

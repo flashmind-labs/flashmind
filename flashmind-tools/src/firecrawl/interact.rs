@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -25,48 +26,26 @@ impl FirecrawlInteractTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InteractArgs {
     action: String,
-    #[serde(default)]
     scrape_id: Option<String>,
-    #[serde(default)]
     session_id: Option<String>,
-    #[serde(default)]
     code: Option<String>,
-    #[serde(default)]
     prompt: Option<String>,
-    #[serde(default)]
     language: Option<String>,
-    #[serde(default)]
     timeout: Option<u64>,
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     ttl: Option<u64>,
-    #[serde(default)]
     activity_ttl: Option<u64>,
-    #[serde(default)]
     stream_web_view: Option<bool>,
-    #[serde(default)]
     block_ads: Option<bool>,
-    #[serde(default)]
     profile: Option<Value>,
-    #[serde(default)]
     location: Option<Value>,
-    #[serde(default)]
     status: Option<String>,
-    #[serde(default)]
     zero_data_retention: Option<bool>,
 }
 
@@ -116,12 +95,12 @@ impl Tool for FirecrawlInteractTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: InteractArgs = ctx.parse_args(self.name())?;
-        let tags = Tags {
-            error: "firecrawl_interact",
-            log: "firecrawl_interact",
-        };
+        let tags = Tags::new("firecrawl_interact");
 
-        let body_text = match args.action.as_str() {
+        let timeout_secs = args.timeout.unwrap_or(30).clamp(1, 300);
+        let wait = (Duration::from_secs(timeout_secs) + REQUEST_MARGIN).max(REQUEST_TIMEOUT);
+
+        let reply = match args.action.as_str() {
             "scrape_exec" => {
                 let scrape_id = args.scrape_id.ok_or_else(|| {
                     anyhow::anyhow!("firecrawl_interact: 'scrape_id' is required for scrape_exec")
@@ -130,9 +109,6 @@ impl Tool for FirecrawlInteractTool {
                     args.code.is_some() ^ args.prompt.is_some(),
                     "firecrawl_interact: provide either 'code' or 'prompt' (not both) for scrape_exec"
                 );
-                let timeout_secs = args.timeout.unwrap_or(30).clamp(1, 300);
-                let wait =
-                    (Duration::from_secs(timeout_secs) + REQUEST_MARGIN).max(REQUEST_TIMEOUT);
 
                 let mut body = Map::new();
                 insert_opt(&mut body, "code", args.code);
@@ -143,34 +119,21 @@ impl Tool for FirecrawlInteractTool {
                 insert_opt(&mut body, "zeroDataRetention", args.zero_data_retention);
 
                 let path = format!("/scrape/{scrape_id}/interact");
-                match self
-                    .api
-                    .post_with_wait(
-                        &path,
-                        &Value::Object(body),
+                self.api
+                    .send(
+                        self.api.request(Method::POST, &path).json(&body),
                         wait,
                         tags,
                         format!("POST {path}"),
                     )
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
             }
             "scrape_stop" => {
                 let scrape_id = args.scrape_id.ok_or_else(|| {
                     anyhow::anyhow!("firecrawl_interact: 'scrape_id' is required for scrape_stop")
                 })?;
                 let path = format!("/scrape/{scrape_id}/interact");
-                match self
-                    .api
-                    .delete(&path, tags, format!("DELETE {path}"))
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
+                self.api.delete(&path, tags).await?
             }
             "create" => {
                 let mut body = Map::new();
@@ -181,8 +144,7 @@ impl Tool for FirecrawlInteractTool {
                 insert_opt(&mut body, "profile", args.profile);
                 insert_opt(&mut body, "location", args.location);
 
-                match self
-                    .api
+                self.api
                     .post(
                         "/interact",
                         &Value::Object(body),
@@ -190,10 +152,6 @@ impl Tool for FirecrawlInteractTool {
                         "POST /interact".into(),
                     )
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
             }
             "execute" => {
                 let session_id = args.session_id.ok_or_else(|| {
@@ -202,9 +160,6 @@ impl Tool for FirecrawlInteractTool {
                 let code = args.code.ok_or_else(|| {
                     anyhow::anyhow!("firecrawl_interact: 'code' is required for execute")
                 })?;
-                let timeout_secs = args.timeout.unwrap_or(30).clamp(1, 300);
-                let wait =
-                    (Duration::from_secs(timeout_secs) + REQUEST_MARGIN).max(REQUEST_TIMEOUT);
 
                 let mut body = Map::new();
                 body.insert("code".into(), json!(code));
@@ -212,65 +167,35 @@ impl Tool for FirecrawlInteractTool {
                 body.insert("timeout".into(), json!(timeout_secs));
 
                 let path = format!("/interact/{session_id}/execute");
-                match self
-                    .api
-                    .post_with_wait(
-                        &path,
-                        &Value::Object(body),
+                self.api
+                    .send(
+                        self.api.request(Method::POST, &path).json(&body),
                         wait,
                         tags,
                         format!("POST {path}"),
                     )
                     .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
             }
             "list" => {
                 let mut query = Vec::new();
                 if let Some(status) = args.status {
                     query.push(("status", status));
                 }
-                match self
-                    .api
-                    .get("/interact", &query, tags, "GET /interact".into())
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
+                self.api.get("/interact", &query, tags).await?
             }
             "delete" => {
                 let session_id = args.session_id.ok_or_else(|| {
                     anyhow::anyhow!("firecrawl_interact: 'session_id' is required for delete")
                 })?;
                 let path = format!("/interact/{session_id}");
-                match self
-                    .api
-                    .delete(&path, tags, format!("DELETE {path}"))
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
+                self.api.delete(&path, tags).await?
             }
-            "profiles" => {
-                match self
-                    .api
-                    .get(
-                        "/browser/profiles",
-                        &[],
-                        tags,
-                        "GET /browser/profiles".into(),
-                    )
-                    .await?
-                {
-                    Ok(text) => text,
-                    Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
-                }
-            }
+            "profiles" => self.api.get("/browser/profiles", &[], tags).await?,
             other => anyhow::bail!("firecrawl_interact: unsupported action '{other}'"),
+        };
+        let body_text = match reply {
+            Ok(text) => text,
+            Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
         };
 
         let val: Value = serde_json::from_str(&body_text)
@@ -334,7 +259,9 @@ mod tests {
         ])
         .await;
 
-        let tool = FirecrawlInteractTool::with_base_url("key".into(), server.base_url);
+        let tool = FirecrawlInteractTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
 
         let r1 = crate::tests::execute_tool(
             &tool,

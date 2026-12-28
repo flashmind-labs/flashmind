@@ -1,12 +1,12 @@
 //! Short session titles written by a model from the session's first prompt.
 
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use flashmind_core::{Agent, CancellationToken};
 use flashmind_memory::session::SessionStore;
+use flashmind_types::utils::truncate_utf8;
 use flashmind_types::{CompletionRequest, LlmProvider, Message, Model, StreamEvent};
 use futures_util::{FutureExt, StreamExt};
 use tokio::task::JoinHandle;
@@ -29,28 +29,6 @@ request's language. Name the task: keep file names, code terms and ticket refere
 Reply with the title only, without quotes, markdown or trailing punctuation. Do not answer \
 the request.";
 
-/// The `title_model` setting: `off`, or the model that writes titles.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TitleModel {
-    Off,
-    Model(Model),
-}
-
-impl FromStr for TitleModel {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        match value.trim() {
-            "off" | "none" => Ok(Self::Off),
-            "" => bail!("the title model is empty; use a model ID or \"off\""),
-            model => model
-                .parse()
-                .map(Self::Model)
-                .with_context(|| format!("invalid title model: {model}")),
-        }
-    }
-}
-
 /// Which model writes a session's title.
 #[derive(Clone, Default)]
 pub(crate) enum TitleWriter {
@@ -69,14 +47,16 @@ impl TitleWriter {
         let Some(value) = cli.title_model.as_deref().or(config.title_model.as_deref()) else {
             return Ok(Self::SessionModel);
         };
-        match value.parse()? {
-            TitleModel::Off => Ok(Self::Off),
-            TitleModel::Model(model) => {
-                let provider = crate::provider::build_provider(&model.provider, config)
-                    .with_context(|| format!("could not set up the title model {model}"))?;
-                Ok(Self::Model(Titler::new(provider, model)))
-            }
-        }
+        let model = match value.trim() {
+            "off" | "none" => return Ok(Self::Off),
+            "" => bail!("the title model is empty; use a model ID or \"off\""),
+            name => name
+                .parse::<Model>()
+                .with_context(|| format!("invalid title model: {name}"))?,
+        };
+        let provider = crate::provider::build_provider(&model.provider, config)
+            .with_context(|| format!("could not set up the title model {model}"))?;
+        Ok(Self::Model(Titler::new(provider, model)))
     }
 
     /// The titler for a session running on `agent`'s current model.
@@ -110,7 +90,7 @@ impl Titler {
             self.model.clone(),
             vec![
                 Message::system(INSTRUCTIONS),
-                Message::user(truncate(prompt.trim(), PROMPT_MAX_BYTES)),
+                Message::user(truncate_utf8(prompt.trim(), PROMPT_MAX_BYTES)),
             ],
         );
         request.max_tokens = Some(MAX_TOKENS);
@@ -244,15 +224,6 @@ impl PendingTitle {
         self.current = Some(finished.ok().flatten()?);
         self.current.as_deref()
     }
-}
-
-/// The longest prefix of `text` within `max_bytes`, on a character boundary.
-fn truncate(text: &str, max_bytes: usize) -> &str {
-    let mut end = text.len().min(max_bytes);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// One clean line from a model's answer, or `None` when nothing is left.
@@ -453,18 +424,20 @@ mod tests {
     }
 
     #[test]
-    fn prompts_are_cut_on_a_character_boundary() {
-        assert_eq!(truncate("aé", 2), "a");
-        assert_eq!(truncate("abc", 10), "abc");
-    }
-
-    #[test]
     fn title_model_setting_parses() {
-        assert_eq!("off".parse::<TitleModel>().unwrap(), TitleModel::Off);
+        let cli = <Cli as clap::Parser>::try_parse_from(["flsh"]).unwrap();
+        let writer = |value: &str| {
+            let config = Config {
+                title_model: Some(value.into()),
+                ..Default::default()
+            };
+            TitleWriter::new(&cli, &config)
+        };
+        assert!(matches!(writer("off"), Ok(TitleWriter::Off)));
         assert!(matches!(
-            "anthropic:example".parse::<TitleModel>().unwrap(),
-            TitleModel::Model(_)
+            writer("ollama:example"),
+            Ok(TitleWriter::Model(_))
         ));
-        assert!("".parse::<TitleModel>().is_err());
+        assert!(writer("").is_err());
     }
 }

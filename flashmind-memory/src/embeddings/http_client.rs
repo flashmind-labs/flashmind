@@ -33,11 +33,7 @@ pub struct HttpEmbeddingConfig {
 /// delegate to this client.
 pub struct HttpEmbeddingClient {
     client: reqwest::Client,
-    api_key: Option<String>,
-    url: String,
-    model: String,
-    dimensions: usize,
-    provider_name: &'static str,
+    config: HttpEmbeddingConfig,
 }
 
 impl HttpEmbeddingClient {
@@ -49,27 +45,23 @@ impl HttpEmbeddingClient {
                 .timeout(Duration::from_secs(60))
                 .build()
                 .context("building embedding HTTP client")?,
-            api_key: config.api_key,
-            url: config.url,
-            model: config.model,
-            dimensions: config.dimensions,
-            provider_name: config.provider_name,
+            config,
         })
     }
 
     /// The provider name (e.g. `"openai"`, `"openrouter"`).
     pub fn provider_name(&self) -> &str {
-        self.provider_name
+        self.config.provider_name
     }
 
     /// The model sent in each request.
     pub fn model(&self) -> &str {
-        &self.model
+        &self.config.model
     }
 
     /// The vector dimensionality for the configured model.
     pub fn dimensions(&self) -> usize {
-        self.dimensions
+        self.config.dimensions
     }
 
     /// Embed a single text string.
@@ -84,22 +76,20 @@ impl HttpEmbeddingClient {
     /// Embed a batch of texts in a single API call.
     pub async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         tracing::debug!(
-            model = %self.model,
-            dimensions = self.dimensions,
+            model = %self.config.model,
+            dimensions = self.config.dimensions,
             batch_size = texts.len(),
-            "{} embedding request", self.provider_name
+            "{} embedding request", self.config.provider_name
         );
 
         let body = EmbeddingRequest {
-            model: &self.model,
+            model: &self.config.model,
             input: texts.to_vec(),
         };
 
-        let api_key = self.api_key.clone();
-        let url = self.url.clone();
         let response = send_with_retry(|| {
-            let mut req = self.client.post(&url).json(&body);
-            if let Some(ref key) = api_key {
+            let mut req = self.client.post(&self.config.url).json(&body);
+            if let Some(key) = &self.config.api_key {
                 req = req.header("Authorization", format!("Bearer {}", key));
             }
             req
@@ -111,30 +101,30 @@ impl HttpEmbeddingClient {
             let text = response.text().await.unwrap_or_default();
             tracing::warn!(
                 status = %status,
-                "{} embedding API error: {}", self.provider_name, text
+                "{} embedding API error: {}", self.config.provider_name, text
             );
             return Err(FlashmemError::Memory(format!(
                 "{} API error {}: {}",
-                self.provider_name, status, text
+                self.config.provider_name, status, text
             )));
         }
 
         let resp: EmbeddingResponse = response.json().await.map_err(|e| {
             tracing::warn!(
                 "failed to parse {} embedding response: {}",
-                self.provider_name,
+                self.config.provider_name,
                 e
             );
             FlashmemError::Memory(format!(
                 "Failed to parse {} response: {}",
-                self.provider_name, e
+                self.config.provider_name, e
             ))
         })?;
 
         tracing::debug!(
             count = resp.data.len(),
             "{} embeddings received",
-            self.provider_name
+            self.config.provider_name
         );
 
         Ok(resp.data.into_iter().map(|d| d.embedding).collect())

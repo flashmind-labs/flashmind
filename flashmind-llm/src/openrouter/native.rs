@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use flashmind_types::{
-    CompletionRequest, CompletionStream, LlmError, LlmErrorKind, LlmProvider, Model,
-    NativeCompaction, NativeReasoningFormat, ProviderPreferences, ReasoningSummary, StreamEvent,
+    CompletionRequest, CompletionStream, LlmError, LlmProvider, Model, NativeCompaction,
+    NativeReasoningFormat, ProviderPreferences, ReasoningSummary, StreamEvent,
 };
 use serde_json::{Value, json};
 
@@ -18,7 +18,10 @@ use super::{
     AppAttribution, OpenRouterProvider, generation_usage, is_mandatory_reasoning_error,
     model_routing_preferences,
 };
-use crate::http::{send_stream_with_retry, streaming_http_client, wait_for_rate_limit};
+use crate::http::{
+    RequestTimer, add_extra_args, error_body, error_stream, send_stream_with_retry,
+    streaming_http_client, wait_for_rate_limit,
+};
 use crate::sse::completion_request_error;
 use crate::{anthropic, responses};
 
@@ -139,7 +142,7 @@ impl NativeTarget {
 }
 
 impl OpenRouterProvider {
-    fn routing(&self, request: &CompletionRequest) -> Option<ProviderPreferences> {
+    pub(super) fn routing(&self, request: &CompletionRequest) -> Option<ProviderPreferences> {
         request.provider_preferences.clone().or_else(|| {
             model_routing_preferences(
                 self.provider_preferences.as_ref(),
@@ -262,11 +265,11 @@ impl OpenRouterProvider {
         }
         .and_then(|mut body| {
             self.add_routing(&mut body, &request)?;
-            crate::http::add_extra_args(body, &self.extra_args)
+            add_extra_args(body, &self.extra_args)
         });
         let mut body = match body {
             Ok(body) => body,
-            Err(error) => return Box::pin(futures_util::stream::once(async { Err(error) })),
+            Err(error) => return error_stream(error),
         };
         let lists_loaded_tools = Arc::clone(&self.lists_loaded_tools);
         if api == NativeApi::Responses
@@ -284,41 +287,44 @@ impl OpenRouterProvider {
         let mandatory_reasoning = Arc::clone(&self.mandatory_reasoning);
         tracing::debug!(model = %request.model, ?api, "Sending native completion through OpenRouter");
         Box::pin(async_stream::stream! {
-            let start = std::time::Instant::now();
-            wait_for_rate_limit(&rate_limiter).await;
-            let mut response = match send_stream_with_retry(|| target.post(&body)).await {
-                Ok(response) => response,
-                Err(error) => {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                    yield Err(completion_request_error(&provider, error));
-                    return;
-                }
-            };
-            if !response.status().is_success() {
-                let status = response.status();
-                let text = match tokio::time::timeout(idle_timeout, response.text()).await {
-                    Ok(result) => result.unwrap_or_default(),
-                    Err(_) => {
-                        metrics::counter!("llm.requests.errors").increment(1);
-                        metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                        yield Err(LlmError::new(LlmErrorKind::StreamError, "LLM error response body timed out").into());
+            let timer = RequestTimer::start();
+            // Two refusals can be worked around, but a request is sent again only once.
+            let mut retried = false;
+            let response = loop {
+                wait_for_rate_limit(&rate_limiter).await;
+                let response = match send_stream_with_retry(|| target.post(&body)).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        timer.failed();
+                        yield Err(completion_request_error(&provider, error));
                         return;
                     }
                 };
-                let retry = if disable_reasoning && is_mandatory_reasoning_error(status, &text) {
+                let status = response.status();
+                if status.is_success() {
+                    break response;
+                }
+                let text = match error_body(response, idle_timeout).await {
+                    Ok(text) => text,
+                    Err(error) => {
+                        timer.failed();
+                        yield Err(error.into());
+                        return;
+                    }
+                };
+                if !retried && disable_reasoning && is_mandatory_reasoning_error(status, &text) {
                     tracing::debug!(
                         model = %request.model,
                         "Endpoint requires mandatory reasoning; retrying Responses request without reasoning disable"
                     );
                     if let Ok(mut set) = mandatory_reasoning.lock() {
-                        set.insert(model_name);
+                        set.insert(model_name.clone());
                     }
                     if let Some(obj) = body.as_object_mut() {
                         obj.remove("reasoning");
                     }
-                    true
-                } else if api == NativeApi::Responses
+                } else if !retried
+                    && api == NativeApi::Responses
                     && responses::refuses_loaded_tools(status, &text)
                     && responses::list_loaded_tools(&mut body)
                 {
@@ -327,46 +333,15 @@ impl OpenRouterProvider {
                         "Endpoint takes loaded tools only in the tool list; retrying"
                     );
                     if let Ok(mut models) = lists_loaded_tools.lock() {
-                        models.insert(model_name);
+                        models.insert(model_name.clone());
                     }
-                    true
                 } else {
-                    false
-                };
-                if retry {
-                    wait_for_rate_limit(&rate_limiter).await;
-                    response = match send_stream_with_retry(|| target.post(&body)).await {
-                        Ok(response) => response,
-                        Err(error) => {
-                            metrics::counter!("llm.requests.errors").increment(1);
-                            metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                            yield Err(completion_request_error(&provider, error));
-                            return;
-                        }
-                    };
-                } else {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.failed();
                     yield Err(LlmError::classify(format!("{provider} error: API error {}: {text}", status.as_u16())).into());
                     return;
                 }
-            }
-            if !response.status().is_success() {
-                let status = response.status();
-                let text = match tokio::time::timeout(idle_timeout, response.text()).await {
-                    Ok(result) => result.unwrap_or_default(),
-                    Err(_) => {
-                        metrics::counter!("llm.requests.errors").increment(1);
-                        metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                        yield Err(LlmError::new(LlmErrorKind::StreamError, "LLM error response body timed out").into());
-                        return;
-                    }
-                };
-                metrics::counter!("llm.requests.errors").increment(1);
-                metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                yield Err(LlmError::classify(format!("{provider} error: API error {}: {text}", status.as_u16())).into());
-                return;
-            }
+                retried = true;
+            };
             match api {
                 NativeApi::Messages => {
                     let mut events = anthropic::stream_messages(response, start_timeout, idle_timeout);
@@ -378,11 +353,10 @@ impl OpenRouterProvider {
                         yield event;
                     }
                     if failed {
-                        metrics::counter!("llm.requests.errors").increment(1);
+                        timer.failed();
                     } else {
-                        metrics::counter!("llm.requests.completed").increment(1);
+                        timer.completed();
                     }
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
                 }
                 NativeApi::Responses => {
                     let mut generation = None;
@@ -431,15 +405,13 @@ impl OpenRouterProvider {
                     }
                     if let Some(event) = terminal {
                         if event.is_err() {
-                            metrics::counter!("llm.requests.errors").increment(1);
-                            metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                            timer.failed();
                             yield event;
                             return;
                         }
                         yield event;
                     }
-                    metrics::counter!("llm.requests.completed").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.completed();
                 }
             }
         })
@@ -449,7 +421,7 @@ impl OpenRouterProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sse::tests::http_endpoint;
+    use crate::test_server::{Request, serve, serve_one};
     use flashmind_types::model::ReasoningLevel;
     use flashmind_types::{FinishReason, Message, ReasoningDetails, SessionId, StreamEvent};
     use futures_util::StreamExt;
@@ -539,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn anthropic_compaction_pauses_and_replays_through_messages() {
         let block = json!({"type":"compaction","content":"summary of the task"});
-        let endpoint = http_endpoint(
+        let endpoint = serve_one(
             200,
             "application/json",
             json!({
@@ -564,7 +536,7 @@ mod tests {
         assert_eq!(compacted.summary, "summary of the task");
         assert_eq!(compacted.usage.prompt_tokens, 60_000);
 
-        let captured = endpoint.request.await.unwrap();
+        let captured = endpoint.request().await;
         let headers = captured.headers.to_lowercase();
         assert!(headers.starts_with("post /messages "));
         assert!(headers.contains("authorization: bearer example-key"));
@@ -594,7 +566,7 @@ mod tests {
             event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n\
             event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n\
             event: message_stop\ndata: {}\n\n";
-        let endpoint = http_endpoint(200, "text/event-stream", stream.into()).await;
+        let endpoint = serve_one(200, "text/event-stream", stream.into()).await;
         let provider = super::tests::provider(&endpoint.url);
         let mut checkpoint = Message::assistant("");
         checkpoint.reasoning_details = compacted.context;
@@ -609,7 +581,7 @@ mod tests {
                 |event| matches!(event, Ok(StreamEvent::ContentDelta(text)) if text == "answer")
             )
         );
-        let body = endpoint.request.await.unwrap().body;
+        let body = endpoint.request().await.body;
         assert_eq!(body["messages"][0]["content"][0], block);
         assert_eq!(body["thinking"], json!({"type":"adaptive"}));
         assert_eq!(
@@ -626,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn responses_compaction_appends_a_trigger_and_replays_through_responses() {
         let item = json!({"type":"compaction","id":"cmp_example","encrypted_content":"opaque"});
-        let endpoint = http_endpoint(
+        let endpoint = serve_one(
             200,
             "application/json",
             json!({"output":[item],"usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}})
@@ -643,7 +615,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(compacted.usage.total_tokens, 15);
-        let captured = endpoint.request.await.unwrap();
+        let captured = endpoint.request().await;
         assert!(
             captured
                 .headers
@@ -657,7 +629,7 @@ mod tests {
 
         let stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n\
             data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n";
-        let endpoint = http_endpoint(200, "text/event-stream", stream.into()).await;
+        let endpoint = serve_one(200, "text/event-stream", stream.into()).await;
         let provider = super::tests::provider(&endpoint.url);
         let mut checkpoint = Message::assistant("");
         checkpoint.reasoning_details = compacted.context;
@@ -668,7 +640,7 @@ mod tests {
             events.last(),
             Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
         ));
-        let body = endpoint.request.await.unwrap().body;
+        let body = endpoint.request().await.body;
         assert_eq!(body["input"][0], item);
         assert_eq!(body["model"], "openai/gpt-5.5");
         assert_eq!(body["max_output_tokens"], 100);
@@ -789,7 +761,7 @@ mod tests {
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"gen-example\",\"model\":\"openai/gpt-6.3-astra\",\"openrouter_metadata\":{\"endpoints\":{\"available\":[{\"provider\":\"OpenAI\",\"selected\":true}]}},\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"opaque\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20,\"total_tokens\":30,\"output_tokens_details\":{\"reasoning_tokens\":12},\"cost\":0.0015}}}\n\n",
         );
-        let endpoint = http_endpoint(200, "text/event-stream", stream.into()).await;
+        let endpoint = serve_one(200, "text/event-stream", stream.into()).await;
         let provider = provider(&endpoint.url)
             .with_provider_preferences(ProviderPreferences {
                 zdr: Some(true),
@@ -804,7 +776,7 @@ mod tests {
         req.session_id = Some("example-session".parse().unwrap());
 
         let events = provider.complete(req).collect::<Vec<_>>().await;
-        let captured = endpoint.request.await.unwrap();
+        let captured = endpoint.request().await;
         let headers = captured.headers.to_ascii_lowercase();
         assert!(headers.starts_with("post /responses "), "{headers}");
         assert!(headers.contains("x-openrouter-metadata: enabled"));
@@ -840,69 +812,18 @@ mod tests {
         assert_eq!(usage.reasoning_tokens, 12);
     }
 
-    async fn scripted_server(
-        responses: Vec<(u16, &'static str, String)>,
-    ) -> (String, tokio::task::JoinHandle<Vec<(String, Value)>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move {
-            let mut captured = Vec::new();
-            for (status, content_type, body) in responses {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut raw = Vec::new();
-                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                    raw.push(socket.read_u8().await.unwrap());
-                }
-                let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-                let headers = String::from_utf8(raw[..header_end].to_vec()).unwrap();
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().ok())?
-                    })
-                    .unwrap_or(0);
-                let mut req_body = vec![0; length];
-                if length > 0 {
-                    socket.read_exact(&mut req_body).await.unwrap();
-                }
-                let parsed = if req_body.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&req_body).unwrap()
-                };
-                captured.push((headers, parsed));
-                let reason = match status {
-                    200 => "OK",
-                    400 => "Bad Request",
-                    _ => "Error",
-                };
-                let reply = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(reply.as_bytes()).await.unwrap();
-            }
-            captured
-        });
-        (url, task)
-    }
-
     #[tokio::test]
     async fn responses_off_retries_and_caches_mandatory_reasoning_models() {
         let mandatory_err = r#"{"error":{"message":"Reasoning is mandatory for this endpoint and cannot be disabled."}}"#;
         let ok_stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n\
             data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
-        let (url, server) = scripted_server(vec![
+        let server = serve(vec![
             (400, "application/json", mandatory_err.into()),
             (200, "text/event-stream", ok_stream.into()),
             (200, "text/event-stream", ok_stream.into()),
         ])
         .await;
-        let provider = provider(&url);
+        let provider = provider(&server.url);
 
         let first = request("openai/gpt-6.3-astra", vec![Message::user("first")]);
         let events = provider.complete(first).collect::<Vec<_>>().await;
@@ -918,24 +839,24 @@ mod tests {
             Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
         ));
 
-        let captured = server.await.unwrap();
+        let captured = server.requests().await;
         assert_eq!(captured.len(), 3);
-        assert_eq!(captured[0].1["reasoning"], json!({"enabled": false}));
-        assert!(captured[1].1.get("reasoning").is_none());
-        assert!(captured[2].1.get("reasoning").is_none());
+        assert_eq!(captured[0].body["reasoning"], json!({"enabled": false}));
+        assert!(captured[1].body.get("reasoning").is_none());
+        assert!(captured[2].body.get("reasoning").is_none());
     }
 
     #[tokio::test]
     async fn loaded_tools_move_to_the_tool_list_when_an_endpoint_refuses_them_in_the_input() {
         let refused = r#"{"error":{"message":"Invalid value: 'additional_tools'."}}"#;
         let ok_stream = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
-        let (url, server) = scripted_server(vec![
+        let server = serve(vec![
             (400, "application/json", refused.into()),
             (200, "text/event-stream", ok_stream.into()),
             (200, "text/event-stream", ok_stream.into()),
         ])
         .await;
-        let provider = provider(&url);
+        let provider = provider(&server.url);
 
         for _ in 0..2 {
             let request = crate::deferred::tests::request("openrouter:openai/gpt-6.3-astra");
@@ -943,7 +864,7 @@ mod tests {
             assert!(matches!(events.last(), Some(Ok(StreamEvent::Finished(_)))));
         }
 
-        let captured = server.await.unwrap();
+        let captured = server.requests().await;
         let listed = |body: &Value| -> Vec<String> {
             body["tools"][0]["tools"]
                 .as_array()
@@ -952,8 +873,8 @@ mod tests {
                 .map(|tool| tool["name"].as_str().unwrap().to_owned())
                 .collect()
         };
-        assert_eq!(listed(&captured[0].1), ["read", "tool_search"]);
-        for (_, body) in &captured[1..] {
+        assert_eq!(listed(&captured[0].body), ["read", "tool_search"]);
+        for Request { body, .. } in &captured[1..] {
             assert_eq!(listed(body), ["read", "tool_search", "docs", "mail"]);
             assert!(!body["input"].to_string().contains("additional_tools"));
         }
@@ -972,12 +893,12 @@ mod tests {
             "provider_name": "OpenAI"
         }})
         .to_string();
-        let (url, server) = scripted_server(vec![
+        let server = serve(vec![
             (200, "text/event-stream", interrupted_stream.into()),
             (200, "application/json", invoice),
         ])
         .await;
-        let provider = provider(&url);
+        let provider = provider(&server.url);
         let req = request("openai/gpt-6.3-astra", vec![Message::user("hello")]);
         let events = provider.complete(req).collect::<Vec<_>>().await;
         let usage = events.iter().find_map(|event| match event {
@@ -992,10 +913,10 @@ mod tests {
         assert_eq!(usage.completion_tokens, 8);
         assert!(events.last().unwrap().is_err());
 
-        let captured = server.await.unwrap();
+        let captured = server.requests().await;
         assert!(
             captured[1]
-                .0
+                .line
                 .starts_with("GET /generation?id=gen-example-1 ")
         );
     }
@@ -1003,7 +924,7 @@ mod tests {
     #[tokio::test]
     async fn openai_with_unsupported_responses_option_falls_back_to_chat_completions() {
         let chat_stream = "data: {\"choices\":[{\"delta\":{\"content\":\"from-chat\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-        let endpoint = http_endpoint(200, "text/event-stream", chat_stream.into()).await;
+        let endpoint = serve_one(200, "text/event-stream", chat_stream.into()).await;
         let provider = provider(&endpoint.url);
         let mut req = request("openai/gpt-6.3-astra", vec![Message::user("hello")]);
         req.sampling.top_k = Some(40);
@@ -1011,7 +932,7 @@ mod tests {
         assert!(events.iter().any(
             |event| matches!(event, Ok(StreamEvent::ContentDelta(text)) if text == "from-chat")
         ));
-        let captured = endpoint.request.await.unwrap();
+        let captured = endpoint.request().await;
         assert!(
             captured
                 .headers
@@ -1034,12 +955,12 @@ mod tests {
         );
         let turn2 = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n\
             data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
-        let (url, server) = scripted_server(vec![
+        let server = serve(vec![
             (200, "text/event-stream", turn1),
             (200, "text/event-stream", turn2.into()),
         ])
         .await;
-        let provider = provider(&url);
+        let provider = provider(&server.url);
         let mut req1 = request("openai/gpt-6.3-astra", vec![Message::user("lookup test")])
             .with_reasoning_summary(ReasoningSummary::Detailed);
         req1.reasoning = ReasoningLevel::Medium;
@@ -1074,14 +995,14 @@ mod tests {
             Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
         ));
 
-        let captured = server.await.unwrap();
-        assert_eq!(captured[0].1["reasoning"]["summary"], "detailed");
-        assert_eq!(captured[1].1["reasoning"]["summary"], "concise");
+        let captured = server.requests().await;
+        assert_eq!(captured[0].body["reasoning"]["summary"], "detailed");
+        assert_eq!(captured[1].body["reasoning"]["summary"], "concise");
         assert_eq!(
-            &captured[1].1["input"].as_array().unwrap()[1..3],
+            &captured[1].body["input"].as_array().unwrap()[1..3],
             output.as_array().unwrap()
         );
-        assert_eq!(captured[1].1["input"][3]["type"], "function_call_output");
-        assert_eq!(captured[1].1["input"][3]["call_id"], "call_1");
+        assert_eq!(captured[1].body["input"][3]["type"], "function_call_output");
+        assert_eq!(captured[1].body["input"][3]["call_id"], "call_1");
     }
 }

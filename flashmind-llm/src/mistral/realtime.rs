@@ -11,7 +11,6 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
@@ -24,12 +23,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsConnector;
 use url::Url;
-use yawc::{Frame, HttpRequestBuilder, OpCode, Options, TcpWebSocket, WebSocket};
+use yawc::{Frame, HttpRequestBuilder, OpCode, TcpWebSocket};
 
 use crate::http::send_websocket_messages;
-use crate::http::websocket_tls_config;
+use crate::websocket::{self, CLOSE_TIMEOUT, HANDSHAKE_TIMEOUT, describe_close};
 
 /// Sample rate of the audio the caller pushes.
 pub const REALTIME_SAMPLE_RATE: u32 = 16_000;
@@ -40,8 +38,6 @@ const MAX_APPEND_BYTES: usize = 262_144;
 const AUDIO_QUEUE: usize = 64;
 /// Events queued between the socket and the caller.
 const EVENT_QUEUE: usize = 256;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Settings for a realtime transcription session.
 #[derive(Debug, Clone)]
@@ -382,14 +378,8 @@ pub(super) async fn connect(
         .context("the Mistral API key is not a valid header value")?;
     auth.set_sensitive(true);
 
-    let connect = WebSocket::connect(url)
-        .with_connector(TlsConnector::from(websocket_tls_config()))
-        .with_options(socket_options())
-        .with_request(HttpRequestBuilder::new().header(AUTHORIZATION, auth));
-    let mut socket = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
-        .await
-        .context("timed out connecting to Mistral realtime transcription")?
-        .context("connecting to Mistral realtime transcription")?;
+    let upgrade = HttpRequestBuilder::new().header(AUTHORIZATION, auth);
+    let mut socket = websocket::connect(url, upgrade, "Mistral realtime transcription").await?;
 
     let request_id = tokio::time::timeout(HANDSHAKE_TIMEOUT, wait_for_session(&mut socket))
         .await
@@ -415,13 +405,6 @@ pub(super) async fn connect(
     })
 }
 
-/// Socket settings: fast permessage-deflate, and no Nagle delay on audio.
-fn socket_options() -> Options {
-    Options::default()
-        .with_low_latency_compression()
-        .with_no_delay()
-}
-
 /// Read until `session.created` and return its request ID.
 async fn wait_for_session(socket: &mut TcpWebSocket) -> anyhow::Result<String> {
     loop {
@@ -441,16 +424,6 @@ async fn wait_for_session(socket: &mut TcpWebSocket) -> anyhow::Result<String> {
             ),
             _ => {}
         }
-    }
-}
-
-fn describe_close(frame: &Frame) -> String {
-    let code = frame
-        .close_code()
-        .map_or_else(|| "no code".to_owned(), |code| format!("{code:?}"));
-    match frame.close_reason() {
-        Ok(Some(reason)) if !reason.is_empty() => format!("{code}, {reason}"),
-        _ => code,
     }
 }
 
@@ -545,9 +518,10 @@ mod tests {
     use serde_json::json;
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
-    use yawc::UpgradeFut;
+    use yawc::{UpgradeFut, WebSocket};
 
     use crate::MistralProvider;
+    use crate::websocket::socket_options;
 
     fn json(text: &str) -> Value {
         serde_json::from_str(text).unwrap()

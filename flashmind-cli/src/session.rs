@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
 use async_trait::async_trait;
@@ -12,8 +13,11 @@ use flashmind_core::{
 use flashmind_memory::session::{
     SessionEntry, SessionEntryKind, SessionStore, SessionSummary, SessionWriter,
 };
-use flashmind_types::{AgentEvent, Model, SessionId};
+use flashmind_types::llm::TokenUsage;
+use flashmind_types::{AgentEvent, Model, SessionId, SessionUsage};
+use rust_decimal::Decimal;
 
+use crate::lock;
 use crate::paths::data_dir;
 
 pub(crate) async fn open_session_directory(directory: PathBuf) -> Result<SessionStore> {
@@ -101,8 +105,7 @@ impl ChildSaver {
 
     /// Agents spawned from now on belong to `parent`, saved in `store`.
     pub(crate) fn follow(&self, store: &SessionStore, parent: &str) {
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) =
-            (store.clone(), parent.to_owned());
+        *lock(&self.current) = (store.clone(), parent.to_owned());
     }
 
     fn key(id: uuid::Uuid) -> String {
@@ -110,7 +113,7 @@ impl ChildSaver {
     }
 
     fn home(&self, id: uuid::Uuid) -> Result<(SessionStore, Option<Arc<SessionWriter>>)> {
-        let homes = self.homes.lock().unwrap_or_else(|e| e.into_inner());
+        let homes = lock(&self.homes);
         let home = homes.get(&id).context("the agent was not opened")?;
         Ok((home.store.clone(), home.writer.clone()))
     }
@@ -120,11 +123,7 @@ impl ChildSaver {
 impl ChildTranscripts for ChildSaver {
     async fn opened(&self, child: &ChildInfo<'_>) -> Result<()> {
         let key = Self::key(child.id);
-        let (store, parent) = self
-            .current
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (store, parent) = lock(&self.current).clone();
         let title: String = child.name.map_or_else(
             || {
                 child
@@ -148,10 +147,7 @@ impl ChildTranscripts for ChildSaver {
                 child.working_dir.and_then(Path::to_str),
             )
             .await?;
-        self.homes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(child.id, Home { store, writer });
+        lock(&self.homes).insert(child.id, Home { store, writer });
 
         Ok(())
     }
@@ -162,10 +158,7 @@ impl ChildTranscripts for ChildSaver {
     }
 
     fn closed(&self, id: uuid::Uuid) {
-        self.homes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
+        lock(&self.homes).remove(&id);
     }
 
     async fn append(&self, id: uuid::Uuid, entries: &[ConversationEntry]) -> Result<()> {
@@ -262,6 +255,12 @@ pub fn conv_to_session(entry: &ConversationEntry, chat_key: &str, turn_index: i6
     }
 }
 
+/// A field of the entry's metadata, or `None` when it is absent or not a `T`.
+fn metadata<T: DeserializeOwned>(entry: &SessionEntry, field: &str) -> Option<T> {
+    let value = entry.metadata.as_ref()?.get(field)?;
+    serde_json::from_value(value.clone()).ok()
+}
+
 pub fn session_to_conv(entry: &SessionEntry) -> ConversationEntry {
     let ts = chrono::DateTime::from_timestamp(entry.created_at, 0).unwrap_or_else(chrono::Utc::now);
 
@@ -274,55 +273,23 @@ pub fn session_to_conv(entry: &SessionEntry) -> ConversationEntry {
         },
         SessionEntryKind::User => EntryKind::User {
             content: entry.content.clone(),
-            parts: entry
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("parts"))
-                .and_then(|p| serde_json::from_value(p.clone()).ok()),
+            parts: metadata(entry, "parts"),
         },
-        SessionEntryKind::Assistant => {
-            let tool_calls = entry
+        SessionEntryKind::Assistant => EntryKind::Assistant {
+            content: entry.content.clone(),
+            tool_calls: entry
                 .tool_calls
                 .as_ref()
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
-            let reasoning = entry
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("reasoning"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            EntryKind::Assistant {
-                content: entry.content.clone(),
-                tool_calls,
-                reasoning,
-                reasoning_details: entry
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.get("reasoning_details"))
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default(),
-                reasoning_model: entry
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.get("reasoning_model"))
-                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
-                reasoning_prefix: entry
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("reasoning_prefix"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned),
-            }
-        }
+                .and_then(|calls| serde_json::from_value(calls.clone()).ok()),
+            reasoning: metadata(entry, "reasoning"),
+            reasoning_details: metadata(entry, "reasoning_details").unwrap_or_default(),
+            reasoning_model: metadata(entry, "reasoning_model"),
+            reasoning_prefix: metadata(entry, "reasoning_prefix"),
+        },
         SessionEntryKind::Tool => EntryKind::Tool {
             call_id: entry.tool_call_id.clone().unwrap_or_default(),
             output: entry.content.clone(),
-            parts: entry
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("parts"))
-                .and_then(|p| serde_json::from_value(p.clone()).ok())
-                .unwrap_or_default(),
+            parts: metadata(entry, "parts").unwrap_or_default(),
         },
     };
 
@@ -440,6 +407,20 @@ pub(crate) fn undone_lines(
     )
 }
 
+/// The entry of a transcript line that compactions and rewinds count.
+fn counted(line: &SessionEntry) -> Option<ConversationEntry> {
+    let skipped = match &line.entry_kind {
+        SessionEntryKind::SystemPrompt => true,
+        SessionEntryKind::Developer { tag: Some(tag) } => tag == SYSTEM_INSTRUCTIONS_TAG,
+        _ => false,
+    };
+    if skipped {
+        return None;
+    }
+    let entry = session_to_conv(line);
+    (entry.persists() && !entry.is_interaction_mode()).then_some(entry)
+}
+
 /// Which of the lines, each with a name of its own, a rewind undid.
 fn undone_by<K: Copy + Eq + std::hash::Hash>(
     lines: impl Iterator<Item = Result<(K, SessionEntry)>>,
@@ -448,18 +429,9 @@ fn undone_by<K: Copy + Eq + std::hash::Hash>(
     let mut undone = HashSet::new();
     for line in lines {
         let (name, line) = line?;
-        let counted = match &line.entry_kind {
-            SessionEntryKind::SystemPrompt => false,
-            SessionEntryKind::Developer { tag: Some(tag) } => tag != SYSTEM_INSTRUCTIONS_TAG,
-            _ => true,
+        let Some(entry) = counted(&line) else {
+            continue;
         };
-        if !counted {
-            continue;
-        }
-        let entry = session_to_conv(&line);
-        if !entry.persists() || entry.is_interaction_mode() {
-            continue;
-        }
         undone.extend(Line::of(&entry).apply(&mut window, name));
     }
     Ok(undone)
@@ -472,12 +444,7 @@ impl Restore {
                 self.system_time
                     .get_or_insert_with(|| session_to_conv(line).timestamp);
                 // Sessions saved by older versions kept them here.
-                if let Some(old) = line
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get(SYSTEM_INSTRUCTIONS_TAG))
-                    .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
-                {
+                if let Some(old) = metadata(line, SYSTEM_INSTRUCTIONS_TAG) {
                     self.additions = old;
                 }
             }
@@ -525,26 +492,18 @@ impl Restore {
         self.mode_at = self.mode_at.map(|at| at.min(self.active.len()));
     }
 
-    pub(crate) fn finish(self, system_prompt: &str) -> Loaded {
+    pub(crate) fn finish(mut self, system_prompt: &str) -> Loaded {
         let mut conversation = Conversation::new();
         let mut system = ConversationEntry::system(system_prompt);
         if let Some(time) = self.system_time {
             system.timestamp = time;
         }
         conversation.add(system);
-        let mut mode = self.mode.zip(self.mode_at);
-        for (index, entry) in self.active.into_iter().enumerate() {
-            if mode.as_ref().is_some_and(|(_, at)| *at == index) {
-                conversation.add(
-                    mode.take()
-                        .map(|(mode, _)| mode)
-                        .unwrap_or_else(|| unreachable!()),
-                );
-            }
-            conversation.add(entry);
+        if let Some((mode, at)) = self.mode.zip(self.mode_at) {
+            self.active.insert(at, mode);
         }
-        if let Some((mode, _)) = mode {
-            conversation.add(mode);
+        for entry in self.active {
+            conversation.add(entry);
         }
         // What is loaded is saved. Answers added below are not.
         conversation.track_saves();
@@ -575,7 +534,7 @@ pub(crate) async fn export_transcript(store: &SessionStore, chat_key: &str) -> R
             }
             let entry = session_to_conv(&line);
             if entry.persists() && entry.kept().is_none() && entry.rewound().is_none() {
-                crate::interactive::export_entry(&mut output, &entry);
+                export_entry(&mut output, &entry);
             }
         }
         Ok(output)
@@ -612,21 +571,27 @@ pub(crate) fn skill_entry(content: &str) -> Option<(String, String)> {
     Some((name.to_owned(), body.to_owned()))
 }
 
+/// The entry that carries the instructions of an invoked skill, which
+/// [`skill_entry`] reads back.
+pub(crate) fn skill_message(name: &str, body: &str) -> ConversationEntry {
+    ConversationEntry::system_message(format!("<skill name=\"{name}\">\n{body}\n</skill>"))
+}
+
+/// The user's message for a skill invoked with `args`.
+pub(crate) fn skill_prompt(name: &str, args: &str) -> String {
+    match args.trim() {
+        "" => format!("Run the /{name} skill."),
+        args => args.to_owned(),
+    }
+}
+
 fn is_skill(entry: &ConversationEntry) -> bool {
     matches!(&entry.kind, EntryKind::Developer { content, tag: None, .. } if skill_entry(content).is_some())
 }
 
 /// The entry a transcript line shows, if it is one that counts.
 fn shown(line: &SessionEntry) -> Option<ConversationEntry> {
-    if matches!(&line.entry_kind, SessionEntryKind::SystemPrompt) {
-        return None;
-    }
-    if matches!(&line.entry_kind, SessionEntryKind::Developer { tag: Some(tag) } if tag == SYSTEM_INSTRUCTIONS_TAG)
-    {
-        return None;
-    }
-    let entry = session_to_conv(line);
-    (entry.persists() && entry.rewound().is_none() && !entry.is_interaction_mode()).then_some(entry)
+    counted(line).filter(|entry| entry.rewound().is_none())
 }
 
 /// Which lines of a transcript a rewind undid, by where they start. They are
@@ -770,6 +735,24 @@ pub(crate) fn read_page(
     })
 }
 
+/// How many entries of each kind `conversation` holds.
+pub(crate) fn entry_counts(conversation: &Conversation) -> [(&'static str, usize); 5] {
+    let count = |is: fn(&ConversationEntry) -> bool| {
+        conversation
+            .entries()
+            .iter()
+            .filter(|entry| is(entry))
+            .count()
+    };
+    [
+        ("system", count(ConversationEntry::is_system)),
+        ("user", count(ConversationEntry::is_user)),
+        ("assistant", count(ConversationEntry::is_assistant)),
+        ("tool", count(ConversationEntry::is_tool)),
+        ("developer", count(ConversationEntry::is_developer)),
+    ]
+}
+
 /// Read a transcript line by line into the conversation that continues it.
 pub(crate) async fn load_session(
     store: &SessionStore,
@@ -846,27 +829,14 @@ pub(crate) fn answer_open_tool_calls(conversation: &mut Conversation, output: &s
 }
 
 /// Append what the conversation has not saved yet to its transcript. The
-/// entries stay queued if the write fails.
-pub async fn append_unsaved(
+/// entries stay queued if the write fails. Returns where in the transcript
+/// they start, or `None` if there was nothing to save.
+pub(crate) async fn append_unsaved(
     store: &SessionStore,
     chat_key: &str,
     conversation: &mut Conversation,
-    writer: Option<Arc<SessionWriter>>,
-) -> Result<()> {
-    append_unsaved_offset(store, chat_key, conversation, writer)
-        .await
-        .map(drop)
-}
-
-/// Like [`append_unsaved`], returning where in the transcript the entries
-/// start, or `None` if there was nothing to save.
-pub(crate) async fn append_unsaved_offset(
-    store: &SessionStore,
-    chat_key: &str,
-    conversation: &mut Conversation,
-    writer: Option<Arc<SessionWriter>>,
 ) -> Result<Option<u64>> {
-    append_unsaved_after(store, chat_key, conversation, writer, Vec::new()).await
+    append_unsaved_after(store, chat_key, conversation, None, Vec::new()).await
 }
 
 /// Like [`append_unsaved`], with lines of the session that are not part of
@@ -929,6 +899,57 @@ fn format_session_age_at(unix_ts: i64, now: chrono::DateTime<chrono::Utc>) -> St
     }
 }
 
+/// Running cost saved with a session, stored as a decimal string.
+pub(crate) fn summary_cost(s: &SessionSummary) -> Option<Decimal> {
+    s.total_cost.as_deref().and_then(|c| c.parse().ok())
+}
+
+pub(crate) fn summary_totals(summary: &SessionSummary) -> SessionUsage {
+    summary.total_usage.clone().unwrap_or_else(|| SessionUsage {
+        total_cost: summary_cost(summary).unwrap_or_default(),
+        tokens_unknown: true,
+        cost_unknown: summary_cost(summary).is_none(),
+        ..Default::default()
+    })
+}
+
+/// Last token usage saved with a session, stored as JSON.
+pub(crate) fn summary_usage(s: &SessionSummary) -> Option<TokenUsage> {
+    s.last_usage
+        .as_deref()
+        .and_then(|u| serde_json::from_str(u).ok())
+}
+
+/// Add one entry to a markdown export.
+pub(crate) fn export_entry(output: &mut String, entry: &ConversationEntry) {
+    match &entry.kind {
+        EntryKind::SystemPrompt(s) => {
+            output.push_str("## System Prompt\n\n");
+            output.push_str(s);
+            output.push_str("\n\n---\n\n");
+        }
+        EntryKind::User { content, .. } => {
+            output.push_str("## User\n\n");
+            output.push_str(content);
+            output.push_str("\n\n");
+        }
+        EntryKind::Assistant { content, .. } => {
+            output.push_str("## Assistant\n\n");
+            output.push_str(content);
+            output.push_str("\n\n");
+        }
+        EntryKind::Tool {
+            call_id, output: o, ..
+        } => {
+            output.push_str(&format!("### Tool Result ({call_id})\n\n```\n{o}\n```\n\n"));
+        }
+        EntryKind::Developer { content, tag, .. } => {
+            let tag_str = tag.as_deref().unwrap_or("developer");
+            output.push_str(&format!("### {tag_str}\n\n{content}\n\n"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,7 +961,7 @@ mod tests {
         let store = SessionStore::open(dir.path()).unwrap();
         let mut parent = new_conversation("system");
         parent.add(ConversationEntry::user("delegate this"));
-        append_unsaved(&store, "session_parent", &mut parent, None)
+        append_unsaved(&store, "session_parent", &mut parent)
             .await
             .unwrap();
         let saver = ChildSaver::new(store.clone(), "session_parent");
@@ -1003,7 +1024,7 @@ mod tests {
         let store = open_ephemeral_store().await.unwrap();
         let mut conversation = new_conversation("Instructions");
         conversation.add(ConversationEntry::user("Private prompt"));
-        append_unsaved(&store, "example", &mut conversation, None)
+        append_unsaved(&store, "example", &mut conversation)
             .await
             .unwrap();
         assert_eq!(store.list_sessions().await.unwrap().len(), 1);
@@ -1030,7 +1051,7 @@ mod tests {
             None,
         ));
         conversation.add(ConversationEntry::tool("completed", "Saved result."));
-        append_unsaved(&store, key, &mut conversation, None)
+        append_unsaved(&store, key, &mut conversation)
             .await
             .unwrap();
 
@@ -1042,9 +1063,7 @@ mod tests {
             restored.entries()[4].content(),
             "The previous session ended before this tool result was saved."
         );
-        append_unsaved(&store, key, &mut restored, None)
-            .await
-            .unwrap();
+        append_unsaved(&store, key, &mut restored).await.unwrap();
         let replayed = load_conversation_from(&store, key, "Example instructions.")
             .await
             .unwrap();
@@ -1119,7 +1138,7 @@ mod tests {
             let expected = conversation.to_messages_for_model(&model)[1]
                 .reasoning_details
                 .clone();
-            append_unsaved(&store, "example", &mut conversation, None)
+            append_unsaved(&store, "example", &mut conversation)
                 .await
                 .unwrap();
             drop(store);
@@ -1194,7 +1213,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        append_unsaved(&store, "example", &mut conversation, None)
+        append_unsaved(&store, "example", &mut conversation)
             .await
             .unwrap();
         drop(store);
@@ -1265,7 +1284,7 @@ mod tests {
         let mut conversation = new_conversation("Example instructions.");
         conversation.add(ConversationEntry::user("Example question."));
         conversation.add(original.clone());
-        append_unsaved(&store, "example", &mut conversation, None)
+        append_unsaved(&store, "example", &mut conversation)
             .await
             .unwrap();
         drop(store);
@@ -1308,7 +1327,7 @@ mod tests {
         let mut conversation = new_conversation("Example instructions.");
         conversation.set_interaction_mode(InteractionMode::Read);
         conversation.add(ConversationEntry::user("Example question."));
-        append_unsaved(&store, "example", &mut conversation, None)
+        append_unsaved(&store, "example", &mut conversation)
             .await
             .unwrap();
         drop(store);
@@ -1344,7 +1363,7 @@ mod tests {
                 data: "aW1hZ2U=".into(),
             }],
         ));
-        append_unsaved(&store, "example", &mut conversation, None)
+        append_unsaved(&store, "example", &mut conversation)
             .await
             .unwrap();
         drop(store);
@@ -1395,7 +1414,7 @@ mod tests {
             let mut conversation = Conversation::new();
             conversation.track_saves();
             conversation.add(ConversationEntry::user("Example task"));
-            append_unsaved(&store, "example-session", &mut conversation, None)
+            append_unsaved(&store, "example-session", &mut conversation)
                 .await
                 .unwrap();
             store
@@ -1437,7 +1456,7 @@ mod tests {
         for turn in 0..3 {
             conversation.add(ConversationEntry::user(format!("question {turn}")));
             conversation.add(ConversationEntry::assistant(format!("answer {turn}")));
-            append_unsaved(&store, "example", &mut conversation, None)
+            append_unsaved(&store, "example", &mut conversation)
                 .await
                 .unwrap();
             let files: Vec<_> = std::fs::read_dir(&database)
@@ -1452,7 +1471,7 @@ mod tests {
             assert!(pair[1].starts_with(&pair[0]));
         }
         // A save with nothing new writes nothing.
-        append_unsaved(&store, "example", &mut conversation, None)
+        append_unsaved(&store, "example", &mut conversation)
             .await
             .unwrap();
 
@@ -1462,7 +1481,7 @@ mod tests {
         assert_eq!(restored.entries().len(), conversation.entries().len());
         assert!(restored.take_unsaved().is_empty());
         restored.add(ConversationEntry::user("question 3"));
-        append_unsaved(&store, "example", &mut restored, None)
+        append_unsaved(&store, "example", &mut restored)
             .await
             .unwrap();
         let lines = store.load("example").await.unwrap();

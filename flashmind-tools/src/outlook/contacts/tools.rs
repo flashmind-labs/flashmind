@@ -311,36 +311,13 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
-    #[test]
-    fn outlook_list_contacts_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListContactsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListContactsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
 
     #[test]
-    fn outlook_get_contact_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"contact_id": "sample"});
-        assert!(serde_json::from_value::<super::GetContactArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetContactArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn outlook_create_contact_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"given_name": "sample"});
-        assert!(serde_json::from_value::<super::CreateContactArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateContactArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListContactsArgs>(json!({}));
+        assert_rejects_unknown::<GetContactArgs>(json!({"contact_id": "sample"}));
+        assert_rejects_unknown::<CreateContactArgs>(json!({"given_name": "sample"}));
     }
 }

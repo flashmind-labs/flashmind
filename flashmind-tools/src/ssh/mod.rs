@@ -93,13 +93,7 @@ impl SshSessionManager {
 
     /// Store a handle under `id`.
     pub fn insert(&self, id: String, handle: russh::client::Handle<SshHandler>) {
-        self.sessions.insert(
-            id,
-            SshSession {
-                handle: Arc::new(handle),
-                profile: None,
-            },
-        );
+        self.insert_with_profile(id, None, handle);
     }
 
     /// Retrieve a session handle.
@@ -107,17 +101,17 @@ impl SshSessionManager {
         self.sessions.get(id).map(|r| Arc::clone(&r.handle))
     }
 
-    pub(crate) fn insert_for_profile(
+    pub(crate) fn insert_with_profile(
         &self,
         id: String,
-        profile: String,
+        profile: Option<String>,
         handle: russh::client::Handle<SshHandler>,
     ) {
         self.sessions.insert(
             id,
             SshSession {
                 handle: Arc::new(handle),
-                profile: Some(profile),
+                profile,
             },
         );
     }

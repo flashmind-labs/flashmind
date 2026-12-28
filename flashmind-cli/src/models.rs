@@ -6,8 +6,7 @@ use flashmind_tools::{ToolBuilder, list_models::list_models};
 use flashmind_types::{ApiKey, ModelCategory, ModelInfo, Provider, ProviderRegistry};
 
 use crate::config::Config;
-use crate::interactive::configured_providers;
-use crate::provider::build_provider;
+use crate::provider::{build_provider, configured_providers};
 
 /// What a listed model's output has to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]

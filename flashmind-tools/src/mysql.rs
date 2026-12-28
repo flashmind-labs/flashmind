@@ -7,8 +7,6 @@
 use async_trait::async_trait;
 use mysql_async::prelude::*;
 use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
 use tracing::debug;
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
@@ -24,10 +22,6 @@ pub struct MysqlConfig {
     /// MySQL connection URL, e.g. `mysql://user:pass@host:port/dbname`.
     pub connection_string: String,
 }
-
-// ---------------------------------------------------------------------------
-// Args
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Value conversion
@@ -188,20 +182,8 @@ impl Tool for MysqlQueryTool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn mysql_query_args_rejects_unknown_fields() {
-        let error =
-            serde_json::from_value::<db_common::QueryArgs>(json!({"unexpected_parameter": true}))
-                .err()
-                .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown field `unexpected_parameter`")
-        );
-    }
-
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_value_to_string_null() {

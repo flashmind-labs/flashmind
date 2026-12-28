@@ -21,7 +21,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
 use crate::deferred::Native;
-use crate::http::send_stream_with_retry;
+use crate::http::{error_body, error_stream, send_stream_with_retry};
 use crate::sse::{StreamWatchdog, stream_timeouts_for_model};
 
 /// Supplies an authorization token, refreshing it when necessary.
@@ -38,6 +38,17 @@ pub struct ResponsesProvider {
     api_provider: Option<Arc<dyn LlmProvider>>,
     /// Set once the endpoint refuses tools placed inside the conversation.
     lists_loaded_tools: Arc<AtomicBool>,
+}
+
+/// What every model of a ChatGPT plan can do.
+fn plan_capabilities() -> ModelCapabilities {
+    ModelCapabilities {
+        tool_calling: true,
+        images: true,
+        documents: true,
+        reasoning: true,
+        ..Default::default()
+    }
 }
 
 struct ApiKeyToken(SecretString);
@@ -88,13 +99,7 @@ impl LlmProvider for ResponsesProvider {
     async fn capabilities(&self, model: &Model) -> ModelCapabilities {
         match &self.api_provider {
             Some(provider) => provider.capabilities(model).await,
-            None => ModelCapabilities {
-                tool_calling: true,
-                images: true,
-                documents: true,
-                reasoning: true,
-                ..Default::default()
-            },
+            None => plan_capabilities(),
         }
     }
 
@@ -115,13 +120,7 @@ impl LlmProvider for ResponsesProvider {
             .json()
             .await
             .ok()?;
-        let capabilities = ModelCapabilities {
-            tool_calling: true,
-            images: true,
-            documents: true,
-            reasoning: true,
-            ..Default::default()
-        };
+        let capabilities = plan_capabilities();
         Some(
             response
                 .get("models")?
@@ -159,11 +158,9 @@ impl LlmProvider for ResponsesProvider {
             && requires_chat_completions(&request)
         {
             if has_compaction_checkpoint(&request) {
-                return Box::pin(futures_util::stream::once(async {
-                    Err(anyhow::anyhow!(
-                        "Chat Completions cannot replay a Responses checkpoint; restore the original transcript"
-                    ))
-                }));
+                return error_stream(anyhow::anyhow!(
+                    "Chat Completions cannot replay a Responses checkpoint; restore the original transcript"
+                ));
             }
             return provider.complete(request);
         }
@@ -196,11 +193,7 @@ impl LlmProvider for ResponsesProvider {
                 if status.is_success() {
                     break response;
                 }
-                let text = tokio::time::timeout(idle_timeout, response.text())
-                    .await
-                    .ok()
-                    .and_then(|res| res.ok())
-                    .unwrap_or_default();
+                let text = error_body(response, idle_timeout).await.unwrap_or_default();
                 if refuses_loaded_tools(status, &text) && list_loaded_tools(&mut body) {
                     tracing::debug!(model = %request.model, "Endpoint takes loaded tools only in the tool list; retrying");
                     lists_loaded_tools.store(true, Ordering::Relaxed);
@@ -383,16 +376,7 @@ impl ReasoningSegmentTracker {
             let leading = delta.bytes().take_while(|&b| b == b'\n').count().min(2) as u8;
             let needed = 2u8.saturating_sub(self.trailing_newlines.saturating_add(leading));
             self.need_separator = false;
-            if needed == 0 {
-                delta.to_owned()
-            } else {
-                let mut out = String::with_capacity(delta.len() + needed as usize);
-                for _ in 0..needed {
-                    out.push('\n');
-                }
-                out.push_str(delta);
-                out
-            }
+            format!("{}{delta}", "\n".repeat(needed.into()))
         } else {
             delta.to_owned()
         };
@@ -665,10 +649,9 @@ fn completed_reasoning(event: &Value, items: &BTreeMap<u64, Value>) -> Option<Re
 }
 
 fn unsupported(operation: &str) -> CompletionStream {
-    let message = format!("ChatGPT plan provider does not support {operation}");
-    Box::pin(futures_util::stream::once(async move {
-        Err(anyhow::anyhow!(message))
-    }))
+    error_stream(anyhow::anyhow!(
+        "ChatGPT plan provider does not support {operation}"
+    ))
 }
 
 /// Sampling and limit fields that API-key routes accept but plan routes reject.
@@ -880,10 +863,8 @@ pub(crate) fn build_request_with_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::serve_one;
     use flashmind_types::{CompletionRequest, Message, ToolCall, ToolDefinition};
-    use std::net::Ipv4Addr;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     #[test]
     fn usage_reports_reasoning_tokens() {
@@ -950,7 +931,7 @@ mod tests {
             {"type":"compaction","id":"cmp_example","encrypted_content":"opaque","extra":"keep"},
             {"type":"message","role":"assistant","content":[{"type":"output_text","text":"retained answer","annotations":[]}]}
         ]);
-        let endpoint = crate::sse::tests::http_endpoint(
+        let endpoint = serve_one(
             200,
             "application/json",
             json!({
@@ -960,7 +941,7 @@ mod tests {
         )
         .await;
         let mut provider = ResponsesProvider::new(Arc::new(TestToken));
-        provider.base_url = endpoint.url;
+        provider.base_url = endpoint.url.clone();
         let request = CompletionRequest::new(
             "openai:example-model".parse().unwrap(),
             vec![
@@ -975,8 +956,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(compacted.usage.total_tokens, 15);
-        let captured = endpoint.request.await.unwrap();
-        assert!(captured.headers.starts_with("POST /responses/compact "));
+        let captured = endpoint.request().await;
+        assert!(captured.line.starts_with("POST /responses/compact "));
         assert_eq!(
             captured.body["instructions"],
             "original instructions\n\nretain pending work"
@@ -1004,10 +985,9 @@ mod tests {
     #[tokio::test]
     async fn native_compaction_declines_unsupported_routes_and_preserves_real_errors() {
         for status in [400, 404, 501, 401, 500] {
-            let endpoint =
-                crate::sse::tests::http_endpoint(status, "application/json", "{}".into()).await;
+            let endpoint = serve_one(status, "application/json", "{}".into()).await;
             let mut provider = ResponsesProvider::new(Arc::new(TestToken));
-            provider.base_url = endpoint.url;
+            provider.base_url = endpoint.url.clone();
             let request = CompletionRequest::new(
                 "openai:example-model".parse().unwrap(),
                 vec![Message::user("task")],
@@ -1018,7 +998,7 @@ mod tests {
             } else {
                 assert!(result.is_err());
             }
-            endpoint.request.await.unwrap();
+            endpoint.request().await;
         }
         assert!(
             parse_compaction(json!({"output":[{"type":"compaction","encrypted_content":""}]}))
@@ -1252,74 +1232,39 @@ mod tests {
 
     #[tokio::test]
     async fn lists_visible_models_for_the_plan() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let body = r#"{"models":[{"slug":"example-model","display_name":"Example","visibility":"list"},{"slug":"hidden-model","visibility":"hide"}]}"#;
+        let server = serve_one(200, "application/json", body.into()).await;
         let mut provider = ResponsesProvider::new(Arc::new(TestToken));
-        provider.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let server = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-            }
-            let headers = String::from_utf8(headers).unwrap();
-            assert!(headers.starts_with("GET /v1/models "));
-            assert!(
-                headers
-                    .to_ascii_lowercase()
-                    .contains("authorization: bearer example-token")
-            );
-            let body = r#"{"models":[{"slug":"example-model","display_name":"Example","visibility":"list"},{"slug":"hidden-model","visibility":"hide"}]}"#;
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-        };
-        let (models, ()) = tokio::join!(provider.list_models(), server);
-        let models = models.unwrap();
+        provider.base_url = format!("{}/v1", server.url);
+        let models = provider.list_models().await.unwrap();
+        let sent = server.request().await;
+        assert!(sent.line.starts_with("GET /v1/models "));
+        assert!(sent.headers.contains("authorization: bearer example-token"));
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "example-model");
     }
 
     #[tokio::test]
     async fn api_key_chat_uses_responses_and_preserves_generation_options() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let data = "data: {\"type\":\"response.completed\"}\n\n";
+        let server = serve_one(200, "text/event-stream", data.into()).await;
         let mut provider = ResponsesProvider::with_api_key("example-api-key", Arc::new(Fallback));
-        provider.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        provider.base_url = format!("{}/v1", server.url);
         let mut request = CompletionRequest::new(
             "openai:example-model".parse().unwrap(),
             vec![Message::user("hello")],
         );
         request.max_tokens = Some(64);
         request.sampling.temperature = Some(rust_decimal::Decimal::new(5, 1));
-        let server = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-            }
-            let headers = String::from_utf8(headers).unwrap();
-            assert!(headers.starts_with("POST /v1/responses "));
-            assert!(
-                headers
-                    .to_ascii_lowercase()
-                    .contains("authorization: bearer example-api-key")
-            );
-            let length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length: ")
-                        .map(str::to_owned)
-                })
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut bytes = vec![0; length];
-            socket.read_exact(&mut bytes).await.unwrap();
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["max_output_tokens"], 64);
-            assert_eq!(body["temperature"], 0.5);
-            let data = "data: {\"type\":\"response.completed\"}\n\n";
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).as_bytes()).await.unwrap();
-        };
-        let (events, ()) = tokio::join!(provider.complete(request).collect::<Vec<_>>(), server);
+        let events = provider.complete(request).collect::<Vec<_>>().await;
+        let sent = server.request().await;
+        assert!(sent.line.starts_with("POST /v1/responses "));
+        assert!(
+            sent.headers
+                .contains("authorization: bearer example-api-key")
+        );
+        assert_eq!(sent.body["max_output_tokens"], 64);
+        assert_eq!(sent.body["temperature"], 0.5);
         assert!(matches!(
             &events[0],
             Ok(StreamEvent::Finished(FinishReason::Stop))
@@ -1379,52 +1324,27 @@ mod tests {
     #[tokio::test]
     async fn streaming_requires_completed_event() {
         for completed in [false, true] {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let mut data =
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
+                    .to_string();
+            if completed {
+                data.push_str("data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"search\"}}\n\n");
+                data.push_str("data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"{}\"}\n\n");
+                data.push_str("data: {\"type\":\"response.completed\"}\n\n");
+            }
+            let server = serve_one(200, "text/event-stream", data).await;
             let mut provider = ResponsesProvider::new(Arc::new(TestToken));
-            provider.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            provider.base_url = format!("{}/v1", server.url);
             let request = CompletionRequest::new(
                 "openai:example-model".parse().unwrap(),
                 vec![Message::system("instructions"), Message::user("hello")],
             );
-            let server = async {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    headers.push(socket.read_u8().await.unwrap());
-                }
-                let headers = String::from_utf8(headers).unwrap();
-                assert!(headers.starts_with("POST /v1/responses "));
-                assert!(
-                    headers
-                        .to_ascii_lowercase()
-                        .contains("authorization: bearer example-token")
-                );
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(str::to_owned)
-                    })
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let mut bytes = vec![0; length];
-                socket.read_exact(&mut bytes).await.unwrap();
-                let body: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(body["input"][0]["role"], "developer");
-                assert!(body.get("max_output_tokens").is_none());
-                let mut data =
-                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"
-                        .to_string();
-                if completed {
-                    data.push_str("data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"search\"}}\n\n");
-                    data.push_str("data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"{}\"}\n\n");
-                    data.push_str("data: {\"type\":\"response.completed\"}\n\n");
-                }
-                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).as_bytes()).await.unwrap();
-            };
-            let (events, ()) = tokio::join!(provider.complete(request).collect::<Vec<_>>(), server);
+            let events = provider.complete(request).collect::<Vec<_>>().await;
+            let sent = server.request().await;
+            assert!(sent.line.starts_with("POST /v1/responses "));
+            assert!(sent.headers.contains("authorization: bearer example-token"));
+            assert_eq!(sent.body["input"][0]["role"], "developer");
+            assert!(sent.body.get("max_output_tokens").is_none());
             assert!(matches!(&events[0], Ok(StreamEvent::ContentDelta(text)) if text == "hello"));
             assert_eq!(events.last().unwrap().is_ok(), completed);
             if completed {

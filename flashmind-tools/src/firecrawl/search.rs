@@ -29,14 +29,6 @@ impl WebSearchTool {
             cache,
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String, cache: SearchCacheRef) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-            cache,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -44,35 +36,20 @@ impl WebSearchTool {
 struct SearchArgs {
     query: String,
     limit: Option<u64>,
-    #[serde(default)]
     category: Option<String>,
-    #[serde(default)]
     sources: Option<Vec<String>>,
-    #[serde(default)]
     location: Option<String>,
-    #[serde(default)]
     country: Option<String>,
-    #[serde(default)]
     include_domains: Option<Vec<String>>,
-    #[serde(default)]
     exclude_domains: Option<Vec<String>>,
-    #[serde(default)]
     tbs: Option<String>,
-    #[serde(default)]
     date_from: Option<String>,
-    #[serde(default)]
     date_to: Option<String>,
-    #[serde(default)]
     scrape: Option<bool>,
-    #[serde(default)]
     safe: Option<bool>,
-    #[serde(default)]
     ignore_invalid_urls: Option<bool>,
-    #[serde(default)]
     highlights: Option<bool>,
-    #[serde(default)]
     lane: Option<String>,
-    #[serde(default)]
     timeout: Option<u64>,
 }
 
@@ -80,9 +57,7 @@ struct SearchArgs {
 struct SearchResponse {
     #[serde(default)]
     success: bool,
-    #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
     warning: Option<String>,
     #[serde(default)]
     data: SearchData,
@@ -112,15 +87,10 @@ struct SearchResult {
     title: String,
     #[serde(default)]
     url: String,
-    #[serde(default)]
     description: Option<String>,
-    #[serde(default)]
     snippet: Option<String>,
-    #[serde(default)]
     markdown: Option<String>,
-    #[serde(default)]
     category: Option<String>,
-    #[serde(default)]
     date: Option<String>,
 }
 
@@ -421,44 +391,24 @@ impl FirecrawlDeveloperSearchTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeveloperSearchArgs {
     query: String,
-    #[serde(default)]
     k: Option<u64>,
-    #[serde(default)]
     types: Option<Vec<String>>,
-    #[serde(default)]
     repos: Option<Vec<String>>,
-    #[serde(default)]
     sources: Option<Vec<String>>,
-    #[serde(default)]
     skills: Option<String>,
-    #[serde(default)]
     passages: Option<u64>,
-    #[serde(default)]
     language: Option<String>,
-    #[serde(default)]
     topic: Option<String>,
-    #[serde(default)]
     license: Option<String>,
-    #[serde(default)]
     min_stars: Option<u64>,
-    #[serde(default)]
     max_stars: Option<u64>,
-    #[serde(default)]
     archived: Option<bool>,
-    #[serde(default)]
     fork: Option<bool>,
 }
 
@@ -482,7 +432,6 @@ struct DeveloperHit {
     id: String,
     #[serde(default)]
     url: String,
-    #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     passages: Vec<Value>,
@@ -556,10 +505,7 @@ impl Tool for FirecrawlDeveloperSearchTool {
         insert_opt(&mut body, "archived", args.archived);
         insert_opt(&mut body, "fork", args.fork);
 
-        let tags = Tags {
-            error: "firecrawl_developer_search",
-            log: "firecrawl_developer_search",
-        };
+        let tags = Tags::new("firecrawl_developer_search");
         let detail = format!("POST /search/developer query={}", args.query);
         let body_text = match self
             .api
@@ -652,32 +598,18 @@ impl FirecrawlGovSearchTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GovSearchArgs {
     query: String,
-    #[serde(default)]
     k: Option<u64>,
-    #[serde(default)]
     jurisdiction: Option<String>,
-    #[serde(default)]
     court: Option<String>,
-    #[serde(default)]
     court_type: Option<String>,
-    #[serde(default)]
     cites: Option<Value>,
-    #[serde(default)]
     domain: Option<String>,
-    #[serde(default)]
     sources: Option<Vec<String>>,
 }
 
@@ -685,7 +617,6 @@ struct GovSearchArgs {
 struct GovSearchResponse {
     #[serde(default)]
     success: bool,
-    #[serde(default)]
     warning: Option<String>,
     #[serde(default)]
     data: Value,
@@ -749,10 +680,7 @@ impl Tool for FirecrawlGovSearchTool {
             .unwrap_or_else(|| vec!["web".into(), "gov".into()]);
         body.insert("sources".into(), json!(sources_opt));
 
-        let tags = Tags {
-            error: "firecrawl_gov_search",
-            log: "firecrawl_gov_search",
-        };
+        let tags = Tags::new("firecrawl_gov_search");
         let detail = format!("POST /search/gov query={}", args.query);
         let body_text = match self
             .api
@@ -822,46 +750,25 @@ impl FirecrawlResearchTool {
             api: FirecrawlApi::new(api_key),
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn with_base_url(api_key: String, base_url: String) -> Self {
-        Self {
-            api: FirecrawlApi::with_base_url(api_key, base_url),
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResearchArgs {
     action: String,
-    #[serde(default)]
     query: Option<String>,
-    #[serde(default)]
     paper_id: Option<String>,
-    #[serde(default)]
     intent: Option<String>,
-    #[serde(default)]
     mode: Option<String>,
-    #[serde(default)]
     k: Option<u64>,
-    #[serde(default)]
     authors: Option<String>,
-    #[serde(default)]
     categories: Option<String>,
-    #[serde(default)]
     from: Option<String>,
-    #[serde(default)]
     to: Option<String>,
-    #[serde(default)]
     sort: Option<String>,
-    #[serde(default)]
     rerank: Option<bool>,
-    #[serde(default)]
     anchor: Option<String>,
-    #[serde(default)]
     protein: Option<String>,
-    #[serde(default)]
     organism: Option<String>,
 }
 
@@ -906,10 +813,7 @@ impl Tool for FirecrawlResearchTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: ResearchArgs = ctx.parse_args(self.name())?;
-        let tags = Tags {
-            error: "firecrawl_research",
-            log: "firecrawl_research",
-        };
+        let tags = Tags::new("firecrawl_research");
 
         let mut query: Vec<(&str, String)> = Vec::new();
         let path = match args.action.as_str() {
@@ -985,8 +889,7 @@ impl Tool for FirecrawlResearchTool {
             other => anyhow::bail!("firecrawl_research: unsupported action '{other}'"),
         };
 
-        let detail = format!("GET {path}");
-        let body_text = match self.api.get(&path, &query, tags, detail).await? {
+        let body_text = match self.api.get(&path, &query, tags).await? {
             Ok(text) => text,
             Err(msg) => return Ok(ToolResult::failure(ctx.tool_call_id, msg)),
         };
@@ -1072,7 +975,10 @@ mod tests {
         )])
         .await;
 
-        let tool = WebSearchTool::with_base_url("test-key".into(), server.base_url, test_cache());
+        let tool = WebSearchTool {
+            api: FirecrawlApi::with_base_url("test-key".into(), server.base_url),
+            cache: test_cache(),
+        };
         let res = crate::tests::execute_tool(
             &tool,
             "c1",
@@ -1128,7 +1034,9 @@ mod tests {
         )])
         .await;
 
-        let tool = FirecrawlDeveloperSearchTool::with_base_url("key".into(), server.base_url);
+        let tool = FirecrawlDeveloperSearchTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
         let res = crate::tests::execute_tool(
             &tool,
             "c1",
@@ -1160,7 +1068,9 @@ mod tests {
         )])
         .await;
 
-        let tool = FirecrawlGovSearchTool::with_base_url("key".into(), server.base_url);
+        let tool = FirecrawlGovSearchTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
         let res = crate::tests::execute_tool(
             &tool,
             "c1",
@@ -1190,7 +1100,9 @@ mod tests {
         ])
         .await;
 
-        let tool = FirecrawlResearchTool::with_base_url("key".into(), server.base_url);
+        let tool = FirecrawlResearchTool {
+            api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+        };
         let r1 = crate::tests::execute_tool(
             &tool,
             "c1",

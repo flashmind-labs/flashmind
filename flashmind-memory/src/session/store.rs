@@ -7,8 +7,9 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    iter::Enumerate,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 pub use super::types::SessionSummary;
@@ -240,21 +241,8 @@ impl SessionStore {
         let Backend::Files(dir) = &self.backend else {
             anyhow::bail!("SQLite import requires a persistent store");
         };
-        let dir = dir.clone();
-        let lock = tokio::task::spawn_blocking(move || -> Result<File> {
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(dir.join(".import.lock"))?;
-            file.lock()?;
-            Ok(file)
-        })
-        .await??;
-        let Backend::Files(dir) = &self.backend else {
-            unreachable!()
-        };
+        let lock_path = dir.join(".import.lock");
+        let lock = tokio::task::spawn_blocking(move || lock_file(&lock_path)).await??;
         let marker = dir.join(".sqlite-imported");
         if marker.exists() || !path.exists() {
             return Ok(());
@@ -354,11 +342,7 @@ impl SessionStore {
         let backend = self.backend.clone();
         let tails = self.tails.clone();
         tokio::task::spawn_blocking(move || match backend {
-            Backend::Memory(data) => action(
-                &mut *data
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("session lock poisoned"))?,
-            ),
+            Backend::Memory(data) => action(&mut *lock(&data, "session")?),
             Backend::Files(dir) => {
                 let _lock = lock_directory(&dir)?;
                 let mut sessions = read_sessions(&dir)?;
@@ -374,10 +358,7 @@ impl SessionStore {
                         fs::remove_file(session_path(&dir, key))?;
                     }
                     sync_directory(&dir)?;
-                    tails
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
-                        .clear();
+                    lock(&tails, "session tail")?.clear();
                 }
                 Ok(result)
             }
@@ -442,19 +423,21 @@ impl SessionStore {
     pub fn read(&self, key: &str) -> Result<EntryReader> {
         match &self.backend {
             Backend::Memory(data) => {
-                let mut entries = data
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("session lock poisoned"))?
+                let mut entries = lock(data, "session")?
                     .get(key)
                     .map(|s| s.entries.clone())
                     .unwrap_or_default();
                 entries.sort_by_key(|e| e.turn_index);
-                Ok(EntryReader(ReaderSource::Memory(entries.into_iter())))
+                Ok(EntryReader(ReaderSource::Memory(
+                    entries.into_iter().enumerate(),
+                )))
             }
             Backend::Files(dir) => {
                 let path = session_path(dir, key);
                 if !path.exists() {
-                    return Ok(EntryReader(ReaderSource::Memory(Vec::new().into_iter())));
+                    return Ok(EntryReader(ReaderSource::Memory(
+                        Vec::new().into_iter().enumerate(),
+                    )));
                 }
                 Ok(EntryReader(ReaderSource::File(Box::new(FileReader::open(
                     &path,
@@ -472,13 +455,8 @@ impl SessionStore {
     pub fn read_back(&self, key: &str, before: u64) -> Result<BackReader> {
         match &self.backend {
             Backend::Memory(_) => {
-                let mut stack = Vec::new();
-                for (index, entry) in self.read(key)?.enumerate() {
-                    let index = index as u64;
-                    if index < before {
-                        stack.push((index, entry?));
-                    }
-                }
+                let mut stack = self.read_positions(key)?.collect::<Result<Vec<_>>>()?;
+                stack.retain(|(at, _)| *at < before);
                 Ok(BackReader::Stack(stack))
             }
             Backend::Files(dir) => {
@@ -486,7 +464,7 @@ impl SessionStore {
                 if !path.exists() {
                     return Ok(BackReader::Stack(Vec::new()));
                 }
-                current_header(dir, key, &path)?;
+                convert_legacy(dir, key, &path)?;
                 Ok(BackReader::File(Box::new(FileBack::open(
                     &path, before, BACK_BLOCK,
                 )?)))
@@ -497,32 +475,20 @@ impl SessionStore {
     /// Read a transcript forward with where each line starts, counted as
     /// [`read_back`](Self::read_back) counts.
     pub fn read_positions(&self, key: &str) -> Result<PositionReader> {
-        match &self.backend {
-            Backend::Memory(_) => Ok(PositionReader(PositionSource::Memory(
-                self.read(key)?.collect::<Vec<_>>().into_iter().enumerate(),
-            ))),
-            Backend::Files(dir) => {
-                let path = session_path(dir, key);
-                if !path.exists() {
-                    return Ok(PositionReader(PositionSource::Memory(
-                        Vec::new().into_iter().enumerate(),
-                    )));
-                }
-                current_header(dir, key, &path)?;
-                Ok(PositionReader(PositionSource::File(Box::new(
-                    FileReader::open(&path)?,
-                ))))
+        if let Backend::Files(dir) = &self.backend {
+            let path = session_path(dir, key);
+            if path.exists() {
+                convert_legacy(dir, key, &path)?;
             }
         }
+        Ok(PositionReader(self.read(key)?))
     }
 
     /// How much of the transcript is saved, in bytes of the file or lines
     /// in memory. It changes when something is added.
     pub fn size(&self, key: &str) -> Result<u64> {
         match &self.backend {
-            Backend::Memory(data) => Ok(data
-                .lock()
-                .map_err(|_| anyhow::anyhow!("session lock poisoned"))?
+            Backend::Memory(data) => Ok(lock(data, "session")?
                 .get(key)
                 .map_or(0, |session| session.entries.len() as u64)),
             Backend::Files(dir) => Ok(fs::metadata(session_path(dir, key)).map_or(0, |m| m.len())),
@@ -540,41 +506,40 @@ impl SessionStore {
         .await?
     }
 
+    /// The metadata of one session, read from its first line alone.
+    async fn saved_meta(&self, key: &str) -> Result<Option<Metadata>> {
+        let key = key.to_owned();
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || match &store.backend {
+            Backend::Memory(data) => Ok(lock(data, "session")?.get(&key).map(|s| s.meta.clone())),
+            Backend::Files(dir) => {
+                let path = session_path(dir, &key);
+                if !path.exists() {
+                    return Ok(None);
+                }
+                Ok(Some(read_header(&path)?.meta))
+            }
+        })
+        .await?
+    }
+
     /// The saved settings of one session, read from its first line alone.
     /// The entry counts and previews of the summary are left empty.
     pub async fn header(&self, key: &str) -> Result<Option<SessionSummary>> {
-        let key = key.to_owned();
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let meta = match &store.backend {
-                Backend::Memory(data) => data
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("session lock poisoned"))?
-                    .get(&key)
-                    .map(|s| s.meta.clone()),
-                Backend::Files(dir) => {
-                    let path = session_path(dir, &key);
-                    if !path.exists() {
-                        return Ok(None);
-                    }
-                    Some(read_header(&path)?.meta)
-                }
-            };
-            Ok(meta.map(|m| SessionSummary {
-                chat_key: key,
-                entry_count: 0,
-                last_updated: 0,
-                title: m.title,
-                model: m.model,
-                first_message: None,
-                last_message: None,
-                working_dir: m.working_dir,
-                total_cost: m.total_cost,
-                last_usage: m.last_usage,
-                total_usage: m.total_usage,
-            }))
-        })
-        .await?
+        let meta = self.saved_meta(key).await?;
+        Ok(meta.map(|m| SessionSummary {
+            chat_key: key.to_owned(),
+            entry_count: 0,
+            last_updated: 0,
+            title: m.title,
+            model: m.model,
+            first_message: None,
+            last_message: None,
+            working_dir: m.working_dir,
+            total_cost: m.total_cost,
+            last_usage: m.last_usage,
+            total_usage: m.total_usage,
+        }))
     }
     pub async fn delete_session(&self, key: &str) -> Result<u64> {
         let key = key.to_owned();
@@ -767,23 +732,7 @@ impl SessionStore {
         self.meta(key, move |m| m.reasoning = Some(level)).await
     }
     pub async fn reasoning(&self, key: &str) -> Result<Option<ReasoningLevel>> {
-        let key = key.to_owned();
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || match &store.backend {
-            Backend::Memory(data) => Ok(data
-                .lock()
-                .map_err(|_| anyhow::anyhow!("session lock poisoned"))?
-                .get(&key)
-                .and_then(|s| s.meta.reasoning)),
-            Backend::Files(dir) => {
-                let path = session_path(dir, &key);
-                if !path.exists() {
-                    return Ok(None);
-                }
-                Ok(read_header(&path)?.meta.reasoning)
-            }
-        })
-        .await?
+        Ok(self.saved_meta(key).await?.and_then(|m| m.reasoning))
     }
     pub async fn update_model(&self, key: &str, model: &Model) -> Result<()> {
         let model = model.to_string();
@@ -917,14 +866,24 @@ fn session_path(dir: &Path, key: &str) -> PathBuf {
 /// Holds the directory lock until dropped. It orders appends and header
 /// rewrites against each other and against whole-directory operations.
 fn lock_directory(dir: &Path) -> Result<File> {
-    let lock = OpenOptions::new()
+    lock_file(&dir.join(".lock"))
+}
+
+fn lock_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join(".lock"))?;
-    lock.lock()?;
-    Ok(lock)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn lock<'a, T>(mutex: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
+    mutex
+        .lock()
+        .map_err(|_| anyhow::anyhow!("{name} lock poisoned"))
 }
 
 struct Header {
@@ -1000,10 +959,9 @@ struct FileReader {
     meta: Metadata,
     legacy: bool,
     parent: Option<uuid::Uuid>,
-    /// Bytes read so far, which is where the next line starts.
+    /// Where the next line starts, counted from the end of the first line,
+    /// which a session rewrites as its totals change.
     position: u64,
-    /// Bytes of the first line, from the same open file as the lines.
-    header_len: u64,
 }
 
 impl FileReader {
@@ -1018,8 +976,7 @@ impl FileReader {
             meta: header.meta,
             legacy: header.legacy,
             parent: None,
-            position: header.len,
-            header_len: header.len,
+            position: 0,
         })
     }
 
@@ -1057,62 +1014,61 @@ impl FileReader {
 pub struct EntryReader(ReaderSource);
 
 enum ReaderSource {
-    Memory(std::vec::IntoIter<SessionEntry>),
+    Memory(Enumerate<std::vec::IntoIter<SessionEntry>>),
     File(Box<FileReader>),
+}
+
+impl EntryReader {
+    /// Where the next line starts, and its entry.
+    fn next_line(&mut self) -> Option<Result<(u64, SessionEntry)>> {
+        match &mut self.0 {
+            ReaderSource::Memory(entries) => entries.next().map(|(at, e)| Ok((at as u64, e))),
+            ReaderSource::File(reader) => {
+                let start = reader.position;
+                let entry = reader.next_entry().transpose()?;
+                Some(entry.map(|entry| (start, entry)))
+            }
+        }
+    }
 }
 
 impl Iterator for EntryReader {
     type Item = Result<SessionEntry>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.0 {
-            ReaderSource::Memory(entries) => entries.next().map(Ok),
-            ReaderSource::File(reader) => reader.next_entry().transpose(),
-        }
+        self.next_line().map(|line| line.map(|(_, entry)| entry))
     }
 }
 
-/// The first line of a transcript. Positions are counted from its end, since
-/// it is rewritten as the session's totals change. A transcript in the first
-/// file format is rewritten on its first save, so it is converted before any
-/// position is given out.
+/// Convert a transcript in the first file format before any position in it is
+/// given out, since its first save would move them.
+fn convert_legacy(dir: &Path, key: &str, path: &Path) -> Result<()> {
+    if read_header(path)?.legacy {
+        let _lock = lock_directory(dir)?;
+        current_header(dir, key, path)?;
+    }
+    Ok(())
+}
+
+/// The first line of a transcript, converted first if it is in the first file
+/// format. The caller holds the directory lock.
 fn current_header(dir: &Path, key: &str, path: &Path) -> Result<Header> {
     let header = read_header(path)?;
     if !header.legacy {
         return Ok(header);
     }
-    let _lock = lock_directory(dir)?;
-    if read_header(path)?.legacy {
-        write_session(dir, key, &read_session(path)?)?;
-    }
+    write_session(dir, key, &read_session(path)?)?;
     read_header(path)
 }
 
 /// A transcript read forward, with where each line starts.
-pub struct PositionReader(PositionSource);
-
-enum PositionSource {
-    Memory(std::iter::Enumerate<std::vec::IntoIter<Result<SessionEntry>>>),
-    File(Box<FileReader>),
-}
+pub struct PositionReader(EntryReader);
 
 impl Iterator for PositionReader {
     type Item = Result<(u64, SessionEntry)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match &mut self.0 {
-            PositionSource::Memory(lines) => lines
-                .next()
-                .map(|(at, line)| line.map(|entry| (at as u64, entry))),
-            PositionSource::File(reader) => {
-                let start = reader.position.checked_sub(reader.header_len);
-                let entry = reader.next_entry().transpose()?;
-                Some(match start {
-                    Some(start) => entry.map(|entry| (start, entry)),
-                    None => Err(anyhow::anyhow!("transcript position before its first line")),
-                })
-            }
-        }
+        self.0.next_line()
     }
 }
 
@@ -1335,10 +1291,7 @@ fn update_header(
     action: impl FnOnce(&mut Metadata),
 ) -> Result<()> {
     let path = session_path(dir, key);
-    tails
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
-        .remove(key);
+    lock(tails, "session tail")?.remove(key);
     if !path.exists() {
         let mut meta = Metadata::default();
         action(&mut meta);
@@ -1422,18 +1375,13 @@ fn append_entries(
         replace_file(dir, &path, |file| {
             write_header(file, key, &Metadata::default())
         })?;
-    } else if read_header(&path)?.legacy {
-        let session = read_session(&path)?;
-        write_session(dir, key, &session)?;
     }
+    let header_len = current_header(dir, key, &path)?.len;
     // Not opened for append: cutting a torn line off needs write access
     // everywhere, and the directory lock makes this the only writer.
-    let header_len = read_header(&path)?.len;
     let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
     let len = file.metadata()?.len();
-    let cached = tails
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
+    let cached = lock(tails, "session tail")?
         .remove(key)
         .filter(|tail| tail.len == len);
     let mut tail = match cached {
@@ -1465,10 +1413,7 @@ fn append_entries(
         return Err(error);
     }
     tail.len = file.metadata()?.len();
-    tails
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session tail lock poisoned"))?
-        .insert(key.to_owned(), tail);
+    lock(tails, "session tail")?.insert(key.to_owned(), tail);
     // Counted from the end of the first line, which changes size.
     Ok(start.saturating_sub(header_len))
 }
@@ -1490,6 +1435,33 @@ mod tests {
             created_at: 100,
         }
     }
+
+    /// Save a transcript in the first file format.
+    fn write_legacy(dir: &Path, key: &str, contents: &[&str]) {
+        let header = Record::Header {
+            version: 1,
+            chat_key: key.into(),
+            metadata: Metadata::default(),
+        };
+        let entries = contents
+            .iter()
+            .zip(0..)
+            .map(|(content, turn)| Record::Entry {
+                entry: entry(key, content, turn),
+            });
+        let text: String = std::iter::once(header)
+            .chain(entries)
+            .map(|record| serde_json::to_string(&record).unwrap() + "\n")
+            .collect();
+        fs::write(session_path(dir, key), text).unwrap();
+    }
+
+    /// The first line of a saved transcript.
+    fn saved_header(dir: &Path, key: &str) -> serde_json::Value {
+        let text = fs::read_to_string(session_path(dir, key)).unwrap();
+        serde_json::from_str(text.lines().next().unwrap()).unwrap()
+    }
+
     #[derive(Default)]
     struct CountingWriter {
         bytes: Vec<u8>,
@@ -1682,9 +1654,7 @@ mod tests {
         let body_before = body(&path);
         store.update_title(key, "Title").await.unwrap();
         assert_eq!(body(&path), body_before);
-        let header: serde_json::Value =
-            serde_json::from_str(fs::read_to_string(&path).unwrap().lines().next().unwrap())
-                .unwrap();
+        let header = saved_header(dir.path(), key);
         assert_eq!(header["metadata"]["title"], "Title");
 
         store
@@ -1802,24 +1772,7 @@ mod tests {
             .collect();
         assert_eq!(text, ["two", "one"]);
 
-        let old = format!(
-            "{}\n{}\n{}\n",
-            serde_json::to_string(&Record::Header {
-                version: 1,
-                chat_key: "legacy".into(),
-                metadata: Metadata::default()
-            })
-            .unwrap(),
-            serde_json::to_string(&Record::Entry {
-                entry: entry("legacy", "saved", 0)
-            })
-            .unwrap(),
-            serde_json::to_string(&Record::Entry {
-                entry: entry("legacy", "later", 1)
-            })
-            .unwrap()
-        );
-        fs::write(session_path(dir.path(), "legacy"), old).unwrap();
+        write_legacy(dir.path(), "legacy", &["saved", "later"]);
         let text: Vec<_> = store
             .read_back("legacy", u64::MAX)
             .unwrap()
@@ -1849,24 +1802,7 @@ mod tests {
     async fn positions_from_an_old_format_transcript_survive_its_first_save() {
         let dir = tempfile::tempdir().unwrap();
         let key = "legacy";
-        let old = format!(
-            "{}\n{}\n{}\n",
-            serde_json::to_string(&Record::Header {
-                version: 1,
-                chat_key: key.into(),
-                metadata: Metadata::default()
-            })
-            .unwrap(),
-            serde_json::to_string(&Record::Entry {
-                entry: entry(key, "saved", 0)
-            })
-            .unwrap(),
-            serde_json::to_string(&Record::Entry {
-                entry: entry(key, "later", 1)
-            })
-            .unwrap()
-        );
-        fs::write(session_path(dir.path(), key), old).unwrap();
+        write_legacy(dir.path(), key, &["saved", "later"]);
         let store = SessionStore::open(dir.path()).unwrap();
         let positions: Vec<_> = store
             .read_back(key, u64::MAX)
@@ -1947,27 +1883,11 @@ mod tests {
     #[tokio::test]
     async fn reads_previous_jsonl_format_and_upgrades_on_write() {
         let dir = tempfile::tempdir().unwrap();
-        let path = session_path(dir.path(), "example");
-        let old = format!(
-            "{}\n{}\n",
-            serde_json::to_string(&Record::Header {
-                version: 1,
-                chat_key: "example".into(),
-                metadata: Metadata::default()
-            })
-            .unwrap(),
-            serde_json::to_string(&Record::Entry {
-                entry: entry("example", "saved", 0)
-            })
-            .unwrap()
-        );
-        fs::write(&path, old).unwrap();
+        write_legacy(dir.path(), "example", &["saved"]);
         let store = SessionStore::open(dir.path()).unwrap();
         assert_eq!(store.load("example").await.unwrap()[0].content, "saved");
         store.update_title("example", "Updated").await.unwrap();
-        let text = fs::read_to_string(path).unwrap();
-        let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-        assert_eq!(header["version"], 2);
+        assert_eq!(saved_header(dir.path(), "example")["version"], 2);
         assert_eq!(store.load("example").await.unwrap()[0].content, "saved");
     }
     #[tokio::test]
@@ -2033,9 +1953,7 @@ mod tests {
             .await
             .unwrap();
 
-        let saved = fs::read_to_string(session_path(dir.path(), key)).unwrap();
-        let header: serde_json::Value =
-            serde_json::from_str(saved.lines().next().unwrap()).unwrap();
+        let header = saved_header(dir.path(), key);
         let log = header["metadata"]["usage_log"].as_array().unwrap();
         let requests = |row: usize| log[row]["requests"].as_array().unwrap().clone();
         assert_eq!(requests(0).len(), 2);
@@ -2075,9 +1993,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let saved = fs::read_to_string(session_path(dir.path(), key)).unwrap();
-        let header: serde_json::Value =
-            serde_json::from_str(saved.lines().next().unwrap()).unwrap();
+        let header = saved_header(dir.path(), key);
         let rows = header["metadata"]["usage_log"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         for (row, (model, usage)) in rows.iter().zip(by_model) {
@@ -2140,9 +2056,7 @@ mod tests {
             .update_session_usage(&key, &more, None)
             .await
             .unwrap();
-        let header = fs::read_to_string(session_path(dir.path(), &key)).unwrap();
-        let header: serde_json::Value =
-            serde_json::from_str(header.lines().next().unwrap()).unwrap();
+        let header = saved_header(dir.path(), &key);
         let log = &header["metadata"]["usage_log"];
         assert_eq!(log.as_array().unwrap().len(), 2);
         assert_eq!(log[0]["input_tokens"], 123);
@@ -2209,18 +2123,14 @@ mod tests {
             .await
             .unwrap();
 
-        let header = fs::read_to_string(session_path(dir.path(), "agent_1")).unwrap();
-        let header: serde_json::Value =
-            serde_json::from_str(header.lines().next().unwrap()).unwrap();
+        let header = saved_header(dir.path(), "agent_1");
         assert_eq!(header["metadata"]["parent"], "parent");
         assert_eq!(header["metadata"]["working_dir"], "/path/to/work");
         assert_eq!(store.load("agent_1").await.unwrap()[0].content, "task");
         let listed = store.list_sessions().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].chat_key, "parent");
-        let parent = fs::read_to_string(session_path(dir.path(), "parent")).unwrap();
-        let parent: serde_json::Value =
-            serde_json::from_str(parent.lines().next().unwrap()).unwrap();
+        let parent = saved_header(dir.path(), "parent");
         assert!(parent["metadata"].get("parent").is_none());
     }
     #[tokio::test]

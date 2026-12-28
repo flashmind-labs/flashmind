@@ -8,10 +8,10 @@ use std::borrow::Cow;
 
 use nom::Parser;
 use nom::branch::alt;
-use nom::bytes::complete::{tag, take_until, take_while, take_while1};
+use nom::bytes::complete::{tag, take_until, take_while1};
 use nom::character::complete::char;
-use nom::combinator::{not, opt, peek, recognize, verify};
-use nom::error::Error as NomError;
+use nom::combinator::{not, peek, recognize};
+use nom::error::{Error as NomError, ErrorKind};
 use nom::sequence::{delimited, pair, preceded};
 
 /// Inline formatting token produced by the markdown tokenizer.
@@ -25,6 +25,11 @@ pub enum InlineToken<'a> {
     Link { text: &'a str, url: &'a str },
     Emoji(&'a str),
     Math(&'a str),
+}
+
+/// Make the caller try the next parser.
+fn no_match<T>(input: &str) -> nom::IResult<&str, T> {
+    Err(nom::Err::Error(NomError::new(input, ErrorKind::Verify)))
 }
 
 // ---------------------------------------------------------------------------
@@ -67,10 +72,7 @@ fn italic<'a>(input: &'a str) -> nom::IResult<&'a str, InlineToken<'a>> {
         .first()
         .is_some_and(|b| b.is_ascii_whitespace())
     {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Verify,
-        )));
+        return no_match(input);
     }
 
     // Scan for closing single * (skipping ** pairs inside)
@@ -93,10 +95,7 @@ fn italic<'a>(input: &'a str) -> nom::IResult<&'a str, InlineToken<'a>> {
             }
 
             if i == 0 {
-                return Err(nom::Err::Error(NomError::new(
-                    input,
-                    nom::error::ErrorKind::Verify,
-                )));
+                return no_match(input);
             }
 
             // Closing * must not be preceded by whitespace (right-flanking delimiter rule)
@@ -110,10 +109,7 @@ fn italic<'a>(input: &'a str) -> nom::IResult<&'a str, InlineToken<'a>> {
         i += 1;
     }
 
-    Err(nom::Err::Error(NomError::new(
-        input,
-        nom::error::ErrorKind::TakeUntil,
-    )))
+    no_match(input)
 }
 
 fn link<'a>(input: &'a str) -> nom::IResult<&'a str, InlineToken<'a>> {
@@ -126,10 +122,7 @@ fn link<'a>(input: &'a str) -> nom::IResult<&'a str, InlineToken<'a>> {
 }
 
 fn emoji<'a>(input: &'a str) -> nom::IResult<&'a str, InlineToken<'a>> {
-    let name = verify(
-        take_while1(|c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '+'),
-        |s: &str| !s.is_empty(),
-    );
+    let name = take_while1(|c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '+');
 
     delimited(char(':'), name, char(':'))
         .map(InlineToken::Emoji)
@@ -494,22 +487,13 @@ fn trim_h(s: &str) -> &str {
 /// Consume a single line (up to and including `\n`, or the rest if no newline).
 fn take_line(input: &str) -> nom::IResult<&str, &str> {
     if input.is_empty() {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Eof,
-        )));
+        return no_match(input);
     }
 
     match input.find('\n') {
         Some(pos) => Ok((&input[pos + 1..], &input[..pos])),
         None => Ok(("", input)),
     }
-}
-
-/// Consume and discard optional trailing `\n`.
-fn opt_newline(input: &str) -> nom::IResult<&str, ()> {
-    let (rest, _) = opt(char('\n')).parse(input)?;
-    Ok((rest, ()))
 }
 
 // ---------------------------------------------------------------------------
@@ -522,11 +506,8 @@ fn block_code_fence<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
 
     // Opening fence
     let (after_fence, _) = tag("```").parse(trimmed)?;
-    let (after_lang, lang_line) = take_while(|c| c != '\n').parse(after_fence)?;
-    let (mut rest, _) = opt_newline(after_lang)?;
-
-    let lang = lang_line.trim();
-    let lang = if lang.is_empty() { None } else { Some(lang) };
+    let (lang_line, mut rest) = after_fence.split_once('\n').unwrap_or((after_fence, ""));
+    let lang = Some(lang_line.trim()).filter(|lang| !lang.is_empty());
 
     // Collect body until closing ```
     let body_start = rest;
@@ -535,23 +516,15 @@ fn block_code_fence<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
     loop {
         if rest.is_empty() {
             // Unclosed fence — input is incomplete (truncated stream)
-            return Err(nom::Err::Failure(NomError::new(
-                input,
-                nom::error::ErrorKind::Tag,
-            )));
+            return Err(nom::Err::Failure(NomError::new(input, ErrorKind::Tag)));
         }
 
-        let line_trimmed = rest.trim_start();
-        if line_trimmed.starts_with("```") {
+        let (_, after_line) = rest.split_once('\n').unwrap_or((rest, ""));
+        if rest.trim_start().starts_with("```") {
             body_end = rest;
-            // Skip closing fence line
-            let (after_close, _) = take_while(|c| c != '\n').parse(rest)?;
-            let (after_nl, _) = opt_newline(after_close)?;
-            rest = after_nl;
+            rest = after_line;
             break;
         }
-
-        let (after_line, _) = take_line(rest)?;
         rest = after_line;
     }
 
@@ -566,19 +539,8 @@ fn block_code_fence<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
 /// `---`, `***`, `___` (3+ chars, only those chars and spaces)
 fn block_horizontal_rule<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
     let (rest, line) = take_line(input)?;
-    let trimmed = line.trim();
-
-    let is_hr = trimmed.len() >= 3
-        && (trimmed.starts_with("---") || trimmed.starts_with("***") || trimmed.starts_with("___"))
-        && trimmed
-            .chars()
-            .all(|c| c == '-' || c == '*' || c == '_' || c == ' ');
-
-    if !is_hr {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        )));
+    if !is_horizontal_rule_line(line.trim()) {
+        return no_match(input);
     }
 
     Ok((rest, DocBlock::HorizontalRule))
@@ -601,26 +563,8 @@ fn block_table<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
                 first_trimmed[..pos].trim_end().ends_with('|')
             });
 
-    // Pipe-less: first line must contain ` | ` and second line must be separator
-    let pipeless = !piped && {
-        let first_line = first_trimmed
-            .find('\n')
-            .map_or(first_trimmed, |pos| first_trimmed[..pos].trim());
-        first_line.contains(" | ")
-            && first_trimmed
-                .find('\n')
-                .map(|pos| {
-                    let second = first_trimmed[pos + 1..].lines().next().unwrap_or("");
-                    is_table_separator_line(second)
-                })
-                .unwrap_or(false)
-    };
-
-    if !piped && !pipeless {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        )));
+    if !piped && !is_pipeless_table(first_trimmed) {
+        return no_match(input);
     }
 
     let mut all_rows: Vec<Vec<&str>> = Vec::new();
@@ -634,37 +578,28 @@ fn block_table<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
             break;
         }
 
-        if piped {
+        let (inner, separator) = if piped {
             // Piped format: require outer pipes and at least `| |`
             if t.len() < 3 || !(t.starts_with('|') && t.ends_with('|')) {
                 break;
             }
             let inner = &t[1..t.len() - 1];
-            if !is_table_separator(inner) {
-                let cells = split_table_cells(inner).iter().map(|c| c.trim()).collect();
-                all_rows.push(cells);
-            }
+            (inner, is_table_separator(inner))
         } else {
-            // Pipe-less format: split on |, skip separator lines
             if !t.contains('|') {
                 break;
             }
-            if is_table_separator_line(t) {
-                rest = after_line;
-                continue;
-            }
-            let cells: Vec<&str> = split_table_cells(t).iter().map(|c| c.trim()).collect();
-            all_rows.push(cells);
+            (t, is_table_separator_line(t))
+        };
+        if !separator {
+            all_rows.push(split_table_cells(inner).iter().map(|c| c.trim()).collect());
         }
 
         rest = after_line;
     }
 
     if all_rows.is_empty() {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Many1,
-        )));
+        return no_match(input);
     }
 
     let header = all_rows.remove(0);
@@ -680,10 +615,7 @@ fn block_table<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
 /// `- item` or `* item` (not `**`)
 fn block_bullet_list<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
     if !is_bullet_item(trim_h(input)) {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        )));
+        return no_match(input);
     }
 
     let mut items = Vec::new();
@@ -694,14 +626,10 @@ fn block_bullet_list<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> 
         let t = line.trim_start();
 
         if !is_bullet_item(t) {
-            // Allow a single blank line between bullet items (common in LLM output)
-            if t.is_empty() || t == "\n" {
-                // Peek past the blank line
-                let next = after_line.trim_start_matches([' ', '\t']);
-                if is_bullet_item(next.trim_start()) {
-                    rest = after_line;
-                    continue;
-                }
+            // Allow blank lines between bullet items (common in LLM output)
+            if t.is_empty() && is_bullet_item(after_line.trim_start()) {
+                rest = after_line;
+                continue;
             }
             break;
         }
@@ -719,30 +647,16 @@ fn block_bullet_list<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> 
 /// is treated as a paragraph so that numbered headings followed by bullet
 /// sub-items don't get mis-rendered as a single-item ordered list.
 fn block_ordered_list<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
-    if !is_ordered_item(trim_h(input)) {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        )));
+    if ordered_item(trim_h(input)).is_none() {
+        return no_match(input);
     }
 
     // Peek ahead: require at least two ordered items (possibly separated by a blank line)
     let (after_first, _) = take_line(input)?;
-    let peek = if !after_first.is_empty() && trim_h(after_first).starts_with('\n') {
-        // Skip one blank line for the peek check
-        if let Ok((after_blank, _)) = take_line(after_first) {
-            after_blank
-        } else {
-            after_first
-        }
-    } else {
-        after_first
-    };
-    if peek.is_empty() || !is_ordered_item(trim_h(peek)) {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Many1,
-        )));
+    let peek = trim_h(after_first);
+    let peek = peek.strip_prefix('\n').map_or(peek, trim_h);
+    if ordered_item(peek).is_none() {
+        return no_match(input);
     }
 
     let mut items = Vec::new();
@@ -753,26 +667,19 @@ fn block_ordered_list<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>>
         let (after_line, line) = take_line(rest)?;
         let t = line.trim_start();
 
-        if !is_ordered_item(t) {
-            // Allow a single blank line between ordered items (common in LLM output)
-            if t.is_empty() || t == "\n" {
-                let next = after_line.trim_start_matches([' ', '\t']);
-                if is_ordered_item(next.trim_start()) {
-                    rest = after_line;
-                    continue;
-                }
+        let Some((number, item)) = ordered_item(t) else {
+            // Allow blank lines between ordered items (common in LLM output)
+            if t.is_empty() && ordered_item(after_line.trim_start()).is_some() {
+                rest = after_line;
+                continue;
             }
             break;
-        }
+        };
 
         if items.is_empty() {
-            // Extract starting number from first item
-            if let Some(pos) = t.find(". ") {
-                start = t[..pos].parse().unwrap_or(1);
-            }
+            start = number.parse().unwrap_or(1);
         }
-
-        items.push(strip_ordered_prefix(t));
+        items.push(item);
         rest = after_line;
     }
 
@@ -783,10 +690,7 @@ fn block_ordered_list<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>>
 fn block_blockquote<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
     let trimmed = trim_h(input);
     if !trimmed.starts_with("> ") && trimmed != ">" && !trimmed.starts_with(">\n") {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        )));
+        return no_match(input);
     }
 
     let mut parts: Vec<&str> = Vec::new();
@@ -814,10 +718,7 @@ fn block_blockquote<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
 fn block_heading<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
     let trimmed = trim_h(input);
     if !trimmed.starts_with('#') {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Tag,
-        )));
+        return no_match(input);
     }
 
     let (rest, line) = take_line(input)?;
@@ -828,10 +729,7 @@ fn block_heading<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
     let text = t.get(level as usize..).unwrap_or("").trim();
 
     if text.is_empty() {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Verify,
-        )));
+        return no_match(input);
     }
 
     Ok((rest, DocBlock::Heading { level, text }))
@@ -843,10 +741,7 @@ fn block_blank_line<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
     let (rest, line) = take_line(input)?;
 
     if !line.trim().is_empty() {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Verify,
-        )));
+        return no_match(input);
     }
 
     // Return empty paragraph — filtered out by parse_document
@@ -857,7 +752,7 @@ fn block_blank_line<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
 fn block_paragraph<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
     // A numbered heading stays on its own line when followed by prose.
     // Consecutive ordered items have already been handled by the list parser.
-    if is_ordered_item(trim_h(input)) {
+    if ordered_item(trim_h(input)).is_some() {
         let (rest, line) = take_line(input)?;
         return Ok((rest, DocBlock::Paragraph(line)));
     }
@@ -880,11 +775,8 @@ fn block_paragraph<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
             || is_bullet_item(trimmed)
             || is_horizontal_rule_line(trimmed)
             || is_table_line(trimmed)
+            || ordered_item(trimmed).is_some()
         {
-            break;
-        }
-
-        if is_ordered_item(trimmed) {
             break;
         }
 
@@ -894,10 +786,7 @@ fn block_paragraph<'a>(input: &'a str) -> nom::IResult<&'a str, DocBlock<'a>> {
 
     let consumed = start.len() - rest.len();
     if consumed == 0 {
-        return Err(nom::Err::Error(NomError::new(
-            input,
-            nom::error::ErrorKind::Many1,
-        )));
+        return no_match(input);
     }
 
     let text = &start[..consumed];
@@ -930,36 +819,25 @@ fn is_table_line(trimmed: &str) -> bool {
         return true;
     }
 
-    // Pipe-less table: look for "header | header\nsep" pattern
-    // Need at least one pipe in first line AND a separator line following
-    if first.contains(" | ")
-        && let Some(nl) = trimmed.find('\n')
-    {
-        let second_line = trimmed[nl + 1..].lines().next().unwrap_or("");
-        let second_trimmed = second_line.trim();
-        return is_table_separator_line(second_trimmed);
-    }
+    is_pipeless_table(trimmed)
+}
 
-    false
+/// Whether the first line reads `header | header` and the next is a separator.
+fn is_pipeless_table(text: &str) -> bool {
+    text.split_once('\n').is_some_and(|(first, rest)| {
+        first.trim().contains(" | ") && is_table_separator_line(rest.lines().next().unwrap_or(""))
+    })
 }
 
 fn is_bullet_item(trimmed: &str) -> bool {
     (trimmed.starts_with("- ") || trimmed.starts_with("* ")) && !trimmed.starts_with("**")
 }
 
-fn is_ordered_item(trimmed: &str) -> bool {
-    if let Some(pos) = trimmed.find(". ") {
-        pos <= 3 && pos > 0 && trimmed[..pos].bytes().all(|b| b.is_ascii_digit())
-    } else {
-        false
-    }
-}
-
-fn strip_ordered_prefix(s: &str) -> &str {
-    match s.find(". ") {
-        Some(pos) => &s[pos + 2..],
-        None => s,
-    }
+/// Split `1. item` into its number and text.
+fn ordered_item(trimmed: &str) -> Option<(&str, &str)> {
+    trimmed.split_once(". ").filter(|(number, _)| {
+        (1..=3).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 fn is_table_separator(inner: &str) -> bool {

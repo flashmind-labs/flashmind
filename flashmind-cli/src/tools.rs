@@ -31,54 +31,46 @@ fn expand_home(path: &str) -> PathBuf {
 }
 
 fn compute_skill_dirs(config: &Config) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-
-    if let Some(ref skill_dirs) = config.skill_dirs {
-        dirs.extend(skill_dirs.iter().map(|dir| expand_home(dir)));
-    }
-
-    if let Ok(cd) = config_dir() {
-        let default_dir = cd.join("skills");
-        let _ = std::fs::create_dir_all(&default_dir);
-        if !dirs.contains(&default_dir) {
-            dirs.push(default_dir);
-        }
-    }
-
-    let cwd_skills = std::env::current_dir().unwrap_or_default().join("skills");
-    if cwd_skills.is_dir() && !dirs.contains(&cwd_skills) {
-        dirs.push(cwd_skills);
-    }
-
-    let mut roots = vec![std::env::current_dir().unwrap_or_default()];
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home);
-    }
-    for root in roots {
-        for relative in [".agents/skills", ".claude/skills", ".claude/commands"] {
-            let path = root.join(relative);
-            if path.is_dir() && !dirs.contains(&path) {
-                dirs.push(path);
-            }
-        }
-    }
-
-    for dir in beep_skill_dirs(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir()) {
+    let mut dirs: Vec<PathBuf> = config
+        .skill_dirs
+        .iter()
+        .flatten()
+        .map(|dir| expand_home(dir))
+        .collect();
+    let mut add = |dir: PathBuf| {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
+    };
+
+    if let Ok(config) = config_dir() {
+        let default_dir = config.join("skills");
+        let _ = std::fs::create_dir_all(&default_dir);
+        add(default_dir);
     }
 
-    if let Some(claude_dir) = claude_config_dir() {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        match crate::plugins::skill_dirs(&claude_dir, &cwd) {
-            Ok(plugin_dirs) => {
-                for dir in plugin_dirs {
-                    if !dirs.contains(&dir) {
-                        dirs.push(dir);
-                    }
-                }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd_skills = cwd.join("skills");
+    if cwd_skills.is_dir() {
+        add(cwd_skills);
+    }
+
+    for root in std::iter::once(cwd.clone()).chain(dirs::home_dir()) {
+        for relative in [".agents/skills", ".claude/skills", ".claude/commands"] {
+            let path = root.join(relative);
+            if path.is_dir() {
+                add(path);
             }
+        }
+    }
+
+    beep_skill_dirs(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir())
+        .into_iter()
+        .for_each(&mut add);
+
+    if let Some(claude_dir) = claude_config_dir() {
+        match crate::plugins::skill_dirs(&claude_dir, &cwd) {
+            Ok(plugin_dirs) => plugin_dirs.into_iter().for_each(&mut add),
             Err(error) => tracing::warn!(%error, "Claude plugin skill discovery failed"),
         }
     }
@@ -122,20 +114,12 @@ pub fn skill_instructions(index: &str, can_load: bool) -> String {
     )
 }
 
-struct CodingTools {
-    subagents: Arc<AgentManager>,
-    registry: ToolRegistry,
-    sync: ToolSync,
-    events: UnboundedReceiver<AgentEvent>,
-    jobs: Jobs,
-}
-
 async fn build_coding_tools(
     config: &Config,
     provider: Arc<dyn LlmProvider>,
     llm: AgentLlmConfig,
     skill_provider: Arc<RwLock<DiskSkillProvider>>,
-) -> CodingTools {
+) -> ToolSetup {
     let instructions = skill_instructions(
         &skill_index(&*skill_provider.read().await, config, &[]),
         true,
@@ -197,15 +181,16 @@ async fn build_coding_tools(
     registry.register(Arc::new(LspTool::with_manager(lsp.clone())));
     register_file_tools(&mut registry, &protected, Some(lsp));
     registry.register(Arc::new(SkillLoadTool {
-        provider: skill_provider,
+        provider: skill_provider.clone(),
     }));
     registry.alias("load_skill", "skill_load");
     sync.sync(&mut registry).await;
-    CodingTools {
+    ToolSetup {
         subagents: manager,
         registry,
-        sync,
         events,
+        sync,
+        skill_provider,
         jobs,
     }
 }
@@ -214,7 +199,6 @@ pub async fn build_tools(
     config: &Config,
     provider: Arc<dyn LlmProvider>,
     llm: AgentLlmConfig,
-    allowed: Option<&[String]>,
 ) -> ToolSetup {
     let skill_provider = match DiskSkillProvider::discover(compute_skill_dirs(config)).await {
         Ok(provider) => provider,
@@ -226,33 +210,7 @@ pub async fn build_tools(
         }
     }
     .with_builtins(crate::prompt::builtin_skills());
-    let skill_provider = Arc::new(RwLock::new(skill_provider));
-    let CodingTools {
-        subagents,
-        mut registry,
-        sync,
-        events,
-        jobs,
-    } = build_coding_tools(config, provider, llm, skill_provider.clone()).await;
-    if let Some(allowed) = allowed
-        && !allowed.iter().any(|name| name == "all")
-    {
-        let names: Vec<String> = allowed
-            .iter()
-            .filter_map(|name| registry.get(name).map(|tool| tool.name().to_string()))
-            .collect();
-        registry.retain(|name| names.iter().any(|allowed| allowed == name));
-    }
-    sync.sync(&mut registry).await;
-
-    ToolSetup {
-        subagents,
-        registry,
-        events,
-        sync,
-        skill_provider,
-        jobs,
-    }
+    build_coding_tools(config, provider, llm, Arc::new(RwLock::new(skill_provider))).await
 }
 
 /// The most characters of one skill's description in the index.
@@ -461,7 +419,7 @@ mod tests {
         let skills = Arc::new(RwLock::new(
             DiskSkillProvider::discover(vec![]).await.unwrap(),
         ));
-        let CodingTools {
+        let ToolSetup {
             subagents,
             registry,
             events,
@@ -566,7 +524,7 @@ mod tests {
             let skills = Arc::new(RwLock::new(
                 DiskSkillProvider::discover(vec![]).await.unwrap(),
             ));
-            let CodingTools { registry, .. } =
+            let ToolSetup { registry, .. } =
                 build_coding_tools(&config, provider, llm, skills).await;
             let dir = tempfile::tempdir().unwrap();
             let cwd = dir.path().to_path_buf();
@@ -590,7 +548,7 @@ mod tests {
         let skills = Arc::new(RwLock::new(
             DiskSkillProvider::discover(vec![]).await.unwrap(),
         ));
-        let CodingTools { registry, .. } =
+        let ToolSetup { registry, .. } =
             build_coding_tools(&Config::default(), provider, llm, skills).await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_path_buf();
@@ -637,7 +595,7 @@ mod tests {
         let skills = Arc::new(RwLock::new(
             DiskSkillProvider::discover(vec![]).await.unwrap(),
         ));
-        let CodingTools { registry, .. } =
+        let ToolSetup { registry, .. } =
             build_coding_tools(&Config::default(), provider, llm, skills).await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_path_buf();
@@ -663,7 +621,7 @@ mod tests {
         let skills = Arc::new(RwLock::new(
             DiskSkillProvider::discover(vec![]).await.unwrap(),
         ));
-        let CodingTools { registry, .. } =
+        let ToolSetup { registry, .. } =
             build_coding_tools(&Config::default(), provider, llm, skills).await;
         assert!(registry.get("lsp").is_some());
         assert!(
@@ -710,7 +668,7 @@ mod tests {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
         let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
-        let CodingTools { registry, .. } =
+        let ToolSetup { registry, .. } =
             build_coding_tools(&Config::default(), provider, llm, skills.clone()).await;
         let mut call = ToolCall {
             id: "load-example".into(),
@@ -874,7 +832,7 @@ mod tests {
         let skills = Arc::new(RwLock::new(
             DiskSkillProvider::discover(vec![]).await.unwrap(),
         ));
-        let CodingTools { registry, .. } =
+        let ToolSetup { registry, .. } =
             build_coding_tools(&Config::default(), provider, llm, skills).await;
 
         let prompt = crate::prompt::default_prompt(&registry);
@@ -910,7 +868,7 @@ mod tests {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let provider = Arc::new(OllamaProvider::new(None, None).unwrap());
         let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
-        let setup = build_tools(&Config::default(), provider, llm, None).await;
+        let setup = build_tools(&Config::default(), provider, llm).await;
         let cancel = flashmind_core::CancellationToken::new();
         let call = flashmind_types::ToolCall {
             id: "call-skill".into(),
@@ -934,7 +892,7 @@ mod tests {
         let skills = Arc::new(RwLock::new(
             DiskSkillProvider::discover(vec![]).await.unwrap(),
         ));
-        let CodingTools { registry, .. } =
+        let ToolSetup { registry, .. } =
             build_coding_tools(&Config::default(), provider, llm, skills).await;
 
         let cancel = flashmind_core::CancellationToken::new();

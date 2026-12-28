@@ -44,7 +44,7 @@ pub(super) struct Settings {
     images: AtomicBool,
     applied_version: AtomicU64,
     selected: AsyncMutex<Selection>,
-    store: Option<SessionStore>,
+    store: SessionStore,
     key: String,
     opener: Arc<dyn Opener>,
 }
@@ -67,7 +67,7 @@ impl Settings {
                 capabilities: opened.agent.capabilities(),
                 context_window: Some(opened.agent.context_window()),
             }),
-            store: opened.saved.as_ref().map(|saved| saved.store.clone()),
+            store: opened.saved.store.clone(),
             key: opened.key.clone(),
             opener,
         }
@@ -90,12 +90,10 @@ impl Settings {
 
     pub(super) async fn set(&self, level: ReasoningLevel) -> Result<(), Error> {
         let mut current = self.level.lock().await;
-        if let Some(store) = &self.store {
-            store
-                .update_reasoning(&self.key, level)
-                .await
-                .map_err(|error| failed("could not save the thinking level", &error))?;
-        }
+        self.store
+            .update_reasoning(&self.key, level)
+            .await
+            .map_err(|error| failed("could not save the thinking level", &error))?;
         *current = level;
         Ok(())
     }
@@ -232,10 +230,7 @@ impl Settings {
     }
 
     async fn persist_model(&self, model: &Model) -> anyhow::Result<()> {
-        if let Some(store) = &self.store {
-            store.update_model(&self.key, model).await?;
-        }
-        Ok(())
+        self.store.update_model(&self.key, model).await
     }
 }
 

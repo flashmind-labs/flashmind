@@ -25,13 +25,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio_rustls::TlsConnector;
 use url::Url;
 use yawc::close::CloseCode;
-use yawc::{Frame, HttpRequestBuilder, OpCode, Options, TcpWebSocket, WebSocket};
+use yawc::{HttpRequestBuilder, OpCode, TcpWebSocket};
 
 use crate::http::send_websocket_messages;
-use crate::http::websocket_tls_config;
+use crate::websocket::{self, CLOSE_TIMEOUT, HANDSHAKE_TIMEOUT, describe_close};
 
 /// Default sample rate (16 kHz) when [`AudioEncoding::Pcm16000`] is used.
 pub const REALTIME_SAMPLE_RATE: u32 = 16_000;
@@ -40,9 +39,7 @@ const API_KEY_HEADER: &str = "xi-api-key";
 const MAX_CHUNK_BYTES: usize = 262_144;
 const AUDIO_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 256;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const FINAL_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Audio encoding accepted by ElevenLabs realtime speech-to-text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -752,14 +749,8 @@ pub(super) async fn connect(
         .context("the ElevenLabs API key is not a valid header value")?;
     key_header.set_sensitive(true);
 
-    let connect = WebSocket::connect(url)
-        .with_connector(TlsConnector::from(websocket_tls_config()))
-        .with_options(socket_options())
-        .with_request(HttpRequestBuilder::new().header(API_KEY_HEADER, key_header));
-    let mut socket = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
-        .await
-        .context("timed out connecting to ElevenLabs realtime transcription")?
-        .context("connecting to ElevenLabs realtime transcription")?;
+    let upgrade = HttpRequestBuilder::new().header(API_KEY_HEADER, key_header);
+    let mut socket = websocket::connect(url, upgrade, "ElevenLabs realtime transcription").await?;
 
     let session_id = tokio::time::timeout(HANDSHAKE_TIMEOUT, wait_for_session(&mut socket))
         .await
@@ -790,12 +781,6 @@ pub(super) async fn connect(
     })
 }
 
-fn socket_options() -> Options {
-    Options::default()
-        .with_low_latency_compression()
-        .with_no_delay()
-}
-
 async fn wait_for_session(socket: &mut TcpWebSocket) -> anyhow::Result<String> {
     loop {
         let frame = socket
@@ -814,16 +799,6 @@ async fn wait_for_session(socket: &mut TcpWebSocket) -> anyhow::Result<String> {
             ),
             _ => {}
         }
-    }
-}
-
-fn describe_close(frame: &Frame) -> String {
-    let code = frame
-        .close_code()
-        .map_or_else(|| "no code".to_owned(), |code| format!("{code:?}"));
-    match frame.close_reason() {
-        Ok(Some(reason)) if !reason.is_empty() => format!("{code}, {reason}"),
-        _ => code,
     }
 }
 
@@ -964,10 +939,11 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
-    use yawc::UpgradeFut;
+    use yawc::{Frame, UpgradeFut, WebSocket};
 
     use super::*;
     use crate::ElevenLabsProvider;
+    use crate::websocket::socket_options;
 
     fn parse_json(text: &str) -> Value {
         serde_json::from_str(text).unwrap()

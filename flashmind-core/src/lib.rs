@@ -52,6 +52,7 @@
 pub mod agent;
 mod blobs;
 pub mod compaction;
+mod compaction_defaults;
 pub mod conversation;
 mod recovery;
 pub mod streaming;

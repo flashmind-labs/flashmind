@@ -123,6 +123,18 @@ pub fn format_table(columns: &[String], rows: &[Vec<String>], max_cell_width: us
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "postgres", feature = "mysql", feature = "clickhouse"))]
+    #[test]
+    fn query_args_reject_unknown_fields() {
+        let args = serde_json::json!({"unexpected_parameter": true});
+        let error = serde_json::from_value::<QueryArgs>(args).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("unknown field `unexpected_parameter`")
+        );
+    }
+
     #[test]
     fn test_is_write_query() {
         assert!(is_write_query("INSERT INTO t VALUES (1)"));

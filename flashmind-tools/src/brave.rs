@@ -5,6 +5,7 @@
 use async_trait::async_trait;
 use metrics;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -42,7 +43,7 @@ struct WebResult {
 
 /// Generic response for news/images/videos (results at top level).
 #[derive(Deserialize)]
-#[serde(bound(deserialize = "T: serde::de::DeserializeOwned"))]
+#[serde(bound(deserialize = "T: DeserializeOwned"))]
 struct GenericSearchResponse<T> {
     #[serde(default)]
     results: Vec<T>,
@@ -200,70 +201,53 @@ fn format_results(search_type: &str, body: &str) -> Result<(String, Vec<Source>)
         anyhow::anyhow!("brave_search: JSON error: {}. Preview: {:.200}", e, body)
     };
 
-    match search_type {
+    fn results<T: DeserializeOwned>(body: &str) -> serde_json::Result<Vec<T>> {
+        serde_json::from_str::<GenericSearchResponse<T>>(body).map(|resp| resp.results)
+    }
+
+    Ok(match search_type {
         "web" => {
             let resp: WebSearchResponse = serde_json::from_str(body).map_err(parse_err)?;
-            let results = resp.web.map(|w| w.results).unwrap_or_default();
-            if results.is_empty() {
-                return Ok(("No web results found.".into(), Vec::new()));
-            }
-            let sources = titled_sources(&results, |r| (&r.url, &r.title));
-            Ok((format_items(&results, format_web_item), sources))
+            let items = resp.web.map(|w| w.results).unwrap_or_default();
+            let output = format_items(&items, "web", format_web_item);
+            (output, sources(items.into_iter().map(|r| (r.url, r.title))))
         }
         "news" => {
-            let resp: GenericSearchResponse<NewsResult> =
-                serde_json::from_str(body).map_err(parse_err)?;
-            if resp.results.is_empty() {
-                return Ok(("No news results found.".into(), Vec::new()));
-            }
-            let sources = titled_sources(&resp.results, |r| (&r.url, &r.title));
-            Ok((format_items(&resp.results, format_news_item), sources))
+            let items = results(body).map_err(parse_err)?;
+            let output = format_items(&items, "news", format_news_item);
+            (output, sources(items.into_iter().map(|r| (r.url, r.title))))
         }
         "images" => {
-            let resp: GenericSearchResponse<ImageResult> =
-                serde_json::from_str(body).map_err(parse_err)?;
-            if resp.results.is_empty() {
-                return Ok(("No image results found.".into(), Vec::new()));
-            }
-            Ok((format_items(&resp.results, format_image_item), Vec::new()))
+            let items = results(body).map_err(parse_err)?;
+            let output = format_items(&items, "image", format_image_item);
+            (output, Vec::new())
         }
         "videos" => {
-            let resp: GenericSearchResponse<VideoResult> =
-                serde_json::from_str(body).map_err(parse_err)?;
-            if resp.results.is_empty() {
-                return Ok(("No video results found.".into(), Vec::new()));
-            }
-            let sources = titled_sources(&resp.results, |r| (&r.url, &r.title));
-            Ok((format_items(&resp.results, format_video_item), sources))
+            let items = results(body).map_err(parse_err)?;
+            let output = format_items(&items, "video", format_video_item);
+            (output, sources(items.into_iter().map(|r| (r.url, r.title))))
         }
-        _ => Ok(("No results.".into(), Vec::new())),
-    }
+        _ => ("No results.".into(), Vec::new()),
+    })
 }
 
-/// Sources for results, each with its URL and title.
-fn titled_sources<T>(items: &[T], url_title: fn(&T) -> (&String, &String)) -> Vec<Source> {
-    items
-        .iter()
-        .map(|r| {
-            let (url, title) = url_title(r);
-            Source {
-                url: url.clone(),
-                title: Some(title.clone()),
-            }
+/// Sources from `(url, title)` pairs.
+fn sources(pairs: impl Iterator<Item = (String, String)>) -> Vec<Source> {
+    pairs
+        .map(|(url, title)| Source {
+            url,
+            title: Some(title),
         })
         .collect()
 }
 
-/// Format a slice of results using a per-item formatter.
-fn format_items<T>(items: &[T], formatter: fn(usize, &T) -> String) -> String {
-    let mut output = String::with_capacity(items.len() * 100);
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            output.push_str("\n\n");
-        }
-        output.push_str(&formatter(i + 1, item));
+/// Number and format `items`, or say that there are no `kind` results.
+fn format_items<T>(items: &[T], kind: &str, formatter: fn(usize, &T) -> String) -> String {
+    if items.is_empty() {
+        return format!("No {kind} results found.");
     }
-    output
+    let items: Vec<String> = (1..).zip(items).map(|(i, r)| formatter(i, r)).collect();
+    items.join("\n\n")
 }
 
 fn format_web_item(i: usize, r: &WebResult) -> String {

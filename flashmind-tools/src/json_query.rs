@@ -114,6 +114,12 @@ mod tests {
 
     use super::*;
 
+    async fn run(args: Value) -> ToolResult {
+        crate::tests::execute_tool(&JsonQueryTool, "call", args)
+            .await
+            .unwrap()
+    }
+
     #[test]
     fn test_tool_name() {
         assert_eq!(JsonQueryTool.name(), "json_query");
@@ -129,13 +135,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_json_query_simple() {
-        let result = crate::tests::execute_tool(
-            &JsonQueryTool,
-            "call1",
-            json!({"json": r#"{"name":"Alice"}"#, "path": "name"}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({"json": r#"{"name":"Alice"}"#, "path": "name"})).await;
         assert!(result.is_success());
         assert_eq!(result.output().trim(), r#""Alice""#);
     }
@@ -143,13 +143,7 @@ mod tests {
     #[tokio::test]
     async fn test_json_query_nested() {
         let data = r#"{"data":{"user":{"age":30}}}"#;
-        let result = crate::tests::execute_tool(
-            &JsonQueryTool,
-            "call2",
-            json!({"json": data, "path": "data.user.age"}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({"json": data, "path": "data.user.age"})).await;
         assert!(result.is_success());
         assert_eq!(result.output().trim(), "30");
     }
@@ -157,39 +151,21 @@ mod tests {
     #[tokio::test]
     async fn test_json_query_array_index() {
         let data = r#"{"users":[{"name":"Alice"},{"name":"Bob"}]}"#;
-        let result = crate::tests::execute_tool(
-            &JsonQueryTool,
-            "call3",
-            json!({"json": data, "path": "users[1].name"}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({"json": data, "path": "users[1].name"})).await;
         assert!(result.is_success());
         assert_eq!(result.output().trim(), r#""Bob""#);
     }
 
     #[tokio::test]
     async fn test_json_query_invalid_json() {
-        let result = crate::tests::execute_tool(
-            &JsonQueryTool,
-            "call4",
-            json!({"json": "not json", "path": "x"}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({"json": "not json", "path": "x"})).await;
         assert!(!result.is_success());
         assert!(result.output().contains("Invalid JSON"));
     }
 
     #[tokio::test]
     async fn test_json_query_path_not_found() {
-        let result = crate::tests::execute_tool(
-            &JsonQueryTool,
-            "call5",
-            json!({"json": r#"{"a":1}"#, "path": "b.c"}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({"json": r#"{"a":1}"#, "path": "b.c"})).await;
         assert!(!result.is_success());
         assert!(result.output().contains("Path not found"));
     }

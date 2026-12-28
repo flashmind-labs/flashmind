@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::bash::{BashTool, CommandDir, strip_redundant_cd};
+use crate::bash::{BashTool, CommandDir, lock, strip_redundant_cd};
 use crate::process_group::ProcessGroup;
 
 const MAX_JOBS: usize = 32;
@@ -72,13 +72,17 @@ struct ProcessState {
 }
 
 impl ProcessState {
-    fn output(&self, id: Uuid) -> String {
+    fn status_line(&self, id: Uuid) -> String {
         let status = match &self.result {
             None => "running",
             Some(result) if result.is_success() => "completed",
             Some(_) => "failed or stopped",
         };
-        let mut output = format!("Process {id}: {status}");
+        format!("Process {id}: {status}")
+    }
+
+    fn output(&self, id: Uuid) -> String {
+        let mut output = self.status_line(id);
         for line in &self.lines {
             output.push('\n');
             output.push_str(line);
@@ -94,12 +98,7 @@ impl ProcessState {
     /// or with `all` everything still retained. Marks it as returned, so
     /// polling a job does not resend its whole log each time.
     fn unread_output(&mut self, id: Uuid, all: bool) -> String {
-        let status = match &self.result {
-            None => "running",
-            Some(result) if result.is_success() => "completed",
-            Some(_) => "failed or stopped",
-        };
-        let mut output = format!("Process {id}: {status}");
+        let mut output = self.status_line(id);
         let shown = if all {
             self.lines.len()
         } else {
@@ -161,22 +160,14 @@ struct BackgroundJob {
 impl BackgroundJob {
     fn is_finished(&self) -> bool {
         self.task.as_ref().is_some_and(JoinHandle::is_finished)
-            || self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .result
-                .is_some()
+            || lock(&self.state).result.is_some()
     }
 }
 
 impl Drop for BackgroundJob {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .progress = None;
+        lock(&self.state).progress = None;
         if let Some(task) = &self.task {
             task.abort();
         }
@@ -196,7 +187,7 @@ struct Processes {
 
 impl Processes {
     fn notify(&self, event: JobEvent) {
-        let mut observer = self.observer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut observer = lock(&self.observer);
         if observer
             .as_ref()
             .is_some_and(|observer| observer.send(event).is_err())
@@ -214,7 +205,7 @@ impl Processes {
             command: command.to_owned(),
         });
         let ended = {
-            let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock(&job.state);
             state.announced = true;
             ended_event(job.id, &state)
         };
@@ -246,21 +237,13 @@ impl Jobs {
         // Unbounded: one small event per job change, drained by its owner
         // as they come, and at most 32 jobs run at once.
         let (events, receiver) = mpsc::unbounded_channel();
-        *self
-            .processes
-            .observer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(events);
+        *lock(&self.processes.observer) = Some(events);
         receiver
     }
 
     /// Stops a running job. False when `id` names no running job.
     pub fn stop(&self, id: Uuid) -> bool {
-        let jobs = self
-            .processes
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let jobs = lock(&self.processes.jobs);
         let Some(job) = jobs.iter().find(|job| job.id == id) else {
             return false;
         };
@@ -291,17 +274,9 @@ impl Jobs {
 
     /// The status line and last `lines` lines of output of a retained job.
     pub fn tail(&self, id: Uuid, lines: usize) -> Option<String> {
-        let jobs = self
-            .processes
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let jobs = lock(&self.processes.jobs);
         let job = jobs.iter().find(|job| job.id == id)?;
-        let output = job
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .output(id);
+        let output = lock(&job.state).output(id);
         let mut all = output.lines();
         let status = all.next().unwrap_or_default();
         let rest: Vec<&str> = all.collect();
@@ -316,10 +291,7 @@ impl Jobs {
 
     /// The number of jobs still running.
     pub fn running(&self) -> usize {
-        self.processes
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock(&self.processes.jobs)
             .iter()
             .filter(|job| !job.is_finished())
             .count()
@@ -441,7 +413,7 @@ impl BackgroundExecTool {
             let context = ToolContext::new(&call_id, args, Some(&cwd), &task_cancel);
             let output_state = task_state.clone();
             let capture = move |line: &str| {
-                let mut state = output_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = lock(&output_state);
                 if state.lines.len() == MAX_LINES {
                     state.lines.pop_front();
                 }
@@ -492,7 +464,7 @@ impl BackgroundExecTool {
                 ToolResult::failure(&call_id, output)
             };
             let ended = {
-                let mut state = task_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = lock(&task_state);
                 state.progress = None;
                 state.end = Some(if task_cancel.is_cancelled() {
                     JobEnd::Stopped
@@ -534,10 +506,6 @@ struct ExecArgs {
 impl Tool for BackgroundExecTool {
     fn name(&self) -> &str {
         self.shell.name()
-    }
-
-    fn concurrent(&self) -> bool {
-        true
     }
 
     fn supports_background(&self) -> bool {
@@ -601,11 +569,7 @@ impl Tool for BackgroundExecTool {
             if ctx.args.get("head").is_none() && ctx.args.get("tail").is_none() {
                 ctx.args["tail"] = json!(MAX_LINES);
             }
-            let mut jobs = self
-                .processes
-                .jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut jobs = lock(&self.processes.jobs);
             if !make_room(&mut jobs) {
                 return Ok(ToolResult::failure(
                     ctx.tool_call_id,
@@ -664,11 +628,7 @@ impl Tool for BackgroundExecTool {
                     }
                 }
             };
-            let mut jobs = self
-                .processes
-                .jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut jobs = lock(&self.processes.jobs);
             if !make_room(&mut jobs) {
                 if let Some(left) = orphan.take() {
                     // Left running and untracked, as a command's leftovers were
@@ -685,7 +645,7 @@ impl Tool for BackgroundExecTool {
                 continue;
             }
             {
-                let mut state = job.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = lock(&job.state);
                 state.progress = None;
                 state.background = true;
             }
@@ -754,10 +714,6 @@ impl Tool for ProcessTool {
         "process"
     }
 
-    fn concurrent(&self) -> bool {
-        true
-    }
-
     fn concurrency(&self, args: &Value, _working_dir: Option<&PathBuf>) -> ToolConcurrency {
         let key = args
             .get("id")
@@ -807,11 +763,7 @@ impl Tool for ProcessTool {
         let id;
         let mut finished;
         {
-            let mut jobs = self
-                .processes
-                .jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut jobs = lock(&self.processes.jobs);
             if matches!(args.action, Action::List) {
                 let output = jobs
                     .iter()
@@ -863,7 +815,7 @@ impl Tool for ProcessTool {
         if let Some(task) = task
             && let Err(error) = task.await
         {
-            state.lock().unwrap_or_else(|e| e.into_inner()).result = Some(ToolResult::failure(
+            lock(&state).result = Some(ToolResult::failure(
                 ctx.tool_call_id,
                 format!("Background process task failed: {error}"),
             ));
@@ -882,10 +834,7 @@ impl Tool for ProcessTool {
                 }
             }
         }
-        let output = state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .unread_output(id, args.all);
+        let output = lock(&state).unread_output(id, args.all);
         Ok(ToolResult::success(ctx.tool_call_id, output))
     }
 }

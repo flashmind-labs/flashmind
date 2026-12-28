@@ -29,23 +29,6 @@
 //! Documents that rank high in **both** lists get the highest fused scores.
 //! The `k` parameter (default 10) controls how much top ranks are favored —
 //! lower k = more discrimination between top and bottom ranks.
-//!
-//! # Re-ranking by cosine similarity
-//!
-//! RRF fusion selects good candidates from both search methods, but the RRF scores
-//! don't directly reflect relevance. After fusion, `search_hybrid` re-ranks candidates
-//! by computing actual cosine similarity between the query and stored embeddings.
-//! This returns real similarity scores (0-1) instead of normalized RRF scores.
-//!
-//! # Usage in flashmind_memory
-//!
-//! `VectorMemory::search_hybrid()` runs:
-//! 1. sqlite-vec vector search → ranked ID list (3x over-retrieve)
-//! 2. FTS5 MATCH query → ranked ID list (3x over-retrieve)
-//! 3. `rrf_fuse([vec_ids, fts_ids], 10.0)` → fused scores (candidate selection)
-//! 4. Over-retrieve top 3x candidates
-//! 5. Fetch stored embeddings and compute cosine similarity
-//! 6. Sort by cosine similarity descending → final results
 
 use std::{cmp::Ordering, collections::HashMap};
 

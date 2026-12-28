@@ -10,13 +10,13 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::Meta;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommand, AvailableCommandInput, AvailableCommandsUpdate,
-    CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, Error as SchemaError,
-    Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse,
-    McpServer, NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest,
-    PromptResponse, ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities,
-    SessionConfigOption, SessionConfigOptionValue, SessionId, SessionInfoUpdate,
-    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, TextContent, UnstructuredCommandInput, UsageUpdate,
+    CancelNotification, ConfigOptionUpdate, ContentBlock, Error as SchemaError, Implementation,
+    InitializeRequest, InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpServer,
+    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
+    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionConfigOption,
+    SessionConfigOptionValue, SessionId, SessionInfoUpdate, SessionNotification,
+    SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StopReason, UnstructuredCommandInput, UsageUpdate,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
@@ -25,8 +25,8 @@ use agent_client_protocol::{
 use flashmind_core::compaction::compact_manually;
 use flashmind_core::subagent::Notifications;
 use flashmind_core::{
-    AgentRun, CancellationToken, Checkpoint, Conversation, ConversationEntry, EntryKind,
-    RunBoundary, ToolBatchEvent,
+    AgentRun, CancellationToken, Checkpoint, Conversation, ConversationEntry, RunBoundary,
+    ToolBatchEvent,
 };
 use flashmind_memory::session::SessionStore;
 use flashmind_skills::Skill;
@@ -47,11 +47,16 @@ use super::open::{Opened, Opener, Saved};
 use super::settings::{Settings, parse_level};
 use super::steering::{self, SteeringRequest, SteeringResponse};
 use super::system::SystemInstructions;
-use super::updates::{Held, Updates};
+use super::updates::{Held, Updates, chunk};
 use super::usage::Meter;
-use crate::interactive::{context_pct, current_git_branch, export_markdown, prompt_input};
+use crate::lock;
 use crate::presence::{Presence, Updates as PresenceUpdates};
-use crate::session::{answer_open_tool_calls, record_tool};
+use crate::prompt::{current_git_branch, prompt_input};
+use crate::session::{
+    answer_open_tool_calls, entry_counts, export_transcript, record_tool, skill_message,
+    skill_prompt,
+};
+use crate::usage::context_pct;
 
 /// The most prompts waiting behind a session's running turn.
 const MAX_QUEUED: usize = 8;
@@ -107,7 +112,7 @@ struct Handle {
     presence: Presence,
     settings: Arc<Settings>,
     /// Where the transcript is saved, read again to replay it.
-    store: Option<SessionStore>,
+    store: SessionStore,
     prompts: mpsc::Sender<Prompt>,
     /// The tokens of the prompts sent and not yet answered.
     pending: Arc<Mutex<VecDeque<CancellationToken>>>,
@@ -310,14 +315,10 @@ impl Server {
                     .await?;
                 let store = {
                     let sessions = server.lock();
-                    let handle = sessions
-                        .get(&id)
-                        .ok_or_else(|| Error::from(SchemaError::session_not_found(id.clone())))?;
+                    let handle = sessions.get(&id).ok_or_else(|| session_not_found(&id))?;
                     handle.store.clone()
                 };
-                if let Some(store) = store {
-                    super::history::replay(&opening, &id, &store).await?;
-                }
+                super::history::replay(&opening, &id, &store).await?;
                 let options = server.config_options(&id).await?;
                 Ok::<_, Error>((id, options))
             }
@@ -396,13 +397,11 @@ impl Server {
                 .map_err(|error| failed("could not restore the session directory", &error))?,
             None => cwd.to_path_buf(),
         };
-        if let Some(saved) = &opened.saved {
-            saved
-                .store
-                .update_working_dir(&opened.key, &working_dir)
-                .await
-                .map_err(|error| failed("could not save the session directory", &error))?;
-        }
+        let store = opened.saved.store.clone();
+        store
+            .update_working_dir(&opened.key, &working_dir)
+            .await
+            .map_err(|error| failed("could not save the session directory", &error))?;
         let id = SessionId::new(opened.key.as_str());
         let (prompts, queue) = mpsc::channel(MAX_QUEUED);
         let pending = Arc::new(Mutex::new(VecDeque::new()));
@@ -419,7 +418,6 @@ impl Server {
             .save_model()
             .await
             .map_err(|error| failed("could not save the model", &error))?;
-        let store = opened.saved.as_ref().map(|saved| saved.store.clone());
         let presence = Presence::with_locator(&opened.key, cwd, self.presence_file.clone());
         if let Some(saved) = &opened.title {
             presence.updates().title(&opened.key, saved);
@@ -486,7 +484,7 @@ impl Server {
         self.lock()
             .get(id)
             .map(|handle| handle.settings.clone())
-            .ok_or_else(|| Error::from(SchemaError::session_not_found(id.clone())))
+            .ok_or_else(|| session_not_found(id))
     }
 
     async fn config_options(&self, id: &SessionId) -> Result<Vec<SessionConfigOption>, Error> {
@@ -517,9 +515,7 @@ impl Server {
     ) -> Result<(), Error> {
         let sessions = self.lock();
         let Some(handle) = sessions.get(&request.session_id) else {
-            return responder.respond_with_error(Error::from(SchemaError::session_not_found(
-                request.session_id,
-            )));
+            return responder.respond_with_error(session_not_found(&request.session_id));
         };
         let cancel = CancellationToken::new();
         let prompt = Prompt {
@@ -538,9 +534,9 @@ impl Server {
     ) -> Result<(), Error> {
         let prompt_required = request.prompt_required()?;
         let sessions = self.lock();
-        let handle = sessions.get(&request.session_id).ok_or_else(|| {
-            Error::from(SchemaError::session_not_found(request.session_id.clone()))
-        })?;
+        let handle = sessions
+            .get(&request.session_id)
+            .ok_or_else(|| session_not_found(&request.session_id))?;
         let bytes = request.validate(handle.settings.images())?;
         let cancellation = responder.cancellation();
         let (waiting, settled) = oneshot::channel();
@@ -684,6 +680,16 @@ fn send_title(cx: &ConnectionTo<Client>, id: SessionId, title: String) -> Result
     cx.send_notification(SessionNotification::new(id, update))
 }
 
+/// Sends `said` as the agent's message.
+fn say(cx: &ConnectionTo<Client>, id: &SessionId, said: &str) -> Result<(), Error> {
+    let update = SessionUpdate::AgentMessageChunk(chunk(said));
+    cx.send_notification(SessionNotification::new(id.clone(), update))
+}
+
+fn session_not_found(id: &SessionId) -> Error {
+    SchemaError::session_not_found(id.clone()).into()
+}
+
 fn stdio_servers(servers: &[McpServer]) -> Result<Vec<SessionServerConfig>, Error> {
     servers
         .iter()
@@ -702,14 +708,6 @@ fn stdio_servers(servers: &[McpServer]) -> Result<Vec<SessionServerConfig>, Erro
             _ => Err(Error::invalid_params().data("flsh supports only stdio MCP servers")),
         })
         .collect()
-}
-
-/// Locks `mutex`, also after a panic elsewhere: its data is a plain list
-/// that no half-done change can leave inconsistent.
-pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The answer to `initialize`: protocol 1, sessions that resume, and
@@ -828,22 +826,16 @@ struct Session {
 impl Session {
     /// Sends the updates of a spawned agent's event between turns.
     fn publish_idle(&mut self, event: &AgentEvent) -> Result<(), Error> {
-        let mut output = TurnUpdates {
-            cx: &self.cx,
-            id: &self.id,
-            tasks: &mut self.tasks,
-            foreground: &self.foreground,
-            meter: &mut self.opened.meter,
-            size: self.opened.agent.context_window(),
-            updates: &mut self.updates,
-            held: &mut self.held,
-        };
-        output.publish(event)
+        self.idle_output().publish(event)
     }
 
     /// Sends the output held since the last event.
     fn release_idle(&mut self) -> Result<(), Error> {
-        let mut output = TurnUpdates {
+        self.idle_output().release()
+    }
+
+    fn idle_output(&mut self) -> TurnUpdates<'_> {
+        TurnUpdates {
             cx: &self.cx,
             id: &self.id,
             tasks: &mut self.tasks,
@@ -852,8 +844,7 @@ impl Session {
             size: self.opened.agent.context_window(),
             updates: &mut self.updates,
             held: &mut self.held,
-        };
-        output.release()
+        }
     }
 
     async fn run(mut self) -> Result<(), Error> {
@@ -925,21 +916,14 @@ impl Session {
             } else if let Some(command) = command.filter(|command| LOCAL.contains(command)) {
                 let args = text.trim()[command.len()..].trim();
                 match self.local(command, args).await {
-                    Ok(said) => self.say(said).map(|()| StopReason::EndTurn),
+                    Ok(said) => self.say(&said).map(|()| StopReason::EndTurn),
                     Err(error) => Err(error),
                 }
             } else if let Some(skill) = skill(&self.opened.skills, &text) {
                 let name = skill.meta.name.clone();
-                let body = format!("<skill name=\"{name}\">\n{}\n</skill>", skill.body);
-                self.opened
-                    .conversation
-                    .add(ConversationEntry::system_message(body));
-                let args = text.trim()[name.len() + 1..].trim();
-                let text = if args.is_empty() {
-                    format!("Run the /{name} skill.")
-                } else {
-                    args.to_owned()
-                };
+                let message = skill_message(&name, &skill.body);
+                self.opened.conversation.add(message);
+                let text = skill_prompt(&name, &text.trim()[name.len() + 1..]);
                 self.turn(&prompt.request, &text, &prompt.cancel, &mut prompt.owner)
                     .await
             } else {
@@ -966,12 +950,7 @@ impl Session {
     /// Tells the client about a turn nobody awaits when it failed.
     fn report_failure(&self, answer: Result<StopReason, Error>) -> Result<(), Error> {
         if let Err(error) = answer {
-            self.cx.send_notification(SessionNotification::new(
-                self.id.clone(),
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new(format!("Turn failed: {error}")),
-                ))),
-            ))?;
+            self.say(&format!("Turn failed: {error}"))?;
         }
         Ok(())
     }
@@ -1071,19 +1050,11 @@ impl Session {
                 table(&rows)
             }
             "/context" => {
-                let mut counts = [0usize; 5];
-                for entry in self.opened.conversation.entries() {
-                    counts[match &entry.kind {
-                        EntryKind::SystemPrompt(_) => 0,
-                        EntryKind::User { .. } => 1,
-                        EntryKind::Assistant { .. } => 2,
-                        EntryKind::Tool { .. } => 3,
-                        EntryKind::Developer { .. } => 4,
-                    }] += 1;
-                }
-                let names = ["system", "user", "assistant", "tool", "developer"];
-                let mut rows = vec![("entries", counts.iter().sum::<usize>().to_string())];
-                rows.extend(names.into_iter().zip(counts.map(|count| count.to_string())));
+                let conversation = &self.opened.conversation;
+                let mut rows = vec![("entries", conversation.entries().len().to_string())];
+                rows.extend(
+                    entry_counts(conversation).map(|(name, count)| (name, count.to_string())),
+                );
                 table(&rows)
             }
             "/export" => {
@@ -1094,14 +1065,9 @@ impl Session {
                     args.to_owned()
                 };
                 self.save_transcript().await?;
-                let markdown = match &self.opened.saved {
-                    Some(saved) => {
-                        crate::session::export_transcript(&saved.store, &self.opened.key)
-                            .await
-                            .map_err(|error| failed("could not read the transcript", &error))?
-                    }
-                    None => export_markdown(&self.opened.conversation),
-                };
+                let markdown = export_transcript(&self.opened.saved.store, &self.opened.key)
+                    .await
+                    .map_err(|error| failed("could not read the transcript", &error))?;
                 tokio::fs::write(self.cwd.join(&path), markdown)
                     .await
                     .map_err(|error| {
@@ -1113,13 +1079,11 @@ impl Session {
                 if args.is_empty() {
                     return Err(Error::invalid_params().data(format!("usage: {command} <title>")));
                 }
-                if let Some(saved) = &self.opened.saved {
-                    saved
-                        .store
-                        .update_title(&self.opened.key, args)
-                        .await
-                        .map_err(|error| failed("could not save the title", &error))?;
-                }
+                let store = &self.opened.saved.store;
+                store
+                    .update_title(&self.opened.key, args)
+                    .await
+                    .map_err(|error| failed("could not save the title", &error))?;
                 self.title_attempted = true;
                 *lock(&self.title) = Some(args.to_owned());
                 self.presence.title(&self.opened.key, args);
@@ -1181,13 +1145,8 @@ impl Session {
     }
 
     /// Answers the prompt with `said`, as the agent.
-    fn say(&self, said: String) -> Result<(), Error> {
-        self.cx.send_notification(SessionNotification::new(
-            self.id.clone(),
-            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                TextContent::new(said),
-            ))),
-        ))
+    fn say(&self, said: &str) -> Result<(), Error> {
+        say(&self.cx, &self.id, said)
     }
 
     async fn system(&mut self, instructions: &str) -> Result<StopReason, Error> {
@@ -1200,12 +1159,7 @@ impl Session {
             self.save_transcript().await?;
             "Added system instructions."
         };
-        self.cx.send_notification(SessionNotification::new(
-            self.id.clone(),
-            SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                TextContent::new(said),
-            ))),
-        ))?;
+        self.say(said)?;
         Ok(StopReason::EndTurn)
     }
 
@@ -1265,7 +1219,7 @@ impl Session {
         } = &mut self.opened;
         let checkpoint = Transcript {
             key,
-            saved: saved.as_ref(),
+            saved,
             system_instructions,
         };
         let working_dir_before = agent.working_dir().map(Path::to_path_buf);
@@ -1437,8 +1391,7 @@ impl Session {
             notifications.deliver(conversation);
         }
         checkpoint.save(conversation).await?;
-        if let Some(saved) = saved
-            && let Some(dir) = agent.working_dir()
+        if let Some(dir) = agent.working_dir()
             && working_dir_before.as_deref() != Some(dir)
         {
             // A worktree switch lasts across a resume.
@@ -1448,17 +1401,15 @@ impl Session {
                 .await
                 .map_err(|error| failed("could not save the session directory", &error))?;
         }
-        if let Some(saved) = saved {
-            for request in meter.requests.drain(..) {
-                saved.store.record_request(key, request);
-            }
-            saved
-                .store
-                .update_session_usage_by_model(key, meter.total(), meter.last(), &meter.unsaved)
-                .await
-                .map_err(|error| failed("could not save session usage", &error))?;
-            meter.unsaved.clear();
+        for request in meter.requests.drain(..) {
+            saved.store.record_request(key, request);
         }
+        saved
+            .store
+            .update_session_usage_by_model(key, meter.total(), meter.last(), &meter.unsaved)
+            .await
+            .map_err(|error| failed("could not save session usage", &error))?;
+        meter.unsaved.clear();
         if matches!(result, Ok(StopReason::EndTurn))
             && let Some(balance) = crate::credits::fetch(agent.provider()).await
         {
@@ -1507,7 +1458,7 @@ impl Session {
         self.title_attempted = true;
         let prompt = prompt.to_owned();
         let key = self.opened.key.clone();
-        let store = self.opened.saved.as_ref().map(|saved| saved.store.clone());
+        let store = self.opened.saved.store.clone();
         let (presence, shared, cx, id) = (
             self.presence.clone(),
             self.title.clone(),
@@ -1517,7 +1468,7 @@ impl Session {
         self.cx.spawn(async move {
             let to = crate::session_title::Destination {
                 key: &key,
-                store: store.as_ref(),
+                store: Some(&store),
                 presence: &presence,
             };
             if let Some(title) = crate::session_title::write(&titler, &prompt, to).await {
@@ -1554,11 +1505,7 @@ impl Session {
                 AgentEvent::Error(error) => return Err(Error::internal_error().data(error)),
                 _ => continue,
             };
-            let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new(said)));
-            self.cx.send_notification(SessionNotification::new(
-                self.id.clone(),
-                SessionUpdate::AgentMessageChunk(chunk),
-            ))?;
+            say(&self.cx, &self.id, &said)?;
         }
         if cancel.is_cancelled() {
             return Ok(StopReason::Cancelled);
@@ -1576,7 +1523,7 @@ impl Session {
         } = &mut self.opened;
         Transcript {
             key,
-            saved: saved.as_ref(),
+            saved,
             system_instructions,
         }
         .save(conversation)
@@ -1586,19 +1533,16 @@ impl Session {
 
 struct Transcript<'a> {
     key: &'a str,
-    saved: Option<&'a Saved>,
+    saved: &'a Saved,
     system_instructions: &'a SystemInstructions,
 }
 
 impl Transcript<'_> {
     async fn save(&self, conversation: &mut Conversation) -> Result<(), Error> {
-        if let Some(saved) = self.saved {
-            self.system_instructions
-                .save(saved, self.key, conversation)
-                .await
-                .map_err(|error| failed("could not save the transcript", &error))?;
-        }
-        Ok(())
+        self.system_instructions
+            .save(self.saved, self.key, conversation)
+            .await
+            .map_err(|error| failed("could not save the transcript", &error))
     }
 
     /// Adds the input that arrived for the turn: the queued prompts it takes

@@ -11,28 +11,15 @@ use serde_json::Value;
 use tracing::info;
 
 use flashmind_types::Tool;
-use flashmind_types::tool::{InterruptPayload, ToolContext, ToolResult};
+use flashmind_types::tool::{ToolContext, ToolResult};
 
 use super::OutlookConfig;
 use super::auth;
-use crate::oauth::{self, AuthArgs};
-
-#[derive(Debug)]
-struct OAuthInterrupt {
-    message: String,
-}
-
-impl InterruptPayload for OAuthInterrupt {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn display_output(&self) -> String {
-        self.message.clone()
-    }
-}
-
-use crate::builder::PendingTools;
+use crate::oauth::{
+    self,
+    code_flow::{AuthArgs, OAuthInterrupt},
+};
+use crate::tool_sync::PendingTools;
 
 // ---------------------------------------------------------------------------
 // Tool
@@ -118,21 +105,10 @@ impl OutlookAuthTool {
         use super::mail::tools::*;
 
         let readonly = self.readonly;
-
-        let mut scopes: Vec<&str> = vec!["offline_access"];
-        if readonly {
-            scopes.extend_from_slice(&["Mail.Read", "Calendars.Read", "Contacts.Read"]);
-        } else {
-            scopes.extend_from_slice(&[
-                "Mail.Read",
-                "Mail.Send",
-                "Calendars.ReadWrite",
-                "Contacts.Read",
-                "Contacts.ReadWrite",
-            ]);
-        }
-
-        let client = Arc::new(OutlookClient::new(self.config.clone(), &scopes)?);
+        let client = Arc::new(OutlookClient::new(
+            self.config.clone(),
+            super::scopes(readonly),
+        )?);
 
         let mut tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(OutlookListMessagesTool {
@@ -187,19 +163,5 @@ impl OutlookAuthTool {
         let mut pending = self.pending_tools.lock().unwrap();
         pending.extend(tools);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod parameter_regression_tests {
-    #[test]
-    fn outlook_auth_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::AuthArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::AuthArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
     }
 }

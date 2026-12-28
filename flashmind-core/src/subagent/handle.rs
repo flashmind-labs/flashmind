@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use flashmind_types::{AgentEvent, LlmProvider, Model};
@@ -112,17 +112,53 @@ pub(crate) struct SessionState {
     pub activity: Activity,
 }
 
+/// What an agent's handle and its background task share. The task holds this
+/// and never the [`AgentHandle`], whose drop is what ends the task.
+pub(crate) struct Session {
+    pub id: Uuid,
+    pub name: Option<String>,
+    pub task: Arc<str>,
+    pub event_sender: Option<UnboundedSender<AgentEvent>>,
+    pub wake: Notify,
+    pub state: Mutex<SessionState>,
+    pub status: Arc<Mutex<AgentStatus>>,
+    pub changed: Arc<Notify>,
+}
+
+/// Lock `mutex`, also after a panic elsewhere left it poisoned.
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Session {
+    pub fn state(&self) -> MutexGuard<'_, SessionState> {
+        lock(&self.state)
+    }
+
+    pub fn set_status(&self, status: AgentStatus) {
+        *lock(&self.status) = status;
+    }
+
+    /// Forward an event of this agent to the parent, if it listens.
+    pub fn emit(&self, model: &Model, event: AgentEvent) {
+        if let Some(sender) = &self.event_sender {
+            let _ = sender.send(AgentEvent::SpawnedEvent {
+                id: self.id.to_string(),
+                task: self.task.clone(),
+                model: Some(model.clone()),
+                event: Box::new(event),
+            });
+        }
+    }
+}
+
 /// A retained subagent conversation. Follow-ups use the same runtime and history.
 pub struct AgentHandle {
     pub id: Uuid,
     pub name: Option<String>,
     pub persona: Option<String>,
     pub task: String,
-    pub(crate) wake: Arc<Notify>,
-    pub(crate) event_sender: Option<UnboundedSender<AgentEvent>>,
-    pub(crate) state: Arc<Mutex<SessionState>>,
-    pub(crate) status: Arc<Mutex<AgentStatus>>,
-    pub(crate) changed: Arc<Notify>,
+    pub(crate) session: Arc<Session>,
 }
 
 /// A finished response and how many responses the agent has finished.
@@ -132,6 +168,23 @@ pub struct AgentCompletion {
 }
 
 impl SessionState {
+    pub(crate) fn new(model: Model, retain: bool) -> Self {
+        Self {
+            events: Vec::new(),
+            dropped: 0,
+            retain,
+            responses: 0,
+            queue: VecDeque::new(),
+            active: false,
+            closed: false,
+            cancel: CancellationToken::new(),
+            model,
+            pending_model: None,
+            pending_provider: None,
+            activity: Activity::new(),
+        }
+    }
+
     /// Keep an event for the display transcript, if it is kept at all.
     pub(crate) fn record(&mut self, event: SubagentEvent) {
         if self.retain {
@@ -148,7 +201,7 @@ impl SessionState {
 impl AgentHandle {
     /// Return a new completion after the first `offset` responses.
     pub fn completion_since(&self, offset: usize) -> Option<AgentCompletion> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.session.state();
         if state.responses <= offset {
             return None;
         }
@@ -161,15 +214,11 @@ impl AgentHandle {
 
     /// Model used for the current response, or the most recent model request.
     pub fn model(&self) -> Model {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .model
-            .clone()
+        self.session.state().model.clone()
     }
 
     pub(crate) fn set_model(&self, model: Model) -> anyhow::Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.session.state();
         if model.provider != state.model.provider {
             anyhow::bail!(
                 "subagent model must use the current provider ({})",
@@ -184,7 +233,7 @@ impl AgentHandle {
     }
 
     pub(crate) fn set_provider(&self, provider: Arc<dyn LlmProvider>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.session.state();
         let current = state
             .pending_model
             .as_ref()
@@ -196,22 +245,15 @@ impl AgentHandle {
 
     /// What the agent has done in its current or last response.
     pub fn activity(&self) -> Activity {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .activity
-            .clone()
+        self.session.state().activity.clone()
     }
 
     pub fn status(&self) -> AgentStatus {
-        self.status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        lock(&self.session.status).clone()
     }
 
     pub fn status_ref(&self) -> &Arc<Mutex<AgentStatus>> {
-        &self.status
+        &self.session.status
     }
 
     pub fn is_finished(&self) -> bool {
@@ -228,7 +270,7 @@ impl AgentHandle {
     /// event returned has, which is later than asked if older ones were
     /// dropped.
     pub fn events_from(&self, offset: usize) -> (usize, Vec<SubagentEvent>) {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.session.state();
         let start = offset.max(state.dropped);
         let events = state
             .events
@@ -240,55 +282,44 @@ impl AgentHandle {
 
     pub(crate) fn send(&self, entry: ConversationEntry) -> anyhow::Result<()> {
         {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.session.state();
             if state.closed {
                 anyhow::bail!("agent conversation is closed");
             }
             state.queue.push_back(entry);
             if !state.active {
-                *self.status.lock().unwrap_or_else(|e| e.into_inner()) =
-                    AgentStatus::Running { turn: 0 };
+                self.session.set_status(AgentStatus::Running { turn: 0 });
             }
         }
-        self.wake.notify_one();
+        self.session.wake.notify_one();
         Ok(())
     }
 
     /// Cancel the current response and drop any queued follow-ups. The conversation remains available.
     pub fn cancel(&self) {
-        let cancelled_queued = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut state = self.session.state();
             let had_queued = !state.queue.is_empty();
             state.queue.clear();
             if state.active {
                 state.cancel.cancel();
-                None
-            } else if had_queued {
-                state.record(SubagentEvent::Agent(AgentEvent::Cancelled));
-                state.responses += 1;
-                *self.status.lock().unwrap_or_else(|e| e.into_inner()) = AgentStatus::Cancelled;
-                Some(state.model.clone())
-            } else {
-                None
+                return;
             }
-        };
-        if let Some(model) = cancelled_queued {
-            if let Some(sender) = &self.event_sender {
-                let _ = sender.send(AgentEvent::SpawnedEvent {
-                    id: self.id.to_string(),
-                    task: self.task.as_str().into(),
-                    model: Some(model),
-                    event: Box::new(AgentEvent::Cancelled),
-                });
+            if !had_queued {
+                return;
             }
-            self.changed.notify_waiters();
+            state.record(SubagentEvent::Agent(AgentEvent::Cancelled));
+            state.responses += 1;
+            self.session.set_status(AgentStatus::Cancelled);
+            self.session.emit(&state.model, AgentEvent::Cancelled);
         }
+        self.session.changed.notify_waiters();
     }
 
     /// Wait for the current response and any queued follow-ups, without consuming it.
     pub async fn wait(&self) -> anyhow::Result<String> {
         loop {
-            let changed = self.changed.notified();
+            let changed = self.session.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             match self.status() {
@@ -303,8 +334,8 @@ impl AgentHandle {
 
 impl Drop for AgentHandle {
     fn drop(&mut self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
-        self.wake.notify_one();
+        self.session.state().closed = true;
+        self.session.wake.notify_one();
     }
 }
 
@@ -322,23 +353,6 @@ impl fmt::Debug for AgentHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn state() -> SessionState {
-        SessionState {
-            events: Vec::new(),
-            dropped: 0,
-            retain: true,
-            responses: 0,
-            queue: VecDeque::new(),
-            active: false,
-            closed: false,
-            cancel: CancellationToken::new(),
-            model: "ollama:example".parse().unwrap(),
-            pending_model: None,
-            pending_provider: None,
-            activity: Activity::new(),
-        }
-    }
 
     #[test]
     fn activity_counts_tool_calls_and_remembers_the_last_tool() {
@@ -361,7 +375,7 @@ mod tests {
 
     #[test]
     fn a_long_transcript_drops_its_oldest_events_but_keeps_offsets_exact() {
-        let mut state = state();
+        let mut state = SessionState::new("ollama:example".parse().unwrap(), true);
         for number in 0..(MAX_EVENTS * 3) {
             state.record(SubagentEvent::Agent(AgentEvent::Status(number.to_string())));
         }

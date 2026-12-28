@@ -2,20 +2,20 @@
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    Content, ContentBlock, ContentChunk, ImageContent, SessionId, SessionNotification,
-    SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields,
+    ContentBlock, ContentChunk, ImageContent, SessionId, SessionNotification, SessionUpdate,
+    TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::{Client, Error};
 use flashmind_core::{ConversationEntry, EntryKind};
 use flashmind_memory::session::SessionStore;
+use flashmind_types::ContentPart;
 use tokio::sync::mpsc;
 
+use super::updates::{chunk, text_content};
 use crate::session::{INTERRUPTED_TOOL, session_to_conv, undone_lines};
 
 /// Lines read ahead of the client.
 const LINES_IN_FLIGHT: usize = 32;
-use flashmind_types::ContentPart;
 
 /// Send the saved transcript to the client one line at a time. Only the
 /// line being sent is in memory. Lines a rewind undid are left out, and tool
@@ -71,10 +71,6 @@ pub(super) async fn replay(
     Ok(())
 }
 
-fn chunk(text: &str) -> ContentChunk {
-    ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
-}
-
 fn updates(entry: &ConversationEntry) -> Vec<SessionUpdate> {
     let mut updates = Vec::new();
     match &entry.kind {
@@ -118,9 +114,7 @@ fn updates(entry: &ConversationEntry) -> Vec<SessionUpdate> {
         } => {
             let fields = ToolCallUpdateFields::new()
                 .status(ToolCallStatus::Completed)
-                .content(vec![ToolCallContent::Content(Content::new(
-                    ContentBlock::Text(TextContent::new(output)),
-                ))]);
+                .content(vec![text_content(output)]);
             updates.push(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                 call_id.clone(),
                 fields,

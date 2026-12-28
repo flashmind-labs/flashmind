@@ -35,12 +35,13 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use crate::event_render::format_cost;
 use crate::selection::ScreenSelection;
 use crate::transcript::{TranscriptLayout, TranscriptScroll};
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, KeyEvent};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::layout::{Position, Rect};
@@ -60,7 +61,6 @@ use crate::event_render::{EventRenderer, apply_to_lines, truncate_display};
 use crate::styles;
 use crate::term;
 use crate::widgets::subagent_progress::SubagentProgress;
-use completion::MentionState;
 pub(crate) use input::copy_to_clipboard;
 use input::load_history;
 use stream_output::ToolDisplay;
@@ -73,14 +73,14 @@ pub struct RawModeGuard;
 impl RawModeGuard {
     pub fn enable() -> io::Result<Self> {
         enable_raw_mode()?;
-        let _ = execute!(io::stdout(), crossterm::event::EnableBracketedPaste);
+        let _ = execute!(io::stdout(), EnableBracketedPaste);
         Ok(Self)
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = disable_raw_mode();
     }
 }
@@ -454,7 +454,7 @@ pub struct Repl<'a> {
     /// Transcript line of a prompt, and where the source has it from.
     prompt_marks: Vec<history::Mark>,
     /// The read of history in flight, if any.
-    history_job: Option<history::HistoryJob>,
+    history_job: Option<Receiver<history::Loaded>>,
     /// Something asked for older history: the scroll reached the first row,
     /// or a search or prompt jump found nothing above.
     older_wanted: bool,
@@ -483,9 +483,8 @@ pub struct Repl<'a> {
     shell_mode: bool,
     /// Active slash-command autocomplete dropdown, if any.
     dropdown: Option<Dropdown>,
-    /// `@mention` state: byte offset where the current `@` token starts, plus
-    /// whether the dropdown is currently driven by mentions (vs slash commands).
-    mention: Option<MentionState>,
+    /// Byte offset of the `@` or `#` token the dropdown completes, if any.
+    mention: Option<usize>,
     /// Byte offset where the slash-command argument starts while the
     /// dropdown shows argument candidates.
     argument_start: Option<usize>,
@@ -801,6 +800,10 @@ impl<'a> Repl<'a> {
         if let Some(s) = state {
             pet.set_state(s);
         }
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), self.tick));
     }
 
     /// Advance the pet animation frame, expire any stale toast, and return

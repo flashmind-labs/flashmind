@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use super::AsyncMutex;
 use super::client::LspClient;
+use super::protocol::render_diagnostics;
 use super::servers::{LanguageServerConfig, builtins, executable};
 use anyhow::{Context, bail};
 use tokio_util::sync::CancellationToken;
@@ -95,32 +96,20 @@ impl LspManager {
                     .iter()
                     .any(|marker| directory.join(marker).exists())
             });
-            if let Some((distance, root)) = project {
-                candidates.push((
-                    distance,
-                    Selection {
-                        key: ServerKey {
-                            root: root.to_path_buf(),
-                            name: name.clone(),
-                        },
-                        config: config.clone(),
-                    },
-                ));
-            } else if file.is_some() {
-                candidates.push((
-                    usize::MAX,
-                    Selection {
-                        key: ServerKey {
-                            root: cwd
-                                .filter(|cwd| start.starts_with(cwd))
-                                .unwrap_or(start)
-                                .to_path_buf(),
-                            name: name.clone(),
-                        },
-                        config: config.clone(),
-                    },
-                ));
-            }
+            let (distance, root) = match project {
+                Some(found) => found,
+                None if file.is_some() => {
+                    let root = cwd.filter(|cwd| start.starts_with(cwd)).unwrap_or(start);
+                    (usize::MAX, root)
+                }
+                None => continue,
+            };
+            let key = ServerKey {
+                root: root.to_path_buf(),
+                name: name.clone(),
+            };
+            let config = config.clone();
+            candidates.push((distance, Selection { key, config }));
         }
         candidates.sort_by_key(|(distance, _)| *distance);
         let mut selection = candidates
@@ -171,11 +160,7 @@ impl LspManager {
         let client = self.client(&selection).await?;
         let diagnostics = client.diagnostics(path, cancel).await?;
         client.touch();
-        Ok(Some(super::tool::render_diagnostics(
-            path,
-            &diagnostics,
-            20,
-        )))
+        Ok(Some(render_diagnostics(path, &diagnostics, 20)))
     }
 
     /// Return the running server for `root`, starting one if needed.

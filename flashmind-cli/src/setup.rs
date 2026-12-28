@@ -1,7 +1,6 @@
 use flashmind_tools::list_models::list_models;
 use std::io;
 use std::sync::Arc;
-use strum::VariantArray;
 
 use anyhow::{Context, Result, bail};
 use ratatui::widgets::Paragraph;
@@ -12,6 +11,7 @@ use flashmind_llm::{
 use flashmind_tui::widgets::{
     ChoiceOption, ChoicePicker, ChoicePickerAction, ChoiceResponse, EXIT_HINT, ExitConfirm,
 };
+use flashmind_types::humanize::format_tokens;
 use flashmind_types::{
     LlmProvider, ModelCategory, Provider, ProviderPreferences, ProviderSort, Quantization,
     ReasoningLevel,
@@ -98,30 +98,6 @@ pub fn run_choice_action(
 // Model picker
 // ---------------------------------------------------------------------------
 
-fn format_context(tokens: u32) -> String {
-    flashmind_types::humanize::format_tokens(tokens)
-}
-
-fn catalog_input_price(model: &flashmind_types::ModelInfo) -> Option<rust_decimal::Decimal> {
-    model.pricing.prompt.or_else(|| {
-        model
-            .pricing
-            .reference
-            .as_ref()
-            .and_then(|price| price.prompt)
-    })
-}
-
-fn catalog_output_price(model: &flashmind_types::ModelInfo) -> Option<rust_decimal::Decimal> {
-    model.pricing.completion.or_else(|| {
-        model
-            .pricing
-            .reference
-            .as_ref()
-            .and_then(|price| price.completion)
-    })
-}
-
 fn format_catalog_price(
     actual: Option<rust_decimal::Decimal>,
     reference: Option<rust_decimal::Decimal>,
@@ -148,60 +124,6 @@ fn format_price(price: Option<rust_decimal::Decimal>) -> String {
     }
 }
 
-fn matches_catalog_query(model: &flashmind_types::ModelInfo, query: &str) -> bool {
-    query.split_whitespace().all(|term| {
-        if let Some(capability) = term.strip_prefix("cap:") {
-            return capability
-                .parse::<ModelCategory>()
-                .is_ok_and(|category| category.matches(model));
-        }
-        for (prefix, price) in [
-            ("in", catalog_input_price(model)),
-            ("out", catalog_output_price(model)),
-        ] {
-            let Some(rest) = term.strip_prefix(prefix) else {
-                continue;
-            };
-            let (operator, value) = if let Some(value) = rest.strip_prefix("<=") {
-                ("<=", value)
-            } else if let Some(value) = rest.strip_prefix(">=") {
-                (">=", value)
-            } else if let Some(value) = rest.strip_prefix('<') {
-                ("<", value)
-            } else if let Some(value) = rest.strip_prefix('>') {
-                (">", value)
-            } else if let Some(value) = rest.strip_prefix('=') {
-                ("=", value)
-            } else {
-                continue;
-            };
-            let Ok(limit) = value
-                .trim_start_matches('$')
-                .parse::<rust_decimal::Decimal>()
-            else {
-                return false;
-            };
-            let Some(price) = price else { return false };
-            let limit = limit / rust_decimal::Decimal::from(1_000_000);
-            return match operator {
-                "<=" => price <= limit,
-                ">=" => price >= limit,
-                "<" => price < limit,
-                ">" => price > limit,
-                "=" => price == limit,
-                _ => false,
-            };
-        }
-        model.id.to_lowercase().contains(term)
-            || model
-                .name
-                .as_deref()
-                .unwrap_or("")
-                .to_lowercase()
-                .contains(term)
-    })
-}
-
 struct ModelPicker<'a> {
     models: &'a [flashmind_types::ModelInfo],
     filtered: Vec<usize>,
@@ -211,149 +133,6 @@ struct ModelPicker<'a> {
     visible: usize,
     esc_hint: &'static str,
     exit: ExitConfirm,
-    browse: bool,
-    focus: CatalogFocus,
-    input_limit: String,
-    output_limit: String,
-    feature_cursor: usize,
-    features: Vec<ModelCategory>,
-    sort: Option<CatalogSort>,
-    details: bool,
-    details_scroll: u16,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CatalogSort {
-    column: CatalogFocus,
-    descending: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CatalogFocus {
-    Model,
-    Context,
-    Created,
-    Input,
-    Output,
-    Features,
-}
-
-impl CatalogFocus {
-    fn next(self, reverse: bool) -> Self {
-        use CatalogFocus::*;
-        match (self, reverse) {
-            (Model, false) | (Created, true) => Context,
-            (Context, false) | (Input, true) => Created,
-            (Created, false) | (Output, true) => Input,
-            (Input, false) | (Features, true) => Output,
-            (Output, false) | (Model, true) => Features,
-            (Features, false) | (Context, true) => Model,
-        }
-    }
-}
-
-fn within_price_limit(price: Option<rust_decimal::Decimal>, limit: &str) -> bool {
-    if limit.is_empty() {
-        return true;
-    }
-    let Ok(limit) = limit.parse::<rust_decimal::Decimal>() else {
-        return false;
-    };
-    price.is_some_and(|price| price <= limit / rust_decimal::Decimal::from(1_000_000))
-}
-
-fn model_details(model: &flashmind_types::ModelInfo) -> String {
-    let style = match model.image.style_references {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "unknown",
-    };
-    let max_images = model
-        .image
-        .max_edit_images
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "unknown".into());
-    let mut text = format!(
-        "Model: {}\nName: {}\nContext: {}\nInput: {}\nOutput: {}\nCapabilities: {}\nStyle references: {style}\nMaximum edit images: {max_images}",
-        model.id,
-        model.name.as_deref().unwrap_or("unknown"),
-        model
-            .context_length
-            .map(format_context)
-            .unwrap_or_else(|| "unknown".into()),
-        format_catalog_price(
-            model.pricing.prompt,
-            model
-                .pricing
-                .reference
-                .as_ref()
-                .and_then(|price| price.prompt)
-        ),
-        format_catalog_price(
-            model.pricing.completion,
-            model
-                .pricing
-                .reference
-                .as_ref()
-                .and_then(|price| price.completion)
-        ),
-        model
-            .features()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    if model.pricing.reference.is_some() {
-        text.push_str(&format!(
-            "\n~ indicates a {} reference price, not the provider's charge.",
-            model
-                .pricing
-                .reference
-                .as_ref()
-                .map(|price| price.source.to_string())
-                .unwrap_or_default()
-        ));
-    }
-    if !model.image.parameters.is_empty() {
-        text.push_str("\n\nImage options (provider-reported):");
-        if model.id.starts_with("openrouter:") {
-            text.push_str("\nAvailable options are combined across endpoints.");
-        }
-        for (name, descriptor) in &model.image.parameters {
-            let option = match name.as_str() {
-                "resolution" => " (--size / --resolution)",
-                "aspect_ratio" => " (--aspect-ratio)",
-                "output_format" => " (--format)",
-                "quality" => " (--quality)",
-                "input_references" => " (--reference / --image)",
-                "n" => " (-n)",
-                _ => "",
-            };
-            let value = if let Some(values) = descriptor
-                .get("values")
-                .and_then(serde_json::Value::as_array)
-            {
-                values
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| value.to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else if let (Some(min), Some(max)) = (descriptor.get("min"), descriptor.get("max")) {
-                format!("{min} to {max}")
-            } else {
-                descriptor.to_string()
-            };
-            text.push_str(&format!("\n{name}{option}: {value}"));
-        }
-    }
-    text.push_str("\n\nUp/Down: scroll  Esc or F2: return");
-    text
 }
 
 impl<'a> ModelPicker<'a> {
@@ -369,15 +148,6 @@ impl<'a> ModelPicker<'a> {
             visible: Self::VISIBLE,
             esc_hint: "cancel",
             exit: ExitConfirm::default(),
-            browse: false,
-            focus: CatalogFocus::Model,
-            input_limit: String::new(),
-            output_limit: String::new(),
-            feature_cursor: 0,
-            features: Vec::new(),
-            sort: None,
-            details: false,
-            details_scroll: 0,
         };
         picker.refilter();
         picker
@@ -386,82 +156,18 @@ impl<'a> ModelPicker<'a> {
     fn refilter(&mut self) {
         let q = self.query.to_lowercase();
         self.filtered = (0..self.models.len())
-            .filter(|&i| self.browse || self.models[i].categories.contains(&ModelCategory::Chat))
             .filter(|&i| {
-                !self.browse
-                    || (within_price_limit(catalog_input_price(&self.models[i]), &self.input_limit)
-                        && within_price_limit(
-                            catalog_output_price(&self.models[i]),
-                            &self.output_limit,
-                        )
-                        && self
-                            .features
-                            .iter()
-                            .all(|feature| feature.matches(&self.models[i])))
-            })
-            .filter(|&i| {
-                if q.is_empty() {
-                    return true;
-                }
                 let m = &self.models[i];
-                if self.browse {
-                    return matches_catalog_query(m, &q);
-                }
-                let name = m.name.as_deref().unwrap_or("");
-                let id = &m.id;
-                name.to_lowercase().contains(&q) || id.to_lowercase().contains(&q)
+                m.categories.contains(&ModelCategory::Chat)
+                    && (m.name.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                        || m.id.to_lowercase().contains(&q))
             })
             .collect();
         self.filtered.sort_by(|&a, &b| {
             let (a, b) = (&self.models[a], &self.models[b]);
-            if let Some(sort) = self.sort.filter(|_| self.browse) {
-                let cmp_option =
-                    |a: Option<rust_decimal::Decimal>, b: Option<rust_decimal::Decimal>| match (
-                        a, b,
-                    ) {
-                        (Some(a), Some(b)) => {
-                            if sort.descending {
-                                b.cmp(&a)
-                            } else {
-                                a.cmp(&b)
-                            }
-                        }
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => std::cmp::Ordering::Equal,
-                    };
-                let result = match sort.column {
-                    CatalogFocus::Model => {
-                        if sort.descending {
-                            b.id.cmp(&a.id)
-                        } else {
-                            a.id.cmp(&b.id)
-                        }
-                    }
-                    CatalogFocus::Context => cmp_option(
-                        a.context_length.map(rust_decimal::Decimal::from),
-                        b.context_length.map(rust_decimal::Decimal::from),
-                    ),
-                    CatalogFocus::Created => cmp_option(
-                        a.created_at
-                            .map(|value| rust_decimal::Decimal::from(value.timestamp())),
-                        b.created_at
-                            .map(|value| rust_decimal::Decimal::from(value.timestamp())),
-                    ),
-                    CatalogFocus::Input => {
-                        cmp_option(catalog_input_price(a), catalog_input_price(b))
-                    }
-                    CatalogFocus::Output => {
-                        cmp_option(catalog_output_price(a), catalog_output_price(b))
-                    }
-                    CatalogFocus::Features => std::cmp::Ordering::Equal,
-                };
-                result.then_with(|| a.id.cmp(&b.id))
-            } else {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then_with(|| a.id.cmp(&b.id))
-            }
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
         });
         self.selected = 0;
         self.scroll = 0;
@@ -480,114 +186,29 @@ impl<'a> ModelPicker<'a> {
         if ExitConfirm::is_ctrl_c(&key) {
             return self.exit.press().then_some(Pick::Quit);
         }
-        if self.details {
-            match key.code {
-                KeyCode::Esc | KeyCode::F(2) => {
-                    self.details = false;
-                    self.details_scroll = 0;
-                }
-                KeyCode::Up => self.details_scroll = self.details_scroll.saturating_sub(1),
-                KeyCode::Down => self.details_scroll = self.details_scroll.saturating_add(1),
-                _ => {}
-            }
-            return None;
-        }
         match key.code {
-            KeyCode::F(2) if self.browse && !self.filtered.is_empty() => {
-                self.details = true;
-                None
-            }
-            KeyCode::Tab if self.browse => {
-                self.focus = self.focus.next(key.modifiers.contains(KeyModifiers::SHIFT));
-                None
-            }
-            KeyCode::BackTab if self.browse => {
-                self.focus = self.focus.next(true);
-                None
-            }
-            KeyCode::Left if self.browse && self.focus == CatalogFocus::Features => {
-                self.feature_cursor = (self.feature_cursor + ModelCategory::VARIANTS.len() - 1)
-                    % ModelCategory::VARIANTS.len();
-                None
-            }
-            KeyCode::Right if self.browse && self.focus == CatalogFocus::Features => {
-                self.feature_cursor = (self.feature_cursor + 1) % ModelCategory::VARIANTS.len();
-                None
-            }
-            KeyCode::Char(' ') if self.browse && self.focus == CatalogFocus::Features => {
-                let feature = ModelCategory::VARIANTS[self.feature_cursor];
-                if let Some(index) = self.features.iter().position(|value| *value == feature) {
-                    self.features.remove(index);
-                } else {
-                    self.features.push(feature);
-                }
-                self.refilter();
-                None
-            }
-            KeyCode::Enter if self.browse && self.focus != CatalogFocus::Features => {
-                let descending = self
-                    .sort
-                    .is_some_and(|sort| sort.column == self.focus && !sort.descending);
-                self.sort = Some(CatalogSort {
-                    column: self.focus,
-                    descending,
-                });
-                self.refilter();
-                None
-            }
             KeyCode::Up => {
                 self.selected = self.selected.saturating_sub(1);
                 self.adjust_scroll();
-                None
             }
             KeyCode::Down => {
                 let max = self.filtered.len().saturating_sub(1);
                 self.selected = (self.selected + 1).min(max);
                 self.adjust_scroll();
-                None
             }
-            KeyCode::Enter if !self.browse => {
-                if self.filtered.is_empty() {
-                    None
-                } else {
-                    Some(Pick::Chosen(self.filtered[self.selected]))
-                }
-            }
-            KeyCode::Esc => Some(Pick::Back),
+            KeyCode::Enter => return self.filtered.get(self.selected).copied().map(Pick::Chosen),
+            KeyCode::Esc => return Some(Pick::Back),
             KeyCode::Backspace => {
-                match self.focus {
-                    CatalogFocus::Input if self.browse => {
-                        self.input_limit.pop();
-                    }
-                    CatalogFocus::Output if self.browse => {
-                        self.output_limit.pop();
-                    }
-                    CatalogFocus::Features if self.browse => {
-                        self.features.clear();
-                    }
-                    _ => {
-                        self.query.pop();
-                    }
-                }
+                self.query.pop();
                 self.refilter();
-                None
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                match self.focus {
-                    CatalogFocus::Input if self.browse && (c.is_ascii_digit() || c == '.') => {
-                        self.input_limit.push(c)
-                    }
-                    CatalogFocus::Output if self.browse && (c.is_ascii_digit() || c == '.') => {
-                        self.output_limit.push(c)
-                    }
-                    CatalogFocus::Model => self.query.push(c),
-                    _ => {}
-                }
+                self.query.push(c);
                 self.refilter();
-                None
             }
-            _ => None,
+            _ => {}
         }
+        None
     }
 
     fn lines(&self, max_width: u16) -> Vec<ratatui::text::Line<'static>> {
@@ -598,14 +219,7 @@ impl<'a> ModelPicker<'a> {
         let mut lines = Vec::new();
 
         lines.push(Line::from(vec![
-            Span::styled(
-                if self.browse && self.focus == CatalogFocus::Model {
-                    "> Search: "
-                } else {
-                    "  Search: "
-                },
-                Style::default().fg(Color::Cyan),
-            ),
+            Span::styled("  Search: ", Style::default().fg(Color::Cyan)),
             Span::styled(
                 format!("{}_", self.query),
                 Style::default().fg(Color::Yellow),
@@ -621,55 +235,14 @@ impl<'a> ModelPicker<'a> {
         let hdr_style = Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD);
-        let focused = Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-        let header = |focus| {
-            if self.browse && self.focus == focus {
-                focused
-            } else {
-                hdr_style
-            }
-        };
         let name_w = (w / 4).max(12);
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {:<name_w$}", "Model"),
-                header(CatalogFocus::Model),
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {:<name_w$}{:>7}{:>11}{:>10}{:>10}  Features",
+                "Model", "Ctx", "Released", "In $/M", "Out $/M"
             ),
-            Span::styled(format!("{:>7}", "Ctx"), header(CatalogFocus::Context)),
-            Span::styled(format!("{:>11}", "Released"), header(CatalogFocus::Created)),
-            Span::styled(format!("{:>10}", "In $/M"), header(CatalogFocus::Input)),
-            Span::styled(format!("{:>10}", "Out $/M"), header(CatalogFocus::Output)),
-            Span::styled("  Features", header(CatalogFocus::Features)),
-        ]));
-        if self.browse {
-            let input = if self.input_limit.is_empty() {
-                "any".to_owned()
-            } else {
-                format!("<={}", self.input_limit)
-            };
-            let output = if self.output_limit.is_empty() {
-                "any".to_owned()
-            } else {
-                format!("<={}", self.output_limit)
-            };
-            let feature = ModelCategory::VARIANTS[self.feature_cursor];
-            let checked = if self.features.contains(&feature) {
-                "x"
-            } else {
-                " "
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {:<name_w$}{:>7}{:>11}", "", "", ""), dim),
-                Span::styled(format!("{:>10}", input), header(CatalogFocus::Input)),
-                Span::styled(format!("{:>10}", output), header(CatalogFocus::Output)),
-                Span::styled(
-                    format!("  [{checked}] {feature}"),
-                    header(CatalogFocus::Features),
-                ),
-            ]));
-        }
+            hdr_style,
+        )));
         lines.push(Line::from(Span::styled(
             format!("  {}", "─".repeat(w.saturating_sub(2).min(100))),
             dim,
@@ -684,11 +257,7 @@ impl<'a> ModelPicker<'a> {
             let is_sel = abs_i == self.selected;
             let m = &self.models[model_idx];
 
-            let name = if self.browse {
-                &m.id
-            } else {
-                m.name.as_deref().unwrap_or(&m.id)
-            };
+            let name = m.name.as_deref().unwrap_or(&m.id);
             let name_display: String = if name.len() > name_w - 1 {
                 let truncated: String = name.chars().take(name_w - 2).collect();
                 format!("{truncated}…")
@@ -698,7 +267,7 @@ impl<'a> ModelPicker<'a> {
 
             let ctx = m
                 .context_length
-                .map(format_context)
+                .map(format_tokens)
                 .unwrap_or_else(|| "—".into());
             let in_price = format_catalog_price(
                 m.pricing.prompt,
@@ -766,74 +335,22 @@ impl<'a> ModelPicker<'a> {
         }
 
         lines.push(Line::default());
-        if self
-            .models
-            .iter()
-            .any(|model| model.pricing.reference.is_some())
-        {
+        if self.has_reference_prices() {
             lines.push(Line::from("  ~ reference prices (see details for source)"));
         }
-        if self.browse {
-            let order = match self.sort {
-                None => "release date (newest first)".to_owned(),
-                Some(sort) => format!(
-                    "{} ({})",
-                    match sort.column {
-                        CatalogFocus::Model => "model",
-                        CatalogFocus::Context => "context",
-                        CatalogFocus::Created => "release date",
-                        CatalogFocus::Input => "input price",
-                        CatalogFocus::Output => "output price",
-                        CatalogFocus::Features => "features",
-                    },
-                    if sort.descending {
-                        "descending"
-                    } else {
-                        "ascending"
-                    }
-                ),
-            };
-            lines.push(Line::from(format!("  Sort: {order}")));
-            let filters = if self.features.is_empty() {
-                "any".to_owned()
-            } else {
-                self.features
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            lines.push(Line::from(format!("  Feature filters: {filters}")));
-            if let Some(index) = self.filtered.get(self.selected) {
-                let features = self.models[*index].features();
-                let label = if features.is_empty() {
-                    "unknown".to_owned()
-                } else {
-                    features
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                lines.push(Line::from(format!("  Capabilities: {label}")));
-            }
-        }
-        let keys = if self.browse {
-            "  Tab: column  Enter: sort  F2: details  Left/Right: feature  Space: toggle  Esc: close"
-                .to_string()
-        } else {
-            format!(
-                "  Type to search  ↑/↓: navigate  Enter: select  Esc: {}",
-                self.esc_hint
-            )
-        };
-        lines.push(self.hint(keys));
+        lines.push(self.hint());
 
         lines
     }
 
+    fn has_reference_prices(&self) -> bool {
+        self.models
+            .iter()
+            .any(|model| model.pricing.reference.is_some())
+    }
+
     /// The key hint, or the exit prompt after a first Ctrl-C.
-    fn hint(&self, keys: String) -> ratatui::text::Line<'static> {
+    fn hint(&self) -> ratatui::text::Line<'static> {
         use ratatui::style::{Color, Style};
         use ratatui::text::{Line, Span};
 
@@ -843,6 +360,10 @@ impl<'a> ModelPicker<'a> {
                 Style::default().fg(Color::Yellow),
             ))
         } else {
+            let keys = format!(
+                "  Type to search  ↑/↓: navigate  Enter: select  Esc: {}",
+                self.esc_hint
+            );
             Line::from(Span::styled(keys, flashmind_tui::styles::S_DIM))
         }
     }
@@ -852,7 +373,7 @@ pub fn run_model_picker(
     tui: &mut flashmind_tui::Tui,
     models: &[flashmind_types::ModelInfo],
 ) -> io::Result<Option<usize>> {
-    Ok(pick_model(tui, models, None, "cancel", false)?.chosen())
+    Ok(pick_model(tui, models, None, "cancel")?.chosen())
 }
 
 fn pick_model(
@@ -860,41 +381,19 @@ fn pick_model(
     models: &[flashmind_types::ModelInfo],
     initial: Option<usize>,
     esc_hint: &'static str,
-    browse: bool,
 ) -> io::Result<Pick<usize>> {
     use ratatui::crossterm::event::{self, Event};
 
     let mut picker = ModelPicker::new(models);
     picker.esc_hint = esc_hint;
-    picker.browse = browse;
-    picker.refilter();
     if let Some(i) = initial.and_then(|idx| picker.filtered.iter().position(|&m| m == idx)) {
         picker.selected = i;
     }
     let mut screen = tui.fullscreen()?;
     loop {
         screen.draw(|frame| {
-            if picker.details {
-                let model = &picker.models[picker.filtered[picker.selected]];
-                let text = model_details(model);
-                frame.render_widget(
-                    Paragraph::new(text)
-                        .wrap(ratatui::widgets::Wrap { trim: false })
-                        .scroll((picker.details_scroll, 0)),
-                    frame.area(),
-                );
-                return;
-            }
             picker.visible = (frame.area().height as usize)
-                .saturating_sub(
-                    (if browse { 11 } else { 7 })
-                        + usize::from(
-                            picker
-                                .models
-                                .iter()
-                                .any(|model| model.pricing.reference.is_some()),
-                        ),
-                )
+                .saturating_sub(7 + usize::from(picker.has_reference_prices()))
                 .max(1);
             picker.adjust_scroll();
             let lines = picker.lines(frame.area().width);
@@ -924,7 +423,8 @@ const PROVIDERS: &[(&str, Provider)] = &[
     ("Mistral (Mistral models)", Provider::Mistral),
 ];
 
-fn options(labels: &[&str]) -> Vec<ChoiceOption> {
+/// Picker options that take no typed input.
+pub(crate) fn options(labels: &[&str]) -> Vec<ChoiceOption> {
     labels
         .iter()
         .map(|label| ChoiceOption {
@@ -1222,13 +722,7 @@ impl<'a> Wizard<'a> {
                         }
                     }
                 }
-                let idx = chosen!(pick_model(
-                    tui,
-                    &self.models,
-                    self.model_idx,
-                    esc_hint,
-                    false
-                )?);
+                let idx = chosen!(pick_model(tui, &self.models, self.model_idx, esc_hint)?);
                 self.model_idx = Some(idx);
                 Ok(Pick::Chosen(()))
             }
@@ -1577,203 +1071,30 @@ mod tests {
     }
 
     #[test]
-    fn model_browser_filters_input_and_output_prices_per_million() {
-        use rust_decimal::Decimal;
-        let mut model = setup_model(false);
-        model.id = "openrouter:example/model".into();
-        model.pricing.prompt = Some(Decimal::new(1, 6));
-        model.pricing.completion = Some(Decimal::new(5, 6));
-        assert!(matches_catalog_query(&model, "openrouter in<=1 out<=5"));
-        assert!(!matches_catalog_query(&model, "in<1"));
-        assert!(!matches_catalog_query(&model, "out<5"));
-        assert!(matches_catalog_query(&model, "in>=1 out>4"));
-        model.pricing.prompt = None;
-        assert!(!matches_catalog_query(&model, "in<=1"));
-        assert!(!matches_catalog_query(&model, "out<=oops"));
-    }
-
-    #[test]
-    fn model_browser_labels_reference_prices_and_filters_them() {
+    fn model_picker_shows_reference_prices_and_features() {
         use flashmind_types::llm::{ReferencePricing, ReferencePricingSource};
         use rust_decimal::Decimal;
-        let mut model = setup_model(false);
+        let mut model = setup_model(true);
+        model.capabilities.images = true;
+        model.capabilities.tool_calling = true;
+        model.categories.push(ModelCategory::Tts);
         model.pricing.reference = Some(ReferencePricing {
             source: ReferencePricingSource::OpenRouter,
             prompt: Some(Decimal::new(1, 6)),
             completion: Some(Decimal::new(5, 6)),
         });
-        assert!(matches_catalog_query(&model, "in<=1 out<=5"));
-        assert!(model_details(&model).contains("OpenRouter reference price"));
-        assert!(model_details(&model).contains("~$1/M"));
-    }
-
-    #[test]
-    fn model_browser_filters_reported_features_with_prices_and_names() {
-        let mut model = setup_model(true);
-        model.id = "mistral:example".into();
-        model.capabilities.images = true;
-        model.capabilities.tool_calling = true;
-        model.categories.push(ModelCategory::Tts);
-        model.pricing.prompt = Some(rust_decimal::Decimal::new(1, 6));
-        assert!(matches_catalog_query(
-            &model,
-            "mistral cap:vision cap:tools cap:speech in<=1"
-        ));
-        assert!(matches_catalog_query(&model, "cap:tts"));
-        assert!(
-            model_details(&model).contains("Capabilities: chat, tools, reasoning, vision, tts")
-        );
-        assert!(!model_details(&model).contains("speech"));
-        assert!(!matches_catalog_query(&model, "cap:transcribe"));
-        assert!(!matches_catalog_query(&model, "cap:unknown"));
-        assert_eq!(
-            model.features(),
-            vec![
-                ModelCategory::Chat,
-                ModelCategory::Tools,
-                ModelCategory::Reasoning,
-                ModelCategory::Vision,
-                ModelCategory::Tts
-            ]
-        );
-    }
-
-    #[test]
-    fn model_details_show_provider_image_options_with_cli_flags() {
-        let mut model = setup_model(false);
-        model.id = "openrouter:example/model".into();
-        model.image.parameters.insert(
-            "resolution".into(),
-            serde_json::json!({"type":"enum","values":["1K","2K"]}),
-        );
-        model.image.parameters.insert(
-            "input_references".into(),
-            serde_json::json!({"type":"range","min":0,"max":4}),
-        );
-        let details = model_details(&model);
-        assert!(details.contains("resolution (--size / --resolution): 1K, 2K"));
-        assert!(details.contains("input_references (--reference / --image): 0 to 4"));
-        assert!(details.contains("combined across endpoints"));
-    }
-
-    #[test]
-    fn model_browser_filters_columns_with_keyboard() {
-        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        use rust_decimal::Decimal;
-        let models: Vec<_> = [
-            ("example/a", Some(1), true),
-            ("example/b", Some(3), true),
-            ("example/c", None, false),
-        ]
-        .into_iter()
-        .map(|(id, price, vision)| ModelInfo {
-            id: id.into(),
-            pricing: flashmind_types::ModelPricing {
-                prompt: price.map(|value| Decimal::new(value, 6)),
-                completion: Some(Decimal::new(5, 6)),
-                ..Default::default()
-            },
-            capabilities: ModelCapabilities {
-                images: vision,
-                ..Default::default()
-            },
-            ..setup_model(false)
-        })
-        .collect();
-        let mut picker = ModelPicker::new(&models);
-        picker.browse = true;
-        picker.refilter();
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        picker.handle_key(key(KeyCode::Tab));
-        picker.handle_key(key(KeyCode::Tab));
-        picker.handle_key(key(KeyCode::Tab));
-        assert_eq!(picker.focus, CatalogFocus::Input);
-        picker.handle_key(key(KeyCode::Char('1')));
-        assert_eq!(picker.filtered, [0]);
-        picker.handle_key(key(KeyCode::Tab));
-        picker.handle_key(key(KeyCode::Char('4')));
-        assert!(picker.filtered.is_empty());
-        picker.handle_key(key(KeyCode::Backspace));
-        picker.handle_key(key(KeyCode::Char('5')));
-        assert_eq!(picker.filtered, [0]);
-        picker.handle_key(key(KeyCode::Tab));
-        for _ in 0..3 {
-            picker.handle_key(key(KeyCode::Right));
-        }
-        picker.handle_key(key(KeyCode::Char(' ')));
-        assert_eq!(picker.features, [ModelCategory::Vision]);
-        picker.handle_key(key(KeyCode::BackTab));
-        picker.handle_key(key(KeyCode::BackTab));
-        picker.handle_key(key(KeyCode::Backspace));
-        assert_eq!(picker.filtered, [0, 1]);
-        picker.handle_key(key(KeyCode::BackTab));
-        picker.handle_key(key(KeyCode::BackTab));
-        picker.handle_key(key(KeyCode::BackTab));
-        assert_eq!(picker.focus, CatalogFocus::Model);
-        picker.handle_key(key(KeyCode::Char('b')));
-        assert_eq!(picker.filtered, [1]);
-    }
-
-    #[test]
-    fn browser_sorts_by_price_and_release_date_and_opens_details() {
-        use chrono::DateTime;
-        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        use rust_decimal::Decimal;
-        let models: Vec<_> = [
-            ("a", Some(3), Some(100)),
-            ("b", Some(1), Some(300)),
-            ("c", None, None),
-        ]
-        .into_iter()
-        .map(|(id, price, date)| ModelInfo {
-            id: id.into(),
-            created_at: date.and_then(|value| DateTime::from_timestamp(value, 0)),
-            pricing: flashmind_types::ModelPricing {
-                prompt: price.map(|value| Decimal::new(value, 6)),
-                ..Default::default()
-            },
-            ..setup_model(false)
-        })
-        .collect();
-        let mut picker = ModelPicker::new(&models);
-        picker.browse = true;
-        picker.focus = CatalogFocus::Input;
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        picker.handle_key(key(KeyCode::Enter));
-        assert_eq!(picker.filtered, [1, 0, 2]);
-        picker.handle_key(key(KeyCode::Enter));
-        assert_eq!(picker.filtered, [0, 1, 2]);
-        picker.focus = CatalogFocus::Created;
-        picker.handle_key(key(KeyCode::Enter));
-        assert_eq!(picker.filtered, [0, 1, 2]);
-        picker.handle_key(key(KeyCode::Enter));
-        assert_eq!(picker.filtered, [1, 0, 2]);
-        picker.handle_key(key(KeyCode::F(2)));
-        assert!(picker.details);
-        picker.handle_key(key(KeyCode::Esc));
-        assert!(!picker.details);
-    }
-
-    #[test]
-    fn model_browser_searches_provider_and_includes_media_models() {
-        let models = vec![
-            ModelInfo {
-                id: "openrouter:example/image".into(),
-                categories: vec![ModelCategory::ImageGeneration],
-                ..setup_model(false)
-            },
-            ModelInfo {
-                id: "ollama:example/chat".into(),
-                ..setup_model(false)
-            },
-        ];
-        let mut picker = ModelPicker::new(&models);
-        picker.browse = true;
-        picker.refilter();
-        assert_eq!(picker.filtered.len(), 2);
-        picker.query = "OPENROUTER".into();
-        picker.refilter();
-        assert_eq!(picker.filtered, [0]);
+        let models = [model];
+        let text: Vec<String> = ModelPicker::new(&models)
+            .lines(120)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let row = text.iter().find(|line| line.contains("example/model"));
+        let row = row.unwrap();
+        assert!(row.contains("~$1/M"));
+        assert!(row.contains("~$5/M"));
+        assert!(row.ends_with("chat, tools, reasoning, vision, tts"));
+        assert!(text.iter().any(|line| line.contains("~ reference prices")));
     }
 
     #[test]

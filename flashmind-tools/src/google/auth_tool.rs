@@ -7,33 +7,19 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tracing::info;
 
 use flashmind_types::Tool;
-use flashmind_types::tool::{InterruptPayload, ToolContext, ToolResult};
+use flashmind_types::tool::{ToolContext, ToolResult};
 
 use super::auth::{self, Credentials, OAuthClientCredentials};
 use super::client::GoogleConfig;
-use crate::oauth;
-
-#[derive(Debug)]
-struct OAuthInterrupt {
-    message: String,
-}
-
-impl InterruptPayload for OAuthInterrupt {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn display_output(&self) -> String {
-        self.message.clone()
-    }
-}
-
-use crate::builder::PendingTools;
+use crate::oauth::{
+    self,
+    code_flow::{AuthArgs, OAuthInterrupt},
+};
+use crate::tool_sync::PendingTools;
 
 // ---------------------------------------------------------------------------
 // Tool
@@ -48,12 +34,6 @@ pub struct GoogleAuthTool {
     pub scopes: Vec<&'static str>,
     pub readonly: bool,
     pub pending_tools: PendingTools,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthArgs {
-    code: Option<String>,
 }
 
 impl GoogleAuthTool {
@@ -79,16 +59,7 @@ impl Tool for GoogleAuthTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "code": {
-                    "type": "string",
-                    "description": "Authorization code from the OAuth redirect (omit to get the auth URL)"
-                }
-            }
-        })
+        AuthArgs::parameters()
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
@@ -255,19 +226,5 @@ impl GoogleAuthTool {
         }
 
         Ok(tools)
-    }
-}
-
-#[cfg(test)]
-mod parameter_regression_tests {
-    #[test]
-    fn google_auth_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::AuthArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::AuthArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
     }
 }

@@ -713,103 +713,45 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
+
+    #[test]
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListEventsArgs>(json!({}));
+        assert_rejects_unknown::<GetEventArgs>(json!({"event_id": "sample"}));
+        assert_rejects_unknown::<CreateEventArgs>(
+            json!({"summary": "sample", "start": "sample", "end": "sample"}),
+        );
+        assert_rejects_unknown::<UpdateEventArgs>(json!({"event_id": "sample"}));
+        assert_rejects_unknown::<DeleteEventArgs>(json!({"event_id": "sample"}));
+    }
+
     #[tokio::test]
     async fn gcal_list_calendars_rejects_unknown_parameters() {
-        let tool = super::GcalListCalendarsTool {
-            client: std::sync::Arc::new(crate::google::client::GoogleClient::new_for_test(
-                super::super::BASE_URL,
-                super::super::SCOPE,
-            )),
-        };
-        let schema = flashmind_types::Tool::parameters(&tool);
-        assert_eq!(schema["additionalProperties"], false);
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let ctx = flashmind_types::tool::ToolContext::new(
-            "test",
-            serde_json::json!({"unexpected_parameter": true}),
-            None,
-            &cancel,
-        );
-        let error = flashmind_types::Tool::execute(&tool, ctx)
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown argument"), "{error}");
+        let client = Arc::new(crate::google::client::GoogleClient::new_for_test(
+            super::super::BASE_URL,
+            super::super::SCOPE,
+        ));
+        crate::tests::assert_accepts_no_args(&GcalListCalendarsTool { client }).await;
     }
 
-    #[test]
-    fn gcal_list_events_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListEventsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListEventsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gcal_get_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"event_id": "sample"});
-        assert!(serde_json::from_value::<super::GetEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gcal_create_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"summary": "sample", "start": "sample", "end": "sample"});
-        assert!(serde_json::from_value::<super::CreateEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gcal_update_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"event_id": "sample"});
-        assert!(serde_json::from_value::<super::UpdateEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::UpdateEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gcal_delete_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"event_id": "sample"});
-        assert!(serde_json::from_value::<super::DeleteEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::DeleteEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
     #[test]
     fn gcal_create_event_rejects_all_day_time_zones() {
-        let args: super::CreateEventArgs = serde_json::from_value(serde_json::json!({"summary": "sample", "start": "2026-01-01", "end": "2026-01-02", "all_day": true, "start_time_zone": "UTC"})).unwrap();
+        let args: CreateEventArgs = serde_json::from_value(json!({"summary": "sample", "start": "2026-01-01", "end": "2026-01-02", "all_day": true, "start_time_zone": "UTC"})).unwrap();
         assert!(args.validate().is_err());
-        let args: super::CreateEventArgs = serde_json::from_value(serde_json::json!({"summary": "sample", "start": "2026-01-01", "end": "2026-01-02", "all_day": true, "end_time_zone": "UTC"})).unwrap();
+        let args: CreateEventArgs = serde_json::from_value(json!({"summary": "sample", "start": "2026-01-01", "end": "2026-01-02", "all_day": true, "end_time_zone": "UTC"})).unwrap();
         assert!(args.validate().is_err());
     }
 
     #[test]
     fn gcal_update_event_rejects_time_zones_without_times() {
-        let args: super::UpdateEventArgs = serde_json::from_value(
-            serde_json::json!({"event_id": "sample", "start_time_zone": "UTC"}),
-        )
-        .unwrap();
+        let args: UpdateEventArgs =
+            serde_json::from_value(json!({"event_id": "sample", "start_time_zone": "UTC"}))
+                .unwrap();
         assert!(args.validate().is_err());
-        let args: super::UpdateEventArgs = serde_json::from_value(
-            serde_json::json!({"event_id": "sample", "end_time_zone": "UTC"}),
-        )
-        .unwrap();
+        let args: UpdateEventArgs =
+            serde_json::from_value(json!({"event_id": "sample", "end_time_zone": "UTC"})).unwrap();
         assert!(args.validate().is_err());
     }
 }

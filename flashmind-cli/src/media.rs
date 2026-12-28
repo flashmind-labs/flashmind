@@ -43,7 +43,7 @@ pub(crate) struct TextArgs {
     reasoning: ReasoningLevel,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Default)]
 struct OutputArgs {
     /// Output file, or - for stdout. Defaults to a new file in the current directory.
     #[arg(short, long)]
@@ -224,7 +224,7 @@ pub(crate) fn input_text(arg: Option<String>) -> Result<String> {
     Ok(text)
 }
 
-fn extension(path: &Path) -> Option<String> {
+pub(crate) fn extension(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
@@ -270,12 +270,15 @@ fn attachment(path: &Path) -> Result<ContentPart> {
     Ok(part)
 }
 
-/// Accepts a URL or data URI as is and turns a local path into a data URI.
-fn image_url(value: &str) -> Result<String> {
-    if ["http://", "https://", "data:"]
+fn is_url(value: &str) -> bool {
+    ["http://", "https://", "data:"]
         .iter()
         .any(|prefix| value.starts_with(prefix))
-    {
+}
+
+/// Accepts a URL or data URI as is and turns a local path into a data URI.
+fn image_url(value: &str) -> Result<String> {
+    if is_url(value) {
         return Ok(value.to_owned());
     }
     ImageGenConfig::data_uri_from_path(Path::new(value))
@@ -283,10 +286,7 @@ fn image_url(value: &str) -> Result<String> {
 }
 
 fn video_url(value: &str) -> Result<String> {
-    if ["http://", "https://", "data:"]
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
-    {
+    if is_url(value) {
         return Ok(value.to_owned());
     }
     let path = Path::new(value);
@@ -474,13 +474,7 @@ pub(crate) async fn text(provider: &dyn LlmProvider, model: Model, args: TextArg
     request.max_tokens = args.max_tokens;
     request.reasoning = args.reasoning;
     request.sampling.temperature = args.temperature;
-    let mut saver = Saver::new(
-        OutputArgs {
-            output: None,
-            overwrite: false,
-        },
-        "output",
-    );
+    let mut saver = Saver::new(OutputArgs::default(), "output");
     drain(provider.complete(request), &mut saver, true).await?;
     crate::credits::report(provider).await;
     Ok(())
@@ -673,21 +667,25 @@ pub(crate) async fn speech(
     Ok(())
 }
 
+fn stt_request(model: &Model, args: &TranscribeArgs) -> Result<SttRequest> {
+    let audio =
+        fs::read(&args.file).with_context(|| format!("cannot read {}", args.file.display()))?;
+    let format = extension(&args.file).unwrap_or_else(|| "mp3".into());
+    Ok(SttRequest {
+        model: model.capability_name().to_owned(),
+        audio,
+        media_type: format!("audio/{format}"),
+        language: args.language.clone(),
+    })
+}
+
 pub(crate) async fn transcribe(
     provider: &OpenRouterProvider,
     model: &Model,
     args: TranscribeArgs,
 ) -> Result<()> {
     let structured = args.structured_output();
-    let audio =
-        fs::read(&args.file).with_context(|| format!("cannot read {}", args.file.display()))?;
-    let format = extension(&args.file).unwrap_or_else(|| "mp3".into());
-    let request = SttRequest {
-        model: model.capability_name().to_owned(),
-        audio,
-        media_type: format!("audio/{format}"),
-        language: args.language,
-    };
+    let request = stt_request(model, &args)?;
     let response = provider
         .transcribe_detailed(
             request,
@@ -713,22 +711,8 @@ pub(crate) async fn transcribe_compatible(
             "--json, --timestamps and --provider-options are only supported for OpenRouter transcription"
         );
     }
-    let audio =
-        fs::read(&args.file).with_context(|| format!("cannot read {}", args.file.display()))?;
-    let format = extension(&args.file).unwrap_or_else(|| "mp3".into());
-    let request = SttRequest {
-        model: model.capability_name().to_owned(),
-        audio,
-        media_type: format!("audio/{format}"),
-        language: args.language,
-    };
-    let mut saver = Saver::new(
-        OutputArgs {
-            output: None,
-            overwrite: false,
-        },
-        "transcription",
-    );
+    let request = stt_request(model, &args)?;
+    let mut saver = Saver::new(OutputArgs::default(), "transcription");
     drain(provider.transcribe(request), &mut saver, true).await?;
     crate::credits::report(provider).await;
     Ok(())

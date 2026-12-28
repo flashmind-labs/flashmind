@@ -18,8 +18,8 @@ use url::Url;
 
 use crate::fal_media::{FalQueue, media_model, model_segments};
 use crate::google_video::GoogleVideo;
+use crate::media_download::{Image, data_image, endpoint, load_image};
 
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Image editing backend.
@@ -205,79 +205,6 @@ impl LlmProvider for ImageEditProvider {
     }
 }
 
-struct Image {
-    media_type: String,
-    data: Vec<u8>,
-}
-
-fn data_image(value: &str) -> Result<Image> {
-    let (metadata, encoded) = value.split_once(',').context("invalid image data URL")?;
-    let mime = metadata
-        .strip_prefix("data:")
-        .and_then(|value| value.strip_suffix(";base64"))
-        .context("expected base64 image data URL")?;
-    ensure!(
-        matches!(mime, "image/png" | "image/jpeg" | "image/webp"),
-        "unsupported image type {mime}"
-    );
-    ensure!(
-        encoded.len() <= (MAX_IMAGE_BYTES / 3 + 1) * 4,
-        "image exceeds 20 MiB"
-    );
-    let data = STANDARD.decode(encoded).context("invalid image data")?;
-    ensure!(data.len() <= MAX_IMAGE_BYTES, "image exceeds 20 MiB");
-    Ok(Image {
-        media_type: mime.into(),
-        data,
-    })
-}
-
-async fn load_image(client: &Client, value: &str) -> Result<Image> {
-    if value.starts_with("data:") {
-        return data_image(value);
-    }
-    let url = Url::parse(value).context("invalid image URL")?;
-    ensure!(url.scheme() == "https", "image URL must use HTTPS");
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| error.without_url())
-        .context("image download failed")?
-        .error_for_status()
-        .map_err(|error| error.without_url())
-        .context("image download failed")?;
-    let media_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .to_owned();
-    ensure!(
-        matches!(
-            media_type.as_str(),
-            "image/png" | "image/jpeg" | "image/webp"
-        ),
-        "unsupported image type {media_type}"
-    );
-    let mut data = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(chunk) = chunks.next().await {
-        let chunk = chunk
-            .map_err(|error| error.without_url())
-            .context("cannot read image")?;
-        ensure!(
-            chunk.len() <= MAX_IMAGE_BYTES.saturating_sub(data.len()),
-            "image exceeds 20 MiB"
-        );
-        data.extend_from_slice(&chunk);
-    }
-    Ok(Image { media_type, data })
-}
-
 async fn response_json(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
     let mut data = Vec::new();
@@ -297,19 +224,6 @@ async fn response_json(response: reqwest::Response) -> Result<Value> {
         String::from_utf8_lossy(&data)
     );
     serde_json::from_slice(&data).context("invalid response")
-}
-
-pub(crate) fn endpoint(base: &Url, segments: &[&str]) -> Result<Url> {
-    let mut url = base.clone();
-    let mut path = url
-        .path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("invalid API base URL"))?;
-    path.pop_if_empty();
-    for segment in segments {
-        path.push(segment);
-    }
-    drop(path);
-    Ok(url)
 }
 
 fn ensure_images(request: &ImageEditRequest) -> Result<()> {
@@ -347,12 +261,6 @@ fn google_generation(request: ImageGenRequest) -> Result<ImageEditRequest> {
         mask: None,
         output_format: request.output_format,
     })
-}
-
-/// Load an image as its MIME type and base64 data.
-pub(crate) async fn load_data_uri(client: &Client, value: &str) -> Result<(String, String)> {
-    let image = load_image(client, value).await?;
-    Ok((image.media_type, STANDARD.encode(image.data)))
 }
 
 fn check_options(extra: &Map<String, Value>, protected: &[&str]) -> Result<()> {

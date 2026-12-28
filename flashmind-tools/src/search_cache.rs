@@ -65,32 +65,12 @@ impl SearchResultCache {
 
     /// Store search results and return a cache ID like `s_000001`.
     pub fn store_search(&mut self, query: &str, results: Vec<CachedResult>) -> String {
-        self.counter += 1;
-        let id = format!("s_{:06}", self.counter);
-
-        let entry = CachedEntry {
-            query_or_url: query.to_string(),
-            results,
-            kind: CacheKind::Search,
-        };
-
-        self.insert(id.clone(), entry);
-        id
+        self.store('s', CacheKind::Search, query, results)
     }
 
     /// Store crawl results and return a cache ID like `c_000001`.
     pub fn store_crawl(&mut self, url: &str, pages: Vec<CachedResult>) -> String {
-        self.counter += 1;
-        let id = format!("c_{:06}", self.counter);
-
-        let entry = CachedEntry {
-            query_or_url: url.to_string(),
-            results: pages,
-            kind: CacheKind::Crawl,
-        };
-
-        self.insert(id.clone(), entry);
-        id
+        self.store('c', CacheKind::Crawl, url, pages)
     }
 
     /// Retrieve a cached entry by ID.
@@ -134,17 +114,27 @@ impl SearchResultCache {
         Some((result, content))
     }
 
-    /// Insert an entry, evicting the oldest if at capacity.
-    fn insert(&mut self, id: String, entry: CachedEntry) {
-        if self.entries.len() >= MAX_ENTRIES
-            && let Some(oldest_id) = self.order.first().cloned()
-        {
-            self.entries.remove(&oldest_id);
-            self.order.remove(0);
+    /// Add an entry under a new ID, evicting the oldest if at capacity.
+    fn store(
+        &mut self,
+        prefix: char,
+        kind: CacheKind,
+        query_or_url: &str,
+        results: Vec<CachedResult>,
+    ) -> String {
+        self.counter += 1;
+        let id = format!("{prefix}_{:06}", self.counter);
+        if self.entries.len() >= MAX_ENTRIES && !self.order.is_empty() {
+            self.entries.remove(&self.order.remove(0));
         }
-
+        let entry = CachedEntry {
+            query_or_url: query_or_url.to_string(),
+            results,
+            kind,
+        };
         self.entries.insert(id.clone(), entry);
-        self.order.push(id);
+        self.order.push(id.clone());
+        id
     }
 }
 

@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::error::ParseError;
-use crate::session::SessionId;
+use crate::session_id::SessionId;
 
 /// Extended chain-of-thought / reasoning effort level.
 ///
@@ -696,13 +696,7 @@ impl AgentLlmConfig {
     pub fn with_model(&self, model: Model) -> Self {
         Self {
             model,
-            max_tokens: self.max_tokens,
-            reasoning: self.reasoning,
-            reasoning_summary: self.reasoning_summary,
-            sampling: self.sampling.clone(),
-            user: self.user.clone(),
-            provider_preferences: self.provider_preferences.clone(),
-            session_id: self.session_id.clone(),
+            ..self.clone()
         }
     }
 }

@@ -1,12 +1,12 @@
 //! Generate GLB assets from text or reference images, then rig and animate them.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use flashmind_llm::three_d::{
     AnimationTarget, Motion, MotionMode, MotionRequest, RigBody, RigInput, RigOptions, RigSource,
-    ThreeDClient, ThreeDImage, ThreeDInput, ThreeDOutput, ThreeDProvider, ThreeDRequest,
+    ThreeDClient, ThreeDImage, ThreeDInput, ThreeDProvider, ThreeDRequest,
 };
 use flashmind_types::{
     ApiKey, CompletionRequest, CompletionStream, LlmProvider, Model, ModelCategory, ModelInfo,
@@ -16,9 +16,14 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::meshy::paid::{Started, paid_secs, settle, summary};
-use crate::meshy::report_all;
 use crate::{Tool, ToolContext, ToolResult};
+use delivery::Delivery;
+use paid::{Started, paid_secs, settle};
+
+pub(crate) mod delivery;
+pub(crate) mod paid;
+#[cfg(test)]
+pub(crate) mod test_server;
 
 // Tripo documents version IDs, not a native `latest` alias:
 // https://developers.tripo3d.ai/en/docs/models-and-versions
@@ -77,6 +82,16 @@ impl LlmProvider for ThreeDModelCatalog {
     }
 }
 
+/// A client for the configured Meshy key; `None` without one.
+pub(crate) fn meshy_client(
+    keys: impl Fn(ApiKey) -> Option<String>,
+) -> anyhow::Result<Option<ThreeDClient>> {
+    keys(ApiKey::Meshy)
+        .filter(|key| !key.trim().is_empty())
+        .map(|key| ThreeDClient::new(ThreeDProvider::Meshy, key))
+        .transpose()
+}
+
 #[derive(Deserialize)]
 struct GenerateThreeDArgs {
     prompt: Option<String>,
@@ -93,17 +108,14 @@ struct GenerateThreeDArgs {
 /// Text or image to GLB generation with explicitly configured clients.
 pub struct GenerateThreeDTool {
     clients: Vec<(Model, ThreeDClient)>,
-    output_dir: PathBuf,
-    links: bool,
+    delivery: Delivery,
 }
 
 impl GenerateThreeDTool {
-    /// For a host that takes the result's files itself, so it names no paths.
-    pub(crate) fn hosted(client: ThreeDClient, output_dir: PathBuf) -> anyhow::Result<Self> {
+    pub(crate) fn meshy(client: ThreeDClient, delivery: Delivery) -> anyhow::Result<Self> {
         Ok(Self {
             clients: vec![("meshy:latest".parse()?, client)],
-            output_dir,
-            links: false,
+            delivery,
         })
     }
 
@@ -123,8 +135,7 @@ impl GenerateThreeDTool {
         }
         Ok((!clients.is_empty()).then_some(Self {
             clients,
-            output_dir,
-            links: true,
+            delivery: Delivery::linked(output_dir),
         }))
     }
 
@@ -178,7 +189,7 @@ impl Tool for GenerateThreeDTool {
     }
 
     fn description(&self) -> &str {
-        if !self.links {
+        if !self.delivery.links {
             return "Generate a GLB 3D model of one object or character from text, or from one to four pictures of it, with Meshy. It invents the shape, so never use it for real data or an exact part. Set polycount for fewer faces and a smaller file. For a character to rig, ask for one figure and pass pose_mode a-pose or t-pose. Other arguments pass through to Meshy, such as topology, geometry_resolution or add_low_poly.";
         }
         "Generate a GLB 3D model of one object or character from text or one to four reference images of it, with Meshy or Tripo. It invents the shape, so never use it for real data or an exact part. Tripo images use front, left, back, right order. Set polycount to request fewer faces for smaller files and faster loading (Meshy uses an approximate target). For a character to rig, ask for one figure and pass pose_mode a-pose or t-pose. Other arguments pass through to the provider, such as topology or geometry_resolution; command fields cannot be overridden."
@@ -213,9 +224,13 @@ impl Tool for GenerateThreeDTool {
         let work = client.generate_with_usage(request, |id| started.add(&ctx, id));
         let made = settle(&ctx, client, &started, work).await?;
         if low_poly && let Some(id) = started.last() {
-            return report_all(&ctx, client, &started, &id, &self.output_dir, self.links).await;
+            let task = client.meshy_finish(&id, |_| {}).await?;
+            return self
+                .delivery
+                .report(&ctx, client, &started, "model", &[], &task)
+                .await;
         }
-        save(&ctx, client, &made, &started, &self.output_dir, self.links).await
+        self.delivery.save(&ctx, client, &started, &made).await
     }
 }
 
@@ -228,22 +243,14 @@ struct RigThreeDArgs {
     remesh: bool,
     height_meters: Option<f64>,
     #[serde(default)]
-    body: Body,
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Body {
-    #[default]
-    Biped,
-    Quadruped,
+    body: RigBody,
 }
 
 /// The character's height when the call names none: a person's, and an animal's own.
-fn usual_height(body: Body) -> Option<f64> {
+fn usual_height(body: RigBody) -> Option<f64> {
     match body {
-        Body::Biped => Some(1.7),
-        Body::Quadruped => None,
+        RigBody::Biped => Some(1.7),
+        RigBody::Quadruped => None,
     }
 }
 
@@ -267,18 +274,12 @@ fn character(
 /// Rigging of a textured humanoid GLB with Meshy.
 pub struct RigThreeDTool {
     client: ThreeDClient,
-    output_dir: PathBuf,
-    links: bool,
+    delivery: Delivery,
 }
 
 impl RigThreeDTool {
-    /// For a host that takes the result's files itself, so it names no paths.
-    pub(crate) fn hosted(client: ThreeDClient, output_dir: PathBuf) -> Self {
-        Self {
-            client,
-            output_dir,
-            links: false,
-        }
+    pub(crate) fn new(client: ThreeDClient, delivery: Delivery) -> Self {
+        Self { client, delivery }
     }
 
     /// Configure Meshy from the supplied keys; `None` without a Meshy key.
@@ -286,16 +287,7 @@ impl RigThreeDTool {
         keys: impl Fn(ApiKey) -> Option<String>,
         output_dir: PathBuf,
     ) -> anyhow::Result<Option<Self>> {
-        keys(ApiKey::Meshy)
-            .filter(|key| !key.trim().is_empty())
-            .map(|key| {
-                Ok(Self {
-                    client: ThreeDClient::new(ThreeDProvider::Meshy, key)?,
-                    output_dir,
-                    links: true,
-                })
-            })
-            .transpose()
+        Ok(meshy_client(keys)?.map(|client| Self::new(client, Delivery::linked(output_dir))))
     }
 }
 
@@ -333,10 +325,7 @@ impl Tool for RigThreeDTool {
         let options = RigOptions {
             remesh: args.remesh,
             height_meters: args.height_meters.or(usual_height(args.body)),
-            body: match args.body {
-                Body::Biped => RigBody::Biped,
-                Body::Quadruped => RigBody::Quadruped,
-            },
+            body: args.body,
         };
 
         // Remeshing starts first, so the rigging task is the newest one.
@@ -345,15 +334,9 @@ impl Tool for RigThreeDTool {
             .client
             .rig_model(input, options, |id| started.add(&ctx, id));
         let rigged = settle(&ctx, &self.client, &started, work).await?;
-        save(
-            &ctx,
-            &self.client,
-            &rigged,
-            &started,
-            &self.output_dir,
-            self.links,
-        )
-        .await
+        self.delivery
+            .save(&ctx, &self.client, &started, &rigged)
+            .await
     }
 }
 
@@ -367,18 +350,10 @@ struct AnimateThreeDArgs {
     #[serde(default = "default_duration")]
     duration_seconds: f64,
     #[serde(default)]
-    quality: MotionQuality,
+    quality: MotionMode,
     #[serde(default)]
     remesh: bool,
     height_meters: Option<f64>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum MotionQuality {
-    #[default]
-    Prime,
-    Swift,
 }
 
 fn default_duration() -> f64 {
@@ -388,18 +363,12 @@ fn default_duration() -> f64 {
 /// Text-to-motion animation of a textured humanoid GLB with Meshy.
 pub struct AnimateThreeDTool {
     client: ThreeDClient,
-    output_dir: PathBuf,
-    links: bool,
+    delivery: Delivery,
 }
 
 impl AnimateThreeDTool {
-    /// For a host that takes the result's files itself, so it names no paths.
-    pub(crate) fn hosted(client: ThreeDClient, output_dir: PathBuf) -> Self {
-        Self {
-            client,
-            output_dir,
-            links: false,
-        }
+    pub(crate) fn new(client: ThreeDClient, delivery: Delivery) -> Self {
+        Self { client, delivery }
     }
 
     /// Configure Meshy from the supplied keys; `None` without a Meshy key.
@@ -407,16 +376,7 @@ impl AnimateThreeDTool {
         keys: impl Fn(ApiKey) -> Option<String>,
         output_dir: PathBuf,
     ) -> anyhow::Result<Option<Self>> {
-        keys(ApiKey::Meshy)
-            .filter(|key| !key.trim().is_empty())
-            .map(|key| {
-                Ok(Self {
-                    client: ThreeDClient::new(ThreeDProvider::Meshy, key)?,
-                    output_dir,
-                    links: true,
-                })
-            })
-            .transpose()
+        Ok(meshy_client(keys)?.map(|client| Self::new(client, Delivery::linked(output_dir))))
     }
 }
 
@@ -466,10 +426,7 @@ impl Tool for AnimateThreeDTool {
             (Some(prompt), None) => Motion::Text(MotionRequest {
                 prompt,
                 duration_seconds: args.duration_seconds,
-                mode: match args.quality {
-                    MotionQuality::Prime => MotionMode::Prime,
-                    MotionQuality::Swift => MotionMode::Swift,
-                },
+                mode: args.quality,
             }),
             (None, Some(ids)) => Motion::Presets(ids),
             _ => bail!("provide exactly one of prompt or action_ids"),
@@ -480,15 +437,9 @@ impl Tool for AnimateThreeDTool {
             .client
             .animate(target, motion, |id| started.add(&ctx, id));
         let animated = settle(&ctx, &self.client, &started, work).await?;
-        save(
-            &ctx,
-            &self.client,
-            &animated,
-            &started,
-            &self.output_dir,
-            self.links,
-        )
-        .await
+        self.delivery
+            .save(&ctx, &self.client, &started, &animated)
+            .await
     }
 }
 
@@ -509,94 +460,9 @@ fn locate<T>(
     }
 }
 
-/// Downloads what a task made into a new GLB under `output_dir`.
-async fn save(
-    ctx: &ToolContext<'_>,
-    client: &ThreeDClient,
-    made: &ThreeDOutput,
-    started: &Started,
-    output_dir: &Path,
-    links: bool,
-) -> anyhow::Result<ToolResult> {
-    let output_dir = ctx
-        .working_dir
-        .map_or_else(|| output_dir.to_path_buf(), |dir| dir.join(output_dir));
-    tokio::fs::create_dir_all(&output_dir).await?;
-    let path = output_dir.join(format!("model_{}.glb", uuid::Uuid::new_v4()));
-    let task = started
-        .last()
-        .filter(|_| matches!(client.provider(), ThreeDProvider::Meshy));
-    if let Err(error) = download(ctx, client, &made.url, &path).await {
-        return Err(match &task {
-            Some(id) => error.context(format!(
-                "It was made and charged, but its file did not arrive. Do not make it again: {}",
-                started.recover(id)
-            )),
-            None => error,
-        });
-    }
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("model.glb");
-    let mut text = task.map_or_else(
-        || "3D model made.".to_owned(),
-        |id| summary(&id, made.consumed_credits),
-    );
-    if links {
-        text.push_str(&format!(
-            " Saved to {}. Include [{filename}]({}) in your response to send it.",
-            path.display(),
-            path.display()
-        ));
-    }
-    Ok(ToolResult::success(ctx.tool_call_id, text).with_files(vec![path]))
-}
-
-/// How often a finished file is asked for: it is paid for by then.
-const DOWNLOAD_TRIES: u32 = 3;
-
-/// Streams `url` to `path`, which must not exist. A failed or cancelled
-/// download leaves no file behind.
-pub(crate) async fn download(
-    ctx: &ToolContext<'_>,
-    client: &ThreeDClient,
-    url: &Url,
-    path: &Path,
-) -> anyhow::Result<()> {
-    let mut partial = path.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
-    let mut tries = 1;
-    let result = loop {
-        let mut file = tokio::fs::File::create(&partial).await?;
-        let result = tokio::select! {
-            biased;
-            _ = ctx.cancel_token().cancelled() => break Err(anyhow::anyhow!("3D download cancelled")),
-            result = client.save(url, &mut file) => result,
-        };
-        match result {
-            Err(error) if tries < DOWNLOAD_TRIES && url.scheme() == "https" => {
-                tracing::warn!(%error, tries, "3D download failed");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                tries += 1;
-            }
-            result => break result,
-        }
-    };
-    if let Err(error) = result {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(error);
-    }
-    if let Err(error) = tokio::fs::rename(&partial, path).await {
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(error.into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::test_server::{answer, listen, serve};
     use super::*;
     use flashmind_types::Provider;
     use tokio_util::sync::CancellationToken;
@@ -761,8 +627,6 @@ mod tests {
 
     #[tokio::test]
     async fn provider_dispatch_and_failed_download_leave_no_partial_file() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         for (provider, model, responses) in [
             (
                 ThreeDProvider::Meshy,
@@ -781,78 +645,19 @@ mod tests {
                 ],
             ),
         ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let (client, listener) = listen(provider).await;
             let dir = tempfile::tempdir().unwrap();
             let working_dir = dir.path().to_path_buf();
             let tool = GenerateThreeDTool {
-                clients: vec![(
-                    model.parse().unwrap(),
-                    ThreeDClient::new(provider, "fake-key".to_owned())
-                        .unwrap()
-                        .with_base_url(base),
-                )],
-                output_dir: "output".into(),
-                links: true,
+                clients: vec![(model.parse().unwrap(), client)],
+                delivery: Delivery::linked("output".into()),
             };
-            let server = async {
-                for (index, response) in responses.into_iter().enumerate() {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut received = Vec::new();
-                    let header_end = loop {
-                        let mut buffer = [0; 4096];
-                        let len = socket.read(&mut buffer).await.unwrap();
-                        assert_ne!(len, 0);
-                        received.extend_from_slice(&buffer[..len]);
-                        if let Some(end) =
-                            received.windows(4).position(|bytes| bytes == b"\r\n\r\n")
-                        {
-                            break end + 4;
-                        }
-                    };
-                    let headers = String::from_utf8_lossy(&received[..header_end]).to_lowercase();
-                    assert!(headers.contains("authorization: bearer fake-key"));
-                    let length = headers
-                        .lines()
-                        .find_map(|line| line.strip_prefix("content-length: "))
-                        .map(|length| length.trim().parse::<usize>().unwrap())
-                        .unwrap_or(0);
-                    while received.len() < header_end + length {
-                        let mut buffer = [0; 4096];
-                        let len = socket.read(&mut buffer).await.unwrap();
-                        assert_ne!(len, 0);
-                        received.extend_from_slice(&buffer[..len]);
-                    }
-                    if index == 0 {
-                        let body: Value =
-                            serde_json::from_slice(&received[header_end..header_end + length])
-                                .unwrap();
-                        assert_eq!(body["prompt"], "chair");
-                        assert_eq!(body["symmetry_mode"], "auto");
-                        assert!(body.get("polycount").is_none());
-                        match provider {
-                            ThreeDProvider::Meshy => {
-                                assert_eq!(body["target_polycount"], 5000);
-                                assert_eq!(body["should_remesh"], true);
-                                assert_eq!(body["topology"], "triangle");
-                            }
-                            ThreeDProvider::Tripo => assert_eq!(body["face_limit"], 5000),
-                        }
-                        assert_eq!(
-                            body[if matches!(provider, ThreeDProvider::Meshy) {
-                                "ai_model"
-                            } else {
-                                "model"
-                            }],
-                            model.split_once(':').unwrap().1
-                        );
-                    }
-                    let body = response.to_string();
-                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-                }
-            };
+            let server = serve(
+                &listener,
+                responses.into_iter().map(|reply| ("", reply)).collect(),
+            );
             let cancel = CancellationToken::new();
-            let (result, ()) = tokio::join!(
+            let (result, requests) = tokio::join!(
                 tool.execute(ToolContext::new(
                     "call",
                     json!({"prompt": "chair", "polycount": 5000, "symmetry_mode": "auto"}),
@@ -861,6 +666,27 @@ mod tests {
                 )),
                 server,
             );
+            for request in &requests {
+                let head = request.head.to_lowercase();
+                assert!(head.contains("authorization: bearer fake-key"));
+            }
+            let body = &requests[0].body;
+            assert_eq!(body["prompt"], "chair");
+            assert_eq!(body["symmetry_mode"], "auto");
+            assert!(body.get("polycount").is_none());
+            let model_field = match provider {
+                ThreeDProvider::Meshy => {
+                    assert_eq!(body["target_polycount"], 5000);
+                    assert_eq!(body["should_remesh"], true);
+                    assert_eq!(body["topology"], "triangle");
+                    "ai_model"
+                }
+                ThreeDProvider::Tripo => {
+                    assert_eq!(body["face_limit"], 5000);
+                    "model"
+                }
+            };
+            assert_eq!(body[model_field], model.split_once(':').unwrap().1);
             let error = format!("{:#}", result.unwrap_err());
             assert!(error.contains("3D asset URL must use HTTPS"), "{error}");
             let meshy = matches!(provider, ThreeDProvider::Meshy);
@@ -876,57 +702,19 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_model_reaches_provider_and_preserves_its_error() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
         for (provider, id, model_field) in [
             (ThreeDProvider::Meshy, "meshy:future-model", "ai_model"),
             (ThreeDProvider::Tripo, "tripo:future-model", "model"),
             (ThreeDProvider::Tripo, "tripo:latest", "model"),
         ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let (client, listener) = listen(provider).await;
             let tool = GenerateThreeDTool {
-                clients: vec![(
-                    id.parse().unwrap(),
-                    ThreeDClient::new(provider, "fake-key")
-                        .unwrap()
-                        .with_base_url(base),
-                )],
-                output_dir: PathBuf::new(),
-                links: true,
+                clients: vec![(id.parse().unwrap(), client)],
+                delivery: Delivery::linked(PathBuf::new()),
             };
-            let server = async {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(socket);
-                let mut length = None;
-                loop {
-                    let mut line = String::new();
-                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = Some(value.trim().parse::<usize>().unwrap());
-                    }
-                }
-                let mut body = vec![0; length.unwrap()];
-                reader.read_exact(&mut body).await.unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(
-                    body[model_field],
-                    if id == "tripo:latest" {
-                        TRIPO_LATEST
-                    } else {
-                        "future-model"
-                    }
-                );
-                let body = "unknown model from provider";
-                reader.get_mut().write_all(format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
-                ).as_bytes()).await.unwrap();
-            };
+            let server = answer(&listener, "400 Bad Request", "unknown model from provider");
             let cancel = CancellationToken::new();
-            let (result, ()) = tokio::join!(
+            let (result, request) = tokio::join!(
                 tool.execute(ToolContext::new(
                     "call",
                     json!({"prompt": "chair", "model": id}),
@@ -935,6 +723,12 @@ mod tests {
                 )),
                 server
             );
+            let expected = if id == "tripo:latest" {
+                TRIPO_LATEST
+            } else {
+                "future-model"
+            };
+            assert_eq!(request.body[model_field], expected);
             let error = result.unwrap_err().to_string();
             assert!(error.contains("unknown model from provider"), "{error}");
         }
@@ -971,65 +765,27 @@ mod tests {
     #[tokio::test]
     async fn rig_sends_the_local_glb_to_meshy_and_leaves_no_partial_file() {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let (client, listener) = listen(ThreeDProvider::Meshy).await;
         let dir = tempfile::tempdir().unwrap();
         let working_dir = dir.path().to_path_buf();
         std::fs::write(working_dir.join("hero.glb"), b"glTF").unwrap();
         let tool = RigThreeDTool {
-            client: ThreeDClient::new(ThreeDProvider::Meshy, "fake-key")
-                .unwrap()
-                .with_base_url(base),
-            output_dir: "output".into(),
-            links: true,
+            client,
+            delivery: Delivery::linked("output".into()),
         };
-        let server = async {
-            for (request_line, response) in [
+        let server = serve(
+            &listener,
+            vec![
                 ("POST /openapi/v2/rigging ", json!({"id": "task"})),
                 (
                     "GET /openapi/v2/tasks/task ",
                     json!({"status": "SUCCEEDED", "output": {"rigged_character_glb_url": "http://example.com/rigged.glb"}}),
                 ),
-            ] {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(socket);
-                let mut first = String::new();
-                reader.read_line(&mut first).await.unwrap();
-                assert!(first.starts_with(request_line), "{first}");
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse::<usize>().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).await.unwrap();
-                if length > 0 {
-                    let body: Value = serde_json::from_slice(&body).unwrap();
-                    assert_eq!(
-                        body,
-                        json!({
-                            "model_url": format!("data:model/gltf-binary;base64,{}", STANDARD.encode(b"glTF")),
-                            "animation_type": "biped",
-                            "height_meters": 1.2
-                        })
-                    );
-                }
-                let body = response.to_string();
-                reader.get_mut().write_all(format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
-                ).as_bytes()).await.unwrap();
-            }
-        };
+            ],
+        );
         let cancel = CancellationToken::new();
-        let (result, ()) = tokio::join!(
+        let (result, requests) = tokio::join!(
             tool.execute(ToolContext::new(
                 "call",
                 json!({"glb": "hero.glb", "height_meters": 1.2}),
@@ -1039,6 +795,14 @@ mod tests {
             server,
         );
 
+        assert_eq!(
+            requests[0].body,
+            json!({
+                "model_url": format!("data:model/gltf-binary;base64,{}", STANDARD.encode(b"glTF")),
+                "animation_type": "biped",
+                "height_meters": 1.2
+            })
+        );
         let error = format!("{:#}", result.unwrap_err());
         assert!(error.contains("3D asset URL must use HTTPS"), "{error}");
         assert_eq!(

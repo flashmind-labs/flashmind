@@ -17,6 +17,28 @@ use super::CalDavClient;
 use super::types::{self, CalendarInfo, EventInfo};
 use super::xml;
 
+/// The CalDAV tools: the read tools, plus the write tools unless `readonly`.
+pub(crate) fn service_tools(c: Arc<CalDavClient>, readonly: bool) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(CalDavListCalendarsTool { client: c.clone() }),
+        Arc::new(CalDavListEventsTool { client: c.clone() }),
+        Arc::new(CalDavGetEventTool { client: c.clone() }),
+        Arc::new(CalDavSearchEventsTool { client: c.clone() }),
+    ];
+    if !readonly {
+        let write_tools: [Arc<dyn Tool>; 6] = [
+            Arc::new(CalDavCreateEventTool { client: c.clone() }),
+            Arc::new(CalDavUpdateEventTool { client: c.clone() }),
+            Arc::new(CalDavDeleteEventTool { client: c.clone() }),
+            Arc::new(CalDavCreateCalendarTool { client: c.clone() }),
+            Arc::new(CalDavDeleteCalendarTool { client: c.clone() }),
+            Arc::new(CalDavRenameCalendarTool { client: c.clone() }),
+        ];
+        tools.extend(write_tools);
+    }
+    tools
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -908,40 +930,7 @@ mod tests {
 
     #[test]
     fn tool_schemas_are_valid() {
-        let client = Arc::new(CalDavClient::new_for_test());
-
-        let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(CalDavListCalendarsTool {
-                client: client.clone(),
-            }),
-            Box::new(CalDavListEventsTool {
-                client: client.clone(),
-            }),
-            Box::new(CalDavGetEventTool {
-                client: client.clone(),
-            }),
-            Box::new(CalDavCreateEventTool {
-                client: client.clone(),
-            }),
-            Box::new(CalDavUpdateEventTool {
-                client: client.clone(),
-            }),
-            Box::new(CalDavDeleteEventTool {
-                client: client.clone(),
-            }),
-            Box::new(CalDavSearchEventsTool {
-                client: client.clone(),
-            }),
-            Box::new(CalDavCreateCalendarTool {
-                client: client.clone(),
-            }),
-            Box::new(CalDavDeleteCalendarTool {
-                client: client.clone(),
-            }),
-            Box::new(CalDavRenameCalendarTool {
-                client: client.clone(),
-            }),
-        ];
+        let tools = service_tools(Arc::new(CalDavClient::new_for_test()), false);
 
         for tool in &tools {
             let schema = tool.parameters();
@@ -1026,124 +1015,33 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
+
+    #[test]
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListEventsArgs>(
+            json!({"calendar_href": "sample", "start": "sample", "end": "sample"}),
+        );
+        assert_rejects_unknown::<GetEventArgs>(json!({"event_href": "sample"}));
+        assert_rejects_unknown::<CreateEventArgs>(
+            json!({"calendar_href": "sample", "summary": "sample", "dtstart": "sample", "dtend": "sample"}),
+        );
+        assert_rejects_unknown::<UpdateEventArgs>(json!({"event_href": "sample"}));
+        assert_rejects_unknown::<DeleteEventArgs>(json!({"event_href": "sample"}));
+        assert_rejects_unknown::<SearchEventsArgs>(
+            json!({"calendar_href": "sample", "query": "sample"}),
+        );
+        assert_rejects_unknown::<CreateCalendarArgs>(json!({"path": "sample", "name": "sample"}));
+        assert_rejects_unknown::<DeleteCalendarArgs>(json!({"calendar_href": "sample"}));
+        assert_rejects_unknown::<RenameCalendarArgs>(
+            json!({"calendar_href": "sample", "new_name": "sample"}),
+        );
+    }
+
     #[tokio::test]
     async fn caldav_list_calendars_rejects_unknown_parameters() {
-        let tool = super::CalDavListCalendarsTool {
-            client: std::sync::Arc::new(super::CalDavClient::new_for_test()),
-        };
-        let schema = flashmind_types::Tool::parameters(&tool);
-        assert_eq!(schema["additionalProperties"], false);
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let ctx = flashmind_types::tool::ToolContext::new(
-            "test",
-            serde_json::json!({"unexpected_parameter": true}),
-            None,
-            &cancel,
-        );
-        let error = flashmind_types::Tool::execute(&tool, ctx)
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown argument"), "{error}");
-    }
-
-    #[test]
-    fn caldav_list_events_rejects_unknown_parameters() {
-        let mut args =
-            serde_json::json!({"calendar_href": "sample", "start": "sample", "end": "sample"});
-        assert!(serde_json::from_value::<super::ListEventsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListEventsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn caldav_get_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"event_href": "sample"});
-        assert!(serde_json::from_value::<super::GetEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn caldav_create_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"calendar_href": "sample", "summary": "sample", "dtstart": "sample", "dtend": "sample"});
-        assert!(serde_json::from_value::<super::CreateEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn caldav_update_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"event_href": "sample"});
-        assert!(serde_json::from_value::<super::UpdateEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::UpdateEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn caldav_delete_event_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"event_href": "sample"});
-        assert!(serde_json::from_value::<super::DeleteEventArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::DeleteEventArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn caldav_search_events_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"calendar_href": "sample", "query": "sample"});
-        assert!(serde_json::from_value::<super::SearchEventsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SearchEventsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn caldav_create_calendar_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"path": "sample", "name": "sample"});
-        assert!(serde_json::from_value::<super::CreateCalendarArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateCalendarArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn caldav_delete_calendar_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"calendar_href": "sample"});
-        assert!(serde_json::from_value::<super::DeleteCalendarArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::DeleteCalendarArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn caldav_rename_calendar_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"calendar_href": "sample", "new_name": "sample"});
-        assert!(serde_json::from_value::<super::RenameCalendarArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::RenameCalendarArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        let client = Arc::new(CalDavClient::new_for_test());
+        crate::tests::assert_accepts_no_args(&CalDavListCalendarsTool { client }).await;
     }
 }

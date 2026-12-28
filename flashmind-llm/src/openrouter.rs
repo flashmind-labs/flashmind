@@ -25,14 +25,16 @@ use async_stream::stream;
 use async_trait::async_trait;
 use chrono::DateTime;
 use reqwest::{Client, RequestBuilder, StatusCode};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 use uuid::Uuid;
 
 use crate::http::{
-    http_client_builder, send_stream_with_retry, send_with_retry, streaming_http_client,
-    stt_stream, tts_stream, wait_for_rate_limit,
+    RequestTimer, add_extra_args, error_body, error_stream, fetch_voices, http_client_builder,
+    image_stream, send_stream_with_retry, send_with_retry, streaming_http_client, stt_stream,
+    tts_stream, wait_for_rate_limit,
 };
 use crate::request_builder::{OpenAiCompatRequest, RequestConfig, build_openai_compat_request};
 use crate::sse::{completion_request_error, stream_timeouts_for_model, tracked_sse_stream};
@@ -42,12 +44,11 @@ use cache::CacheScheme;
 use flashmind_types::llm::ImageModelCapabilities;
 use flashmind_types::model::Provider;
 use flashmind_types::{
-    CompletionRequest, CompletionStream, CreditBalance, FinishReason, ImageEditRequest,
-    ImageGenRequest, ImageOutputFormat, LlmError, LlmErrorKind, LlmProvider, Model,
-    ModelCapabilities, ModelCategory, ModelInfo, ModelPricing, ProviderPreferences, ProviderSort,
-    Quantization, SessionId, StreamEvent,
+    CompletionRequest, CompletionStream, CreditBalance, ImageEditRequest, ImageGenRequest,
+    ImageOutputFormat, LlmError, LlmErrorKind, LlmProvider, Model, ModelCapabilities,
+    ModelCategory, ModelInfo, ModelPricing, ProviderPreferences, ProviderSort, Quantization,
+    SessionId, StreamEvent,
 };
-use metrics;
 use ratelimit::Ratelimiter;
 
 // Leave room inside the shared catalog deadline to return successful categories.
@@ -60,10 +61,6 @@ async fn generation_usage(
     request: RequestBuilder,
     id: &str,
 ) -> anyhow::Result<flashmind_types::TokenUsage> {
-    #[derive(Deserialize)]
-    struct Response {
-        data: Generation,
-    }
     #[derive(Deserialize)]
     struct Generation {
         model: String,
@@ -79,7 +76,7 @@ async fn generation_usage(
         .send()
         .await?
         .error_for_status()?
-        .json::<Response>()
+        .json::<Envelope<Generation>>()
         .await?
         .data;
     Ok(flashmind_types::TokenUsage {
@@ -177,7 +174,7 @@ async fn fetch_entries(client: &Client, url: &str) -> Option<Vec<ModelEntry>> {
         return None;
     }
 
-    match resp.json::<ModelsResponse>().await {
+    match resp.json::<Envelope<Vec<ModelEntry>>>().await {
         Ok(m) => Some(m.data),
         Err(e) => {
             tracing::warn!("Failed to parse OpenRouter models response: {}", e);
@@ -560,12 +557,13 @@ impl OpenRouterProvider {
     }
 }
 
-/// Entry from OpenRouter /api/v1/models response.
+/// OpenRouter puts every payload under `data`.
 #[derive(Deserialize)]
-struct ModelsResponse {
-    data: Vec<ModelEntry>,
+struct Envelope<T> {
+    data: T,
 }
 
+/// Entry from OpenRouter /api/v1/models response.
 #[derive(Deserialize)]
 struct ModelEntry {
     id: String,
@@ -662,11 +660,6 @@ pub struct ModelEndpoint {
 }
 
 #[derive(Deserialize)]
-struct ModelEndpointsResponse {
-    data: ModelEndpointsData,
-}
-
-#[derive(Deserialize)]
 struct ModelEndpointsData {
     #[serde(default)]
     endpoints: Vec<ModelEndpoint>,
@@ -745,7 +738,7 @@ async fn fetch_model_endpoints_from(
             flashmind_types::utils::truncate_utf8(&body, 300)
         );
     }
-    let parsed: ModelEndpointsResponse = resp.json().await.with_context(|| {
+    let parsed: Envelope<ModelEndpointsData> = resp.json().await.with_context(|| {
         format!("failed to parse OpenRouter endpoints response for {author}/{slug}")
     })?;
     Ok(parsed.data.endpoints)
@@ -1091,7 +1084,7 @@ impl LlmProvider for OpenRouterProvider {
             return None;
         }
 
-        let models: ModelsResponse = resp.json().await.ok()?;
+        let models: Envelope<Vec<ModelEntry>> = resp.json().await.ok()?;
 
         // Cache all models from the response
         for entry in &models.data {
@@ -1110,16 +1103,7 @@ impl LlmProvider for OpenRouterProvider {
         self.capability_lookup()
             .get(lookup_name)
             .await
-            .or_else(|| oss_capabilities::get_oss_capabilities(lookup_name))
-            .unwrap_or(ModelCapabilities {
-                tool_calling: true,
-                images: false,
-                documents: false,
-                video: false,
-                audio: false,
-                reasoning: false,
-                ..Default::default()
-            })
+            .unwrap_or_else(|| oss_capabilities::get_oss_capabilities_or_default(lookup_name))
     }
 
     async fn list_models(&self) -> Option<Vec<ModelInfo>> {
@@ -1140,6 +1124,7 @@ impl LlmProvider for OpenRouterProvider {
         }
         let entries = entries.unwrap_or_default();
 
+        let price = |value: &Option<String>| value.as_deref()?.parse().ok();
         let mut models: Vec<ModelInfo> = entries
             .iter()
             .map(|entry| {
@@ -1149,11 +1134,11 @@ impl LlmProvider for OpenRouterProvider {
                     .pricing
                     .as_ref()
                     .map(|p| ModelPricing {
-                        prompt: p.prompt.as_deref().and_then(|s| s.parse().ok()),
-                        completion: p.completion.as_deref().and_then(|s| s.parse().ok()),
-                        image: p.image.as_deref().and_then(|s| s.parse().ok()),
-                        cache_read: p.input_cache_read.as_deref().and_then(|s| s.parse().ok()),
-                        cache_write: p.input_cache_write.as_deref().and_then(|s| s.parse().ok()),
+                        prompt: price(&p.prompt),
+                        completion: price(&p.completion),
+                        image: price(&p.image),
+                        cache_read: price(&p.input_cache_read),
+                        cache_write: price(&p.input_cache_write),
                         reference: None,
                     })
                     .unwrap_or_default();
@@ -1178,86 +1163,26 @@ impl LlmProvider for OpenRouterProvider {
             })
             .collect();
 
-        if let Ok(image_models) = image_models {
-            for m in image_models {
-                let image = m.capabilities();
-                if let Some(existing) = models.iter_mut().find(|model| model.id == m.id) {
-                    existing.image = image;
-                    existing.capabilities.image_generation = true;
-                    if !existing
-                        .categories
-                        .contains(&ModelCategory::ImageGeneration)
-                    {
-                        existing.categories.push(ModelCategory::ImageGeneration);
-                    }
-                    if existing.image.editing
-                        && !existing.categories.contains(&ModelCategory::ImageEditing)
-                    {
-                        existing.categories.push(ModelCategory::ImageEditing);
-                    }
-                } else {
-                    let mut categories = vec![ModelCategory::ImageGeneration];
-                    if image.editing {
-                        categories.push(ModelCategory::ImageEditing);
-                    }
-                    models.push(ModelInfo {
-                        image,
-                        id: m.id,
-                        name: m.name,
-                        created_at: m
-                            .created
-                            .and_then(|created| DateTime::from_timestamp(created, 0)),
-                        context_length: None,
-                        max_completion_tokens: None,
-                        capabilities: ModelCapabilities {
-                            image_generation: true,
-                            ..Default::default()
-                        },
-                        categories,
-                        pricing: ModelPricing::default(),
-                    });
-                }
-            }
+        for m in image_models.unwrap_or_default() {
+            let image = m.capabilities();
+            let categories: &[_] = if image.editing {
+                &[ModelCategory::ImageGeneration, ModelCategory::ImageEditing]
+            } else {
+                &[ModelCategory::ImageGeneration]
+            };
+            let model = entry_for(&mut models, m.id, m.name, m.created, categories);
+            model.image = image;
+            model.capabilities.image_generation = true;
         }
 
-        if let Ok(video_models) = video_models {
-            for m in video_models {
-                let image_to_video = m.supports_image_to_video();
-                if let Some(existing) = models.iter_mut().find(|model| model.id == m.id) {
-                    existing.capabilities.video_generation = true;
-                    if !existing
-                        .categories
-                        .contains(&ModelCategory::VideoGeneration)
-                    {
-                        existing.categories.push(ModelCategory::VideoGeneration);
-                    }
-                    if image_to_video && !existing.categories.contains(&ModelCategory::ImageToVideo)
-                    {
-                        existing.categories.push(ModelCategory::ImageToVideo);
-                    }
-                } else {
-                    let mut categories = vec![ModelCategory::VideoGeneration];
-                    if image_to_video {
-                        categories.push(ModelCategory::ImageToVideo);
-                    }
-                    models.push(ModelInfo {
-                        image: Default::default(),
-                        id: m.id,
-                        name: m.name,
-                        created_at: m
-                            .created
-                            .and_then(|created| DateTime::from_timestamp(created, 0)),
-                        context_length: None,
-                        max_completion_tokens: None,
-                        capabilities: ModelCapabilities {
-                            video_generation: true,
-                            ..Default::default()
-                        },
-                        categories,
-                        pricing: ModelPricing::default(),
-                    });
-                }
-            }
+        for m in video_models.unwrap_or_default() {
+            let categories: &[_] = if m.supports_image_to_video() {
+                &[ModelCategory::VideoGeneration, ModelCategory::ImageToVideo]
+            } else {
+                &[ModelCategory::VideoGeneration]
+            };
+            let model = entry_for(&mut models, m.id, m.name, m.created, categories);
+            model.capabilities.video_generation = true;
         }
 
         for (entries, category) in [
@@ -1292,14 +1217,9 @@ impl LlmProvider for OpenRouterProvider {
         match native::NativeApi::for_completion(&request) {
             Ok(Some(api)) => return self.complete_natively(api, request),
             Ok(None) => {}
-            Err(error) => return Box::pin(futures_util::stream::once(async { Err(error) })),
+            Err(error) => return error_stream(error),
         }
-        let provider_preferences = model_routing_preferences(
-            self.provider_preferences.as_ref(),
-            &self.model_quantizations,
-            &self.model_routing,
-            &request.model,
-        );
+        let provider_preferences = self.routing(&request);
         let client = streaming_http_client();
         let (stream_start_timeout, stream_idle_timeout) = self.stream_timeouts(&request.model);
         let api_key = self.api_key.clone();
@@ -1321,7 +1241,7 @@ impl LlmProvider for OpenRouterProvider {
                 request.leave_out_audio();
             }
 
-            let start = std::time::Instant::now();
+            let timer = RequestTimer::start();
             let request_id = format!("{:08x}", Uuid::new_v4().as_fields().0);
             tracing::debug!(
                 model = %request.model,
@@ -1336,7 +1256,7 @@ impl LlmProvider for OpenRouterProvider {
                 .lock()
                 .map(|set| set.contains(&model_name))
                 .unwrap_or(false);
-            let sent_reasoning_disabled = !request.reasoning.is_on()
+            let mut sent_reasoning_disabled = !request.reasoning.is_on()
                 && !request.modalities.contains(&flashmind_types::Modality::Image)
                 && disable_reasoning;
 
@@ -1346,44 +1266,42 @@ impl LlmProvider for OpenRouterProvider {
                 disable_reasoning,
             ))
                 .map_err(anyhow::Error::from)
-                .and_then(|body| crate::http::add_extra_args(body, &extra_args)) {
+                .and_then(|body| add_extra_args(body, &extra_args)) {
                 Ok(body) => body,
                 Err(error) => { yield Err(error); return; }
             };
 
-            // Wait for rate limiter before sending
-            wait_for_rate_limit(&rate_limiter).await;
+            // Send once more without `reasoning: { enabled: false }` when an
+            // endpoint enforces mandatory reasoning.
+            let response = loop {
+                wait_for_rate_limit(&rate_limiter).await;
 
-            // Use shared retry logic for 429 handling
-            let mut response = match send_stream_with_retry(|| {
-                app.apply(
-                    client
-                        .post(&api_url)
-                        .header("Authorization", format!("Bearer {}", api_key))
-                        .json(&api_request),
-                )
-            })
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                    yield Err(completion_request_error(&provider_str, e));
-                    return;
-                }
-            };
-
-            // Check for non-success status; retry once without `reasoning: { enabled: false }`
-            // when an endpoint enforces mandatory reasoning.
-            if !response.status().is_success() {
-                let status = response.status();
-                let text = match tokio::time::timeout(stream_idle_timeout, response.text()).await {
-                    Ok(result) => result.unwrap_or_default(),
-                    Err(_) => {
-                        yield Err(LlmError::new(LlmErrorKind::StreamError, "LLM error response body timed out").into());
+                // Use shared retry logic for 429 handling
+                let response = match send_stream_with_retry(|| {
+                    app.apply(
+                        client
+                            .post(&api_url)
+                            .header("Authorization", format!("Bearer {}", api_key))
+                            .json(&api_request),
+                    )
+                })
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        timer.failed();
+                        yield Err(completion_request_error(&provider_str, e));
                         return;
                     }
+                };
+                let status = response.status();
+                if status.is_success() {
+                    break response;
+                }
+
+                let text = match error_body(response, stream_idle_timeout).await {
+                    Ok(text) => text,
+                    Err(error) => { yield Err(error.into()); return; }
                 };
                 if sent_reasoning_disabled && is_mandatory_reasoning_error(status, &text) {
                     tracing::debug!(
@@ -1392,63 +1310,15 @@ impl LlmProvider for OpenRouterProvider {
                         "Endpoint requires mandatory reasoning; retrying without reasoning disable"
                     );
                     if let Ok(mut set) = mandatory_reasoning.lock() {
-                        set.insert(model_name);
+                        set.insert(model_name.clone());
                     }
                     if let Some(obj) = api_request.as_object_mut() {
                         obj.remove("reasoning");
                     }
-                    wait_for_rate_limit(&rate_limiter).await;
-                    response = match send_stream_with_retry(|| {
-                        app.apply(
-                            client
-                                .post(&api_url)
-                                .header("Authorization", format!("Bearer {}", api_key))
-                                .json(&api_request),
-                        )
-                    })
-                    .await
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            metrics::counter!("llm.requests.errors").increment(1);
-                            metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                            yield Err(completion_request_error(&provider_str, e));
-                            return;
-                        }
-                    };
-                } else {
-                    tracing::debug!(
-                        status = status.as_u16(),
-                        request_id = %request_id,
-                        response_bytes = text.len(),
-                        messages = request.messages.len(),
-                        tools = request.tools.len(),
-                        "Completion request failed"
-                    );
-                    let reason = status.canonical_reason().unwrap_or("Unknown");
-                    let msg = format!(
-                        "{} error: API error {} {}: {}",
-                        provider_str,
-                        status.as_u16(),
-                        reason,
-                        text,
-                    );
-                    yield Err(LlmError::classify(msg).into());
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                    return;
+                    sent_reasoning_disabled = false;
+                    continue;
                 }
-            }
 
-            if !response.status().is_success() {
-                let status = response.status();
-                let text = match tokio::time::timeout(stream_idle_timeout, response.text()).await {
-                    Ok(result) => result.unwrap_or_default(),
-                    Err(_) => {
-                        yield Err(LlmError::new(LlmErrorKind::StreamError, "LLM error response body timed out").into());
-                        return;
-                    }
-                };
                 tracing::debug!(
                     status = status.as_u16(),
                     request_id = %request_id,
@@ -1466,10 +1336,9 @@ impl LlmProvider for OpenRouterProvider {
                     text,
                 );
                 yield Err(LlmError::classify(msg).into());
-                metrics::counter!("llm.requests.errors").increment(1);
-                metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                timer.failed();
                 return;
-            }
+            };
 
             let mut generation = None;
             let mut reported = None;
@@ -1497,53 +1366,23 @@ impl LlmProvider for OpenRouterProvider {
             }
             if let Some(event) = terminal {
                 if event.is_err() {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.failed();
                     yield event;
                     return;
                 }
                 yield event;
             }
-            metrics::counter!("llm.requests.completed").increment(1);
-            metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+            timer.completed();
         })
     }
 
     async fn list_voices(&self, _model: &str) -> Option<Vec<flashmind_types::Voice>> {
-        #[derive(Deserialize)]
-        struct VoicesResponse {
-            voices: Vec<VoiceEntry>,
-        }
-        #[derive(Deserialize)]
-        struct VoiceEntry {
-            #[serde(alias = "voice_id")]
-            id: String,
-            name: Option<String>,
-        }
-
-        let resp = self
-            .client
-            .get("https://openrouter.ai/api/v1/audio/voices")
-            .bearer_auth(&self.api_key)
-            .send()
-            .await
-            .ok()?;
-
-        if !resp.status().is_success() {
-            return None;
-        }
-
-        let parsed: VoicesResponse = resp.json().await.ok()?;
-        Some(
-            parsed
-                .voices
-                .into_iter()
-                .map(|v| flashmind_types::Voice {
-                    name: v.name.unwrap_or_else(|| v.id.clone()),
-                    id: v.id,
-                })
-                .collect(),
+        fetch_voices(
+            self.client
+                .get("https://openrouter.ai/api/v1/audio/voices")
+                .bearer_auth(&self.api_key),
         )
+        .await
     }
 
     fn text_to_speech(&self, request: flashmind_types::TtsRequest) -> CompletionStream {
@@ -1564,11 +1403,9 @@ impl LlmProvider for OpenRouterProvider {
 
     fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
         if request.mask.is_some() {
-            return Box::pin(futures_util::stream::once(async {
-                Err(anyhow::anyhow!(
-                    "OpenRouter image editing does not support --mask"
-                ))
-            }));
+            return error_stream(anyhow::anyhow!(
+                "OpenRouter image editing does not support --mask"
+            ));
         }
         self.generate_image(ImageGenRequest {
             model: request.model,
@@ -1584,113 +1421,60 @@ impl LlmProvider for OpenRouterProvider {
     }
 
     fn generate_image(&self, request: flashmind_types::ImageGenRequest) -> CompletionStream {
-        let client = self.client.clone();
-        let api_key = self.api_key.clone();
-        let rate_limiter = self.rate_limiter.clone();
-        let app = self.app.clone();
-        let images_url = self.images_url();
-        let extra_args = self.extra_args.clone();
+        #[derive(Serialize)]
+        struct ApiImageGenRequest {
+            model: String,
+            prompt: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            size: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            aspect_ratio: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            quality: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            style: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            n: Option<u32>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            input_references: Vec<ApiInputReference>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            output_format: Option<ImageOutputFormat>,
+        }
 
-        Box::pin(async_stream::stream! {
-            #[derive(Serialize)]
-            struct ApiImageGenRequest {
-                model: String,
-                prompt: String,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                size: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                aspect_ratio: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                quality: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                style: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                n: Option<u32>,
-                #[serde(skip_serializing_if = "Vec::is_empty")]
-                input_references: Vec<ApiInputReference>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                output_format: Option<ImageOutputFormat>,
-            }
-
-            let api_request = ApiImageGenRequest {
-                model: request.model,
-                prompt: request.prompt,
-                size: request.size,
-                aspect_ratio: request.aspect_ratio,
-                quality: request.quality,
-                style: request.style,
-                n: request.n,
-                input_references: request.input_references.into_iter().map(|url| ApiInputReference::ImageUrl { image_url: ApiImageUrl { url } }).collect(),
-                output_format: request.output_format,
-            };
-
-            let api_request = match serde_json::to_value(api_request).map_err(anyhow::Error::from)
-                .and_then(|body| crate::http::add_extra_args(body, &extra_args)) {
-                Ok(body) => body,
-                Err(error) => { yield Err(error); return; }
-            };
-            let req = app
-                .apply(client.post(&images_url).json(&api_request))
-                .bearer_auth(&api_key);
-
-            wait_for_rate_limit(&rate_limiter).await;
-
-            let response = match send_with_retry(|| req.try_clone().expect("cloneable request")).await {
-                Ok(r) => r,
-                Err(e) => {
-                    yield Err(anyhow::anyhow!("Image generation request failed: {e}"));
-                    return;
-                }
-            };
-
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                yield Err(anyhow::anyhow!("Image generation failed ({status}): {body}"));
-                return;
-            }
-
-            #[derive(Deserialize)]
-            struct ImageResponse {
-                data: Vec<ImageData>,
-            }
-            #[derive(Deserialize)]
-            struct ImageData {
-                b64_json: String,
-                #[serde(default)]
-                media_type: Option<String>,
-                #[serde(default)]
-                revised_prompt: Option<String>,
-            }
-
-            let parsed: ImageResponse = match response.json().await {
-                Ok(p) => p,
-                Err(e) => {
-                    yield Err(anyhow::anyhow!("Failed to parse image response: {e}"));
-                    return;
-                }
-            };
-
-            for img in parsed.data {
-                if let Some(prompt) = &img.revised_prompt {
-                    yield Ok(StreamEvent::ContentDelta(format!("Revised prompt: {prompt}\n")));
-                }
-                use base64::Engine;
-                let bytes = match base64::engine::general_purpose::STANDARD.decode(&img.b64_json) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        yield Err(anyhow::anyhow!("Failed to decode image data: {e}"));
-                        return;
-                    }
-                };
-                yield Ok(StreamEvent::FileAttachment {
-                    filename: String::new(),
-                    media_type: img.media_type.unwrap_or_else(|| request.output_format.unwrap_or(ImageOutputFormat::Png).media_type().into()),
-                    data: bytes,
-                });
-            }
-            yield Ok(StreamEvent::Finished(FinishReason::Stop));
-        })
+        let body = ApiImageGenRequest {
+            model: request.model,
+            prompt: request.prompt,
+            size: request.size,
+            aspect_ratio: request.aspect_ratio,
+            quality: request.quality,
+            style: request.style,
+            n: request.n,
+            input_references: request
+                .input_references
+                .into_iter()
+                .map(|url| ApiInputReference::ImageUrl {
+                    image_url: ApiImageUrl { url },
+                })
+                .collect(),
+            output_format: request.output_format,
+        };
+        let body = serde_json::to_value(body)
+            .map_err(anyhow::Error::from)
+            .and_then(|body| add_extra_args(body, &self.extra_args));
+        let body = match body {
+            Ok(body) => body,
+            Err(error) => return error_stream(error),
+        };
+        let req = self
+            .app
+            .apply(self.client.post(self.images_url()).json(&body))
+            .bearer_auth(&self.api_key);
+        Box::pin(image_stream(
+            req,
+            Some(self.rate_limiter.clone()),
+            request.output_format,
+            true,
+        ))
     }
 
     fn generate_video(&self, request: flashmind_types::VideoGenRequest) -> CompletionStream {
@@ -1708,26 +1492,13 @@ enum ApiInputReference {
 impl OpenRouterProvider {
     /// Fetch the list of image generation models from OpenRouter.
     pub async fn list_image_models(&self) -> anyhow::Result<Vec<ImageModelInfo>> {
-        let resp = self
-            .client
-            .get(format!("{}/models", self.images_url()))
-            .bearer_auth(&self.api_key)
-            .timeout(CATALOG_REQUEST_TIMEOUT)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            anyhow::bail!("Image models API error: {}", resp.status());
-        }
-
-        #[derive(Deserialize)]
-        struct ModelsResp {
-            data: Vec<ImageModelInfo>,
-        }
-
-        let parsed: ModelsResp = resp.json().await?;
-        Ok(parsed.data)
+        self.catalog(
+            format!("{}/models", self.images_url()),
+            "Image models API error",
+        )
+        .await
     }
+
     /// Fetch the list of text-to-speech models from OpenRouter.
     pub async fn list_speech_models(&self) -> anyhow::Result<Vec<AudioModelInfo>> {
         self.list_models_with_output("speech").await
@@ -1739,28 +1510,31 @@ impl OpenRouterProvider {
     }
 
     async fn list_models_with_output(&self, modality: &str) -> anyhow::Result<Vec<AudioModelInfo>> {
+        self.catalog(
+            format!("{}?output_modalities={modality}", self.models_url()),
+            &format!("Models API error for {modality}"),
+        )
+        .await
+    }
+
+    /// Fetch one of the model lists. `error` starts the message when the
+    /// endpoint refuses.
+    async fn catalog<T: DeserializeOwned>(
+        &self,
+        url: String,
+        error: &str,
+    ) -> anyhow::Result<Vec<T>> {
         let resp = self
             .client
-            .get(format!(
-                "{}?output_modalities={modality}",
-                self.models_url()
-            ))
+            .get(url)
             .bearer_auth(&self.api_key)
             .timeout(CATALOG_REQUEST_TIMEOUT)
             .send()
             .await?;
-
         if !resp.status().is_success() {
-            anyhow::bail!("Models API error for {modality}: {}", resp.status());
+            anyhow::bail!("{error}: {}", resp.status());
         }
-
-        #[derive(Deserialize)]
-        struct ModelsResp {
-            data: Vec<AudioModelInfo>,
-        }
-
-        let parsed: ModelsResp = resp.json().await?;
-        Ok(parsed.data)
+        Ok(resp.json::<Envelope<Vec<T>>>().await?.data)
     }
 }
 
@@ -1770,24 +1544,43 @@ fn merge_audio_models(
     category: ModelCategory,
 ) {
     for entry in entries {
-        if let Some(model) = models.iter_mut().find(|model| model.id == entry.id) {
-            if !model.categories.contains(&category) {
-                model.categories.push(category);
-            }
-        } else {
+        entry_for(models, entry.id, entry.name, None, &[category]);
+    }
+}
+
+/// The listed model with this ID, added first when the main list lacks it,
+/// with `categories` included.
+fn entry_for<'a>(
+    models: &'a mut Vec<ModelInfo>,
+    id: String,
+    name: Option<String>,
+    created: Option<i64>,
+    categories: &[ModelCategory],
+) -> &'a mut ModelInfo {
+    let index = models
+        .iter()
+        .position(|model| model.id == id)
+        .unwrap_or_else(|| {
             models.push(ModelInfo {
-                id: entry.id,
-                name: entry.name,
-                created_at: None,
+                id,
+                name,
+                created_at: created.and_then(|created| DateTime::from_timestamp(created, 0)),
                 context_length: None,
                 max_completion_tokens: None,
                 capabilities: Default::default(),
-                categories: vec![category],
+                categories: Vec::new(),
                 pricing: Default::default(),
                 image: Default::default(),
             });
+            models.len() - 1
+        });
+    let model = &mut models[index];
+    for category in categories {
+        if !model.categories.contains(category) {
+            model.categories.push(*category);
         }
     }
+    model
 }
 
 /// Metadata about an image generation model available through OpenRouter.
@@ -1831,48 +1624,18 @@ pub struct AudioModelInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::{Server, serve, serve_one};
+    use flashmind_types::FinishReason;
 
-    /// Answers each connection with the next of `answers` and returns the requests.
-    async fn answering(
-        answers: Vec<(u16, serde_json::Value)>,
-    ) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let served = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for (status, body) in answers {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                loop {
-                    let mut chunk = [0; 4096];
-                    let read = stream.read(&mut chunk).await.unwrap();
-                    request.extend_from_slice(&chunk[..read]);
-                    let text = String::from_utf8_lossy(&request).to_lowercase();
-                    let Some((head, sent)) = text.split_once("\r\n\r\n") else {
-                        continue;
-                    };
-                    let length = head
-                        .lines()
-                        .find_map(|line| line.strip_prefix("content-length: "))
-                        .map_or(0, |length| length.parse::<usize>().unwrap());
-                    if sent.len() >= length {
-                        break;
-                    }
-                }
-                requests.push(String::from_utf8(request).unwrap());
-                let body = body.to_string();
-                let answer = format!(
-                    "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len(),
-                );
-                stream.write_all(answer.as_bytes()).await.unwrap();
-            }
-            requests
-        });
-        (url.parse().unwrap(), served)
+    /// A provider whose endpoint gives each of `answers` once.
+    async fn answering(answers: Vec<(u16, serde_json::Value)>) -> (OpenRouterProvider, Server) {
+        let replies = answers
+            .into_iter()
+            .map(|(status, body)| (status, "application/json", body.to_string()));
+        let server = serve(replies.collect()).await;
+        let url = server.url.parse().unwrap();
+        let provider = OpenRouterProvider::new("key".into()).with_base_url(url);
+        (provider, server)
     }
 
     fn catalog(input: &[&str]) -> serde_json::Value {
@@ -1884,13 +1647,12 @@ mod tests {
 
     #[tokio::test]
     async fn capabilities_recover_from_a_failed_fetch_and_are_refreshed() {
-        let (url, served) = answering(vec![
+        let (provider, server) = answering(vec![
             (500, serde_json::json!({})),
             (200, catalog(&["text", "audio"])),
             (500, serde_json::json!({})),
         ])
         .await;
-        let provider = OpenRouterProvider::new("key".into()).with_base_url(url);
         let model: Model = "openrouter:example/model".parse().unwrap();
         let due = || async { provider.model_caps.lock().await.refresh_at = None };
 
@@ -1903,7 +1665,7 @@ mod tests {
             provider.capabilities(&model).await.audio,
             "the old list stays"
         );
-        assert_eq!(served.await.unwrap().len(), 3);
+        assert_eq!(server.requests().await.len(), 3);
     }
 
     #[tokio::test]
@@ -1917,8 +1679,7 @@ mod tests {
             ((500, serde_json::json!({})), true),
         ] {
             let refused = (400, serde_json::json!({ "error": { "message": "stop" } }));
-            let (url, served) = answering(vec![models, refused]).await;
-            let provider = OpenRouterProvider::new("key".into()).with_base_url(url);
+            let (provider, server) = answering(vec![models, refused]).await;
             let audio = ContentPart::Audio {
                 media_type: "audio/wav".into(),
                 filename: "memo.wav".into(),
@@ -1930,9 +1691,9 @@ mod tests {
             );
             let _ = provider.complete(request).next().await;
 
-            let requests = served.await.unwrap();
-            assert_eq!(requests[1].contains("input_audio"), sent_as_audio);
-            assert_eq!(requests[1].contains("does not take audio"), !sent_as_audio);
+            let sent = server.requests().await.remove(1).body.to_string();
+            assert_eq!(sent.contains("input_audio"), sent_as_audio);
+            assert_eq!(sent.contains("does not take audio"), !sent_as_audio);
         }
     }
 
@@ -2757,58 +2518,42 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_model_endpoints_parses_openrouter_response() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let body = serde_json::json!({
-                "data": {
-                    "id": "anthropic/claude-opus-5.5",
-                    "endpoints": [
-                        {
-                            "tag": "google-vertex/global",
-                            "provider_name": "Google",
-                            "name": "Google | anthropic/claude-opus-5.5",
-                            "context_length": 1000000,
-                            "quantization": "unknown",
-                            "max_completion_tokens": 128000,
-                            "pricing": {
-                                "prompt": "0.000004",
-                                "completion": "0.00002",
-                                "input_cache_read": "0.0000002",
-                                "input_cache_write": "0.000005"
-                            },
-                            "status": 0,
-                            "supports_implicit_caching": false
-                        }
-                    ]
-                }
-            })
-            .to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).await.unwrap();
-            req
-        });
+        let body = serde_json::json!({
+            "data": {
+                "id": "anthropic/claude-opus-5.5",
+                "endpoints": [
+                    {
+                        "tag": "google-vertex/global",
+                        "provider_name": "Google",
+                        "name": "Google | anthropic/claude-opus-5.5",
+                        "context_length": 1000000,
+                        "quantization": "unknown",
+                        "max_completion_tokens": 128000,
+                        "pricing": {
+                            "prompt": "0.000004",
+                            "completion": "0.00002",
+                            "input_cache_read": "0.0000002",
+                            "input_cache_write": "0.000005"
+                        },
+                        "status": 0,
+                        "supports_implicit_caching": false
+                    }
+                ]
+            }
+        })
+        .to_string();
+        let server = serve_one(200, "application/json", body).await;
 
         let client = reqwest::Client::new();
         let endpoints = fetch_model_endpoints_from(
             &client,
-            &base_url,
+            &server.url,
             None,
             "openrouter:anthropic/claude-opus-5.5",
         )
         .await
         .unwrap();
-        let req = server.await.unwrap();
+        let req = server.request().await.line;
         assert!(
             req.starts_with("GET /models/anthropic/claude-opus-5.5/endpoints HTTP/1.1"),
             "{req}"

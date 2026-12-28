@@ -11,9 +11,9 @@ pub mod types;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::RwLock;
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, warn};
 
 use crate::oauth::{self, CachedToken};
@@ -47,7 +47,7 @@ pub struct GitHubConfig {
 pub struct GitHubClient {
     http: Client,
     config: GitHubConfig,
-    token: RwLock<Option<CachedToken>>,
+    token: AsyncMutex<Option<CachedToken>>,
 }
 
 impl GitHubClient {
@@ -58,23 +58,12 @@ impl GitHubClient {
         Ok(Self {
             http: http_client(),
             config,
-            token: RwLock::new(cached),
+            token: AsyncMutex::new(cached),
         })
     }
 
     async fn access_token(&self) -> Result<String> {
-        // Fast path: read lock
-        {
-            let guard = self.token.read().await;
-            if let Some(tok) = guard.as_ref()
-                && !tok.is_expired()
-            {
-                return Ok(tok.access_token.clone());
-            }
-        }
-
-        // Slow path: write lock with double-check
-        let mut guard = self.token.write().await;
+        let mut guard = self.token.lock().await;
         if let Some(tok) = guard.as_ref()
             && !tok.is_expired()
         {
@@ -131,45 +120,50 @@ impl GitHubClient {
 
     /// Send an authenticated DELETE request (expects 204 No Content on success).
     pub async fn delete(&self, path: &str) -> Result<()> {
-        let token = self.access_token().await?;
-        let url = format!("{BASE_URL}/{path}");
-
         let resp = self
-            .http
-            .request(reqwest::Method::DELETE, &url)
-            .bearer_auth(&token)
-            .header("Accept", "application/vnd.github+json")
-            .send()
+            .send(reqwest::Method::DELETE, path, None::<&()>)
             .await?;
+        Self::check(resp).await?;
+        Ok(())
+    }
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            debug!("got 401, forcing token refresh and retrying");
-            {
-                let mut guard = self.token.write().await;
-                *guard = None;
-            }
-            let new_token = self.access_token().await?;
-            let retry_resp = self
+    /// Send an authenticated request, retrying once with a new token after a 401.
+    async fn send<B: Serialize>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<Response> {
+        let url = format!("{BASE_URL}/{path}");
+        let build = |token: String| {
+            let req = self
                 .http
-                .request(reqwest::Method::DELETE, &url)
-                .bearer_auth(&new_token)
-                .header("Accept", "application/vnd.github+json")
-                .send()
-                .await?;
-            let status = retry_resp.status();
-            if !status.is_success() && status != reqwest::StatusCode::NO_CONTENT {
-                let text = retry_resp.text().await?;
-                bail!("GitHub API error ({}): {}", status, text);
+                .request(method.clone(), &url)
+                .bearer_auth(token)
+                .header("Accept", "application/vnd.github+json");
+            match body {
+                Some(body) => req.json(body),
+                None => req,
             }
-            return Ok(());
-        }
+        };
 
+        let resp = build(self.access_token().await?).send().await?;
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(resp);
+        }
+        debug!("got 401, forcing token refresh and retrying");
+        *self.token.lock().await = None;
+        Ok(build(self.access_token().await?).send().await?)
+    }
+
+    /// Return `resp` on success, or an error with its status and body.
+    async fn check(resp: Response) -> Result<Response> {
         let status = resp.status();
-        if !status.is_success() && status != reqwest::StatusCode::NO_CONTENT {
+        if !status.is_success() {
             let text = resp.text().await?;
             bail!("GitHub API error ({}): {}", status, text);
         }
-        Ok(())
+        Ok(resp)
     }
 
     async fn request<B: Serialize, T: DeserializeOwned>(
@@ -178,49 +172,8 @@ impl GitHubClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<T> {
-        let token = self.access_token().await?;
-        let url = format!("{BASE_URL}/{path}");
-
-        let mut req = self
-            .http
-            .request(method.clone(), &url)
-            .bearer_auth(&token)
-            .header("Accept", "application/vnd.github+json");
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-
-        let resp = req.send().await?;
-
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            debug!("got 401, forcing token refresh and retrying");
-            {
-                let mut guard = self.token.write().await;
-                *guard = None;
-            }
-            let new_token = self.access_token().await?;
-            let mut retry = self
-                .http
-                .request(method, &url)
-                .bearer_auth(&new_token)
-                .header("Accept", "application/vnd.github+json");
-            if let Some(b) = body {
-                retry = retry.json(b);
-            }
-            let retry_resp = retry.send().await?;
-            let status = retry_resp.status();
-            let text = retry_resp.text().await?;
-            if !status.is_success() {
-                bail!("GitHub API error ({}): {}", status, text);
-            }
-            return serde_json::from_str(&text).context("parsing GitHub API response");
-        }
-
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            bail!("GitHub API error ({}): {}", status, text);
-        }
+        let resp = self.send(method, path, body).await?;
+        let text = Self::check(resp).await?.text().await?;
         serde_json::from_str(&text).context("parsing GitHub API response")
     }
 }
@@ -239,7 +192,7 @@ impl GitHubClient {
                 credentials,
                 token_path: "/dev/null".into(),
             },
-            token: RwLock::new(None),
+            token: AsyncMutex::new(None),
         }
     }
 }

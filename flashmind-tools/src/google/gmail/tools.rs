@@ -157,36 +157,14 @@ impl Tool for GmailGetThreadTool {
 
         let mut out = format!("Thread {} ({} messages)\n\n", resp.id, resp.messages.len());
         for msg in &resp.messages {
-            let from = msg
-                .payload
-                .as_ref()
-                .and_then(|p| {
-                    p.headers
-                        .iter()
-                        .find(|h| h.name.eq_ignore_ascii_case("from"))
-                })
-                .map(|h| h.value.as_str())
-                .unwrap_or("unknown");
-            let subject = msg
-                .payload
-                .as_ref()
-                .and_then(|p| {
-                    p.headers
-                        .iter()
-                        .find(|h| h.name.eq_ignore_ascii_case("subject"))
-                })
-                .map(|h| h.value.as_str())
-                .unwrap_or("");
-            let date = msg
-                .payload
-                .as_ref()
-                .and_then(|p| {
-                    p.headers
-                        .iter()
-                        .find(|h| h.name.eq_ignore_ascii_case("date"))
-                })
-                .map(|h| h.value.as_str())
-                .unwrap_or("");
+            let header = |name: &str| {
+                let headers = &msg.payload.as_ref()?.headers;
+                let header = headers.iter().find(|h| h.name.eq_ignore_ascii_case(name))?;
+                Some(header.value.as_str())
+            };
+            let from = header("from").unwrap_or("unknown");
+            let subject = header("subject").unwrap_or("");
+            let date = header("date").unwrap_or("");
 
             out.push_str(&format!("--- Message {} ---\n", msg.id));
             out.push_str(&format!("From: {from}\nSubject: {subject}\nDate: {date}\n"));
@@ -230,6 +208,44 @@ struct CreateDraftArgs {
     thread_id: Option<String>,
 }
 
+fn email_parameters(thread_id_description: &str) -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "to": {
+                "type": "string",
+                "description": "Recipient email(s), comma-separated"
+            },
+            "subject": {
+                "type": "string",
+                "description": "Email subject"
+            },
+            "body": {
+                "type": "string",
+                "description": "Email body (plain text)"
+            },
+            "cc": {
+                "type": "string",
+                "description": "CC recipients, comma-separated"
+            },
+            "bcc": {
+                "type": "string",
+                "description": "BCC recipients, comma-separated"
+            },
+            "in_reply_to": {
+                "type": "string",
+                "description": "Message-ID to reply to"
+            },
+            "thread_id": {
+                "type": "string",
+                "description": thread_id_description
+            }
+        },
+        "required": ["to", "subject", "body"]
+    })
+}
+
 fn build_rfc2822(args: &CreateDraftArgs) -> String {
     let mut msg = String::new();
     msg.push_str(&format!("To: {}\r\n", args.to));
@@ -261,41 +277,7 @@ impl Tool for GmailCreateDraftTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "to": {
-                    "type": "string",
-                    "description": "Recipient email(s), comma-separated"
-                },
-                "subject": {
-                    "type": "string",
-                    "description": "Email subject"
-                },
-                "body": {
-                    "type": "string",
-                    "description": "Email body (plain text)"
-                },
-                "cc": {
-                    "type": "string",
-                    "description": "CC recipients, comma-separated"
-                },
-                "bcc": {
-                    "type": "string",
-                    "description": "BCC recipients, comma-separated"
-                },
-                "in_reply_to": {
-                    "type": "string",
-                    "description": "Message-ID to reply to"
-                },
-                "thread_id": {
-                    "type": "string",
-                    "description": "Thread ID to attach this draft to"
-                }
-            },
-            "required": ["to", "subject", "body"]
-        })
+        email_parameters("Thread ID to attach this draft to")
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -351,41 +333,7 @@ impl Tool for GmailSendTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "to": {
-                    "type": "string",
-                    "description": "Recipient email(s), comma-separated"
-                },
-                "subject": {
-                    "type": "string",
-                    "description": "Email subject"
-                },
-                "body": {
-                    "type": "string",
-                    "description": "Email body (plain text)"
-                },
-                "cc": {
-                    "type": "string",
-                    "description": "CC recipients, comma-separated"
-                },
-                "bcc": {
-                    "type": "string",
-                    "description": "BCC recipients, comma-separated"
-                },
-                "in_reply_to": {
-                    "type": "string",
-                    "description": "Message-ID to reply to"
-                },
-                "thread_id": {
-                    "type": "string",
-                    "description": "Thread ID to attach this message to"
-                }
-            },
-            "required": ["to", "subject", "body"]
-        })
+        email_parameters("Thread ID to attach this message to")
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -617,6 +565,25 @@ struct ModifyLabelsArgs {
     label_ids: Vec<String>,
 }
 
+fn label_parameters(id_key: &str, id_description: &str, label_ids_description: &str) -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            (id_key): {
+                "type": "string",
+                "description": id_description
+            },
+            "label_ids": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": label_ids_description
+            }
+        },
+        "required": [id_key, "label_ids"]
+    })
+}
+
 async fn modify_labels(
     client: &GmailClient,
     entity: &str,
@@ -653,22 +620,7 @@ impl Tool for GmailLabelMessageTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "message_id": {
-                    "type": "string",
-                    "description": "The message ID"
-                },
-                "label_ids": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Label IDs to add"
-                }
-            },
-            "required": ["message_id", "label_ids"]
-        })
+        label_parameters("message_id", "The message ID", "Label IDs to add")
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -706,22 +658,7 @@ impl Tool for GmailLabelThreadTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "thread_id": {
-                    "type": "string",
-                    "description": "The thread ID"
-                },
-                "label_ids": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Label IDs to add"
-                }
-            },
-            "required": ["thread_id", "label_ids"]
-        })
+        label_parameters("thread_id", "The thread ID", "Label IDs to add")
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -759,22 +696,7 @@ impl Tool for GmailUnlabelMessageTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "message_id": {
-                    "type": "string",
-                    "description": "The message ID"
-                },
-                "label_ids": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Label IDs to remove"
-                }
-            },
-            "required": ["message_id", "label_ids"]
-        })
+        label_parameters("message_id", "The message ID", "Label IDs to remove")
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -815,22 +737,7 @@ impl Tool for GmailUnlabelThreadTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "thread_id": {
-                    "type": "string",
-                    "description": "The thread ID"
-                },
-                "label_ids": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Label IDs to remove"
-                }
-            },
-            "required": ["thread_id", "label_ids"]
-        })
+        label_parameters("thread_id", "The thread ID", "Label IDs to remove")
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
@@ -1193,159 +1100,32 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
-    #[test]
-    fn gmail_search_threads_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"query": "sample"});
-        assert!(serde_json::from_value::<super::SearchThreadsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SearchThreadsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
 
     #[test]
-    fn gmail_get_thread_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"thread_id": "sample"});
-        assert!(serde_json::from_value::<super::GetThreadArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetThreadArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gmail_create_draft_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"to": "sample", "subject": "sample", "body": "sample"});
-        assert!(serde_json::from_value::<super::CreateDraftArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateDraftArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gmail_send_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"to": "sample", "subject": "sample", "body": "sample"});
-        assert!(serde_json::from_value::<super::CreateDraftArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateDraftArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gmail_list_drafts_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListDraftsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListDraftsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<SearchThreadsArgs>(json!({"query": "sample"}));
+        assert_rejects_unknown::<GetThreadArgs>(json!({"thread_id": "sample"}));
+        assert_rejects_unknown::<CreateDraftArgs>(
+            json!({"to": "sample", "subject": "sample", "body": "sample"}),
+        );
+        assert_rejects_unknown::<ListDraftsArgs>(json!({}));
+        assert_rejects_unknown::<CreateLabelArgs>(json!({"name": "sample"}));
+        assert_rejects_unknown::<ModifyLabelsArgs>(
+            json!({"message_id": "sample", "label_ids": []}),
+        );
+        assert_rejects_unknown::<ModifyLabelsArgs>(json!({"thread_id": "sample", "label_ids": []}));
+        assert_rejects_unknown::<BatchModifyArgs>(json!({"message_ids": []}));
+        assert_rejects_unknown::<BatchDeleteArgs>(json!({"message_ids": []}));
     }
 
     #[tokio::test]
     async fn gmail_list_labels_rejects_unknown_parameters() {
-        let tool = super::GmailListLabelsTool {
-            client: std::sync::Arc::new(crate::google::client::GoogleClient::new_for_test(
-                super::super::BASE_URL,
-                super::super::SCOPE,
-            )),
-        };
-        let schema = flashmind_types::Tool::parameters(&tool);
-        assert_eq!(schema["additionalProperties"], false);
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let ctx = flashmind_types::tool::ToolContext::new(
-            "test",
-            serde_json::json!({"unexpected_parameter": true}),
-            None,
-            &cancel,
-        );
-        let error = flashmind_types::Tool::execute(&tool, ctx)
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown argument"), "{error}");
-    }
-
-    #[test]
-    fn gmail_create_label_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"name": "sample"});
-        assert!(serde_json::from_value::<super::CreateLabelArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateLabelArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gmail_label_message_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"message_id": "sample", "label_ids": []});
-        assert!(serde_json::from_value::<super::ModifyLabelsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ModifyLabelsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gmail_label_thread_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"thread_id": "sample", "label_ids": []});
-        assert!(serde_json::from_value::<super::ModifyLabelsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ModifyLabelsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gmail_unlabel_message_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"message_id": "sample", "label_ids": []});
-        assert!(serde_json::from_value::<super::ModifyLabelsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ModifyLabelsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gmail_unlabel_thread_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"thread_id": "sample", "label_ids": []});
-        assert!(serde_json::from_value::<super::ModifyLabelsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ModifyLabelsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gmail_batch_modify_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"message_ids": []});
-        assert!(serde_json::from_value::<super::BatchModifyArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::BatchModifyArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn gmail_batch_delete_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"message_ids": []});
-        assert!(serde_json::from_value::<super::BatchDeleteArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::BatchDeleteArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+        let client = Arc::new(crate::google::client::GoogleClient::new_for_test(
+            super::super::BASE_URL,
+            super::super::SCOPE,
+        ));
+        crate::tests::assert_accepts_no_args(&GmailListLabelsTool { client }).await;
     }
 }

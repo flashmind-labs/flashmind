@@ -5,6 +5,7 @@
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::utils::{http_client, send_with_retry};
@@ -47,6 +48,29 @@ struct CreditsResponse {
 struct CreditsData {
     total_credits: Decimal,
     total_usage: Decimal,
+}
+
+/// GET `url` as JSON. The inner error is the API's refusal; `what` names the
+/// response in a parse error.
+async fn fetch<T: DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    params: &[(&str, &str)],
+    what: &str,
+) -> anyhow::Result<Result<T, String>> {
+    let response = send_with_retry(|| client.get(url).bearer_auth(api_key).query(params)).await?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Ok(Err(format!(
+            "OpenRouter API error (HTTP {}): {body}",
+            status.as_u16()
+        )));
+    }
+    let parsed = serde_json::from_str(&body)
+        .map_err(|e| anyhow::anyhow!("Failed to parse {what} response: {e}. Body: {body:.200}"))?;
+    Ok(Ok(parsed))
 }
 
 // ---------------------------------------------------------------------------
@@ -115,31 +139,18 @@ impl Tool for OpenRouterActivityTool {
             params.push(("api_key_hash", hash));
         }
 
-        let response = send_with_retry(|| {
-            self.client
-                .get(ACTIVITY_URL)
-                .bearer_auth(&self.api_key)
-                .query(&params)
-        })
-        .await?;
-
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            return Ok(ToolResult::failure(
-                ctx.tool_call_id,
-                format!("OpenRouter API error (HTTP {}): {}", status.as_u16(), body),
-            ));
-        }
-
-        let resp: ActivityResponse = serde_json::from_str(&body).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to parse activity response: {}. Body: {:.200}",
-                e,
-                body
-            )
-        })?;
+        let resp: ActivityResponse = match fetch(
+            &self.client,
+            ACTIVITY_URL,
+            &self.api_key,
+            &params,
+            "activity",
+        )
+        .await?
+        {
+            Ok(resp) => resp,
+            Err(message) => return Ok(ToolResult::failure(ctx.tool_call_id, message)),
+        };
 
         if resp.data.is_empty() {
             return Ok(ToolResult::success(ctx.tool_call_id, "No activity found."));
@@ -255,26 +266,11 @@ impl Tool for OpenRouterCreditsTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         crate::utils::validate_tool_args(&ctx.args, &self.parameters())?;
-        let response =
-            send_with_retry(|| self.client.get(CREDITS_URL).bearer_auth(&self.api_key)).await?;
-
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            return Ok(ToolResult::failure(
-                ctx.tool_call_id,
-                format!("OpenRouter API error (HTTP {}): {}", status.as_u16(), body),
-            ));
-        }
-
-        let resp: CreditsResponse = serde_json::from_str(&body).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to parse credits response: {}. Body: {:.200}",
-                e,
-                body
-            )
-        })?;
+        let resp: CreditsResponse =
+            match fetch(&self.client, CREDITS_URL, &self.api_key, &[], "credits").await? {
+                Ok(resp) => resp,
+                Err(message) => return Ok(ToolResult::failure(ctx.tool_call_id, message)),
+            };
 
         let remaining = resp.data.total_credits - resp.data.total_usage;
         let output = format!(

@@ -29,9 +29,7 @@ pub struct ModelCompletion {
 
 impl ModelCompletion {
     pub(crate) fn pricing(&self, model: &Model) -> Option<ModelPricing> {
-        self.models
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        crate::lock(&self.models)
             .get(&format!("{}:{}", model.provider, model.capability_name()))
             .map(|model| model.pricing.clone())
     }

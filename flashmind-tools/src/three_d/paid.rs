@@ -45,7 +45,7 @@ impl Started {
 
     pub(crate) fn add(&self, ctx: &ToolContext<'_>, id: &str) {
         // Kept in the log too: only the ID gets a paid task back after a crash.
-        tracing::info!(task = id, call = ctx.tool_call_id, "Started a paid 3D task");
+        tracing::info!(target: "flashmind_tools::meshy::paid", task = id, call = ctx.tool_call_id, "Started a paid 3D task");
         ctx.progress(&format!("3D task: {id}"));
         self.ids.send_modify(|ids| ids.push(id.to_owned()));
     }

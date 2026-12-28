@@ -32,8 +32,8 @@ use crate::ToolCall;
 use crate::llm::TokenUsage;
 use crate::message::ContentPart;
 use crate::model::Model;
-use crate::tool::BackgroundRequest;
-use crate::tool::InterruptPayload;
+pub use crate::tool::Source;
+use crate::tool::{BackgroundRequest, InterruptPayload};
 
 /// Input that starts or resumes an agent session.
 ///
@@ -78,6 +78,19 @@ pub struct TurnUsage {
     pub cache_read_tokens: u32,
     /// Prompt tokens written to the provider's cache.
     pub cache_creation_tokens: u32,
+}
+
+impl From<TurnUsage> for TokenUsage {
+    fn from(u: TurnUsage) -> Self {
+        Self {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.prompt_tokens + u.completion_tokens,
+            cache_read_tokens: u.cache_read_tokens,
+            cache_creation_tokens: u.cache_creation_tokens,
+            ..Self::default()
+        }
+    }
 }
 
 /// Why compaction is needed after a turn.
@@ -136,17 +149,6 @@ impl TurnStatus {
 
 /// Alias for the final result of a turn.
 pub type TurnResult = anyhow::Result<TurnStatus>;
-
-/// A web source attached to a tool result (e.g. search result link).
-///
-/// Used by search tools to provide attribution URLs alongside results.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Source {
-    /// URL of the source page.
-    pub url: String,
-    /// Optional human-readable title of the source.
-    pub title: Option<String>,
-}
 
 /// Events emitted by the agent turn loop as a `Stream<Item = AgentEvent>`.
 ///

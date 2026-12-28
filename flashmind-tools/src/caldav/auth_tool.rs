@@ -7,33 +7,19 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tracing::info;
 
 use flashmind_types::Tool;
-use flashmind_types::tool::{InterruptPayload, ToolContext, ToolResult};
+use flashmind_types::tool::{ToolContext, ToolResult};
 
 use super::CalDavConfig;
 use super::auth;
-use crate::oauth;
-
-#[derive(Debug)]
-struct OAuthInterrupt {
-    message: String,
-}
-
-impl InterruptPayload for OAuthInterrupt {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn display_output(&self) -> String {
-        self.message.clone()
-    }
-}
-
-use crate::builder::PendingTools;
+use crate::oauth::{
+    self,
+    code_flow::{AuthArgs, OAuthInterrupt},
+};
+use crate::tool_sync::PendingTools;
 
 // ---------------------------------------------------------------------------
 // Tool
@@ -52,12 +38,6 @@ pub struct CalDavAuthTool {
     pub pending_tools: PendingTools,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthArgs {
-    code: Option<String>,
-}
-
 #[async_trait]
 impl Tool for CalDavAuthTool {
     fn name(&self) -> &str {
@@ -70,28 +50,19 @@ impl Tool for CalDavAuthTool {
     }
 
     fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "code": {
-                    "type": "string",
-                    "description": "Authorization code from the OAuth redirect (omit to get the auth URL)"
-                }
-            }
-        })
+        AuthArgs::parameters()
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
         let args: AuthArgs = flashmind_types::tool::parse_args(self.name(), ctx.args)?;
 
+        let super::CalDavAuth::OAuth { credentials } = &self.config.auth else {
+            anyhow::bail!("caldav_auth tool requires OAuth auth mode");
+        };
+
         match args.code {
             None => {
-                let creds = match &self.config.auth {
-                    super::CalDavAuth::OAuth { credentials } => credentials,
-                    _ => anyhow::bail!("caldav_auth tool requires OAuth auth mode"),
-                };
-                let url = auth::auth_url(creds);
+                let url = auth::auth_url(credentials);
                 Ok(ToolResult::interrupt(
                     ctx.tool_call_id,
                     Arc::new(OAuthInterrupt {
@@ -104,12 +75,7 @@ impl Tool for CalDavAuthTool {
                 ))
             }
             Some(code) => {
-                let creds = match &self.config.auth {
-                    super::CalDavAuth::OAuth { credentials } => credentials,
-                    _ => anyhow::bail!("caldav_auth tool requires OAuth auth mode"),
-                };
-
-                let token = auth::exchange_code(creds, &code)
+                let token = auth::exchange_code(credentials, &code)
                     .await
                     .context("failed to exchange CalDAV authorization code")?;
 
@@ -139,64 +105,9 @@ impl Tool for CalDavAuthTool {
 
 impl CalDavAuthTool {
     fn register_service_tools(&self) -> Result<()> {
-        use super::CalDavClient;
-        use super::tools::*;
-
-        let client = Arc::new(CalDavClient::new(&self.config)?);
-        let readonly = self.readonly;
-
-        let mut tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(CalDavListCalendarsTool {
-                client: client.clone(),
-            }),
-            Arc::new(CalDavListEventsTool {
-                client: client.clone(),
-            }),
-            Arc::new(CalDavGetEventTool {
-                client: client.clone(),
-            }),
-            Arc::new(CalDavSearchEventsTool {
-                client: client.clone(),
-            }),
-        ];
-
-        if !readonly {
-            tools.push(Arc::new(CalDavCreateEventTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(CalDavUpdateEventTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(CalDavDeleteEventTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(CalDavCreateCalendarTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(CalDavDeleteCalendarTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(CalDavRenameCalendarTool {
-                client: client.clone(),
-            }));
-        }
-
-        let mut pending = self.pending_tools.lock().unwrap();
-        pending.extend(tools);
+        let client = Arc::new(super::CalDavClient::new(&self.config)?);
+        let tools = super::tools::service_tools(client, self.readonly);
+        self.pending_tools.lock().unwrap().extend(tools);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod parameter_regression_tests {
-    #[test]
-    fn caldav_auth_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::AuthArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::AuthArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
     }
 }

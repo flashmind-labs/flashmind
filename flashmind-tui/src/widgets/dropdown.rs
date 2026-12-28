@@ -171,20 +171,12 @@ impl Dropdown {
         let has_more_above = scroll_offset > 0;
         let has_more_below = scroll_offset + visible_count < self.candidates.len();
         if (has_more_above || has_more_below) && lines.len() < max_height {
-            let indicator = match (has_more_above, has_more_below) {
-                (true, true) => format!(
-                    "  \u{2191}\u{2193} {}/{}",
-                    self.selected + 1,
-                    self.candidates.len()
-                ),
-                (true, false) => {
-                    format!("  \u{2191} {}/{}", self.selected + 1, self.candidates.len())
-                }
-                (false, true) => {
-                    format!("  \u{2193} {}/{}", self.selected + 1, self.candidates.len())
-                }
-                _ => String::new(),
+            let arrows = match (has_more_above, has_more_below) {
+                (true, true) => "\u{2191}\u{2193}",
+                (true, false) => "\u{2191}",
+                _ => "\u{2193}",
             };
+            let indicator = format!("  {arrows} {}/{}", self.selected + 1, self.candidates.len());
             lines.push(Line::from(Span::styled(
                 indicator,
                 Style::default()

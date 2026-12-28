@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -28,6 +28,10 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTENT_MODIFIED_RETRIES: usize = 3;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Text last sent to the server for one open document.
 struct OpenDocument {
@@ -171,26 +175,16 @@ impl LspClient {
     }
 
     pub(crate) fn touch(&self) {
-        *self
-            .last_used
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        *lock(&self.last_used) = Instant::now();
     }
 
     /// Whether a request is waiting for an answer.
     pub(crate) fn busy(&self) -> bool {
-        !self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
+        !lock(&self.pending).is_empty()
     }
 
     pub(crate) fn idle_for(&self) -> Duration {
-        self.last_used
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .elapsed()
+        lock(&self.last_used).elapsed()
     }
 
     /// Wait until the server reports it has finished indexing.
@@ -244,10 +238,7 @@ impl LspClient {
         self.touch();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, tx);
+        lock(&self.pending).insert(id, tx);
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         if let Err(error) = self.send(&message).await {
             self.forget(id);
@@ -284,10 +275,7 @@ impl LspClient {
     }
 
     fn forget(&self, id: u64) {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        lock(&self.pending).remove(&id);
     }
 
     async fn cancel(&self, id: u64) {
@@ -310,10 +298,7 @@ impl LspClient {
         match documents.get_mut(path) {
             Some(open) if open.text == text => Ok(()),
             Some(open) => {
-                self.diagnostics
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(uri.as_str());
+                lock(&self.diagnostics).remove(uri.as_str());
                 open.version = open
                     .version
                     .checked_add(1)
@@ -374,10 +359,7 @@ impl LspClient {
             .map(|document| document.version);
         let wait = async {
             loop {
-                if let Some(published) = self
-                    .diagnostics
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
+                if let Some(published) = lock(&self.diagnostics)
                     .get(uri.as_str())
                     .filter(|published| published.version.is_none() || published.version == version)
                     .cloned()
@@ -479,11 +461,7 @@ async fn read_loop(state: ReadLoop) {
             }
             (Some(id), None) => {
                 let Some(id) = id.as_u64() else { continue };
-                let sender = state
-                    .pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&id);
+                let sender = lock(&state.pending).remove(&id);
                 let Some(sender) = sender else { continue };
                 let result = match message.get("error") {
                     Some(error) => Err(RpcError::deserialize(error).unwrap_or(RpcError {
@@ -498,11 +476,7 @@ async fn read_loop(state: ReadLoop) {
                 if let Some(params) = message.get("params") {
                     match PublishedDiagnostics::deserialize(params) {
                         Ok(published) => {
-                            state
-                                .diagnostics
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(published.uri.clone(), published);
+                            lock(&state.diagnostics).insert(published.uri.clone(), published);
                             state.diagnostic_updates.send_replace(());
                         }
                         Err(error) => {
@@ -524,9 +498,5 @@ async fn read_loop(state: ReadLoop) {
     }
     state.alive.store(false, Ordering::Release);
     // Dropping the senders wakes every waiting request with an error.
-    state
-        .pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
+    lock(&state.pending).clear();
 }

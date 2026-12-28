@@ -23,12 +23,13 @@ use flate2::write::GzEncoder;
 use futures_util::StreamExt;
 use metrics;
 use reqwest::Client;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use url::Url;
 
 use crate::http::{
-    http_client_builder, send_stream_with_retry, send_with_retry, streaming_client_builder,
-    stt_stream, tts_stream, wait_for_rate_limit,
+    RequestTimer, add_extra_args, error_body, error_stream, fetch_voices, http_client_builder,
+    image_stream, send_stream_with_retry, send_with_retry, streaming_client_builder, stt_stream,
+    tts_stream, wait_for_rate_limit,
 };
 use crate::openai_compat::boundless_credits::Credits;
 use crate::openai_compat::models::{CatalogModel, ModelsResponse, subq_model_defaults};
@@ -39,9 +40,8 @@ use crate::sse::{process_sse_stream, stream_timeouts_for_model};
 use crate::wire_types::ApiContent;
 use flashmind_types::model::Provider;
 use flashmind_types::{
-    CompletionRequest, CompletionStream, CreditBalance, FinishReason, ImageEditRequest,
-    ImageOutputFormat, LlmError, LlmErrorKind, LlmProvider, ModelCapabilities, ModelInfo,
-    StreamEvent,
+    CompletionRequest, CompletionStream, CreditBalance, ImageEditRequest, ImageOutputFormat,
+    LlmError, LlmProvider, Model, ModelCapabilities, ModelInfo, StreamEvent,
 };
 use ratelimit::Ratelimiter;
 use serde_json::Value;
@@ -181,9 +181,18 @@ impl OpenAiProvider {
         endpoint_url(&self.base_url, path)
     }
 
-    fn cached_model(&self, name: &str) -> Option<CatalogModel> {
+    /// The configured profile, or the one the host of `url` implies.
+    fn profile_for(&self, url: &Url) -> OpenAiCompatProfile {
+        self.profile
+            .unwrap_or_else(|| OpenAiCompatProfile::for_url(url))
+    }
+
+    fn cached_model(&self, model: &Model) -> Option<CatalogModel> {
         match self.catalog.read() {
-            Ok(models) => models.get(name).cloned(),
+            Ok(models) => models
+                .get(model.capability_name())
+                .or_else(|| models.get(model.name()))
+                .cloned(),
             Err(_) => {
                 tracing::warn!("Model catalog lock poisoned; skipping cached metadata");
                 None
@@ -213,9 +222,7 @@ impl OpenAiProvider {
                 return None;
             }
         };
-        let profile = self
-            .profile
-            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&url));
+        let profile = self.profile_for(&url);
         let models: Vec<_> = list
             .entries()
             .into_iter()
@@ -256,9 +263,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     async fn credit_balance(&self) -> anyhow::Result<Option<CreditBalance>> {
-        let profile = self
-            .profile
-            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&self.base_url));
+        let profile = self.profile_for(&self.base_url);
         if profile != OpenAiCompatProfile::Boundless {
             return Ok(None);
         }
@@ -284,20 +289,14 @@ impl LlmProvider for OpenAiProvider {
     }
 
     async fn context_window(&self, model: &flashmind_types::Model) -> Option<u32> {
-        if let Some(model) = self
-            .cached_model(model.capability_name())
-            .or_else(|| self.cached_model(model.name()))
-        {
+        if let Some(model) = self.cached_model(model) {
             return model.info.context_length;
         }
         let url = self.url_for_model("v1/models", model.name());
-        let profile = self
-            .profile
-            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&url));
+        let profile = self.profile_for(&url);
         if let Some(_) = self.fetch_models(url).await
             && let Some(length) = self
-                .cached_model(model.capability_name())
-                .or_else(|| self.cached_model(model.name()))
+                .cached_model(model)
                 .and_then(|model| model.info.context_length)
         {
             return Some(length);
@@ -311,16 +310,11 @@ impl LlmProvider for OpenAiProvider {
     async fn capabilities(&self, model: &flashmind_types::Model) -> ModelCapabilities {
         // Use real_name for capability lookups if alias is set
         let lookup_name = model.capability_name();
-        if let Some(known) = self
-            .cached_model(model.capability_name())
-            .or_else(|| self.cached_model(model.name()))
-        {
+        if let Some(known) = self.cached_model(model) {
             return known.info.capabilities;
         }
         let url = self.url_for_model("v1/models", model.name());
-        let profile = self
-            .profile
-            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&url));
+        let profile = self.profile_for(&url);
         // Discovery is optional; fall back to known local capabilities if unavailable.
         if let Some(models) = self.fetch_models(url).await
             && let Some(known) = models
@@ -335,23 +329,10 @@ impl LlmProvider for OpenAiProvider {
             return defaults.capabilities;
         }
 
-        // First check our registry of known open-source models
-        if let Some(caps) = oss_capabilities::get_oss_capabilities(lookup_name) {
-            return caps;
-        }
-
-        // Fallback for unknown models: assume no vision/media capabilities.
-        // Most custom models on OpenAI-compatible endpoints (vLLM, etc.) are text-only.
-        // Known vision models should be in the OSS capabilities registry.
-        ModelCapabilities {
-            tool_calling: true,
-            images: false,
-            reasoning: false,
-            documents: false,
-            video: false,
-            audio: false,
-            ..Default::default()
-        }
+        // Most custom models on OpenAI-compatible endpoints (vLLM, etc.) are text-only,
+        // so an unknown model gets no vision or media. Known vision models should be
+        // in the OSS capabilities registry.
+        oss_capabilities::get_oss_capabilities_or_default(lookup_name)
     }
 
     fn complete(&self, request: CompletionRequest) -> CompletionStream {
@@ -366,18 +347,15 @@ impl LlmProvider for OpenAiProvider {
         let extra_body = self.extra_body.clone();
         let extra_args = self.extra_args.clone();
         let transform_body = self.transform_body.clone();
-        let profile = self
-            .profile
-            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&url));
+        let profile = self.profile_for(&url);
         let cache_routing = self.cache_routing;
         let reasoning_efforts = self
-            .cached_model(request.model.capability_name())
-            .or_else(|| self.cached_model(request.model.name()))
+            .cached_model(&request.model)
             .map(|model| model.reasoning_efforts)
             .unwrap_or_default();
 
         Box::pin(stream! {
-            let start = std::time::Instant::now();
+            let timer = RequestTimer::start();
             metrics::counter!("llm.requests.started").increment(1);
             let config = RequestConfig::default();
             let (mut base, _meta) = build_openai_compat_request(&request, &config);
@@ -400,7 +378,7 @@ impl LlmProvider for OpenAiProvider {
                 if let Some(ref extra) = extra_body {
                     deep_merge(&mut body, extra);
                 }
-                body = crate::http::add_extra_args(body, &extra_args)?;
+                body = add_extra_args(body, &extra_args)?;
                 if let Some(ref transform) = transform_body {
                     transform(&mut body, &request);
                 }
@@ -409,8 +387,7 @@ impl LlmProvider for OpenAiProvider {
             let json_bytes = match json_bytes {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.failed();
                     yield Err(anyhow::anyhow!("{} error: Failed to serialize request: {}", provider_str, e));
                     return;
                 }
@@ -422,16 +399,14 @@ impl LlmProvider for OpenAiProvider {
             let mut req = if compression {
                 let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
                 if let Err(e) = encoder.write_all(&json_bytes) {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.failed();
                     yield Err(anyhow::anyhow!("{} error: Failed to compress request: {}", provider_str, e));
                     return;
                 }
                 let compressed = match encoder.finish() {
                     Ok(b) => b,
                     Err(e) => {
-                        metrics::counter!("llm.requests.errors").increment(1);
-                        metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                        timer.failed();
                         yield Err(anyhow::anyhow!("{} error: Failed to finish compression: {}", provider_str, e));
                         return;
                     }
@@ -478,8 +453,7 @@ impl LlmProvider for OpenAiProvider {
             let response = match send_stream_with_retry(|| req.try_clone().expect("cloneable request")).await {
                 Ok(r) => r,
                 Err(e) => {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.failed();
                     yield Err(e.context(format!("{provider_str} error: OpenAI request failed")));
                     return;
                 }
@@ -487,12 +461,11 @@ impl LlmProvider for OpenAiProvider {
 
             if !response.status().is_success() {
                 let status = response.status();
-                let body = match tokio::time::timeout(idle_timeout, response.text()).await {
-                    Ok(text) => text.unwrap_or_default(),
-                    Err(_) => {
-                        metrics::counter!("llm.requests.errors").increment(1);
-                        metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
-                        yield Err(LlmError::new(LlmErrorKind::StreamError, "LLM error response body timed out").into());
+                let body = match error_body(response, idle_timeout).await {
+                    Ok(body) => body,
+                    Err(error) => {
+                        timer.failed();
+                        yield Err(error.into());
                         return;
                     }
                 };
@@ -501,8 +474,7 @@ impl LlmProvider for OpenAiProvider {
                     provider_str, status, body
                 );
                 yield Err(LlmError::classify(msg).into());
-                metrics::counter!("llm.requests.errors").increment(1);
-                metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                timer.failed();
                 return;
             }
 
@@ -513,13 +485,11 @@ impl LlmProvider for OpenAiProvider {
                 let failed = event.is_err();
                 yield event;
                 if failed {
-                    metrics::counter!("llm.requests.errors").increment(1);
-                    metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+                    timer.failed();
                     return;
                 }
             }
-            metrics::counter!("llm.requests.completed").increment(1);
-            metrics::histogram!("llm.request.duration_seconds").record(start.elapsed().as_secs_f64());
+            timer.completed();
         })
     }
 
@@ -541,38 +511,8 @@ impl LlmProvider for OpenAiProvider {
     async fn list_voices(&self, _model: &str) -> Option<Vec<flashmind_types::Voice>> {
         let url = self.url("/v1/audio/voices");
 
-        let mut req = self.client.get(url.as_str());
-        if let Some(key) = &self.api_key {
-            req = req.bearer_auth(key);
-        }
-
-        #[derive(Deserialize)]
-        struct VoicesResponse {
-            voices: Vec<VoiceEntry>,
-        }
-        #[derive(Deserialize)]
-        struct VoiceEntry {
-            #[serde(alias = "voice_id")]
-            id: String,
-            name: Option<String>,
-        }
-
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(parsed) = resp.json::<VoicesResponse>().await {
-                    return Some(
-                        parsed
-                            .voices
-                            .into_iter()
-                            .map(|v| flashmind_types::Voice {
-                                name: v.name.unwrap_or_else(|| v.id.clone()),
-                                id: v.id,
-                            })
-                            .collect(),
-                    );
-                }
-            }
-            _ => {}
+        if let Some(voices) = fetch_voices(self.authed_request(reqwest::Method::GET, url)).await {
+            return Some(voices);
         }
 
         // Fallback: static OpenAI voices
@@ -606,9 +546,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
-        let profile = self
-            .profile
-            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&self.base_url));
+        let profile = self.profile_for(&self.base_url);
         if profile == OpenAiCompatProfile::OpenAi {
             return crate::openai_compat::openai_edit::edit(
                 self.authed_request(reqwest::Method::POST, self.url("v1/images/edits")),
@@ -617,11 +555,9 @@ impl LlmProvider for OpenAiProvider {
             );
         }
         if profile != OpenAiCompatProfile::Venice {
-            return Box::pin(futures_util::stream::once(async {
-                Err(anyhow::anyhow!(
-                    "This provider does not support image editing"
-                ))
-            }));
+            return error_stream(anyhow::anyhow!(
+                "This provider does not support image editing"
+            ));
         }
         let path = if request.images.len() == 1 {
             "v1/image/edit"
@@ -636,9 +572,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn generate_image(&self, request: flashmind_types::ImageGenRequest) -> CompletionStream {
-        let profile = self
-            .profile
-            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&self.base_url));
+        let profile = self.profile_for(&self.base_url);
         let extra = self.extra_args.clone();
         if profile == OpenAiCompatProfile::Zai {
             return crate::openai_compat::zai_images::generate(
@@ -667,161 +601,116 @@ impl LlmProvider for OpenAiProvider {
                 extra,
             );
         }
-        let client = self.client.clone();
-        let api_key = self.api_key.clone();
-        let url = self.url("/v1/images/generations");
-        let rate_limiter = self.rate_limiter.clone();
+        if request.output_format.is_some()
+            && !matches!(
+                profile,
+                OpenAiCompatProfile::OpenAi | OpenAiCompatProfile::Together
+            )
+        {
+            return error_stream(anyhow::anyhow!("This provider does not support --format"));
+        }
+        if profile != OpenAiCompatProfile::Together && !request.input_references.is_empty() {
+            return error_stream(anyhow::anyhow!(
+                "This provider's image generation endpoint does not support reference images"
+            ));
+        }
+        if request.aspect_ratio.is_some() {
+            return error_stream(anyhow::anyhow!(
+                "This provider's image API does not support --aspect-ratio; use --size if supported"
+            ));
+        }
+        #[derive(Serialize)]
+        struct ApiImageGenRequest {
+            model: String,
+            prompt: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            size: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            quality: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            style: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            n: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            response_format: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            width: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            height: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            output_format: Option<ImageOutputFormat>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            reference_images: Vec<String>,
+        }
 
-        Box::pin(async_stream::stream! {
-            if request.output_format.is_some() && !matches!(profile, OpenAiCompatProfile::OpenAi | OpenAiCompatProfile::Together) {
-                yield Err(anyhow::anyhow!("This provider does not support --format"));
-                return;
+        let (size, width, height) = if profile == OpenAiCompatProfile::Together {
+            if request.quality.is_some() || request.style.is_some() {
+                return error_stream(anyhow::anyhow!(
+                    "Together image generation does not support quality or style"
+                ));
             }
-            if profile != OpenAiCompatProfile::Together && !request.input_references.is_empty() {
-                yield Err(anyhow::anyhow!("This provider's image generation endpoint does not support reference images"));
-                return;
-            }
-            if request.aspect_ratio.is_some() {
-                yield Err(anyhow::anyhow!("This provider's image API does not support --aspect-ratio; use --size if supported"));
-                return;
-            }
-            #[derive(Serialize)]
-            struct ApiImageGenRequest {
-                model: String,
-                prompt: String,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                size: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                quality: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                style: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                n: Option<u32>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                response_format: Option<&'static str>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                width: Option<u32>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                height: Option<u32>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                output_format: Option<ImageOutputFormat>,
-                #[serde(skip_serializing_if = "Vec::is_empty")]
-                reference_images: Vec<String>,
-            }
-
-            let (size, width, height) = if profile == OpenAiCompatProfile::Together {
-                if request.quality.is_some() || request.style.is_some() {
-                    yield Err(anyhow::anyhow!("Together image generation does not support quality or style"));
-                    return;
-                }
-                if let Some(size) = &request.size {
-                    let Some((width, height)) = size.split_once(['x', 'X']) else {
-                        yield Err(anyhow::anyhow!("Together image size must be WIDTHxHEIGHT"));
-                        return;
-                    };
-                    let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
-                        yield Err(anyhow::anyhow!("Together image size must be WIDTHxHEIGHT"));
-                        return;
-                    };
-                    (None, Some(width), Some(height))
-                } else { (None, None, None) }
-            } else { (request.size, None, None) };
-
-            let response_format = match profile {
-                OpenAiCompatProfile::Together => Some("base64"),
-                // GPT image models always return base64 and refuse this parameter.
-                _ if request.model.contains("gpt-image") => None,
-                OpenAiCompatProfile::OpenAi if !request.model.starts_with("dall-e") => None,
-                _ => Some("b64_json"),
-            };
-            let api_request = ApiImageGenRequest {
-                model: request.model,
-                prompt: request.prompt,
-                size,
-                width,
-                height,
-                output_format: request.output_format.or((profile == OpenAiCompatProfile::Together).then_some(ImageOutputFormat::Png)),
-                reference_images: request.input_references,
-                quality: request.quality,
-                style: request.style,
-                n: request.n,
-                response_format,
-            };
-
-            let api_request = match serde_json::to_value(api_request).map_err(anyhow::Error::from)
-                .and_then(|body| crate::http::add_extra_args(body, &extra)) {
-                Ok(body) => body,
-                Err(error) => { yield Err(error); return; }
-            };
-            let mut req = client.post(url.as_str()).json(&api_request);
-            if let Some(ref key) = api_key {
-                req = req.bearer_auth(key);
-            }
-
-            if let Some(ref limiter) = rate_limiter {
-                wait_for_rate_limit(limiter).await;
-            }
-
-            let response = match send_with_retry(|| req.try_clone().expect("cloneable request")).await {
-                Ok(r) => r,
-                Err(e) => {
-                    yield Err(anyhow::anyhow!("Image generation request failed: {e}"));
-                    return;
-                }
-            };
-
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                yield Err(anyhow::anyhow!("Image generation failed ({status}): {body}"));
-                return;
-            }
-
-            #[derive(Deserialize)]
-            struct ImageResponse {
-                data: Vec<ImageData>,
-            }
-            #[derive(Deserialize)]
-            struct ImageData {
-                b64_json: String,
-                #[serde(default)]
-                revised_prompt: Option<String>,
-            }
-
-            let parsed: ImageResponse = match response.json().await {
-                Ok(p) => p,
-                Err(e) => {
-                    yield Err(anyhow::anyhow!("Failed to parse image response: {e}"));
-                    return;
-                }
-            };
-
-            for img in parsed.data {
-                if let Some(prompt) = &img.revised_prompt {
-                    yield Ok(StreamEvent::ContentDelta(format!("Revised prompt: {prompt}\n")));
-                }
-                use base64::Engine;
-                let bytes = match base64::engine::general_purpose::STANDARD.decode(&img.b64_json) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        yield Err(anyhow::anyhow!("Failed to decode image data: {e}"));
-                        return;
-                    }
+            if let Some(size) = &request.size {
+                let Some((width, height)) = size.split_once(['x', 'X']) else {
+                    return error_stream(anyhow::anyhow!(
+                        "Together image size must be WIDTHxHEIGHT"
+                    ));
                 };
-                yield Ok(StreamEvent::FileAttachment {
-                    filename: String::new(),
-                    media_type: request.output_format.unwrap_or(ImageOutputFormat::Png).media_type().into(),
-                    data: bytes,
-                });
+                let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
+                    return error_stream(anyhow::anyhow!(
+                        "Together image size must be WIDTHxHEIGHT"
+                    ));
+                };
+                (None, Some(width), Some(height))
+            } else {
+                (None, None, None)
             }
-            yield Ok(StreamEvent::Finished(FinishReason::Stop));
-        })
+        } else {
+            (request.size, None, None)
+        };
+
+        let response_format = match profile {
+            OpenAiCompatProfile::Together => Some("base64"),
+            // GPT image models always return base64 and refuse this parameter.
+            _ if request.model.contains("gpt-image") => None,
+            OpenAiCompatProfile::OpenAi if !request.model.starts_with("dall-e") => None,
+            _ => Some("b64_json"),
+        };
+        let api_request = ApiImageGenRequest {
+            model: request.model,
+            prompt: request.prompt,
+            size,
+            width,
+            height,
+            output_format: request
+                .output_format
+                .or((profile == OpenAiCompatProfile::Together).then_some(ImageOutputFormat::Png)),
+            reference_images: request.input_references,
+            quality: request.quality,
+            style: request.style,
+            n: request.n,
+            response_format,
+        };
+
+        let api_request = match serde_json::to_value(api_request)
+            .map_err(anyhow::Error::from)
+            .and_then(|body| add_extra_args(body, &extra))
+        {
+            Ok(body) => body,
+            Err(error) => return error_stream(error),
+        };
+        let req = self
+            .authed_request(reqwest::Method::POST, self.url("/v1/images/generations"))
+            .json(&api_request);
+        Box::pin(image_stream(
+            req,
+            self.rate_limiter.clone(),
+            request.output_format,
+            false,
+        ))
     }
 
     fn generate_video(&self, request: flashmind_types::VideoGenRequest) -> CompletionStream {
-        let profile = self
-            .profile
-            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&self.base_url));
+        let profile = self.profile_for(&self.base_url);
         let extra = self.extra_args.clone();
         if profile == OpenAiCompatProfile::Together {
             let mut base = self.base_url.clone();
@@ -846,18 +735,14 @@ impl LlmProvider for OpenAiProvider {
                 extra,
             );
         }
-        Box::pin(futures_util::stream::once(async {
-            Err(anyhow::anyhow!(
-                "Video generation is not supported for this provider"
-            ))
-        }))
+        error_stream(anyhow::anyhow!(
+            "Video generation is not supported for this provider"
+        ))
     }
 
     async fn list_models(&self) -> Option<Vec<ModelInfo>> {
         let mut models = self.fetch_models(self.url("v1/models")).await?;
-        let profile = self
-            .profile
-            .unwrap_or_else(|| OpenAiCompatProfile::for_url(&self.base_url));
+        let profile = self.profile_for(&self.base_url);
         if profile == OpenAiCompatProfile::Venice {
             for (kind, category) in [
                 ("image", flashmind_types::ModelCategory::ImageGeneration),
@@ -1080,6 +965,8 @@ impl OpenAiProviderBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::{files, run, serve, serve_one};
+    use flashmind_types::FinishReason;
 
     async fn completion_events(
         body: String,
@@ -1151,32 +1038,22 @@ mod tests {
 
     #[tokio::test]
     async fn boundless_reads_credits_and_other_profiles_skip_the_request() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let body = r#"{"balance":18.5,"total_credits":100,"total_spent":81.5,"key":null}"#;
+        let server = serve_one(200, "application/json", body.into()).await;
+        let url = format!("{}/v1", server.url);
         let provider = OpenAiProvider::builder(url.clone())
             .profile(OpenAiCompatProfile::Boundless)
             .api_key("example-key")
             .build()
             .unwrap();
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-                assert!(headers.len() < 8192);
-            }
-            let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-            assert!(headers.starts_with("get /v1/credits http/1.1"));
-            assert!(headers.contains("authorization: bearer example-key\r\n"));
-            let body = r#"{"balance":18.5,"total_credits":100,"total_spent":81.5,"key":null}"#;
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-        };
-        let (balance, ()) = tokio::join!(provider.credit_balance(), serve);
-        let balance = balance.unwrap().unwrap();
+        let balance = provider.credit_balance().await.unwrap().unwrap();
         assert_eq!(balance.remaining, Some(rust_decimal::Decimal::new(185, 1)));
+        let sent = server.request().await;
+        assert!(sent.headers.starts_with("get /v1/credits http/1.1"));
+        assert!(
+            sent.headers
+                .contains("authorization: bearer example-key\r\n")
+        );
 
         let generic = OpenAiProvider::builder(url)
             .profile(OpenAiCompatProfile::Generic)
@@ -1189,53 +1066,34 @@ mod tests {
     async fn compatible_transport_preserves_path_and_fireworks_affinity() {
         use flashmind_types::SessionId;
         use serde_json::json;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/inference/v1", listener.local_addr().unwrap());
-        let provider = OpenAiProvider::builder(url)
+        let chunk = json!({"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105,
+                "prompt_tokens_details":{"cached_tokens":70}}});
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let server = serve_one(200, "text/event-stream", body).await;
+        let provider = OpenAiProvider::builder(format!("{}/inference/v1", server.url))
             .profile(OpenAiCompatProfile::Fireworks)
             .api_key("example-key")
             .build()
             .unwrap();
         let request = CompletionRequest::new("fireworks:example".parse().unwrap(), vec![])
             .with_session_id("example-session".parse::<SessionId>().unwrap());
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-                assert!(headers.len() < 8192);
-            }
-            let headers = String::from_utf8(headers).unwrap();
-            assert!(headers.starts_with("POST /inference/v1/chat/completions HTTP/1.1"));
-            let headers = headers.to_ascii_lowercase();
-            assert!(headers.contains("x-session-affinity: example-session\r\n"));
-            assert!(headers.contains("authorization: bearer example-key\r\n"));
-            let length: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; length];
-            socket.read_exact(&mut body).await.unwrap();
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["model"], "example");
-            assert!(body.get("prompt_cache_key").is_none());
-            assert!(body.get("chat_template_kwargs").is_none());
-            let chunk = json!({"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105,
-                    "prompt_tokens_details":{"cached_tokens":70}}});
-            let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-        };
-        let (events, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(provider.complete(request).collect::<Vec<_>>(), serve)
-        })
-        .await
-        .expect("The local endpoint should complete the request.");
+        let events: Vec<_> = provider.complete(request).collect().await;
+
+        let sent = server.request().await;
+        assert_eq!(sent.line, "POST /inference/v1/chat/completions HTTP/1.1");
+        assert!(
+            sent.headers
+                .contains("x-session-affinity: example-session\r\n")
+        );
+        assert!(
+            sent.headers
+                .contains("authorization: bearer example-key\r\n")
+        );
+        assert_eq!(sent.body["model"], "example");
+        assert!(sent.body.get("prompt_cache_key").is_none());
+        assert!(sent.body.get("chat_template_kwargs").is_none());
         let events: Vec<_> = events.into_iter().collect::<Result<_, _>>().unwrap();
         assert!(events.iter().any(
             |event| matches!(event, StreamEvent::Usage(usage) if usage.cache_read_tokens == 70)
@@ -1249,12 +1107,10 @@ mod tests {
     #[tokio::test]
     async fn zai_image_generation_uses_native_endpoint_and_rejects_insecure_downloads() {
         use flashmind_types::ImageGenRequest;
-        use std::net::Ipv4Addr;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let url = format!("http://{}/api/paas/v4", listener.local_addr().unwrap());
-        let provider = OpenAiProvider::builder(url)
+
+        let response = r#"{"data":[{"url":"http://example.com/image.png"}]}"#;
+        let server = serve_one(200, "application/json", response.into()).await;
+        let provider = OpenAiProvider::builder(format!("{}/api/paas/v4", server.url))
             .profile(OpenAiCompatProfile::Zai)
             .api_key("example-key")
             .build()
@@ -1270,30 +1126,14 @@ mod tests {
             input_references: vec![],
             output_format: None,
         };
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-            }
-            let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-            assert!(headers.starts_with("post /api/paas/v4/images/generations "));
-            assert!(headers.contains("authorization: bearer example-key"));
-            let len: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; len];
-            socket.read_exact(&mut body).await.unwrap();
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(body["size"], "1280x1280");
-            let response = r#"{"data":[{"url":"http://example.com/image.png"}]}"#;
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
-        };
-        let (events, ()) =
-            tokio::join!(provider.generate_image(request).collect::<Vec<_>>(), serve);
+        let events: Vec<_> = provider.generate_image(request).collect().await;
+        let sent = server.request().await;
+        assert!(
+            sent.headers
+                .starts_with("post /api/paas/v4/images/generations ")
+        );
+        assert!(sent.headers.contains("authorization: bearer example-key"));
+        assert_eq!(sent.body["size"], "1280x1280");
         assert!(
             events[0]
                 .as_ref()
@@ -1305,13 +1145,9 @@ mod tests {
 
     #[tokio::test]
     async fn openai_image_edit_uses_json_images_and_decodes_response() {
-        use std::net::Ipv4Addr;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let provider = OpenAiProvider::builder(url)
+        let response = r#"{"data":[{"b64_json":"YQ=="}]}"#;
+        let server = serve_one(200, "application/json", response.into()).await;
+        let provider = OpenAiProvider::builder(format!("{}/v1", server.url))
             .profile(OpenAiCompatProfile::OpenAi)
             .api_key("example-key")
             .build()
@@ -1326,51 +1162,25 @@ mod tests {
             aspect_ratio: None,
             quality: Some("high".into()),
         };
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(socket.read_u8().await.unwrap());
-            }
-            let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-            assert!(headers.starts_with("post /v1/images/edits "));
-            let len: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; len];
-            socket.read_exact(&mut body).await.unwrap();
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(
-                body["images"][0]["image_url"],
-                "data:image/webp;base64,YQ=="
-            );
-            assert_eq!(body["size"], "1024x1024");
-            assert_eq!(body["mask"]["image_url"], "data:image/png;base64,YQ==");
-            assert_eq!(body["output_format"], "webp");
-            let response = r#"{"data":[{"b64_json":"YQ=="}]}"#;
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
-        };
-        let (events, ()) = tokio::join!(provider.edit_image(request).collect::<Vec<_>>(), serve);
-        let events = events.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
-        assert!(
-            matches!(&events[0], StreamEvent::FileAttachment { data, media_type, .. } if data == b"a" && media_type == "image/webp")
+        let events: Vec<_> = provider.edit_image(request).collect().await;
+        let sent = server.request().await;
+        assert!(sent.headers.starts_with("post /v1/images/edits "));
+        assert_eq!(
+            sent.body["images"][0]["image_url"],
+            "data:image/webp;base64,YQ=="
         );
+        assert_eq!(sent.body["size"], "1024x1024");
+        assert_eq!(sent.body["mask"]["image_url"], "data:image/png;base64,YQ==");
+        assert_eq!(sent.body["output_format"], "webp");
+        assert!(events.iter().all(Result::is_ok));
+        assert_eq!(files(&events), [("image/webp", b"a".as_slice())]);
     }
 
     #[tokio::test]
     async fn venice_image_edit_sends_single_and_multiple_images() {
-        use flashmind_types::ImageEditRequest;
-        use std::net::Ipv4Addr;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
         for multi in [false, true] {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
-            let provider = OpenAiProvider::builder(url)
+            let server = serve_one(200, "image/png", "png".into()).await;
+            let provider = OpenAiProvider::builder(format!("{}/api/v1", server.url))
                 .profile(OpenAiCompatProfile::Venice)
                 .api_key("example-key")
                 .extra_args(serde_json::from_value(serde_json::json!({"safe_mode":false})).unwrap())
@@ -1390,63 +1200,52 @@ mod tests {
                 aspect_ratio: Some("3:4".into()),
                 quality: None,
             };
-            let serve = async {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    headers.push(socket.read_u8().await.unwrap());
-                }
-                let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-                let path = if multi {
-                    "/api/v1/image/multi-edit"
-                } else {
-                    "/api/v1/image/edit"
-                };
-                assert!(headers.starts_with(&format!("post {path} http/1.1")));
-                assert!(headers.contains("authorization: bearer example-key\r\n"));
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let mut body = vec![0; length];
-                socket.read_exact(&mut body).await.unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(
-                    body[if multi { "modelId" } else { "model" }],
-                    "example-edit"
-                );
-                assert_eq!(body["resolution"], "2K");
-                assert_eq!(body["safe_mode"], false);
-                if multi {
-                    assert_eq!(body["images"][0], "data:image/webp;base64,YQ==");
-                    assert_eq!(body["images"][1], "https://example.com/image.png");
-                } else {
-                    assert_eq!(body["image"], "data:image/webp;base64,YQ==");
-                }
-                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\nConnection: close\r\n\r\npng").await.unwrap();
+            let events: Vec<_> = provider.edit_image(request).collect().await;
+            let sent = server.request().await;
+            let (path, model) = if multi {
+                ("/api/v1/image/multi-edit", "modelId")
+            } else {
+                ("/api/v1/image/edit", "model")
             };
-            let (events, ()) =
-                tokio::join!(provider.edit_image(request).collect::<Vec<_>>(), serve);
-            let events: Vec<_> = events.into_iter().collect::<Result<_, _>>().unwrap();
-            assert!(events.iter().any(|event| matches!(event, StreamEvent::FileAttachment { media_type, data, .. } if media_type == "image/png" && data == b"png")));
+            assert!(sent.headers.starts_with(&format!("post {path} http/1.1")));
+            assert!(
+                sent.headers
+                    .contains("authorization: bearer example-key\r\n")
+            );
+            let body = sent.body;
+            assert_eq!(body[model], "example-edit");
+            assert_eq!(body["resolution"], "2K");
+            assert_eq!(body["safe_mode"], false);
+            if multi {
+                assert_eq!(body["images"][0], "data:image/webp;base64,YQ==");
+                assert_eq!(body["images"][1], "https://example.com/image.png");
+            } else {
+                assert_eq!(body["image"], "data:image/webp;base64,YQ==");
+            }
+            assert!(events.iter().all(Result::is_ok));
+            assert_eq!(files(&events), [("image/png", b"png".as_slice())]);
         }
     }
 
     #[tokio::test]
     async fn image_requests_use_provider_endpoints_and_sizing() {
-        use std::net::Ipv4Addr;
-
         use flashmind_types::ImageGenRequest;
         use serde_json::json;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
 
         for profile in [OpenAiCompatProfile::Venice, OpenAiCompatProfile::Together] {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            let url = format!("http://{}/gateway/v1", listener.local_addr().unwrap());
-            let provider = OpenAiProvider::builder(url)
+            let (path, response) = if profile == OpenAiCompatProfile::Venice {
+                (
+                    "/gateway/v1/image/generate",
+                    json!({"images": ["aGVsbG8="]}),
+                )
+            } else {
+                (
+                    "/gateway/v1/images/generations",
+                    json!({"data": [{"b64_json": "aGVsbG8="}]}),
+                )
+            };
+            let server = serve_one(200, "application/json", response.to_string()).await;
+            let provider = OpenAiProvider::builder(format!("{}/gateway/v1", server.url))
                 .profile(profile)
                 .extra_args(
                     serde_json::from_value(
@@ -1474,58 +1273,30 @@ mod tests {
                 n: Some(1),
                 input_references: vec!["https://example.com/reference.png".into()],
             };
-            let serve = async {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    headers.push(socket.read_u8().await.unwrap());
-                }
-                let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-                let path = if profile == OpenAiCompatProfile::Venice {
-                    "/gateway/v1/image/generate"
-                } else {
-                    "/gateway/v1/images/generations"
-                };
-                assert!(headers.starts_with(&format!("post {path} http/1.1")));
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let mut body = vec![0; length];
-                socket.read_exact(&mut body).await.unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(body["lora_strength"], 50);
-                assert_eq!(body["negative_prompt"], "clouds,rain");
-                let response = if profile == OpenAiCompatProfile::Venice {
-                    assert_eq!(
-                        body["style_references"][0]["image"],
-                        "https://example.com/reference.png"
-                    );
-                    assert_eq!(body["aspect_ratio"], "3:4");
-                    assert_eq!(body["resolution"], "1K");
-                    json!({"images": ["aGVsbG8="]})
-                } else {
-                    assert_eq!(
-                        body["reference_images"][0],
-                        "https://example.com/reference.png"
-                    );
-                    assert_eq!(body["width"], 1024);
-                    assert_eq!(body["height"], 768);
-                    assert_eq!(body["response_format"], "base64");
-                    json!({"data": [{"b64_json": "aGVsbG8="}]})
-                }
-                .to_string();
-                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
-            };
-            let (events, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(provider.generate_image(request).collect::<Vec<_>>(), serve)
-            })
-            .await
-            .expect("The local endpoint should complete the request.");
-            let events: Vec<_> = events.into_iter().collect::<Result<_, _>>().unwrap();
-            assert!(events.iter().any(|event| matches!(event, StreamEvent::FileAttachment { data, .. } if data == b"hello")));
+            let events: Vec<_> = provider.generate_image(request).collect().await;
+            let sent = server.request().await;
+            assert!(sent.headers.starts_with(&format!("post {path} http/1.1")));
+            let body = sent.body;
+            assert_eq!(body["lora_strength"], 50);
+            assert_eq!(body["negative_prompt"], "clouds,rain");
+            if profile == OpenAiCompatProfile::Venice {
+                assert_eq!(
+                    body["style_references"][0]["image"],
+                    "https://example.com/reference.png"
+                );
+                assert_eq!(body["aspect_ratio"], "3:4");
+                assert_eq!(body["resolution"], "1K");
+            } else {
+                assert_eq!(
+                    body["reference_images"][0],
+                    "https://example.com/reference.png"
+                );
+                assert_eq!(body["width"], 1024);
+                assert_eq!(body["height"], 768);
+                assert_eq!(body["response_format"], "base64");
+            }
+            assert!(events.iter().all(Result::is_ok));
+            assert!(files(&events).iter().any(|(_, data)| *data == b"hello"));
         }
     }
 
@@ -1550,7 +1321,7 @@ mod tests {
                 input_references: vec![],
                 output_format: None,
             };
-            let (events, requests) = crate::test_server::run(
+            let (events, requests) = run(
                 |base| {
                     OpenAiProvider::builder(base.as_str())
                         .build()
@@ -1560,10 +1331,7 @@ mod tests {
                 vec![(200, json!({"data": [{"b64_json": "YQ=="}]}).to_string())],
             )
             .await;
-            assert_eq!(
-                crate::test_server::files(&events),
-                [("image/png", b"a".as_slice())]
-            );
+            assert_eq!(files(&events), [("image/png", b"a".as_slice())]);
             assert_eq!(requests[0].body["response_format"], expected, "{model}");
         }
     }
@@ -1712,23 +1480,11 @@ mod tests {
 
     #[tokio::test]
     async fn subq_latest_alias_resolves_context_window_and_capabilities() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).await;
-                let body = r#"{"object":"list","data":[{"id":"subq-savant-1.4","name":"SubQ Savant 1.4","created":0}]}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let provider = OpenAiProvider::builder(format!("http://{addr}/v1"))
+        // The alias is not in the list, so each lookup asks again.
+        let body = r#"{"object":"list","data":[{"id":"subq-savant-1.4","name":"SubQ Savant 1.4","created":0}]}"#;
+        let reply = (200, "application/json", body.to_owned());
+        let server = serve(vec![reply.clone(), reply]).await;
+        let provider = OpenAiProvider::builder(format!("{}/v1", server.url))
             .name("subq")
             .provider(Provider::Custom("subq".into()))
             .profile(OpenAiCompatProfile::Subq)

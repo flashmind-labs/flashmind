@@ -16,6 +16,26 @@ use flashmind_types::tool::{ToolContext, ToolResult, parse_args};
 use super::CloudflareClient;
 use super::types::*;
 
+/// The Cloudflare tools: the read tools, plus the write tools unless `readonly`.
+pub(crate) fn service_tools(c: Arc<CloudflareClient>, readonly: bool) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(CloudflareListZonesTool { client: c.clone() }),
+        Arc::new(CloudflareListDnsRecordsTool { client: c.clone() }),
+        Arc::new(CloudflareGetDnsRecordTool { client: c.clone() }),
+        Arc::new(CloudflareListWorkerRoutesTool { client: c.clone() }),
+    ];
+    if !readonly {
+        let write_tools: [Arc<dyn Tool>; 4] = [
+            Arc::new(CloudflareCreateDnsRecordTool { client: c.clone() }),
+            Arc::new(CloudflareUpdateDnsRecordTool { client: c.clone() }),
+            Arc::new(CloudflareDeleteDnsRecordTool { client: c.clone() }),
+            Arc::new(CloudflarePurgeCacheTool { client: c.clone() }),
+        ];
+        tools.extend(write_tools);
+    }
+    tools
+}
+
 // ---------------------------------------------------------------------------
 // cloudflare_list_zones
 // ---------------------------------------------------------------------------
@@ -784,17 +804,7 @@ mod tests {
 
     #[test]
     fn parameters_are_objects() {
-        let c = make_client();
-        let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(CloudflareListZonesTool { client: c.clone() }),
-            Box::new(CloudflareListDnsRecordsTool { client: c.clone() }),
-            Box::new(CloudflareGetDnsRecordTool { client: c.clone() }),
-            Box::new(CloudflareListWorkerRoutesTool { client: c.clone() }),
-            Box::new(CloudflareCreateDnsRecordTool { client: c.clone() }),
-            Box::new(CloudflareUpdateDnsRecordTool { client: c.clone() }),
-            Box::new(CloudflareDeleteDnsRecordTool { client: c.clone() }),
-            Box::new(CloudflarePurgeCacheTool { client: c.clone() }),
-        ];
+        let tools = service_tools(make_client(), false);
 
         for tool in &tools {
             let params = tool.parameters();
@@ -851,106 +861,37 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
+
+    #[test]
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListDnsRecordsArgs>(json!({"zone_id": "sample"}));
+        assert_rejects_unknown::<GetDnsRecordArgs>(
+            json!({"zone_id": "sample", "record_id": "sample"}),
+        );
+        assert_rejects_unknown::<ListWorkerRoutesArgs>(json!({"zone_id": "sample"}));
+        assert_rejects_unknown::<CreateDnsRecordArgs>(
+            json!({"zone_id": "sample", "type": "sample", "name": "sample", "content": "sample"}),
+        );
+        assert_rejects_unknown::<UpdateDnsRecordArgs>(
+            json!({"zone_id": "sample", "record_id": "sample", "type": "sample", "name": "sample", "content": "sample"}),
+        );
+        assert_rejects_unknown::<DeleteDnsRecordArgs>(
+            json!({"zone_id": "sample", "record_id": "sample"}),
+        );
+        assert_rejects_unknown::<PurgeCacheArgs>(json!({"zone_id": "sample"}));
+    }
+
     #[tokio::test]
     async fn cloudflare_list_zones_rejects_unknown_parameters() {
-        let tool = super::CloudflareListZonesTool {
-            client: std::sync::Arc::new(super::CloudflareClient::new_for_test()),
-        };
-        let schema = flashmind_types::Tool::parameters(&tool);
-        assert_eq!(schema["additionalProperties"], false);
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let ctx = flashmind_types::tool::ToolContext::new(
-            "test",
-            serde_json::json!({"unexpected_parameter": true}),
-            None,
-            &cancel,
-        );
-        let error = flashmind_types::Tool::execute(&tool, ctx)
-            .await
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown argument"), "{error}");
+        let client = Arc::new(CloudflareClient::new_for_test());
+        crate::tests::assert_accepts_no_args(&CloudflareListZonesTool { client }).await;
     }
 
-    #[test]
-    fn cloudflare_list_dns_records_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"zone_id": "sample"});
-        assert!(serde_json::from_value::<super::ListDnsRecordsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListDnsRecordsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn cloudflare_get_dns_record_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"zone_id": "sample", "record_id": "sample"});
-        assert!(serde_json::from_value::<super::GetDnsRecordArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetDnsRecordArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn cloudflare_list_worker_routes_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"zone_id": "sample"});
-        assert!(serde_json::from_value::<super::ListWorkerRoutesArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListWorkerRoutesArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn cloudflare_create_dns_record_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"zone_id": "sample", "type": "sample", "name": "sample", "content": "sample"});
-        assert!(serde_json::from_value::<super::CreateDnsRecordArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::CreateDnsRecordArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn cloudflare_update_dns_record_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"zone_id": "sample", "record_id": "sample", "type": "sample", "name": "sample", "content": "sample"});
-        assert!(serde_json::from_value::<super::UpdateDnsRecordArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::UpdateDnsRecordArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn cloudflare_delete_dns_record_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"zone_id": "sample", "record_id": "sample"});
-        assert!(serde_json::from_value::<super::DeleteDnsRecordArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::DeleteDnsRecordArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn cloudflare_purge_cache_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"zone_id": "sample"});
-        assert!(serde_json::from_value::<super::PurgeCacheArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::PurgeCacheArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
     #[test]
     fn cloudflare_purge_cache_rejects_conflicting_scope() {
-        let args: super::PurgeCacheArgs = serde_json::from_value(serde_json::json!({"zone_id": "sample", "purge_everything": true, "files": ["https://example.com/file"]})).unwrap();
+        let args: PurgeCacheArgs = serde_json::from_value(json!({"zone_id": "sample", "purge_everything": true, "files": ["https://example.com/file"]})).unwrap();
         assert!(args.validate().is_err());
     }
 }

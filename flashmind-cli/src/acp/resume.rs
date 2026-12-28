@@ -11,15 +11,10 @@ use super::open::Opened;
 /// model about it and about subagents that did not survive the restart.
 /// Returns the directory the session works in.
 pub(super) async fn restore(opened: &mut Opened, cwd: &Path) -> Result<PathBuf> {
-    let saved_dir = match &opened.saved {
-        Some(saved) => saved
-            .store
-            .header(&opened.key)
-            .await?
-            .and_then(|summary| summary.working_dir)
-            .map(PathBuf::from),
-        None => None,
-    };
+    let header = opened.saved.store.header(&opened.key).await?;
+    let saved_dir = header
+        .and_then(|summary| summary.working_dir)
+        .map(PathBuf::from);
     let mut notes = Vec::new();
     let mut dir = cwd.to_path_buf();
     match saved_dir {

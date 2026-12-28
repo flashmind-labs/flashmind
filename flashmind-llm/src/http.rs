@@ -8,8 +8,11 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use flashmind_types::{CompletionStream, FinishReason, StreamEvent, SttRequest, TtsRequest};
-use futures_util::StreamExt;
+use flashmind_types::{
+    CompletionStream, FinishReason, ImageOutputFormat, LlmError, LlmErrorKind, StreamEvent,
+    SttRequest, TtsRequest, Voice,
+};
+use futures_util::{Stream, StreamExt};
 use metrics;
 use ratelimit::Ratelimiter;
 use reqwest::{Client, ClientBuilder, Error, RequestBuilder, Response};
@@ -343,6 +346,50 @@ pub async fn wait_for_rate_limit(limiter: &Ratelimiter) {
     }
 }
 
+/// Times one completion request and counts how it ended.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestTimer(std::time::Instant);
+
+impl RequestTimer {
+    pub(crate) fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    pub(crate) fn failed(&self) {
+        metrics::counter!("llm.requests.errors").increment(1);
+        self.record_duration();
+    }
+
+    pub(crate) fn completed(&self) {
+        metrics::counter!("llm.requests.completed").increment(1);
+        self.record_duration();
+    }
+
+    fn record_duration(&self) {
+        metrics::histogram!("llm.request.duration_seconds").record(self.elapsed().as_secs_f64());
+    }
+}
+
+/// Reads the body of a refused completion, waiting no longer than `timeout`.
+pub(crate) async fn error_body(response: Response, timeout: Duration) -> Result<String, LlmError> {
+    match tokio::time::timeout(timeout, response.text()).await {
+        Ok(text) => Ok(text.unwrap_or_default()),
+        Err(_) => Err(LlmError::new(
+            LlmErrorKind::StreamError,
+            "LLM error response body timed out",
+        )),
+    }
+}
+
+/// A stream that only yields `error`.
+pub(crate) fn error_stream(error: anyhow::Error) -> CompletionStream {
+    Box::pin(futures_util::stream::once(async { Err(error) }))
+}
+
 pub(crate) fn add_extra_args(
     mut body: serde_json::Value,
     extra: &serde_json::Map<String, serde_json::Value>,
@@ -410,6 +457,94 @@ pub(crate) fn tts_stream(
         }
         yield Ok(StreamEvent::Finished(FinishReason::Stop));
     })
+}
+
+/// Send an image generation request and yield the images of an OpenAI-style
+/// response.
+///
+/// `req` is complete. Images get the media type of `format`, PNG by default.
+/// With `reported_type`, the type the response names comes first.
+pub(crate) fn image_stream(
+    req: RequestBuilder,
+    limiter: Option<Arc<Ratelimiter>>,
+    format: Option<ImageOutputFormat>,
+    reported_type: bool,
+) -> impl Stream<Item = anyhow::Result<StreamEvent>> {
+    #[derive(Deserialize)]
+    struct ImageResponse {
+        data: Vec<ImageData>,
+    }
+    #[derive(Deserialize)]
+    struct ImageData {
+        b64_json: String,
+        #[serde(default)]
+        media_type: Option<String>,
+        #[serde(default)]
+        revised_prompt: Option<String>,
+    }
+
+    async_stream::try_stream! {
+        use base64::Engine;
+
+        if let Some(limiter) = &limiter {
+            wait_for_rate_limit(limiter).await;
+        }
+        let response = send_with_retry(|| req.try_clone().expect("cloneable request"))
+            .await
+            .map_err(|e| anyhow::anyhow!("Image generation request failed: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            Err(anyhow::anyhow!("Image generation failed ({status}): {body}"))?;
+            return;
+        }
+        let parsed: ImageResponse = response
+            .json()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to parse image response: {e}"))?;
+
+        for img in parsed.data {
+            if let Some(prompt) = &img.revised_prompt {
+                yield StreamEvent::ContentDelta(format!("Revised prompt: {prompt}\n"));
+            }
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(&img.b64_json)
+                .map_err(|e| anyhow::anyhow!("Failed to decode image data: {e}"))?;
+            yield StreamEvent::FileAttachment {
+                filename: String::new(),
+                media_type: img.media_type.filter(|_| reported_type).unwrap_or_else(|| {
+                    format.unwrap_or(ImageOutputFormat::Png).media_type().into()
+                }),
+                data,
+            };
+        }
+        yield StreamEvent::Finished(FinishReason::Stop);
+    }
+}
+
+/// The voices an OpenAI-style endpoint lists, or `None` when it does not.
+pub(crate) async fn fetch_voices(req: RequestBuilder) -> Option<Vec<Voice>> {
+    #[derive(Deserialize)]
+    struct VoicesResponse {
+        voices: Vec<VoiceEntry>,
+    }
+    #[derive(Deserialize)]
+    struct VoiceEntry {
+        #[serde(alias = "voice_id")]
+        id: String,
+        name: Option<String>,
+    }
+
+    let response = req.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let parsed: VoicesResponse = response.json().await.ok()?;
+    let voices = parsed.voices.into_iter().map(|voice| Voice {
+        name: voice.name.unwrap_or_else(|| voice.id.clone()),
+        id: voice.id,
+    });
+    Some(voices.collect())
 }
 
 /// Send a speech-to-text request as a multipart upload and yield the transcript.

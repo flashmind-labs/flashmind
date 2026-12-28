@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,6 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::event::Source;
 use crate::llm::ToolDefinition;
 use crate::{AgentLlmConfig, ContentPart, LlmProvider};
 
@@ -162,6 +161,17 @@ pub trait InterruptPayload: Send + Sync + std::fmt::Debug {
 // ---------------------------------------------------------------------------
 // FileDiff
 // ---------------------------------------------------------------------------
+
+/// A web source attached to a tool result (e.g. search result link).
+///
+/// Used by search tools to provide attribution URLs alongside results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Source {
+    /// URL of the source page.
+    pub url: String,
+    /// Optional human-readable title of the source.
+    pub title: Option<String>,
+}
 
 /// A single line in a unified diff output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -389,17 +399,11 @@ impl ToolResult {
         output: impl Into<String>,
         diffs: Vec<FileDiff>,
     ) -> Self {
-        Self::Success {
-            tool_call_id: tool_call_id.into(),
-            content: vec![ContentPart::Text {
-                text: output.into(),
-            }],
-            sources: Vec::new(),
-            diffs,
-            working_dir: None,
-            files: Vec::new(),
-            full_output: None,
+        let mut result = Self::success(tool_call_id, output);
+        if let Self::Success { diffs: slot, .. } = &mut result {
+            *slot = diffs;
         }
+        result
     }
 
     /// Create an interrupt result that pauses the agent loop for interactive
@@ -628,42 +632,37 @@ impl ToolConcurrency {
     ) -> Vec<Vec<T>> {
         let mut batches = Vec::new();
         let mut current = Vec::new();
-        let mut reads = std::collections::HashSet::new();
-        let mut writes = std::collections::HashSet::new();
-        let flush = |batches: &mut Vec<Vec<T>>,
-                     current: &mut Vec<T>,
-                     reads: &mut std::collections::HashSet<String>,
-                     writes: &mut std::collections::HashSet<String>| {
-            if !current.is_empty() {
-                batches.push(std::mem::take(current));
+        let mut reads = HashSet::new();
+        let mut writes = HashSet::new();
+        for item in items {
+            let mode = classify(&item);
+            let conflicts = match &mode {
+                Self::Parallel => false,
+                Self::ReadKeys(keys) => keys.iter().any(|k| writes.contains(k)),
+                Self::WriteKeys(keys) => {
+                    keys.iter().any(|k| writes.contains(k) || reads.contains(k))
+                }
+                Self::Serial => true,
+            };
+            if conflicts && !current.is_empty() {
+                batches.push(std::mem::take(&mut current));
                 reads.clear();
                 writes.clear();
             }
-        };
-        for item in items {
-            match classify(&item) {
-                Self::Parallel => current.push(item),
-                Self::ReadKeys(keys) => {
-                    if keys.iter().any(|k| writes.contains(k)) {
-                        flush(&mut batches, &mut current, &mut reads, &mut writes);
-                    }
-                    reads.extend(keys);
-                    current.push(item);
-                }
-                Self::WriteKeys(keys) => {
-                    if keys.iter().any(|k| writes.contains(k) || reads.contains(k)) {
-                        flush(&mut batches, &mut current, &mut reads, &mut writes);
-                    }
-                    writes.extend(keys);
-                    current.push(item);
-                }
+            match mode {
+                Self::Parallel => {}
+                Self::ReadKeys(keys) => reads.extend(keys),
+                Self::WriteKeys(keys) => writes.extend(keys),
                 Self::Serial => {
-                    flush(&mut batches, &mut current, &mut reads, &mut writes);
                     batches.push(vec![item]);
+                    continue;
                 }
             }
+            current.push(item);
         }
-        flush(&mut batches, &mut current, &mut reads, &mut writes);
+        if !current.is_empty() {
+            batches.push(current);
+        }
         batches
     }
 }
@@ -1008,17 +1007,7 @@ impl ToolRegistry {
     /// Remove every tool whose name starts with one of `prefixes`. Aliases
     /// pointing at removed tools are also dropped.
     pub fn strip_prefixes(&mut self, prefixes: &[&str]) {
-        let to_remove: Vec<String> = self
-            .tools
-            .keys()
-            .filter(|name| prefixes.iter().any(|p| name.starts_with(p)))
-            .cloned()
-            .collect();
-        for name in to_remove {
-            self.tools.remove(&name);
-        }
-        let tools = &self.tools;
-        self.aliases.retain(|_, target| tools.contains_key(target));
+        self.retain(|name| !prefixes.iter().any(|p| name.starts_with(p)));
     }
 
     /// Register an alias so that lookups for `alias` resolve to `target`.
@@ -1031,23 +1020,19 @@ impl ToolRegistry {
     /// Look up a tool by name (checks aliases if direct lookup fails).
     /// Always resolves any registered tool, even if not in the active set.
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {
-        let result = self.tools.get(name).or_else(|| {
-            if let Some(target) = self.aliases.get(name) {
-                tracing::debug!(
-                    alias = name,
-                    target = target.as_str(),
-                    "resolved tool alias"
-                );
-                self.tools.get(target)
-            } else {
-                None
-            }
-        });
-
+        let result = self.resolve(name);
+        if let Some(target) = self.aliases.get(name)
+            && !self.tools.contains_key(name)
+        {
+            tracing::debug!(
+                alias = name,
+                target = target.as_str(),
+                "resolved tool alias"
+            );
+        }
         if result.is_none() {
             tracing::warn!(tool = name, "tool not found in registry");
         }
-
         result
     }
 
@@ -1103,8 +1088,8 @@ impl ToolRegistry {
         working_dir: Option<&PathBuf>,
         cancel_token: &CancellationToken,
     ) -> ToolResult {
-        self.execute_inner(call, working_dir, cancel_token, None)
-            .await
+        let ctx = ToolContext::new(&call.id, call.arguments.clone(), working_dir, cancel_token);
+        self.execute_in_context(call, ctx).await
     }
 
     /// Like [`Self::execute`] but attaches a progress channel so tools can stream
@@ -1116,21 +1101,8 @@ impl ToolRegistry {
         cancel_token: &CancellationToken,
         progress_tx: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> ToolResult {
-        self.execute_inner(call, working_dir, cancel_token, Some(progress_tx))
-            .await
-    }
-
-    async fn execute_inner(
-        &self,
-        call: &crate::ToolCall,
-        working_dir: Option<&PathBuf>,
-        cancel_token: &CancellationToken,
-        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    ) -> ToolResult {
-        let mut ctx = ToolContext::new(&call.id, call.arguments.clone(), working_dir, cancel_token);
-        if let Some(tx) = progress_tx {
-            ctx = ctx.with_progress(tx);
-        }
+        let ctx = ToolContext::new(&call.id, call.arguments.clone(), working_dir, cancel_token)
+            .with_progress(progress_tx);
         self.execute_in_context(call, ctx).await
     }
 

@@ -2,13 +2,14 @@
 //!
 //! <https://github.com/ollama/ollama/blob/main/docs/api.md>
 //!
-//! Handles conversion from internal types ([`Message`], [`ToolDefinition`],
+//! Handles conversion from internal types ([`Message`],
 //! [`CompletionRequest`]) to Ollama wire types.
 
+use flashmind_types::CompletionRequest;
 use flashmind_types::message::{ContentPart, Message};
-use flashmind_types::{CompletionRequest, ToolDefinition};
 
 use super::wire_types::*;
+use crate::wire_types::to_api_tools;
 
 // ============================================================================
 // Type Conversions
@@ -37,35 +38,9 @@ impl From<&Message> for NativeMessage {
                 match part {
                     ContentPart::Text { text } => text_parts.push(text.clone()),
                     ContentPart::Image { data, .. } => image_data.push(data.clone()),
-                    ContentPart::Document {
-                        filename,
-                        media_type,
-                        ..
-                    } => {
-                        text_parts.push(format!("[Document: {} ({})]", filename, media_type));
-                    }
-                    ContentPart::Video {
-                        filename,
-                        media_type,
-                        ..
-                    } => {
-                        text_parts.push(format!("[Video: {} ({})]", filename, media_type));
-                    }
-                    ContentPart::Audio {
-                        filename,
-                        media_type,
-                        ..
-                    } => {
-                        text_parts.push(format!("[Audio: {} ({})]", filename, media_type));
-                    }
-                    ContentPart::ImageUrl { url } => {
-                        text_parts.push(format!("[Image: {}]", url));
-                    }
-                    ContentPart::VideoUrl { url } => {
-                        text_parts.push(format!("[Video: {}]", url));
-                    }
-                    // A loaded tool is revealed by the request's tool list.
-                    ContentPart::ToolReference { .. } => {}
+                    // A loaded tool is revealed by the request's tool list, so
+                    // it has no placeholder.
+                    other => text_parts.extend(other.placeholder()),
                 }
             }
             // Combine msg.content with any text parts from attachments.
@@ -137,27 +112,6 @@ pub(super) fn ensure_object(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Convert Flashmind tool definitions to Ollama's native function calling format.
-pub(super) fn convert_tools<'a>(
-    tools: impl IntoIterator<Item = &'a ToolDefinition>,
-) -> Option<Vec<NativeTool>> {
-    let converted: Vec<NativeTool> = tools
-        .into_iter()
-        .map(|t| NativeTool {
-            tool_type: "function".into(),
-            function: NativeToolFunction {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                parameters: t.parameters.clone(),
-            },
-        })
-        .collect();
-    if converted.is_empty() {
-        return None;
-    }
-    Some(converted)
-}
-
 // ============================================================================
 // Request Building
 // ============================================================================
@@ -171,7 +125,7 @@ pub(super) fn build_native_request(
         model: request.model.name().to_string(),
         messages: request.messages.iter().map(NativeMessage::from).collect(),
         stream: true,
-        tools: convert_tools(crate::deferred::visible(&request.messages, &request.tools)),
+        tools: to_api_tools(crate::deferred::visible(&request.messages, &request.tools)),
         think: request.reasoning.is_on(),
         options: NativeOptions {
             temperature: request.sampling.temperature,
@@ -189,8 +143,8 @@ pub(super) fn build_native_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flashmind_types::ToolCall;
     use flashmind_types::model::{AliasedModel, Model, Provider, ReasoningLevel, SamplingParams};
+    use flashmind_types::{ToolCall, ToolDefinition};
     use std::str::FromStr;
 
     #[test]
@@ -288,7 +242,7 @@ mod tests {
             },
         ];
 
-        let native_tools = convert_tools(&tools).unwrap();
+        let native_tools = to_api_tools(&tools);
         assert_eq!(native_tools.len(), 2);
         assert_eq!(native_tools[0].tool_type, "function");
         assert_eq!(native_tools[0].function.name, "file_read");
@@ -297,8 +251,7 @@ mod tests {
 
     #[test]
     fn test_tool_conversion_empty() {
-        let result = convert_tools(&[]);
-        assert!(result.is_none());
+        assert!(to_api_tools(&[]).is_empty());
     }
 
     #[test]

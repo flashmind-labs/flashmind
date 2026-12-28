@@ -26,7 +26,7 @@
 //! - [`From<&Message>`] on [`ApiMessage`] — per-message conversion
 
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use flashmind_types::message::{ContentPart, Message};
 use flashmind_types::{AudioInputFormat, NativeReasoningFormat, ToolDefinition};
@@ -656,7 +656,7 @@ pub struct ApiSamplingParams {
     /// Temperature for sampling (0.0–2.0). Lower = more deterministic.
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     pub temperature: Option<Decimal>,
     /// Maximum output tokens.
@@ -665,7 +665,7 @@ pub struct ApiSamplingParams {
     /// Nucleus sampling threshold (0.0–1.0).
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     pub top_p: Option<Decimal>,
     /// Hard cutoff: sample from K most likely tokens.
@@ -674,38 +674,21 @@ pub struct ApiSamplingParams {
     /// Minimum token probability filter (0.0–1.0).
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     pub min_p: Option<Decimal>,
     /// Additive penalty for tokens already in output (-2.0 to 2.0).
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     pub presence_penalty: Option<Decimal>,
     /// Multiplicative penalty on repeated tokens (1.0–2.0).
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_optional_decimal"
+        with = "rust_decimal::serde::float_option"
     )]
     pub repetition_penalty: Option<Decimal>,
-}
-
-/// Serialize an optional [`Decimal`] as a JSON float.
-pub(crate) fn serialize_optional_decimal<S>(
-    value: &Option<Decimal>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match value {
-        Some(d) => {
-            let f: f64 = (*d).try_into().map_err(serde::ser::Error::custom)?;
-            serializer.serialize_f64(f)
-        }
-        None => serializer.serialize_none(),
-    }
 }
 
 /// Chat template kwargs for models that support thinking mode via the API.

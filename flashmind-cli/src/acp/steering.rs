@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::oneshot;
 
-use super::server::lock;
+use crate::lock;
 
 const MAX_PENDING: usize = 8;
 const MAX_BYTES: usize = 16 * 1024 * 1024;

@@ -57,11 +57,13 @@ async fn main() -> anyhow::Result<()> {
     if args.image || args.video {
         if args.image {
             let models = provider.list_image_models().await?;
-            print_simple_models("image", &models, &query_lower);
+            let models = models.iter().map(|m| (m.id.as_str(), m.name.as_deref()));
+            print_simple_models("image", models, &query_lower);
         }
         if args.video {
             let models = provider.list_video_models().await?;
-            print_simple_models("video", &models, &query_lower);
+            let models = models.iter().map(|m| (m.id.as_str(), m.name.as_deref()));
+            print_simple_models("video", models, &query_lower);
         }
         return Ok(());
     }
@@ -89,16 +91,12 @@ async fn main() -> anyhow::Result<()> {
         {
             continue;
         }
-        if let Some(ref q) = query_lower {
-            let id = model.id.to_lowercase();
-            let name = model.name.as_deref().unwrap_or("").to_lowercase();
-            if !id.contains(q.as_str()) && !name.contains(q.as_str()) {
-                continue;
-            }
+        let name = model.name.as_deref().unwrap_or("");
+        if !matches_query(&model.id, name, &query_lower) {
+            continue;
         }
 
         let cats: Vec<_> = model.categories.iter().map(|c| c.to_string()).collect();
-        let name = model.name.as_deref().unwrap_or("");
 
         let mut meta = Vec::new();
         if let Some(ctx) = model.context_length {
@@ -134,47 +132,25 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-struct SimpleModel<'a> {
-    id: &'a str,
-    name: Option<&'a str>,
-}
-
-fn print_simple_models(label: &str, models: &[impl AsSimpleModel], query: &Option<String>) {
+fn print_simple_models<'a>(
+    label: &str,
+    models: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    query: &Option<String>,
+) {
     let mut count = 0;
-    for model in models {
-        let m = model.as_simple();
-        if let Some(q) = query {
-            let id = m.id.to_lowercase();
-            let name = m.name.unwrap_or("").to_lowercase();
-            if !id.contains(q.as_str()) && !name.contains(q.as_str()) {
-                continue;
-            }
+    for (id, name) in models {
+        let name = name.unwrap_or("");
+        if !matches_query(id, name, query) {
+            continue;
         }
-        let name = m.name.unwrap_or("");
-        println!("openrouter:{}  {}", m.id, name);
+        println!("openrouter:{id}  {name}");
         count += 1;
     }
     eprintln!("\n{count} {label} models");
 }
 
-trait AsSimpleModel {
-    fn as_simple(&self) -> SimpleModel<'_>;
-}
-
-impl AsSimpleModel for flashmind::llm::openrouter::ImageModelInfo {
-    fn as_simple(&self) -> SimpleModel<'_> {
-        SimpleModel {
-            id: &self.id,
-            name: self.name.as_deref(),
-        }
-    }
-}
-
-impl AsSimpleModel for flashmind::llm::openrouter::VideoModelInfo {
-    fn as_simple(&self) -> SimpleModel<'_> {
-        SimpleModel {
-            id: &self.id,
-            name: self.name.as_deref(),
-        }
-    }
+fn matches_query(id: &str, name: &str, query: &Option<String>) -> bool {
+    query
+        .as_ref()
+        .is_none_or(|q| id.to_lowercase().contains(q) || name.to_lowercase().contains(q))
 }

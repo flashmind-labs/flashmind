@@ -6,7 +6,6 @@
 //! PCM) up and maps server messages (24 kHz PCM audio) to [`VoiceEvent`].
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
@@ -17,16 +16,15 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tokio_rustls::TlsConnector;
 use url::Url;
 use yawc::close::CloseCode;
-use yawc::{Frame, OpCode, Options, TcpWebSocket, WebSocket};
+use yawc::{Frame, HttpRequestBuilder, OpCode, TcpWebSocket};
 
-use crate::http::send_websocket_messages;
-use crate::http::{http_client, websocket_tls_config};
+use crate::http::{http_client, send_websocket_messages};
 use crate::voice::{
     COMMAND_QUEUE, EVENT_QUEUE, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig,
 };
+use crate::websocket::{self, CLOSE_TIMEOUT};
 
 /// Model used when [`VoiceSessionConfig::model`] is empty.
 pub const GEMINI_LIVE_DEFAULT_MODEL: &str = "gemini-3.1-flash-live-preview";
@@ -36,8 +34,6 @@ const INPUT_RATE: u32 = 16_000;
 const OUTPUT_RATE: u32 = 24_000;
 const INPUT_MIME: &str = "audio/pcm;rate=16000";
 const LIVE_METHOD: &str = "bidiGenerateContent";
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A Gemini model that supports the Live API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,17 +135,8 @@ pub async fn gemini_live(
         .append_pair("key", api_key.expose_secret());
 
     // The URL carries the API key: errors below must not echo it.
-    let connect = WebSocket::connect(url)
-        .with_connector(TlsConnector::from(websocket_tls_config()))
-        .with_options(
-            Options::default()
-                .with_low_latency_compression()
-                .with_no_delay(),
-        );
-    let mut socket = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect)
-        .await
-        .context("timed out connecting to Gemini Live")?
-        .context("connecting to Gemini Live")?;
+    let upgrade = HttpRequestBuilder::new();
+    let mut socket = websocket::connect(url, upgrade, "Gemini Live").await?;
 
     let setup = gemini_setup(&config).to_string();
     socket

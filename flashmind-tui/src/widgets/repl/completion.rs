@@ -16,10 +16,10 @@ impl<'a> Repl<'a> {
             return false;
         };
         let text = self.textarea.text();
-        if let Some(state) = self.mention.take() {
+        if let Some(start) = self.mention.take() {
             let cursor = self.textarea.cursor_byte_offset();
             let token_end = cursor.min(text.len());
-            let trigger = text.as_bytes().get(state.token_start).copied();
+            let trigger = text.as_bytes().get(start).copied();
             let replacement = if trigger == Some(b'#') {
                 // #search result: "file:line: content" -> @file:line
                 let file_line = value.split(": ").next().unwrap_or(&value);
@@ -27,14 +27,9 @@ impl<'a> Repl<'a> {
             } else {
                 format!("@{value} ")
             };
-            let new_text = format!(
-                "{}{}{}",
-                &text[..state.token_start],
-                replacement,
-                &text[token_end..]
-            );
+            let new_text = format!("{}{}{}", &text[..start], replacement, &text[token_end..]);
             self.textarea.set_text(&new_text);
-            let new_cursor = state.token_start + replacement.len();
+            let new_cursor = start + replacement.len();
             self.textarea.set_cursor_byte_offset(new_cursor);
         } else if let Some(start) = self.argument_start.take() {
             let start = start.min(text.len());
@@ -56,9 +51,7 @@ impl<'a> Repl<'a> {
         self.prune_removed_tokens();
         // Shell commands get no slash command or file completion.
         if self.shell_mode {
-            self.dropdown = None;
-            self.mention = None;
-            self.argument_start = None;
+            self.clear_completion();
             return;
         }
         let text = self.textarea.text();
@@ -66,16 +59,16 @@ impl<'a> Repl<'a> {
 
         // --- @mention file completion (takes priority), then #content search ---
         if let Some(provider) = self.config.mention_provider.clone()
-            && let Some(state) =
-                detect_mention(&text, cursor).or_else(|| detect_content_search(&text, cursor))
+            && let Some(start) =
+                detect_token(&text, cursor, '@').or_else(|| detect_token(&text, cursor, '#'))
         {
-            let query = &text[state.token_start + 1..state.cursor.min(text.len())];
-            let candidates = match text.as_bytes()[state.token_start] {
+            let query = &text[start + 1..cursor];
+            let candidates = match text.as_bytes()[start] {
                 b'@' => provider.complete(query),
                 _ if query.len() >= 3 => provider.search_content(query),
                 _ => Vec::new(),
             };
-            self.mention = (!candidates.is_empty()).then_some(state);
+            self.mention = (!candidates.is_empty()).then_some(start);
             self.show_candidates(candidates);
             return;
         }
@@ -144,97 +137,54 @@ impl<'a> Repl<'a> {
         }
     }
 
-    /// Refresh the dim ghost-text suffix and input block title based on the
-    /// current input. When the first line starts with `/`, matches it against
-    /// [`available_commands`](super::ReplConfig::available_commands) and shows the
-    /// remaining name + args hint as a ghost suffix, with the command
-    /// description in the block title. Clears the suffix otherwise.
+    pub(super) fn clear_completion(&mut self) {
+        self.dropdown = None;
+        self.mention = None;
+        self.argument_start = None;
+    }
+
+    /// Refresh the dim ghost-text suffix based on the current input.
     fn update_command_hint(&mut self) {
-        let first = self.textarea.lines().first().cloned().unwrap_or_default();
-        let multi_line = self.textarea.lines().len() > 1;
+        let hint = self.command_hint().unwrap_or_default();
+        self.textarea.set_ghost_suffix(&hint);
+    }
 
-        let Some(rest) = first.strip_prefix('/') else {
-            self.textarea.set_ghost_suffix("");
-            return;
+    /// The rest of the command name and its args hint, for a single line that
+    /// starts one of [`available_commands`](super::ReplConfig::available_commands).
+    fn command_hint(&self) -> Option<String> {
+        let [line] = self.textarea.lines() else {
+            return None;
         };
-
-        let (name, after_name) = match rest.split_once(' ') {
-            Some((n, a)) => (n, Some(a)),
-            None => (rest, None),
+        let (typed, argument) = match line.split_once(' ') {
+            Some((typed, argument)) => (typed, Some(argument)),
+            None => (line.as_str(), None),
         };
-
-        let matched = self
-            .config
-            .available_commands
-            .iter()
-            .find(|c| c.name == format!("/{name}"))
-            .or_else(|| {
-                if name.is_empty() {
-                    None
-                } else {
-                    let prefix = format!("/{name}");
-                    self.config
-                        .available_commands
-                        .iter()
-                        .find(|c| c.name.starts_with(&prefix))
-                }
-            });
-
-        let Some(entry) = matched else {
-            self.textarea.set_ghost_suffix("");
-            return;
-        };
-
-        let full_name = &entry.name;
-        let args_hint = &entry.args_hint;
-
-        // Ghost text: remaining name chars + args hint. Suppress on multi-line.
-        let ghost = if multi_line {
-            String::new()
-        } else if after_name.is_none() {
-            let remaining = &full_name[name.len() + 1..]; // +1 for '/'
-            match (remaining.is_empty(), args_hint.is_empty()) {
-                (true, true) => String::new(),
-                (true, false) => format!(" {args_hint}"),
-                (false, true) => remaining.to_string(),
-                (false, false) => format!("{remaining} {args_hint}"),
-            }
-        } else if after_name == Some("") && !args_hint.is_empty() {
-            args_hint.to_string()
-        } else {
-            String::new()
-        };
-        self.textarea.set_ghost_suffix(&ghost);
+        if !typed.starts_with('/') {
+            return None;
+        }
+        let commands = &self.config.available_commands;
+        let command = commands.iter().find(|c| c.name == typed).or_else(|| {
+            commands
+                .iter()
+                .find(|c| typed != "/" && c.name.starts_with(typed))
+        })?;
+        let args = &command.args_hint;
+        match argument {
+            None if args.is_empty() => Some(command.name[typed.len()..].to_owned()),
+            None => Some(format!("{} {args}", &command.name[typed.len()..])),
+            Some("") => Some(args.clone()),
+            Some(_) => None,
+        }
     }
 }
 
-/// `@mention` autocompletion state.
-#[derive(Clone, Debug)]
-pub(super) struct MentionState {
-    /// Byte offset in the full text where the `@` token begins.
-    token_start: usize,
-    /// Byte offset of the cursor when the mention was last evaluated.
-    cursor: usize,
-}
-
-// ---------------------------------------------------------------------------
-// @mention token detection (free function)
-
-/// Detect an `@mention` token ending at `cursor` in `text`.
+/// Detect a token that begins with `trigger` and ends at `cursor` in `text`.
 ///
-/// Returns the byte offset of the `@` if there is one at the start of the text
+/// Returns the byte offset of the trigger if it is at the start of the text
 /// or preceded by ASCII whitespace, with no whitespace between it and the
-/// cursor.  This keeps the mention "live" while the user types a path but
+/// cursor.  This keeps a mention "live" while the user types a path but
 /// dismisses it once they space away.
-fn detect_mention(text: &str, cursor: usize) -> Option<MentionState> {
-    detect_token(text, cursor, '@')
-}
-
-fn detect_content_search(text: &str, cursor: usize) -> Option<MentionState> {
-    detect_token(text, cursor, '#')
-}
-
-fn detect_token(text: &str, cursor: usize, trigger: char) -> Option<MentionState> {
+fn detect_token(text: &str, cursor: usize, trigger: char) -> Option<usize> {
     if cursor == 0 || cursor > text.len() {
         return None;
     }
@@ -246,10 +196,7 @@ fn detect_token(text: &str, cursor: usize, trigger: char) -> Option<MentionState
     if text[pos + 1..cursor].contains(char::is_whitespace) {
         return None;
     }
-    Some(MentionState {
-        token_start: pos,
-        cursor,
-    })
+    Some(pos)
 }
 
 #[cfg(test)]

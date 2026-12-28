@@ -5,12 +5,7 @@ use flashmind_types::{CreditBalance, CreditScope, CreditUnit};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
-use super::OpenRouterProvider;
-
-#[derive(Deserialize)]
-struct Envelope<T> {
-    data: T,
-}
+use super::{Envelope, OpenRouterProvider};
 
 #[derive(Deserialize)]
 struct Key {
@@ -121,33 +116,32 @@ impl OpenRouterProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use crate::test_server::serve;
 
-    async fn balance(responses: &[(&str, &str, &str)]) -> Result<CreditBalance> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        let base = format!("http://{}/api/v1/", listener.local_addr()?);
-        let server = async {
-            for (path, status, body) in responses {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    headers.push(socket.read_u8().await.unwrap());
-                }
-                let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-                assert!(headers.starts_with(&format!("get /api/v1/{path} http/1.1\r\n")));
-                assert!(headers.contains("authorization: bearer example-key\r\n"));
-                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-            }
-        };
+    async fn balance(responses: &[(&str, u16, &str)]) -> Result<CreditBalance> {
+        let replies = responses
+            .iter()
+            .map(|(_, status, body)| (*status, "application/json", body.to_string()));
+        let server = serve(replies.collect()).await;
+        let base = format!("{}/api/v1/", server.url);
         let provider = OpenRouterProvider::new("example-key".into());
-        let (result, ()) = tokio::join!(provider.fetch_credit_balance(&base), server);
+        let result = provider.fetch_credit_balance(&base).await;
+        for ((path, ..), sent) in responses.iter().zip(server.requests().await) {
+            assert!(
+                sent.headers
+                    .starts_with(&format!("get /api/v1/{path} http/1.1\r\n"))
+            );
+            assert!(
+                sent.headers
+                    .contains("authorization: bearer example-key\r\n")
+            );
+        }
         result
     }
 
     #[tokio::test]
     async fn recurring_limit_uses_remaining_instead_of_lifetime_usage() {
-        let result = balance(&[("key", "200 OK", r#"{"data":{"limit":10,"limit_remaining":7.123456,"usage":500,"limit_reset":"monthly"}}"#)]).await.unwrap();
+        let result = balance(&[("key", 200, r#"{"data":{"limit":10,"limit_remaining":7.123456,"usage":500,"limit_reset":"monthly"}}"#)]).await.unwrap();
         assert_eq!(result.scope, CreditScope::ApiKey);
         assert_eq!(result.remaining, Some(Decimal::new(7123456, 6)));
         assert_eq!(result.used, Some(Decimal::new(2876544, 6)));
@@ -160,14 +154,10 @@ mod tests {
         let result = balance(&[
             (
                 "key",
-                "200 OK",
+                200,
                 r#"{"data":{"limit":null,"limit_remaining":null,"usage":42}}"#,
             ),
-            (
-                "credits",
-                "403 Forbidden",
-                r#"{"error":{"message":"not permitted"}}"#,
-            ),
+            ("credits", 403, r#"{"error":{"message":"not permitted"}}"#),
         ])
         .await
         .unwrap();
@@ -181,12 +171,12 @@ mod tests {
         let result = balance(&[
             (
                 "key",
-                "200 OK",
+                200,
                 r#"{"data":{"limit":null,"usage":4.5,"is_management_key":false}}"#,
             ),
             (
                 "credits",
-                "200 OK",
+                200,
                 r#"{"data":{"total_credits":50,"total_usage":12.75}}"#,
             ),
         ])
@@ -202,10 +192,10 @@ mod tests {
     #[tokio::test]
     async fn an_inference_keys_zero_account_totals_do_not_claim_an_empty_balance() {
         let result = balance(&[
-            ("key", "200 OK", r#"{"data":{"usage":42}}"#),
+            ("key", 200, r#"{"data":{"usage":42}}"#),
             (
                 "credits",
-                "200 OK",
+                200,
                 r#"{"data":{"total_credits":0,"total_usage":0}}"#,
             ),
         ])
@@ -220,7 +210,7 @@ mod tests {
     async fn a_management_keys_explicit_zero_budget_takes_precedence_over_account_credits() {
         let result = balance(&[(
             "key",
-            "200 OK",
+            200,
             r#"{"data":{"is_management_key":true,"limit":0,"limit_remaining":0,"usage":42}}"#,
         )])
         .await
@@ -232,7 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn effective_budget_takes_precedence_over_key_limit() {
-        let result = balance(&[("key", "200 OK", r#"{"data":{"limit":100,"limit_remaining":90,"effective_budget":{"limit_usd":20,"remaining_usd":-0.5,"spend_usd":20.5,"reset_interval":"weekly"}}}"#)]).await.unwrap();
+        let result = balance(&[("key", 200, r#"{"data":{"limit":100,"limit_remaining":90,"effective_budget":{"limit_usd":20,"remaining_usd":-0.5,"spend_usd":20.5,"reset_interval":"weekly"}}}"#)]).await.unwrap();
         assert_eq!(result.scope, CreditScope::Budget);
         assert_eq!(result.remaining, Some(Decimal::new(-5, 1)));
         assert_eq!(result.total, Some(Decimal::from(20)));
@@ -241,10 +231,10 @@ mod tests {
     #[tokio::test]
     async fn management_key_can_read_account_credits() {
         let result = balance(&[
-            ("key", "200 OK", r#"{"data":{"is_management_key":true}}"#),
+            ("key", 200, r#"{"data":{"is_management_key":true}}"#),
             (
                 "credits",
-                "200 OK",
+                200,
                 r#"{"data":{"total_credits":100.5,"total_usage":25.75}}"#,
             ),
         ])
@@ -257,12 +247,12 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_or_denied_balance_is_an_error_without_response_body() {
-        let error = balance(&[("key", "403 Forbidden", "example-sensitive-body")])
+        let error = balance(&[("key", 403, "example-sensitive-body")])
             .await
             .unwrap_err();
         assert!(!error.to_string().contains("example-sensitive-body"));
         assert!(
-            balance(&[("key", "200 OK", r#"{"data":{"limit":"invalid"}}"#)])
+            balance(&[("key", 200, r#"{"data":{"limit":"invalid"}}"#)])
                 .await
                 .is_err()
         );

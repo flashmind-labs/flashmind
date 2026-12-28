@@ -502,47 +502,14 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
-    #[test]
-    fn twilio_list_messages_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::ListMessagesArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::ListMessagesArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
 
     #[test]
-    fn twilio_get_message_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"sid": "sample"});
-        assert!(serde_json::from_value::<super::GetMessageArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::GetMessageArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn twilio_send_sms_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"to": "sample", "body": "sample"});
-        assert!(serde_json::from_value::<super::SendSmsArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SendSmsArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
-    }
-
-    #[test]
-    fn twilio_send_whatsapp_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"to": "sample", "body": "sample"});
-        assert!(serde_json::from_value::<super::SendWhatsappArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SendWhatsappArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<ListMessagesArgs>(json!({}));
+        assert_rejects_unknown::<GetMessageArgs>(json!({"sid": "sample"}));
+        assert_rejects_unknown::<SendSmsArgs>(json!({"to": "sample", "body": "sample"}));
+        assert_rejects_unknown::<SendWhatsappArgs>(json!({"to": "sample", "body": "sample"}));
     }
 }

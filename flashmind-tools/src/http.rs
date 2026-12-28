@@ -443,20 +443,14 @@ impl Tool for HttpRequestTool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn http_request_args_rejects_unknown_fields() {
-        let error =
-            serde_json::from_value::<HttpRequestArgs>(json!({"unexpected_parameter": true}))
-                .err()
-                .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown field `unexpected_parameter`")
+        crate::tests::assert_rejects_unknown::<HttpRequestArgs>(
+            json!({"url": "https://example.com"}),
         );
     }
-
-    use super::*;
 
     #[test]
     fn test_tool_name() {

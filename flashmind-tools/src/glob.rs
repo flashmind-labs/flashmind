@@ -81,15 +81,13 @@ impl Tool for GlobTool {
         // Run glob in spawn_blocking and race it against cancellation. The OS
         // thread can't be aborted from the outside, so we share an AtomicBool
         // and check it between entries.
-        let base_clone = base.clone();
-        let pattern_clone = full_pattern.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_inner = cancelled.clone();
         let cancel_token = ctx.cancel_token().clone();
 
         let glob_handle = tokio::task::spawn_blocking(move || {
             let mut results: Vec<String> = Vec::new();
-            let entries = glob::glob(&pattern_clone).map_err(|e| e.to_string())?;
+            let entries = glob::glob(&full_pattern).map_err(|e| e.to_string())?;
 
             for entry in entries.flatten() {
                 if cancelled_inner.load(Ordering::Relaxed) {
@@ -97,7 +95,7 @@ impl Tool for GlobTool {
                 }
                 if entry.is_file() {
                     let rel_path = entry
-                        .strip_prefix(&base_clone)
+                        .strip_prefix(&base)
                         .unwrap_or(&entry)
                         .to_string_lossy()
                         .to_string();

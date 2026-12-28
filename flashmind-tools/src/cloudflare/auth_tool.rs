@@ -19,8 +19,8 @@ use flashmind_types::tool::{ToolContext, ToolResult};
 
 use super::CloudflareConfig;
 use super::types::TokenVerifyResult;
-use crate::builder::PendingTools;
 use crate::oauth;
+use crate::tool_sync::PendingTools;
 
 // ---------------------------------------------------------------------------
 // Tool
@@ -134,60 +134,22 @@ impl Tool for CloudflareAuthTool {
 
 impl CloudflareAuthTool {
     fn register_service_tools(&self) -> Result<()> {
-        use super::CloudflareClient;
-        use super::tools::*;
-
         let cached = oauth::load_token(&self.config.token_path)?
             .ok_or_else(|| anyhow::anyhow!("token was just saved but could not be loaded"))?;
-        let client = Arc::new(CloudflareClient::new(cached.access_token)?);
-        let readonly = self.readonly;
-
-        let mut tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(CloudflareListZonesTool {
-                client: client.clone(),
-            }),
-            Arc::new(CloudflareListDnsRecordsTool {
-                client: client.clone(),
-            }),
-            Arc::new(CloudflareGetDnsRecordTool {
-                client: client.clone(),
-            }),
-            Arc::new(CloudflareListWorkerRoutesTool {
-                client: client.clone(),
-            }),
-        ];
-
-        if !readonly {
-            tools.push(Arc::new(CloudflareCreateDnsRecordTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(CloudflareUpdateDnsRecordTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(CloudflareDeleteDnsRecordTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(CloudflarePurgeCacheTool {
-                client: client.clone(),
-            }));
-        }
-
-        let mut pending = self.pending_tools.lock().unwrap();
-        pending.extend(tools);
+        let client = Arc::new(super::CloudflareClient::new(cached.access_token)?);
+        let tools = super::tools::service_tools(client, self.readonly);
+        self.pending_tools.lock().unwrap().extend(tools);
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod parameter_regression_tests {
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
+
     #[test]
-    fn cloudflare_auth_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({});
-        assert!(serde_json::from_value::<super::AuthArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::AuthArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<AuthArgs>(json!({}));
     }
 }

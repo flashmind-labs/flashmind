@@ -112,10 +112,3 @@ pub fn register_sqlite_vec() {
         )));
     });
 }
-
-#[cfg(all(test, feature = "sqlite"))]
-pub mod test_util {
-    pub fn register_sqlite_vec() {
-        crate::register_sqlite_vec();
-    }
-}

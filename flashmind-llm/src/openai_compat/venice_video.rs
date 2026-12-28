@@ -129,18 +129,19 @@ pub(crate) fn generate(
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
     use super::*;
+    use crate::test_server::{files, serve};
     use flashmind_types::FrameImage;
     use futures_util::StreamExt;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn queues_and_retrieves_video_without_repeating_generation() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let queued = r#"{"model":"example-model","queue_id":"example-job"}"#;
+        let server = serve(vec![
+            (200, "application/json", queued.into()),
+            (200, "video/mp4", "video-data".into()),
+        ])
+        .await;
         let client = reqwest::Client::new();
         let request = VideoGenRequest {
             model: "example-model".into(),
@@ -156,56 +157,22 @@ mod tests {
             input_references: vec![],
             video_references: vec![],
         };
-        let server = async {
-            for (path, response_type, response) in [
-                (
-                    "/queue",
-                    "application/json",
-                    r#"{"model":"example-model","queue_id":"example-job"}"#,
-                ),
-                ("/retrieve", "video/mp4", "video-data"),
-            ] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut headers = Vec::new();
-                while !headers.ends_with(b"\r\n\r\n") {
-                    headers.push(socket.read_u8().await.unwrap());
-                }
-                let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
-                assert!(headers.starts_with(&format!("post {path} http/1.1")));
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| line.strip_prefix("content-length: "))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                let mut body = vec![0; length];
-                socket.read_exact(&mut body).await.unwrap();
-                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                if path == "/queue" {
-                    assert_eq!(body["duration"], "5s");
-                    assert_eq!(body["aspect_ratio"], "3:4");
-                    assert_eq!(body["image_url"], "https://example.com/image.png");
-                } else {
-                    assert_eq!(body["queue_id"], "example-job");
-                }
-                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {response_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
-            }
-        };
-        let (events, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                generate(
-                    client.post(format!("{base}/queue")),
-                    client.post(format!("{base}/retrieve")),
-                    request,
-                    Default::default(),
-                )
-                .collect::<Vec<_>>(),
-                server
-            )
-        })
-        .await
-        .expect("The local endpoint should complete the request.");
-        let events: Vec<_> = events.into_iter().collect::<Result<_, _>>().unwrap();
-        assert!(events.iter().any(|event| matches!(event, StreamEvent::FileAttachment { data, .. } if data == b"video-data")));
+        let events: Vec<_> = generate(
+            client.post(format!("{}/queue", server.url)),
+            client.post(format!("{}/retrieve", server.url)),
+            request,
+            Default::default(),
+        )
+        .collect()
+        .await;
+        let sent = server.requests().await;
+        assert!(sent[0].headers.starts_with("post /queue http/1.1"));
+        assert_eq!(sent[0].body["duration"], "5s");
+        assert_eq!(sent[0].body["aspect_ratio"], "3:4");
+        assert_eq!(sent[0].body["image_url"], "https://example.com/image.png");
+        assert!(sent[1].headers.starts_with("post /retrieve http/1.1"));
+        assert_eq!(sent[1].body["queue_id"], "example-job");
+        assert!(events.iter().all(Result::is_ok));
+        assert_eq!(files(&events), [("video/mp4", b"video-data".as_slice())]);
     }
 }

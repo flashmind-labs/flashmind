@@ -73,34 +73,11 @@ fn search_result_to_entry(r: MemorySearchResult) -> MemoryEntry {
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
-    use crate::embeddings::EmbeddingProvider;
-    use crate::error::Result;
-    use async_trait::async_trait;
+    use crate::store::tests::{ConstantEmbedder, sqlite_store};
     use std::sync::Arc;
 
-    struct ConstantEmbedder;
-
-    #[async_trait]
-    impl EmbeddingProvider for ConstantEmbedder {
-        async fn embed(&self, _text: &str) -> Result<Vec<f32>> {
-            Ok(vec![1.0; 64])
-        }
-        fn dimensions(&self) -> usize {
-            64
-        }
-        fn name(&self) -> &str {
-            "constant"
-        }
-    }
-
     async fn test_memory() -> MemoryStore {
-        crate::test_util::register_sqlite_vec();
-        let dir = tempfile::TempDir::new().unwrap();
-        let db_path = dir.path().join("test.db");
-        let embedder: Arc<dyn EmbeddingProvider> = Arc::new(ConstantEmbedder);
-        let store = MemoryStore::connect(&db_path, embedder).await.unwrap();
-        std::mem::forget(dir);
-        store
+        sqlite_store(Arc::new(ConstantEmbedder)).await
     }
 
     #[tokio::test]

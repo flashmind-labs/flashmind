@@ -259,14 +259,13 @@ mod tests {
 
 #[cfg(test)]
 mod parameter_regression_tests {
+    use super::*;
+    use crate::tests::assert_rejects_unknown;
+
     #[test]
-    fn smtp_send_email_rejects_unknown_parameters() {
-        let mut args = serde_json::json!({"to": "sample", "subject": "sample", "body": "sample"});
-        assert!(serde_json::from_value::<super::SendEmailArgs>(args.clone()).is_ok());
-        args["unexpected_parameter"] = serde_json::json!(true);
-        let error = serde_json::from_value::<super::SendEmailArgs>(args)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("unknown field"), "{error}");
+    fn args_reject_unknown_parameters() {
+        assert_rejects_unknown::<SendEmailArgs>(
+            json!({"to": "sample", "subject": "sample", "body": "sample"}),
+        );
     }
 }

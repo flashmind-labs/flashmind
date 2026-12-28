@@ -60,14 +60,14 @@ impl<'a> Repl<'a> {
         if key.code == KeyCode::Char('t') && key.modifiers.contains(KeyModifiers::CONTROL) {
             let expand = !self.renderer.expand_reasoning();
             if let Err(error) = self.set_expand_reasoning(expand) {
-                self.toast = Some((format!("Toggle failed: {error}"), self.tick));
+                self.show_toast(format!("Toggle failed: {error}"));
             }
             return KeyAction::Redraw;
         }
         if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
             let expand = !self.renderer.expand_tools();
             if let Err(error) = self.set_expand_tools(expand) {
-                self.toast = Some((format!("Toggle failed: {error}"), self.tick));
+                self.show_toast(format!("Toggle failed: {error}"));
             }
             return KeyAction::Redraw;
         }
@@ -131,13 +131,9 @@ impl<'a> Repl<'a> {
         }
         // Reverse-i-search mode
         if self.reverse_search.is_some() {
-            match key {
+            match (key.code, key.modifiers) {
                 // Ctrl+R — cycle to next match
-                event::KeyEvent {
-                    code: KeyCode::Char('r'),
-                    modifiers: KeyModifiers::CONTROL,
-                    ..
-                } => {
+                (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
                     let can_advance = self
                         .reverse_search
                         .as_ref()
@@ -149,31 +145,18 @@ impl<'a> Repl<'a> {
                     return KeyAction::Redraw;
                 }
                 // Enter — accept match
-                event::KeyEvent {
-                    code: KeyCode::Enter,
-                    ..
-                } => {
+                (KeyCode::Enter, _) => {
                     self.reverse_search = None;
                     return KeyAction::Redraw;
                 }
                 // Esc / Ctrl+C — cancel, restore draft
-                event::KeyEvent {
-                    code: KeyCode::Esc, ..
-                }
-                | event::KeyEvent {
-                    code: KeyCode::Char('c'),
-                    modifiers: KeyModifiers::CONTROL,
-                    ..
-                } => {
+                (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                     self.reverse_search = None;
                     self.set_input_text(&self.history_draft.clone());
                     return KeyAction::Redraw;
                 }
                 // Backspace — shrink query
-                event::KeyEvent {
-                    code: KeyCode::Backspace,
-                    ..
-                } => {
+                (KeyCode::Backspace, _) => {
                     if let Some((ref mut query, ref mut skip)) = self.reverse_search {
                         query.pop();
                         *skip = 0;
@@ -182,11 +165,9 @@ impl<'a> Repl<'a> {
                     return KeyAction::Redraw;
                 }
                 // Printable char — extend query
-                event::KeyEvent {
-                    code: KeyCode::Char(ch),
-                    modifiers,
-                    ..
-                } if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                (KeyCode::Char(ch), modifiers)
+                    if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
                     if let Some((ref mut query, ref mut skip)) = self.reverse_search {
                         query.push(ch);
                         *skip = 0;
@@ -204,23 +185,15 @@ impl<'a> Repl<'a> {
         if let Some(action) = self.shell_mode_key(key) {
             return action;
         }
-        match key {
-            event::KeyEvent {
-                code: KeyCode::Char('b'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } if self.foreground_command.is_some() => KeyAction::BackgroundCommand,
-            event::KeyEvent {
-                code: KeyCode::Char('g'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } if self.subagent_source.is_some() => KeyAction::OpenSubagents,
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('b'), KeyModifiers::CONTROL) if self.foreground_command.is_some() => {
+                KeyAction::BackgroundCommand
+            }
+            (KeyCode::Char('g'), KeyModifiers::CONTROL) if self.subagent_source.is_some() => {
+                KeyAction::OpenSubagents
+            }
             // Ctrl+R — enter reverse search
-            event::KeyEvent {
-                code: KeyCode::Char('r'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } if !self.history.is_empty() => {
+            (KeyCode::Char('r'), KeyModifiers::CONTROL) if !self.history.is_empty() => {
                 self.history_draft = self.input_text();
                 self.reverse_search = Some((String::new(), 0));
                 self.apply_reverse_search();
@@ -228,27 +201,19 @@ impl<'a> Repl<'a> {
             }
 
             // Ctrl+D on empty — quit
-            event::KeyEvent {
-                code: KeyCode::Char('d'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } if self.textarea.is_empty() => KeyAction::Quit,
+            (KeyCode::Char('d'), KeyModifiers::CONTROL) if self.textarea.is_empty() => {
+                KeyAction::Quit
+            }
 
             // Ctrl+C clears the draft before interrupting.
-            event::KeyEvent {
-                code: KeyCode::Char('c'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 if !self.textarea.is_empty() || self.shell_mode {
                     self.textarea.clear();
                     self.prune_removed_tokens();
                     self.shell_mode = false;
                     self.history_index = None;
                     self.history_draft.clear();
-                    self.dropdown = None;
-                    self.mention = None;
-                    self.argument_start = None;
+                    self.clear_completion();
                     KeyAction::Redraw
                 } else {
                     KeyAction::Interrupt
@@ -256,11 +221,7 @@ impl<'a> Repl<'a> {
             }
 
             // Enter
-            event::KeyEvent {
-                code: KeyCode::Enter,
-                modifiers,
-                ..
-            } => {
+            (KeyCode::Enter, modifiers) => {
                 // Accept dropdown selection. An accepted argument completes
                 // the command, so it submits straight away.
                 if !modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) {
@@ -290,16 +251,12 @@ impl<'a> Repl<'a> {
                     append_history(path, &text);
                 }
                 self.textarea.clear();
-                self.dropdown = None;
-                self.mention = None;
-                self.argument_start = None;
+                self.clear_completion();
                 KeyAction::Submit { text, images }
             }
 
             // Tab — accept dropdown (slash command or @mention)
-            event::KeyEvent {
-                code: KeyCode::Tab, ..
-            } => {
+            (KeyCode::Tab, _) => {
                 if self.accept_dropdown() {
                     KeyAction::Redraw
                 } else {
@@ -308,13 +265,9 @@ impl<'a> Repl<'a> {
             }
 
             // Esc dismisses the dropdown, follows latest, or signals escape.
-            event::KeyEvent {
-                code: KeyCode::Esc, ..
-            } => {
+            (KeyCode::Esc, _) => {
                 if self.dropdown.is_some() {
-                    self.dropdown = None;
-                    self.mention = None;
-                    self.argument_start = None;
+                    self.clear_completion();
                     KeyAction::Redraw
                 } else if !self.transcript_scroll.following {
                     self.transcript_scroll.latest();
@@ -325,11 +278,7 @@ impl<'a> Repl<'a> {
             }
 
             // Up — dropdown nav / history / textarea
-            event::KeyEvent {
-                code: KeyCode::Up,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
+            (KeyCode::Up, KeyModifiers::NONE) => {
                 if let Some(ref mut dropdown) = self.dropdown
                     && !dropdown.is_empty()
                 {
@@ -340,10 +289,7 @@ impl<'a> Repl<'a> {
                     && !self.shell_mode
                     && let Some((text, images)) = self.pending_inputs.pop_back()
                 {
-                    let labels = (1..=images.len())
-                        .map(|index| format!("[image #{index}]"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let labels = image_labels(images.len());
                     let text = if images.is_empty() {
                         text.as_str()
                     } else {
@@ -367,19 +313,15 @@ impl<'a> Repl<'a> {
                     return KeyAction::Redraw;
                 }
                 if self.textarea.cursor().0 == 0 && !self.history.is_empty() {
-                    match self.history_index {
+                    let index = match self.history_index {
                         None => {
                             self.history_draft = self.input_text();
-                            let idx = self.history.len() - 1;
-                            self.history_index = Some(idx);
-                            self.set_input_text(&self.history[idx].clone());
+                            Some(self.history.len() - 1)
                         }
-                        Some(idx) if idx > 0 => {
-                            let new_idx = idx - 1;
-                            self.history_index = Some(new_idx);
-                            self.set_input_text(&self.history[new_idx].clone());
-                        }
-                        _ => {}
+                        Some(index) => index.checked_sub(1),
+                    };
+                    if let Some(index) = index {
+                        self.recall_history(index);
                     }
                 } else {
                     self.textarea.input(key);
@@ -388,11 +330,7 @@ impl<'a> Repl<'a> {
             }
 
             // Down — dropdown nav / history / textarea
-            event::KeyEvent {
-                code: KeyCode::Down,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
+            (KeyCode::Down, KeyModifiers::NONE) => {
                 if let Some(ref mut dropdown) = self.dropdown
                     && !dropdown.is_empty()
                 {
@@ -404,9 +342,7 @@ impl<'a> Repl<'a> {
                         self.history_index = None;
                         self.set_input_text(&self.history_draft.clone());
                     } else {
-                        let new_idx = idx + 1;
-                        self.history_index = Some(new_idx);
-                        self.set_input_text(&self.history[new_idx].clone());
+                        self.recall_history(idx + 1);
                     }
                 } else {
                     self.textarea.input(key);
@@ -415,18 +351,10 @@ impl<'a> Repl<'a> {
             }
 
             // Ctrl+L — clear screen
-            event::KeyEvent {
-                code: KeyCode::Char('l'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => KeyAction::ClearScreen,
+            (KeyCode::Char('l'), KeyModifiers::CONTROL) => KeyAction::ClearScreen,
 
             // Ctrl+V — paste image (or fall through to textarea for text paste)
-            event::KeyEvent {
-                code: KeyCode::Char('v'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
                 if let Some(img) = grab_clipboard_image() {
                     let id = self.textarea.insert_image_token();
                     self.pasted_images.insert(id, img);
@@ -438,11 +366,7 @@ impl<'a> Repl<'a> {
             }
 
             // Ctrl+S — stash current input
-            event::KeyEvent {
-                code: KeyCode::Char('s'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            (KeyCode::Char('s'), KeyModifiers::CONTROL) => {
                 let text = self.textarea.text();
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
@@ -450,27 +374,23 @@ impl<'a> Repl<'a> {
                     self.textarea.clear();
                     self.prune_removed_tokens();
                     let n = self.stash.len();
-                    self.toast = Some((format!("Stashed {n}"), self.tick));
+                    self.show_toast(format!("Stashed {n}"));
                 }
                 self.update_autocomplete();
                 KeyAction::Redraw
             }
 
             // Ctrl+P — pop stashed input into the textarea
-            event::KeyEvent {
-                code: KeyCode::Char('p'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
                 match self.stash.pop() {
                     Some(text) => {
                         let remaining = self.stash.len();
                         self.textarea.set_text(&text);
                         self.prune_removed_tokens();
-                        self.toast = Some((format!("Popped ({remaining} left)"), self.tick));
+                        self.show_toast(format!("Popped ({remaining} left)"));
                     }
                     None => {
-                        self.toast = Some(("stash empty".to_string(), self.tick));
+                        self.show_toast("stash empty");
                     }
                 }
                 self.update_autocomplete();
@@ -478,20 +398,15 @@ impl<'a> Repl<'a> {
             }
 
             // Ctrl+K — copy textarea contents to the system clipboard
-            event::KeyEvent {
-                code: KeyCode::Char('k'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
                 let text = self.textarea.text();
                 if !text.is_empty() {
                     match copy_to_clipboard(&text) {
                         Ok(()) => {
-                            self.toast =
-                                Some((format!("Copied {} chars", text.chars().count()), self.tick));
+                            self.show_toast(format!("Copied {} chars", text.chars().count()));
                         }
                         Err(e) => {
-                            self.toast = Some((format!("Copy failed: {e}"), self.tick));
+                            self.show_toast(format!("Copy failed: {e}"));
                         }
                     }
                 }
@@ -499,23 +414,24 @@ impl<'a> Repl<'a> {
             }
 
             // Ctrl+J — insert newline
-            event::KeyEvent {
-                code: KeyCode::Char('j'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
                 self.textarea.insert_newline();
                 self.update_autocomplete();
                 KeyAction::Redraw
             }
 
             // Everything else — textarea
-            other => {
-                self.textarea.input(other);
+            _ => {
+                self.textarea.input(key);
                 self.update_autocomplete();
                 KeyAction::Redraw
             }
         }
+    }
+
+    fn recall_history(&mut self, index: usize) {
+        self.history_index = Some(index);
+        self.set_input_text(&self.history[index].clone());
     }
 
     /// Find the nth history entry (searching backwards) containing `query`.
@@ -546,9 +462,7 @@ impl<'a> Repl<'a> {
                 || key.code == KeyCode::Backspace && self.textarea.is_empty());
         if entering && self.textarea.is_empty() || leaving {
             self.shell_mode = !self.shell_mode;
-            self.dropdown = None;
-            self.mention = None;
-            self.argument_start = None;
+            self.clear_completion();
             return Some(KeyAction::Redraw);
         }
         None
@@ -641,10 +555,7 @@ impl<'a> Repl<'a> {
         let labeled = if images.is_empty() {
             cleaned
         } else {
-            let tags: Vec<String> = (1..=images.len())
-                .map(|i| format!("[image #{i}]"))
-                .collect();
-            let suffix = tags.join(" ");
+            let suffix = image_labels(images.len());
             if cleaned.is_empty() {
                 suffix
             } else {
@@ -688,6 +599,13 @@ impl<'a> Repl<'a> {
         }
         self.prune_removed_tokens();
     }
+}
+
+fn image_labels(count: usize) -> String {
+    (1..=count)
+        .map(|index| format!("[image #{index}]"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Fence text between the first two triple-newline boundaries.
@@ -804,6 +722,15 @@ fn compact_history(path: &Path) {
 
 // ---------------------------------------------------------------------------
 // Clipboard helpers
+
+impl Repl<'_> {
+    pub(super) fn copy_selected(&mut self, text: &str) {
+        match copy_to_clipboard(text) {
+            Ok(()) => self.show_toast("Copied selection"),
+            Err(error) => self.show_toast(format!("Copy failed: {error}")),
+        }
+    }
+}
 
 /// Copy text to the system clipboard. Returns an error message on failure.
 ///

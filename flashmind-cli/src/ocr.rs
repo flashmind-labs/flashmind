@@ -10,6 +10,7 @@ use tokio::io::AsyncReadExt;
 use url::Url;
 
 use crate::config::Config;
+use crate::media::extension;
 
 const MAX_DOCUMENT_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -76,12 +77,12 @@ async fn document(input: &str, image: bool) -> Result<OcrDocument> {
         );
         let is_image = image
             || matches!(
-                extension(url.path()).as_deref(),
+                extension(Path::new(url.path())).as_deref(),
                 Some("png" | "jpg" | "jpeg" | "webp")
             );
         (url.to_string(), is_image)
     } else {
-        let mime = match extension(input).as_deref() {
+        let mime = match extension(Path::new(input)).as_deref() {
             Some("pdf") => "application/pdf",
             Some("png") => "image/png",
             Some("jpg" | "jpeg") => "image/jpeg",
@@ -112,13 +113,6 @@ async fn document(input: &str, image: bool) -> Result<OcrDocument> {
             document_url: value,
         }
     })
-}
-
-fn extension(path: &str) -> Option<String> {
-    Path::new(path)
-        .extension()?
-        .to_str()
-        .map(str::to_ascii_lowercase)
 }
 
 #[cfg(test)]

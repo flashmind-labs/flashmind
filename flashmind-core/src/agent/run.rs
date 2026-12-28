@@ -287,14 +287,13 @@ impl AgentRun {
                         return;
                     }
                     Phase::Compact { reason, finish } => {
-                        let (model, provider) = agent.compaction_model_and_provider();
                         let tokens = match reason {
                             CompactionReason::ContextThreshold(tokens) => tokens,
                             CompactionReason::OutputLength => agent.context_window,
                         };
                         let stream = crate::compaction::try_compact(
                             conversation, tokens, agent.context_window,
-                            agent.keep_recent_tokens, &*provider, &model,
+                            agent.keep_recent_tokens, agent.provider(), &agent.llm().model,
                         );
                         use futures_util::StreamExt;
                         let stream = stream.take_until(cancel.cancelled());
@@ -342,17 +341,19 @@ impl AgentRun {
         }
     }
 
+    /// Append the reminders that are due. Earlier copies stay where they are:
+    /// removing one would edit history the provider already cached.
     fn refresh_reminders(&mut self, agent: &Agent, conversation: &mut Conversation) {
         if self.tool_rounds >= 10
             && let Some(reminder) = &agent.periodic_reminder
         {
-            conversation.refresh_periodic_reminder(reminder);
+            conversation.add(ConversationEntry::reminder(reminder));
             self.tool_rounds = 0;
         }
         if self.last_update.elapsed() >= Duration::from_secs(300)
             && let Some(reminder) = &agent.user_update_reminder
         {
-            conversation.refresh_periodic_reminder(reminder);
+            conversation.add(ConversationEntry::reminder(reminder));
             self.last_update = AsyncInstant::now();
         }
     }

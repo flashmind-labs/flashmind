@@ -493,11 +493,7 @@ mod tests {
             .start(
                 &mut conversation,
                 CancellationToken::new(),
-                AgentInput::User {
-                    content: "go".into(),
-                    context: None,
-                    parts: None,
-                },
+                AgentInput::user("go"),
                 None,
             )
             .collect()

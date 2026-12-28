@@ -121,6 +121,7 @@ pub fn build_openai_compat_request(
         .modalities
         .contains(&flashmind_types::Modality::Image);
 
+    let extended = !config.strip_extended_sampling;
     let sampling = if has_image_output {
         ApiSamplingParams::default()
     } else {
@@ -128,59 +129,31 @@ pub fn build_openai_compat_request(
             temperature: request.sampling.temperature,
             max_tokens: request.max_tokens,
             top_p: request.sampling.top_p,
-            top_k: if config.strip_extended_sampling {
-                None
-            } else {
-                request.sampling.top_k
-            },
-            min_p: if config.strip_extended_sampling {
-                None
-            } else {
-                request.sampling.min_p
-            },
-            presence_penalty: if config.strip_presence_penalty {
-                None
-            } else {
-                request.sampling.presence_penalty
-            },
-            repetition_penalty: if config.strip_extended_sampling {
-                None
-            } else {
-                request.sampling.repetition_penalty
-            },
+            top_k: request.sampling.top_k.filter(|_| extended),
+            min_p: request.sampling.min_p.filter(|_| extended),
+            presence_penalty: request
+                .sampling
+                .presence_penalty
+                .filter(|_| !config.strip_presence_penalty),
+            repetition_penalty: request.sampling.repetition_penalty.filter(|_| extended),
         }
     };
 
     let api_request = OpenAiCompatRequest {
         model: request.model.name().to_string(),
         messages,
-        tool_choice: if tools.is_empty() {
-            None
-        } else {
-            Some("auto".into())
-        },
+        tool_choice: (!tools.is_empty()).then(|| "auto".into()),
         tools,
         sampling,
         stream: true,
         stream_options: StreamOptions::default(),
-        skip_special_tokens: if include_special_tokens && !has_image_output {
-            Some(false)
-        } else {
-            None
-        },
+        skip_special_tokens: (include_special_tokens && !has_image_output).then_some(false),
         chat_template_kwargs: ChatTemplateKwargs {
-            enable_thinking: if has_image_output {
-                false
-            } else {
-                reasoning_on
-            },
+            enable_thinking: reasoning_on && !has_image_output,
         },
         parallel_tool_calls: !has_image_output,
-        modalities: if request.modalities.is_empty() {
-            None
-        } else {
-            Some(request.modalities.iter().map(ToString::to_string).collect())
-        },
+        modalities: (!request.modalities.is_empty())
+            .then(|| request.modalities.iter().map(ToString::to_string).collect()),
         audio: request.audio_config.as_ref().map(|c| ApiAudioConfig {
             voice: c.voice.clone(),
             format: c.format.to_string(),

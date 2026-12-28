@@ -51,6 +51,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Widget};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// A multi-line text input widget with word-aware cursor navigation and line wrapping.
 ///
@@ -266,6 +267,15 @@ impl<'a> TextArea<'a> {
         removed_ids
     }
 
+    /// Delete a range of the cursor line, or the whole tokens it touches.
+    fn delete_range(&mut self, start: usize, end: usize) {
+        let hits = self.overlapping_tokens(self.cursor.0, start, end);
+        if self.remove_tokens(hits).is_empty() {
+            self.lines[self.cursor.0].drain(start..end);
+            self.cursor.1 = start;
+        }
+    }
+
     /// Return the IDs of all active atomic tokens.
     pub fn atomic_token_ids(&self) -> Vec<usize> {
         self.atomic_tokens.iter().map(|t| t.id).collect()
@@ -368,13 +378,11 @@ impl<'a> TextArea<'a> {
     ///
     /// [`drain_removed_token_ids`]: TextArea::drain_removed_token_ids
     pub fn set_text(&mut self, text: &str) {
-        self.record_all_removed();
-        self.atomic_tokens.clear();
+        self.drop_tokens();
         self.ghost_suffix.clear();
         // `split` always yields at least one item, so `lines` is never empty.
         self.lines = text.split('\n').map(String::from).collect();
-        self.cursor.0 = self.lines.len() - 1;
-        self.cursor.1 = self.lines[self.cursor.0].len();
+        self.move_cursor_to_end();
         self.scroll = 0;
     }
 
@@ -386,34 +394,24 @@ impl<'a> TextArea<'a> {
     /// Replace text while keeping the cursor at its current byte position,
     /// clamped to the new content bounds.  All atomic tokens are dropped.
     pub fn set_text_preserve_cursor(&mut self, text: &str) {
-        self.record_all_removed();
-        self.atomic_tokens.clear();
+        self.drop_tokens();
         self.ghost_suffix.clear();
         let (row, col) = self.cursor;
         self.lines = text.split('\n').map(String::from).collect();
         self.cursor.0 = row.min(self.lines.len() - 1);
-        self.cursor.1 = col.min(self.lines[self.cursor.0].len());
-        while self.cursor.1 > 0 && !self.lines[self.cursor.0].is_char_boundary(self.cursor.1) {
-            self.cursor.1 -= 1;
-        }
+        self.cursor.1 = self.lines[self.cursor.0].floor_char_boundary(col);
     }
 
     /// Clear all text and reset the cursor to (0, 0).  All atomic tokens are
     /// dropped (their ids are recorded as removed).
     pub fn clear(&mut self) {
-        self.record_all_removed();
-        self.atomic_tokens.clear();
-        self.ghost_suffix.clear();
-        self.lines = vec![String::new()];
-        self.cursor = (0, 0);
-        self.scroll = 0;
+        self.set_text("");
     }
 
-    /// Record every active token id as removed (used by wholesale replacements).
-    fn record_all_removed(&mut self) {
-        for tok in &self.atomic_tokens {
-            self.removed_token_ids.push(tok.id);
-        }
+    /// Drop every token, recording its id as removed.
+    fn drop_tokens(&mut self) {
+        self.removed_token_ids
+            .extend(self.atomic_tokens.drain(..).map(|token| token.id));
     }
 
     /// Move the cursor to the end of the last line.
@@ -469,54 +467,33 @@ impl<'a> TextArea<'a> {
     /// | Ctrl+U | Kill to beginning of line |
     /// | Ctrl+W | Delete word backward |
     pub fn input(&mut self, key: KeyEvent) {
-        match key {
-            KeyEvent {
-                code: KeyCode::Char(ch),
-                modifiers,
-                ..
-            } if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char(ch), modifiers)
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.lines[self.cursor.0].insert(self.cursor.1, ch);
                 self.cursor.1 += ch.len_utf8();
             }
 
             // Option+Backspace: delete word backward
-            KeyEvent {
-                code: KeyCode::Backspace,
-                modifiers: KeyModifiers::ALT,
-                ..
-            } => {
+            (KeyCode::Backspace, KeyModifiers::ALT) => {
                 if self.cursor.1 > 0 {
                     let start = prev_word_boundary(&self.lines[self.cursor.0], self.cursor.1);
-                    let hits = self.overlapping_tokens(self.cursor.0, start, self.cursor.1);
-                    if self.remove_tokens(hits).is_empty() {
-                        self.lines[self.cursor.0].drain(start..self.cursor.1);
-                        self.cursor.1 = start;
-                    }
+                    self.delete_range(start, self.cursor.1);
                 } else if self.cursor.0 > 0 {
                     let current = self.lines.remove(self.cursor.0);
                     self.cursor.0 -= 1;
                     let prev_len = self.lines[self.cursor.0].len();
                     self.lines[self.cursor.0].push_str(&current);
                     let start = prev_word_boundary(&self.lines[self.cursor.0], prev_len);
-                    let hits = self.overlapping_tokens(self.cursor.0, start, prev_len);
-                    if self.remove_tokens(hits).is_empty() {
-                        self.lines[self.cursor.0].drain(start..prev_len);
-                        self.cursor.1 = start;
-                    }
+                    self.delete_range(start, prev_len);
                 }
             }
 
-            KeyEvent {
-                code: KeyCode::Backspace,
-                ..
-            } => {
+            (KeyCode::Backspace, _) => {
                 if self.cursor.1 > 0 {
-                    let prev = prev_char_boundary(&self.lines[self.cursor.0], self.cursor.1);
-                    let hits = self.overlapping_tokens(self.cursor.0, prev, self.cursor.1);
-                    if self.remove_tokens(hits).is_empty() {
-                        self.lines[self.cursor.0].drain(prev..self.cursor.1);
-                        self.cursor.1 = prev;
-                    }
+                    let prev = self.lines[self.cursor.0].floor_char_boundary(self.cursor.1 - 1);
+                    self.delete_range(prev, self.cursor.1);
                 } else if self.cursor.0 > 0 {
                     let current = self.lines.remove(self.cursor.0);
                     self.cursor.0 -= 1;
@@ -525,17 +502,11 @@ impl<'a> TextArea<'a> {
                 }
             }
 
-            KeyEvent {
-                code: KeyCode::Delete,
-                ..
-            } => {
-                let line_len = self.lines[self.cursor.0].len();
-                if self.cursor.1 < line_len {
-                    let next = next_char_boundary(&self.lines[self.cursor.0], self.cursor.1);
-                    let hits = self.overlapping_tokens(self.cursor.0, self.cursor.1, next);
-                    if self.remove_tokens(hits).is_empty() {
-                        self.lines[self.cursor.0].drain(self.cursor.1..next);
-                    }
+            (KeyCode::Delete, _) => {
+                let line = &self.lines[self.cursor.0];
+                if self.cursor.1 < line.len() {
+                    let next = line.ceil_char_boundary(self.cursor.1 + 1);
+                    self.delete_range(self.cursor.1, next);
                 } else if self.cursor.0 < self.lines.len() - 1 {
                     let next_line = self.lines.remove(self.cursor.0 + 1);
                     self.lines[self.cursor.0].push_str(&next_line);
@@ -543,16 +514,7 @@ impl<'a> TextArea<'a> {
             }
 
             // Alt+Left / Alt+b: word backward
-            KeyEvent {
-                code: KeyCode::Left,
-                modifiers: KeyModifiers::ALT,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('b'),
-                modifiers: KeyModifiers::ALT,
-                ..
-            } => {
+            (KeyCode::Left, KeyModifiers::ALT) | (KeyCode::Char('b'), KeyModifiers::ALT) => {
                 if self.cursor.1 > 0 {
                     self.cursor.1 = prev_word_boundary(&self.lines[self.cursor.0], self.cursor.1);
                 } else if self.cursor.0 > 0 {
@@ -562,16 +524,7 @@ impl<'a> TextArea<'a> {
             }
 
             // Alt+Right / Alt+f: word forward
-            KeyEvent {
-                code: KeyCode::Right,
-                modifiers: KeyModifiers::ALT,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('f'),
-                modifiers: KeyModifiers::ALT,
-                ..
-            } => {
+            (KeyCode::Right, KeyModifiers::ALT) | (KeyCode::Char('f'), KeyModifiers::ALT) => {
                 let line = &self.lines[self.cursor.0];
                 if self.cursor.1 < line.len() {
                     self.cursor.1 = next_word_boundary(line, self.cursor.1);
@@ -581,69 +534,38 @@ impl<'a> TextArea<'a> {
                 }
             }
 
-            KeyEvent {
-                code: KeyCode::Left,
-                ..
-            } => {
+            (KeyCode::Left, _) => {
                 if self.cursor.1 > 0 {
-                    self.cursor.1 = prev_char_boundary(&self.lines[self.cursor.0], self.cursor.1);
+                    self.cursor.1 =
+                        self.lines[self.cursor.0].floor_char_boundary(self.cursor.1 - 1);
                 } else if self.cursor.0 > 0 {
                     self.cursor.0 -= 1;
                     self.cursor.1 = self.lines[self.cursor.0].len();
                 }
             }
 
-            KeyEvent {
-                code: KeyCode::Right,
-                ..
-            } => {
+            (KeyCode::Right, _) => {
                 let line = &self.lines[self.cursor.0];
                 if self.cursor.1 < line.len() {
-                    self.cursor.1 = next_char_boundary(line, self.cursor.1);
+                    self.cursor.1 = line.ceil_char_boundary(self.cursor.1 + 1);
                 } else if self.cursor.0 < self.lines.len() - 1 {
                     self.cursor.0 += 1;
                     self.cursor.1 = 0;
                 }
             }
 
-            KeyEvent {
-                code: KeyCode::Up, ..
-            } => self.move_visual_vertical(-1),
+            (KeyCode::Up, _) => self.move_visual_vertical(-1),
 
-            KeyEvent {
-                code: KeyCode::Down,
-                ..
-            } => self.move_visual_vertical(1),
+            (KeyCode::Down, _) => self.move_visual_vertical(1),
 
-            KeyEvent {
-                code: KeyCode::Home,
-                ..
-            } => self.cursor.1 = 0,
+            (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => self.cursor.1 = 0,
 
-            KeyEvent {
-                code: KeyCode::End, ..
-            } => self.cursor.1 = self.lines[self.cursor.0].len(),
-
-            // Ctrl-A: beginning of line
-            KeyEvent {
-                code: KeyCode::Char('a'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => self.cursor.1 = 0,
-
-            // Ctrl-E: end of line
-            KeyEvent {
-                code: KeyCode::Char('e'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => self.cursor.1 = self.lines[self.cursor.0].len(),
+            (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
+                self.cursor.1 = self.lines[self.cursor.0].len()
+            }
 
             // Ctrl-K: kill to end of line
-            KeyEvent {
-                code: KeyCode::Char('k'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            (KeyCode::Char('k'), KeyModifiers::CONTROL) => {
                 // Remove any tokens that extend to/past the cursor on this line.
                 let line_len = self.lines[self.cursor.0].len();
                 let hits = self.overlapping_tokens(self.cursor.0, self.cursor.1, line_len);
@@ -652,11 +574,7 @@ impl<'a> TextArea<'a> {
             }
 
             // Ctrl-U: kill to beginning of line
-            KeyEvent {
-                code: KeyCode::Char('u'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
                 let hits = self.overlapping_tokens(self.cursor.0, 0, self.cursor.1);
                 self.remove_tokens(hits);
                 self.lines[self.cursor.0].drain(..self.cursor.1);
@@ -664,67 +582,54 @@ impl<'a> TextArea<'a> {
             }
 
             // Ctrl-W: delete word backwards
-            KeyEvent {
-                code: KeyCode::Char('w'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
                 let start = prev_word_boundary(&self.lines[self.cursor.0], self.cursor.1);
-                let hits = self.overlapping_tokens(self.cursor.0, start, self.cursor.1);
-                if self.remove_tokens(hits).is_empty() {
-                    self.lines[self.cursor.0].drain(start..self.cursor.1);
-                    self.cursor.1 = start;
-                }
+                self.delete_range(start, self.cursor.1);
             }
 
             _ => {}
         }
     }
 
-    fn wrap_line(line: &str, width: usize) -> Vec<&str> {
-        use unicode_width::UnicodeWidthChar;
-
-        if line.is_empty() {
-            return vec![""];
-        }
-
+    /// Split a logical line into visual rows, breaking at spaces when possible.
+    fn wrap_rows(line: &str, width: usize) -> Vec<VisualRow> {
         let mut rows = Vec::new();
-        let mut row_start = 0;
+        let mut start = 0;
         let mut row_width = 0;
-        let mut last_space_byte = None;
-
-        for (byte_idx, ch) in line.char_indices() {
-            let ch_w = ch.width().unwrap_or(0);
-            if row_width + ch_w > width && row_width > 0 {
-                if let Some(sp) = last_space_byte {
-                    rows.push(&line[row_start..sp]);
-                    row_start = sp;
-                    while row_start < line.len() && line.as_bytes().get(row_start) == Some(&b' ') {
-                        row_start += 1;
+        let mut last_space = None;
+        for (limit, ch) in line.char_indices() {
+            let ch_width = ch.width().unwrap_or(0);
+            if row_width + ch_width > width && row_width > 0 {
+                let (end, next) = match last_space.take() {
+                    // The spaces at the break belong to neither row.
+                    Some(space) => {
+                        let rest = line[space..].trim_start_matches(' ');
+                        (space, line.len() - rest.len())
                     }
-                    row_width = if row_start <= byte_idx {
-                        line[row_start..byte_idx]
-                            .chars()
-                            .map(|c| c.width().unwrap_or(0))
-                            .sum()
-                    } else {
-                        0
-                    };
-                } else {
-                    rows.push(&line[row_start..byte_idx]);
-                    row_start = byte_idx;
-                    row_width = 0;
-                }
-                last_space_byte = None;
+                    None => (limit, limit),
+                };
+                rows.push(VisualRow { start, end, limit });
+                start = next;
+                row_width = line.get(start..limit).map_or(0, char_columns);
             }
             if ch == ' ' {
-                last_space_byte = Some(byte_idx);
+                last_space = Some(limit);
             }
-            row_width += ch_w;
+            row_width += ch_width;
         }
-
-        rows.push(&line[row_start..]);
+        rows.push(VisualRow {
+            start,
+            end: line.len(),
+            limit: line.len(),
+        });
         rows
+    }
+
+    fn wrap_line(line: &str, width: usize) -> Vec<&str> {
+        Self::wrap_rows(line, width)
+            .iter()
+            .map(|row| &line[row.start..row.end])
+            .collect()
     }
 
     fn build_wrapped_lines(&self, width: usize) -> Vec<Line<'a>> {
@@ -744,10 +649,6 @@ impl<'a> TextArea<'a> {
 
         // Append the ghost suffix (dim) after the last visual row if it fits.
         if !self.ghost_suffix.is_empty() && !visual.is_empty() {
-            use ratatui::style::Modifier;
-            use unicode_width::UnicodeWidthChar;
-            use unicode_width::UnicodeWidthStr;
-
             let last_idx = visual.len() - 1;
             let used: usize = visual[last_idx]
                 .spans
@@ -845,83 +746,30 @@ impl<'a> TextArea<'a> {
     }
 
     fn visual_cursor_pos(&self, width: u16) -> (usize, usize) {
-        use unicode_width::UnicodeWidthChar;
-
+        let (line_index, byte) = self.cursor;
         let w = width as usize;
         if w == 0 {
-            return (self.cursor.0, 0);
+            return (line_index, 0);
         }
-
-        let mut visual_row = 0;
-
-        for (i, line) in self.lines.iter().enumerate() {
-            if i == self.cursor.0 {
-                let cursor_byte = self.cursor.1;
-                let mut row_start = 0;
-                let mut row_width: usize = 0;
-                let mut last_space_byte: Option<usize> = None;
-
-                for (byte_idx, ch) in line.char_indices() {
-                    let ch_w = ch.width().unwrap_or(0);
-
-                    if row_width + ch_w > w && row_width > 0 {
-                        let new_row_start = if let Some(sp) = last_space_byte {
-                            let mut rs = sp;
-                            while rs < line.len() && line.as_bytes().get(rs) == Some(&b' ') {
-                                rs += 1;
-                            }
-                            rs
-                        } else {
-                            byte_idx
-                        };
-
-                        if cursor_byte >= row_start && cursor_byte < new_row_start {
-                            let col: usize = line[row_start..cursor_byte]
-                                .chars()
-                                .map(|c| c.width().unwrap_or(0))
-                                .sum();
-                            return (visual_row, col);
-                        }
-
-                        visual_row += 1;
-                        row_start = new_row_start;
-                        row_width = if row_start <= byte_idx {
-                            line[row_start..byte_idx]
-                                .chars()
-                                .map(|c| c.width().unwrap_or(0))
-                                .sum()
-                        } else {
-                            0
-                        };
-                        last_space_byte = None;
-                    }
-
-                    if byte_idx == cursor_byte {
-                        let col: usize = line[row_start..byte_idx]
-                            .chars()
-                            .map(|c| c.width().unwrap_or(0))
-                            .sum();
-                        return (visual_row, col);
-                    }
-
-                    if ch == ' ' {
-                        last_space_byte = Some(byte_idx);
-                    }
-                    row_width += ch_w;
-                }
-
-                let col: usize = line[row_start..]
-                    .chars()
-                    .map(|c| c.width().unwrap_or(0))
-                    .sum();
-                return (visual_row + col / w, col % w);
+        let above: usize = self.lines[..line_index]
+            .iter()
+            .map(|line| Self::wrap_line(line, w).len())
+            .sum();
+        let line = &self.lines[line_index];
+        let rows = Self::wrap_rows(line, w);
+        // The cursor stays on a row up to where that row overflowed, even on a
+        // word that wrapped onto the next row.
+        let index = (1..rows.len())
+            .find(|&next| byte < rows[next - 1].limit.max(rows[next].start))
+            .map_or(rows.len() - 1, |next| next - 1);
+        let start = rows[index].start;
+        match line.get(start..byte) {
+            Some(before) if byte < line.len() => (above + index, char_columns(before)),
+            _ => {
+                let col = char_columns(&line[start..]);
+                (above + index + col / w, col % w)
             }
-
-            let rows = Self::wrap_line(line, w);
-            visual_row += rows.len();
         }
-
-        (visual_row, 0)
     }
 
     fn cursor_from_visual(
@@ -930,72 +778,25 @@ impl<'a> TextArea<'a> {
         target_col: usize,
         width: usize,
     ) -> (usize, usize) {
-        use unicode_width::UnicodeWidthChar;
-
         if width == 0 {
             return (0, 0);
         }
-
-        let mut visual_row = 0;
-
+        let mut row = target_row;
         for (li, line) in self.lines.iter().enumerate() {
-            let mut row_start = 0;
-            let mut row_width: usize = 0;
-            let mut last_space_byte: Option<usize> = None;
-
-            for (byte_idx, ch) in line.char_indices() {
-                let ch_w = ch.width().unwrap_or(0);
-
-                if row_width + ch_w > width && row_width > 0 {
-                    if visual_row == target_row {
-                        return (li, Self::byte_at_col(line, row_start, byte_idx, target_col));
-                    }
-
-                    let new_row_start = if let Some(sp) = last_space_byte {
-                        let mut rs = sp;
-                        while rs < line.len() && line.as_bytes().get(rs) == Some(&b' ') {
-                            rs += 1;
-                        }
-                        rs
-                    } else {
-                        byte_idx
-                    };
-
-                    visual_row += 1;
-                    row_start = new_row_start;
-                    row_width = if row_start <= byte_idx {
-                        line[row_start..byte_idx]
-                            .chars()
-                            .map(|c| c.width().unwrap_or(0))
-                            .sum()
-                    } else {
-                        0
-                    };
-                    last_space_byte = None;
-                }
-
-                if ch == ' ' {
-                    last_space_byte = Some(byte_idx);
-                }
-                row_width += ch_w;
-            }
-
-            if visual_row == target_row {
+            let rows = Self::wrap_rows(line, width);
+            if let Some(found) = rows.get(row) {
                 return (
                     li,
-                    Self::byte_at_col(line, row_start, line.len(), target_col),
+                    Self::byte_at_col(line, found.start, found.limit, target_col),
                 );
             }
-            visual_row += 1;
+            row -= rows.len();
         }
-
         let last = self.lines.len().saturating_sub(1);
         (last, self.lines[last].len())
     }
 
     fn byte_at_col(line: &str, row_start: usize, row_end: usize, target_col: usize) -> usize {
-        use unicode_width::UnicodeWidthChar;
-
         let mut col = 0;
         for (byte_idx, ch) in line[row_start..row_end].char_indices() {
             if col >= target_col {
@@ -1064,21 +865,17 @@ impl Widget for &TextArea<'_> {
     }
 }
 
-/// If the cursor is at the end of an `[image #N]` token, return the start byte offset.
-fn prev_char_boundary(s: &str, byte_idx: usize) -> usize {
-    let mut i = byte_idx.saturating_sub(1);
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+/// Byte offsets of one visual row within its logical line.
+struct VisualRow {
+    start: usize,
+    /// End of the text drawn on the row.
+    end: usize,
+    /// Where the overflowing character starts, past any space at the break.
+    limit: usize,
 }
 
-fn next_char_boundary(s: &str, byte_idx: usize) -> usize {
-    let mut i = byte_idx + 1;
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
+fn char_columns(text: &str) -> usize {
+    text.chars().map(|ch| ch.width().unwrap_or(0)).sum()
 }
 
 #[derive(PartialEq)]

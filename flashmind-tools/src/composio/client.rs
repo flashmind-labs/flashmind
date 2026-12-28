@@ -71,7 +71,7 @@ impl ComposioClient {
         self.base_url.join(path).expect("valid relative path")
     }
 
-    fn redact(&self, text: String) -> String {
+    pub(super) fn redact(&self, text: String) -> String {
         if !self.api_key.is_empty() && text.contains(&self.api_key) {
             text.replace(&self.api_key, "[REDACTED]")
         } else {
@@ -714,7 +714,7 @@ struct PageLabels {
 /// Composio error slugs that will never succeed on retry (corrupted tokens,
 /// revoked access, etc.).  When one of these appears in a 5xx body we bail
 /// immediately instead of burning the full retry budget.
-fn is_non_transient_composio_error(body: &str) -> bool {
+pub(super) fn is_non_transient_composio_error(body: &str) -> bool {
     const NON_TRANSIENT: &[&str] = &[
         "ConnectedAccount_InternalServerError",
         "Error decrypting connected account data",

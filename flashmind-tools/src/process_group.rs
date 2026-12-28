@@ -145,7 +145,7 @@ mod imp {
             let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
                 continue;
             };
-            if let Some((state, group)) = crate::bash::parse_stat(&stat)
+            if let Some((state, _, group)) = crate::bash::parse_stat(&stat)
                 && state != 'Z'
                 && group == pgid
             {

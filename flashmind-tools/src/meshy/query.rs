@@ -196,9 +196,11 @@ fn query_pairs(args: &Map<String, Value>, keys: &[&'static str]) -> Vec<(&'stati
 
 #[cfg(test)]
 mod tests {
+    use flashmind_llm::three_d::ThreeDProvider;
     use serde_json::json;
 
     use super::*;
+    use crate::three_d::test_server::{listen, serve};
 
     #[test]
     fn query_pairs_join_arrays_and_skip_missing_values() {
@@ -225,14 +227,9 @@ mod tests {
 
     #[tokio::test]
     async fn library_lists_entries_and_account_reports_balance() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio_util::sync::CancellationToken;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let client = ThreeDClient::new(flashmind_llm::three_d::ThreeDProvider::Meshy, "key")
-            .unwrap()
-            .with_base_url(base);
+        let (client, listener) = listen(ThreeDProvider::Meshy).await;
         let tool = |name: &str| {
             let spec = super::super::specs::QUERIES
                 .iter()
@@ -240,26 +237,16 @@ mod tests {
                 .unwrap();
             MeshyQueryTool::new(client.clone(), spec)
         };
-        let server = async {
-            for reply in [
-                r#"[{"action_id":7,"name":"Walk","key":"360 Walk","category":"WalkAndRun","sub_category":"Walking"}]"#,
-                r#"{"balance":42}"#,
-            ] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buffer = [0_u8; 4096];
-                let _ = socket.read(&mut buffer).await.unwrap();
-                socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                            reply.len()
-                        )
-                        .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-            }
-        };
+        let server = serve(
+            &listener,
+            vec![
+                (
+                    "",
+                    json!([{"action_id": 7, "name": "Walk", "key": "360 Walk", "category": "WalkAndRun", "sub_category": "Walking"}]),
+                ),
+                ("", json!({"balance": 42})),
+            ],
+        );
         let cancel = CancellationToken::new();
         let run = async {
             let library = tool("animation_library_3d")
@@ -286,7 +273,7 @@ mod tests {
             assert!(unknown.is_err());
             (library, account)
         };
-        let ((library, account), ()) = tokio::join!(run, server);
+        let ((library, account), _) = tokio::join!(run, server);
         let text = |result: &ToolResult| match result {
             ToolResult::Success { content, .. } => format!("{content:?}"),
             other => panic!("{other:?}"),

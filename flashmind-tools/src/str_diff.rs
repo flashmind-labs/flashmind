@@ -106,6 +106,12 @@ mod tests {
 
     use super::*;
 
+    async fn run(args: Value) -> ToolResult {
+        crate::tests::execute_tool(&StrDiffTool, "call", args)
+            .await
+            .unwrap()
+    }
+
     #[test]
     fn test_tool_name() {
         assert_eq!(StrDiffTool.name(), "str_diff");
@@ -113,26 +119,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_str_diff_identical() {
-        let result = crate::tests::execute_tool(
-            &StrDiffTool,
-            "call1",
-            json!({"old": "hello\nworld", "new": "hello\nworld"}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({"old": "hello\nworld", "new": "hello\nworld"})).await;
         assert!(result.is_success());
         assert!(result.output().contains("No differences found"));
     }
 
     #[tokio::test]
     async fn test_str_diff_with_changes() {
-        let result = crate::tests::execute_tool(
-            &StrDiffTool,
-            "call2",
-            json!({"old": "line one\nline two\nline three", "new": "line one\nline TWO\nline three"}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({
+            "old": "line one\nline two\nline three",
+            "new": "line one\nline TWO\nline three"
+        }))
+        .await;
         assert!(result.is_success());
         assert!(result.output().contains("-line two"));
         assert!(result.output().contains("+line TWO"));
@@ -140,26 +138,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_str_diff_additions() {
-        let result = crate::tests::execute_tool(
-            &StrDiffTool,
-            "call3",
-            json!({"old": "hello\nworld", "new": "hello\nbeautiful\nworld"}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({"old": "hello\nworld", "new": "hello\nbeautiful\nworld"})).await;
         assert!(result.is_success());
         assert!(result.output().contains("+beautiful"));
     }
 
     #[tokio::test]
     async fn test_str_diff_deletions() {
-        let result = crate::tests::execute_tool(
-            &StrDiffTool,
-            "call4",
-            json!({"old": "hello\nbeautiful\nworld", "new": "hello\nworld"}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({"old": "hello\nbeautiful\nworld", "new": "hello\nworld"})).await;
         assert!(result.is_success());
         assert!(result.output().contains("-beautiful"));
     }
@@ -174,13 +160,7 @@ mod tests {
         let mut new = old.clone();
         new = new.replace("line 5", "line FIVE");
 
-        let result = crate::tests::execute_tool(
-            &StrDiffTool,
-            "call5",
-            json!({"old": old, "new": new, "context_radius": 1}),
-        )
-        .await
-        .unwrap();
+        let result = run(json!({"old": old, "new": new, "context_radius": 1})).await;
         assert!(result.is_success());
         assert!(result.output().contains("-line 5"));
         assert!(result.output().contains("+line FIVE"));

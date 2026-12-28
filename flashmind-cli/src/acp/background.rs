@@ -71,9 +71,7 @@ pub(super) type Foreground = Arc<Mutex<HashMap<String, BackgroundRequest>>>;
 /// Moves the foreground commands named by `tool_call_id` (all of them
 /// without one) to the background. True when at least one moved.
 pub(super) fn background(foreground: &Foreground, tool_call_id: Option<&str>) -> bool {
-    let mut running = foreground
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut running = crate::lock(foreground);
     let ids: Vec<String> = running
         .keys()
         .filter(|id| tool_call_id.is_none_or(|wanted| wanted == id.as_str()))

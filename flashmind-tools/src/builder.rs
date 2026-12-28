@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "http")]
 use flashmind_types::ApiKey;
-use flashmind_types::Tool;
 
 #[cfg(feature = "subagent")]
 use flashmind_core::AgentManager;
@@ -82,11 +81,7 @@ use crate::worktree::WorktreeTool;
 #[cfg(feature = "http")]
 mod media;
 
-/// Shared queue for tools that should be registered on the next sync.
-///
-/// Used by auth tools (Google, Outlook) to dynamically add service tools
-/// after a successful OAuth flow.
-pub type PendingTools = Arc<Mutex<Vec<Arc<dyn Tool>>>>;
+pub use crate::tool_sync::PendingTools;
 
 /// Composable builder for [`ToolRegistry`].
 ///
@@ -790,26 +785,14 @@ impl ToolBuilder {
         use crate::outlook::contacts::tools::*;
         use crate::outlook::mail::tools::*;
 
-        let mut scopes = vec!["offline_access"];
-        if readonly {
-            scopes.extend_from_slice(&["Mail.Read", "Calendars.Read", "Contacts.Read"]);
-        } else {
-            scopes.extend_from_slice(&[
-                "Mail.Read",
-                "Mail.Send",
-                "Calendars.ReadWrite",
-                "Contacts.Read",
-                "Contacts.ReadWrite",
-            ]);
-        }
-
-        let client = match crate::outlook::OutlookClient::new(config, &scopes) {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                tracing::warn!("skipping Outlook tools: {e:#}");
-                return self;
-            }
-        };
+        let client =
+            match crate::outlook::OutlookClient::new(config, crate::outlook::scopes(readonly)) {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    tracing::warn!("skipping Outlook tools: {e:#}");
+                    return self;
+                }
+            };
 
         // Mail (read)
         self.registry.register(Arc::new(OutlookListMessagesTool {
@@ -916,51 +899,13 @@ impl ToolBuilder {
         config: crate::github::GitHubConfig,
         readonly: bool,
     ) -> Self {
-        use crate::github::GitHubClient;
-        use crate::github::tools::*;
-
-        let client = match GitHubClient::new(config) {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                tracing::warn!("skipping GitHub tools: {e:#}");
-                return self;
+        match crate::github::GitHubClient::new(config) {
+            Ok(client) => {
+                for tool in crate::github::tools::service_tools(Arc::new(client), readonly) {
+                    self.registry.register(tool);
+                }
             }
-        };
-
-        // Read tools
-        self.registry.register(Arc::new(GitHubListReposTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(GitHubSearchIssuesTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(GitHubGetIssueTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(GitHubListPrsTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(GitHubGetPrTool {
-            client: client.clone(),
-        }));
-        self.registry
-            .register(Arc::new(GitHubListNotificationsTool {
-                client: client.clone(),
-            }));
-
-        if !readonly {
-            self.registry.register(Arc::new(GitHubCreateIssueTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(GitHubCommentOnIssueTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(GitHubCommentOnPrTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(GitHubMergePrTool {
-                client: client.clone(),
-            }));
+            Err(e) => tracing::warn!("skipping GitHub tools: {e:#}"),
         }
 
         self
@@ -1011,38 +956,13 @@ impl ToolBuilder {
         config: crate::slack::SlackConfig,
         readonly: bool,
     ) -> Self {
-        use crate::slack::SlackClient;
-        use crate::slack::tools::*;
-
-        let client = match SlackClient::new(config) {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                tracing::warn!("skipping Slack tools: {e:#}");
-                return self;
+        match crate::slack::SlackClient::new(config) {
+            Ok(client) => {
+                for tool in crate::slack::tools::service_tools(Arc::new(client), readonly) {
+                    self.registry.register(tool);
+                }
             }
-        };
-
-        // Read tools
-        self.registry.register(Arc::new(SlackListChannelsTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(SlackReadChannelTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(SlackReadThreadTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(SlackSearchMessagesTool {
-            client: client.clone(),
-        }));
-
-        if !readonly {
-            self.registry.register(Arc::new(SlackSendMessageTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(SlackAddReactionTool {
-                client: client.clone(),
-            }));
+            Err(e) => tracing::warn!("skipping Slack tools: {e:#}"),
         }
 
         self
@@ -1098,8 +1018,6 @@ impl ToolBuilder {
         config: crate::cloudflare::CloudflareConfig,
         readonly: bool,
     ) -> Self {
-        use crate::cloudflare::CloudflareClient;
-        use crate::cloudflare::tools::*;
         use crate::oauth;
 
         let token = match oauth::load_token(&config.token_path) {
@@ -1110,46 +1028,13 @@ impl ToolBuilder {
             }
         };
 
-        let client = match CloudflareClient::new(token) {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                tracing::warn!("skipping Cloudflare tools: {e:#}");
-                return self;
+        match crate::cloudflare::CloudflareClient::new(token) {
+            Ok(client) => {
+                for tool in crate::cloudflare::tools::service_tools(Arc::new(client), readonly) {
+                    self.registry.register(tool);
+                }
             }
-        };
-
-        // Read tools
-        self.registry.register(Arc::new(CloudflareListZonesTool {
-            client: client.clone(),
-        }));
-        self.registry
-            .register(Arc::new(CloudflareListDnsRecordsTool {
-                client: client.clone(),
-            }));
-        self.registry.register(Arc::new(CloudflareGetDnsRecordTool {
-            client: client.clone(),
-        }));
-        self.registry
-            .register(Arc::new(CloudflareListWorkerRoutesTool {
-                client: client.clone(),
-            }));
-
-        if !readonly {
-            self.registry
-                .register(Arc::new(CloudflareCreateDnsRecordTool {
-                    client: client.clone(),
-                }));
-            self.registry
-                .register(Arc::new(CloudflareUpdateDnsRecordTool {
-                    client: client.clone(),
-                }));
-            self.registry
-                .register(Arc::new(CloudflareDeleteDnsRecordTool {
-                    client: client.clone(),
-                }));
-            self.registry.register(Arc::new(CloudflarePurgeCacheTool {
-                client: client.clone(),
-            }));
+            Err(e) => tracing::warn!("skipping Cloudflare tools: {e:#}"),
         }
 
         self
@@ -1213,50 +1098,13 @@ impl ToolBuilder {
         config: crate::caldav::CalDavConfig,
         readonly: bool,
     ) -> Self {
-        use crate::caldav::CalDavClient;
-        use crate::caldav::tools::*;
-
-        let client = match CalDavClient::new(&config) {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                tracing::warn!("skipping CalDAV tools: {e:#}");
-                return self;
+        match crate::caldav::CalDavClient::new(&config) {
+            Ok(client) => {
+                for tool in crate::caldav::tools::service_tools(Arc::new(client), readonly) {
+                    self.registry.register(tool);
+                }
             }
-        };
-
-        // Read tools
-        self.registry.register(Arc::new(CalDavListCalendarsTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(CalDavListEventsTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(CalDavGetEventTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(CalDavSearchEventsTool {
-            client: client.clone(),
-        }));
-
-        if !readonly {
-            self.registry.register(Arc::new(CalDavCreateEventTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(CalDavUpdateEventTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(CalDavDeleteEventTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(CalDavCreateCalendarTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(CalDavDeleteCalendarTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(CalDavRenameCalendarTool {
-                client: client.clone(),
-            }));
+            Err(e) => tracing::warn!("skipping CalDAV tools: {e:#}"),
         }
 
         self
@@ -1730,8 +1578,8 @@ impl ToolBuilder {
     /// Register Composio tools (250+ app integrations via composio.dev).
     ///
     /// Tools are fetched from the Composio API at startup and wrapped as local
-    /// [`Tool`] implementations. Each tool is prefixed with `composio_` to
-    /// avoid collision with native tools.
+    /// [`Tool`](flashmind_types::Tool) implementations. Each tool is
+    /// prefixed with `composio_` to avoid collision with native tools.
     #[cfg(feature = "composio")]
     pub fn composio(mut self, config: crate::composio::ComposioConfig) -> Self {
         if self.offline {

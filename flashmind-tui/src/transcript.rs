@@ -151,7 +151,7 @@ fn layout_command(line: &Line<'static>, width: u16) -> Option<Vec<Line<'static>>
             Span::raw(" ".repeat(prefix.width())),
             Span::styled(
                 truncate_display(
-                    &expand_hint(total - COLLAPSED_DESCRIPTION, true),
+                    &expand_hint(total - COLLAPSED_DESCRIPTION),
                     width_usize.saturating_sub(prefix.width()),
                 ),
                 S_HINT,
@@ -246,11 +246,7 @@ impl TranscriptLayout {
         // Most header updates do not change height, so the suffix is untouched.
         if end != old_end {
             for offset in &mut self.offsets[entries.start + lines.len() + 1..] {
-                *offset = if end > old_end {
-                    *offset + (end - old_end)
-                } else {
-                    *offset - (old_end - end)
-                };
+                *offset = *offset + end - old_end;
             }
         }
     }

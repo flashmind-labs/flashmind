@@ -6,7 +6,6 @@ use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 
-use super::input::copy_to_clipboard;
 use super::{FoldClick, FooterClick, Repl};
 use crate::selection::SelectionAction;
 pub(super) use crate::selection::{TextPoint, TextSelection as TranscriptSelection};
@@ -193,7 +192,7 @@ impl<'a> Repl<'a> {
                             return;
                         }
                         Err(error) => {
-                            self.toast = Some((format!("Toggle failed: {error}"), self.tick));
+                            self.show_toast(format!("Toggle failed: {error}"));
                         }
                         Ok(false) => {}
                     }
@@ -340,11 +339,7 @@ impl<'a> Repl<'a> {
         if let Some(text) = self.selected_text(history, dynamic, area)
             && !text.is_empty()
         {
-            let toast = match copy_to_clipboard(&text) {
-                Ok(()) => "Copied selection".to_string(),
-                Err(error) => format!("Copy failed: {error}"),
-            };
-            self.toast = Some((toast, self.tick));
+            self.copy_selected(&text);
         }
     }
 }

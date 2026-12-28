@@ -38,6 +38,7 @@ use flashmind_types::{
     ToolRegistry, TurnResult, TurnStatus, TurnUsage,
 };
 
+pub use crate::compaction_defaults::DEFAULT_KEEP_RECENT_TOKENS;
 use crate::conversation::{CHARS_PER_TOKEN, Conversation, ConversationEntry};
 use crate::streaming::stream_llm_response;
 
@@ -54,9 +55,6 @@ pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
 /// Default tokens kept free for the model's reply when deciding to compact.
 /// Compaction triggers once prompt tokens exceed `context_window - reserve_tokens`.
 pub const DEFAULT_RESERVE_TOKENS: u32 = 16_384;
-
-/// Default recent-history budget (in tokens) preserved verbatim through compaction.
-pub const DEFAULT_KEEP_RECENT_TOKENS: u32 = 20_000;
 
 /// Guard that cancels a [`CancellationToken`] when dropped.
 ///
@@ -76,170 +74,14 @@ impl Drop for CancelOnDrop {
 /// - **tools**: empty registry
 /// - **llm**: provider's default model, temperature 0.7, no reasoning
 pub struct AgentBuilder {
-    provider: Arc<dyn LlmProvider>,
-    tools: Option<ToolRegistry>,
-    llm: Option<AgentLlmConfig>,
-    auto_compact: bool,
-    compact_threshold: f64,
-    reserve_tokens: u32,
-    compact_at_tokens: Option<u32>,
-    compaction_override: Option<CompactionOverride>,
-    keep_recent_tokens: u32,
-    working_dir: Option<PathBuf>,
-    allow_parallel_tool_calls: bool,
-    background_events: Option<UnboundedReceiver<AgentEvent>>,
-    periodic_reminder: Option<String>,
-    user_update_reminder: Option<String>,
+    agent: Agent,
 }
 
 impl AgentBuilder {
     /// Create an [`AgentBuilder`] with the given provider.
     fn new(provider: Arc<dyn LlmProvider>) -> Self {
-        Self {
-            provider,
-            tools: None,
-            llm: None,
-            auto_compact: true,
-            compact_threshold: 0.8,
-            reserve_tokens: DEFAULT_RESERVE_TOKENS,
-            compact_at_tokens: None,
-            compaction_override: None,
-            keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
-            working_dir: None,
-            allow_parallel_tool_calls: true,
-            background_events: None,
-            periodic_reminder: None,
-            user_update_reminder: None,
-        }
-    }
-
-    /// Set the tool registry for this agent.
-    pub fn tools(mut self, tools: ToolRegistry) -> Self {
-        self.tools = Some(tools);
-        self
-    }
-
-    /// Merge background agent events into model and tool streams.
-    pub fn background_events(mut self, events: UnboundedReceiver<AgentEvent>) -> Self {
-        self.background_events = Some(events);
-        self
-    }
-
-    /// Refresh a developer reminder after every 10 completed tool rounds.
-    /// Disabled by default; the caller supplies application-specific rules.
-    pub fn periodic_reminder(mut self, content: impl Into<String>) -> Self {
-        let content = content.into();
-        self.periodic_reminder = (!content.trim().is_empty()).then_some(content);
-        self
-    }
-
-    /// Remind the model to update the user after five minutes without reply text.
-    /// Checked between model calls; disabled by default.
-    pub fn user_update_reminder(mut self, content: impl Into<String>) -> Self {
-        let content = content.into();
-        self.user_update_reminder = (!content.trim().is_empty()).then_some(content);
-        self
-    }
-
-    /// Set the LLM configuration (model, temperature, reasoning, sampling).
-    pub fn llm(mut self, llm: AgentLlmConfig) -> Self {
-        self.llm = Some(llm);
-        self
-    }
-
-    /// Disable automatic compaction. When off, the agent yields
-    /// `AgentEvent::CompactionNeeded` and ends the stream, letting the caller
-    /// compact at a time of its choosing and resume with `AgentInput::Resume`.
-    pub fn auto_compact(mut self, enabled: bool) -> Self {
-        self.auto_compact = enabled;
-        self
-    }
-
-    /// Set the compaction threshold as a fraction of the context window (0.0–1.0).
-    /// When prompt tokens exceed `context_window * threshold`, compaction triggers.
-    /// Default: `0.8` (80%).
-    pub fn compact_threshold(mut self, threshold: f64) -> Self {
-        if threshold.is_finite() && (0.0..=1.0).contains(&threshold) {
-            self.compact_threshold = threshold;
-        } else {
-            tracing::warn!(
-                threshold,
-                "ignored invalid compaction threshold; expected finite value from 0.0 to 1.0"
-            );
-        }
-        self
-    }
-
-    /// Tokens to keep free for the model's reply. Compaction triggers once
-    /// prompt tokens exceed `context_window - reserve_tokens`. This is the
-    /// primary control; [`compact_threshold`](Self::compact_threshold) acts as a
-    /// floor so small-context models still compact. Default:
-    /// [`DEFAULT_RESERVE_TOKENS`] (16,384).
-    pub fn reserve_tokens(mut self, tokens: u32) -> Self {
-        self.reserve_tokens = tokens;
-        self
-    }
-
-    /// Compact once prompt tokens exceed this many, if that is earlier than
-    /// the reserve-based trigger. `None` (the default) uses only the
-    /// reserve-based trigger.
-    pub fn compact_at_tokens(mut self, tokens: Option<u32>) -> Self {
-        self.compact_at_tokens = tokens;
-        self
-    }
-
-    /// Fix compaction regardless of [`auto_compact`](Self::auto_compact) and
-    /// [`compact_at_tokens`](Self::compact_at_tokens). `None` (the default)
-    /// leaves them in charge.
-    pub fn compaction_override(mut self, rule: Option<CompactionOverride>) -> Self {
-        self.compaction_override = rule;
-        self
-    }
-
-    /// Recent-history budget (in tokens) preserved verbatim through compaction.
-    /// The summarizer keeps the newest entries up to this budget, snapped to a
-    /// user-turn boundary. Default: [`DEFAULT_KEEP_RECENT_TOKENS`] (20,000).
-    pub fn keep_recent_tokens(mut self, tokens: u32) -> Self {
-        self.keep_recent_tokens = tokens;
-        self
-    }
-
-    /// Set the workspace root passed to every tool invocation.
-    ///
-    /// File and process tools use this directory to resolve relative paths.
-    /// Set it explicitly whenever an agent is allowed to access a workspace.
-    pub fn working_dir(mut self, path: impl Into<PathBuf>) -> Self {
-        self.working_dir = Some(path.into());
-        self
-    }
-
-    /// Run consecutive concurrent tool calls from one model reply together.
-    /// Tools whose [`Tool::concurrent`](flashmind_types::Tool::concurrent) is
-    /// `false` run alone, preserving their position between batches. When a call in a batch
-    /// interrupts, the rest of the batch still finishes and each interrupted
-    /// call yields its own [`AgentEvent::Interrupted`], in call order.
-    /// Default: `false`, every call runs in order.
-    pub fn allow_parallel_tool_calls(mut self, enabled: bool) -> Self {
-        self.allow_parallel_tool_calls = enabled;
-        self
-    }
-
-    /// Build the [`Agent`], fetching context window and capabilities from the provider.
-    pub async fn build(self) -> Agent {
-        let mut agent = self.build_sync();
-        agent.refresh_features().await;
-        agent
-    }
-
-    /// Build the [`Agent`] without fetching context window from the provider.
-    ///
-    /// Prefer [`build`](Self::build). This one uses [`DEFAULT_CONTEXT_WINDOW`]
-    /// (128k) and default capabilities until [`Agent::refresh_features`] is
-    /// called, so a model with a larger window compacts far too early.
-    pub fn build_sync(self) -> Agent {
-        let provider_variant = self.provider.provider();
-
-        let llm = self.llm.unwrap_or_else(|| AgentLlmConfig {
+        let provider_variant = provider.provider();
+        let llm = AgentLlmConfig {
             model: Model {
                 provider: provider_variant.clone(),
                 model: AliasedModel {
@@ -257,23 +99,130 @@ impl AgentBuilder {
             user: None,
             provider_preferences: None,
             session_id: None,
-        });
+        };
+        Self {
+            agent: Agent::new(provider, ToolRegistry::default(), llm),
+        }
+    }
 
-        let mut agent = Agent::new(self.provider, self.tools.unwrap_or_default(), llm);
-        agent.auto_compact = self.auto_compact;
-        agent.compact_threshold = self.compact_threshold;
-        agent.reserve_tokens = self.reserve_tokens;
-        agent.compact_at_tokens = self.compact_at_tokens;
-        agent.compaction_override = self.compaction_override;
-        agent.keep_recent_tokens = self.keep_recent_tokens;
-        agent.working_dir = self.working_dir;
-        agent.allow_parallel_tool_calls = self.allow_parallel_tool_calls;
-        agent.background_events = self
-            .background_events
-            .map(|events| Arc::new(AsyncMutex::new(events)));
-        agent.periodic_reminder = self.periodic_reminder;
-        agent.user_update_reminder = self.user_update_reminder;
+    /// Set the tool registry for this agent.
+    pub fn tools(mut self, tools: ToolRegistry) -> Self {
+        self.agent.tools = tools;
+        self
+    }
+
+    /// Merge background agent events into model and tool streams.
+    pub fn background_events(mut self, events: UnboundedReceiver<AgentEvent>) -> Self {
+        self.agent.background_events = Some(Arc::new(AsyncMutex::new(events)));
+        self
+    }
+
+    /// Refresh a developer reminder after every 10 completed tool rounds.
+    /// Disabled by default; the caller supplies application-specific rules.
+    pub fn periodic_reminder(mut self, content: impl Into<String>) -> Self {
+        let content = content.into();
+        self.agent.periodic_reminder = (!content.trim().is_empty()).then_some(content);
+        self
+    }
+
+    /// Remind the model to update the user after five minutes without reply text.
+    /// Checked between model calls; disabled by default.
+    pub fn user_update_reminder(mut self, content: impl Into<String>) -> Self {
+        let content = content.into();
+        self.agent.user_update_reminder = (!content.trim().is_empty()).then_some(content);
+        self
+    }
+
+    /// Set the LLM configuration (model, temperature, reasoning, sampling).
+    pub fn llm(mut self, llm: AgentLlmConfig) -> Self {
+        self.agent.llm = llm;
+        self
+    }
+
+    /// Disable automatic compaction. When off, the agent yields
+    /// `AgentEvent::CompactionNeeded` and ends the stream, letting the caller
+    /// compact at a time of its choosing and resume with `AgentInput::Resume`.
+    pub fn auto_compact(mut self, enabled: bool) -> Self {
+        self.agent.auto_compact = enabled;
+        self
+    }
+
+    /// Set the compaction threshold as a fraction of the context window (0.0–1.0).
+    /// When prompt tokens exceed `context_window * threshold`, compaction triggers.
+    /// Default: `0.8` (80%).
+    pub fn compact_threshold(mut self, threshold: f64) -> Self {
+        self.agent.set_compact_threshold(threshold);
+        self
+    }
+
+    /// Tokens to keep free for the model's reply. Compaction triggers once
+    /// prompt tokens exceed `context_window - reserve_tokens`. This is the
+    /// primary control; [`compact_threshold`](Self::compact_threshold) acts as a
+    /// floor so small-context models still compact. Default:
+    /// [`DEFAULT_RESERVE_TOKENS`] (16,384).
+    pub fn reserve_tokens(mut self, tokens: u32) -> Self {
+        self.agent.reserve_tokens = tokens;
+        self
+    }
+
+    /// Compact once prompt tokens exceed this many, if that is earlier than
+    /// the reserve-based trigger. `None` (the default) uses only the
+    /// reserve-based trigger.
+    pub fn compact_at_tokens(mut self, tokens: Option<u32>) -> Self {
+        self.agent.compact_at_tokens = tokens;
+        self
+    }
+
+    /// Fix compaction regardless of [`auto_compact`](Self::auto_compact) and
+    /// [`compact_at_tokens`](Self::compact_at_tokens). `None` (the default)
+    /// leaves them in charge.
+    pub fn compaction_override(mut self, rule: Option<CompactionOverride>) -> Self {
+        self.agent.compaction_override = rule;
+        self
+    }
+
+    /// Recent-history budget (in tokens) preserved verbatim through compaction.
+    /// The summarizer keeps the newest entries up to this budget, snapped to a
+    /// user-turn boundary. Default: [`DEFAULT_KEEP_RECENT_TOKENS`] (20,000).
+    pub fn keep_recent_tokens(mut self, tokens: u32) -> Self {
+        self.agent.keep_recent_tokens = tokens;
+        self
+    }
+
+    /// Set the workspace root passed to every tool invocation.
+    ///
+    /// File and process tools use this directory to resolve relative paths.
+    /// Set it explicitly whenever an agent is allowed to access a workspace.
+    pub fn working_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.agent.working_dir = Some(path.into());
+        self
+    }
+
+    /// Run consecutive concurrent tool calls from one model reply together.
+    /// Tools whose [`Tool::concurrent`](flashmind_types::Tool::concurrent) is
+    /// `false` run alone, preserving their position between batches. When a call in a batch
+    /// interrupts, the rest of the batch still finishes and each interrupted
+    /// call yields its own [`AgentEvent::Interrupted`], in call order.
+    /// Default: `false`, every call runs in order.
+    pub fn allow_parallel_tool_calls(mut self, enabled: bool) -> Self {
+        self.agent.allow_parallel_tool_calls = enabled;
+        self
+    }
+
+    /// Build the [`Agent`], fetching context window and capabilities from the provider.
+    pub async fn build(self) -> Agent {
+        let mut agent = self.build_sync();
+        agent.refresh_features().await;
         agent
+    }
+
+    /// Build the [`Agent`] without fetching context window from the provider.
+    ///
+    /// Prefer [`build`](Self::build). This one uses [`DEFAULT_CONTEXT_WINDOW`]
+    /// (128k) and default capabilities until [`Agent::refresh_features`] is
+    /// called, so a model with a larger window compacts far too early.
+    pub fn build_sync(self) -> Agent {
+        self.agent
     }
 }
 
@@ -666,11 +615,6 @@ impl Agent {
         );
     }
 
-    /// Returns the model and provider used for compaction (currently the active ones).
-    fn compaction_model_and_provider(&self) -> (Model, Arc<dyn LlmProvider>) {
-        (self.llm.model.clone(), Arc::clone(&self.provider))
-    }
-
     // -----------------------------------------------------------------------
     // Core loop
     // -----------------------------------------------------------------------
@@ -896,12 +840,24 @@ impl Agent {
             let incoming_reasoning = resp.reasoning.is_some() || !resp.reasoning_details.is_empty();
             let continuation = continued_reply(conversation, incoming_reasoning);
 
-            if resp.finish_reason == FinishReason::Length && !resp.tool_calls.is_empty() {
-                conversation.add(ConversationEntry::assistant_with_tool_calls(
-                    &resp.content,
-                    resp.tool_calls.clone(),
-                    resp.reasoning,
-                ).with_reasoning_details(resp.reasoning_details, self.llm.model.clone()).with_reasoning_prefix(resp.reasoning_prefix));
+            let entry = ConversationEntry::assistant_with_tool_calls(
+                &resp.content,
+                resp.tool_calls.clone(),
+                resp.reasoning,
+            )
+            .with_reasoning_details(resp.reasoning_details, self.llm.model.clone())
+            .with_reasoning_prefix(resp.reasoning_prefix);
+
+            if !resp.tool_calls.is_empty() {
+                conversation.add(entry);
+                if resp.finish_reason != FinishReason::Length {
+                    yield Outcome::Done(Ok(TurnStatus::ToolCalls {
+                        content: resp.content,
+                        tool_calls: resp.tool_calls,
+                        usage,
+                    }));
+                    return;
+                }
                 for call in &resp.tool_calls {
                     conversation.add(ConversationEntry::tool(
                         &call.id,
@@ -915,46 +871,23 @@ impl Agent {
                 return;
             }
 
-            if !resp.tool_calls.is_empty() {
-                conversation.add(ConversationEntry::assistant_with_tool_calls(
-                    &resp.content,
-                    resp.tool_calls.clone(),
-                    resp.reasoning.clone(),
-                ).with_reasoning_details(resp.reasoning_details, self.llm.model.clone()).with_reasoning_prefix(resp.reasoning_prefix));
-                yield Outcome::Done(Ok(TurnStatus::ToolCalls {
-                    content: resp.content,
-                    tool_calls: resp.tool_calls,
-                    usage,
-                }));
-                return;
-            }
-
             // Join display text while preserving reasoning response boundaries.
             let content = match continuation {
-                Some((previous, index)) => {
-                    let joined = format!("{}{}", previous, resp.content);
-                    let previous = conversation.entries()[index].to_message();
-                    let has_reasoning = previous.reasoning.is_some() || !previous.reasoning_details.is_empty()
-                        || resp.reasoning.is_some() || !resp.reasoning_details.is_empty();
-                    if has_reasoning {
-                        conversation.add(ConversationEntry::assistant_with_reasoning(
-                            &resp.content, resp.reasoning,
-                        ).with_reasoning_details(resp.reasoning_details, self.llm.model.clone()).with_reasoning_prefix(resp.reasoning_prefix));
-                    } else {
+                Some((previous, merge_into)) => {
+                    if let Some(index) = merge_into {
                         // The first part may be saved already, so the joined
                         // reply replaces it as a new entry.
                         let mut merged = conversation.entries()[index].clone();
                         merged.set_content(format!("{}{}", merged.content(), resp.content));
                         conversation.truncate(index);
                         conversation.add(merged);
+                    } else {
+                        conversation.add(entry);
                     }
-                    joined
+                    previous + &resp.content
                 }
                 None => {
-                    conversation.add(ConversationEntry::assistant_with_reasoning(
-                        &resp.content,
-                        resp.reasoning,
-                    ).with_reasoning_details(resp.reasoning_details, self.llm.model.clone()).with_reasoning_prefix(resp.reasoning_prefix));
+                    conversation.add(entry);
                     resp.content
                 }
             };
@@ -970,17 +903,14 @@ impl Agent {
             // Compact proactively while there's still room for the model's reply.
             if resp.prompt_tokens > self.compaction_trigger_tokens() {
                 yield Outcome::Done(Ok(TurnStatus::CompactionNeeded {
-                    content: content.clone(),
+                    content,
                     usage,
                     reason: CompactionReason::ContextThreshold(resp.prompt_tokens),
                 }));
                 return;
             }
 
-            yield Outcome::Done(Ok(TurnStatus::Done {
-                content: content.clone(),
-                usage,
-            }));
+            yield Outcome::Done(Ok(TurnStatus::Done { content, usage }));
         })
     }
 }
@@ -994,11 +924,13 @@ const CONTINUE_NOTE: &str = "Your last reply was cut off at the output limit. Co
     or adding a preamble. If nothing was written yet, write the reply now. Keep thinking \
     short.";
 
-/// Join display text while retaining the input that signed continuations saw.
+/// The reply so far when this response continues one, and the entry to merge
+/// the response into. Replies with reasoning stay separate entries and keep
+/// the note between them, because signed continuations saw that input.
 fn continued_reply(
     conversation: &mut Conversation,
     incoming_reasoning: bool,
-) -> Option<(String, usize)> {
+) -> Option<(String, Option<usize>)> {
     let entries = conversation.entries_mut();
     let n = entries.len();
     if n < 2
@@ -1009,8 +941,10 @@ fn continued_reply(
         return None;
     }
     let previous = entries[n - 2].to_message();
-    if !incoming_reasoning && previous.reasoning.is_none() && previous.reasoning_details.is_empty()
-    {
+    let merge = !incoming_reasoning
+        && previous.reasoning.is_none()
+        && previous.reasoning_details.is_empty();
+    if merge {
         entries.pop();
     }
     let mut start = n - 2;
@@ -1025,7 +959,7 @@ fn continued_reply(
         .filter(|entry| entry.is_assistant())
         .map(ConversationEntry::content)
         .collect();
-    Some((content, n - 2))
+    Some((content, merge.then_some(n - 2)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1425,11 +1359,7 @@ mod tests {
             .start(
                 &mut conversation,
                 CancellationToken::new(),
-                AgentInput::User {
-                    content: "go".into(),
-                    context: None,
-                    parts: None,
-                },
+                AgentInput::user("go"),
                 None,
             )
             .collect::<Vec<_>>()
@@ -1596,11 +1526,7 @@ mod tests {
             .start(
                 &mut conversation,
                 CancellationToken::new(),
-                AgentInput::User {
-                    content: "go".into(),
-                    context: None,
-                    parts: None,
-                },
+                AgentInput::user("go"),
                 None,
             )
             .collect::<Vec<_>>()
@@ -1667,11 +1593,7 @@ mod tests {
                     .start(
                         &mut conversation,
                         CancellationToken::new(),
-                        AgentInput::User {
-                            content: "go".into(),
-                            context: None,
-                            parts: None,
-                        },
+                        AgentInput::user("go"),
                         Some(30),
                     )
                     .collect::<Vec<_>>()
@@ -2229,11 +2151,7 @@ mod tests {
                 .start(
                     &mut conversation,
                     CancellationToken::new(),
-                    AgentInput::User {
-                        content: "hello".into(),
-                        context: None,
-                        parts: None,
-                    },
+                    AgentInput::user("hello"),
                     None,
                 )
                 .collect::<Vec<_>>()
@@ -2269,11 +2187,7 @@ mod tests {
         let s = agent.start(
             &mut conversation,
             CancellationToken::new(),
-            AgentInput::User {
-                content: "Hi".into(),
-                context: None,
-                parts: None,
-            },
+            AgentInput::user("Hi"),
             None,
         );
         tokio::pin!(s);
@@ -2626,11 +2540,7 @@ mod tests {
         let s = agent.start(
             &mut conversation,
             CancellationToken::new(),
-            AgentInput::User {
-                content: "hi".into(),
-                context: None,
-                parts: None,
-            },
+            AgentInput::user("hi"),
             None,
         );
         tokio::pin!(s);
@@ -2755,11 +2665,7 @@ mod tests {
             let s = agent.start(
                 &mut conversation,
                 cancel_token.clone(),
-                AgentInput::User {
-                    content: "Hi".into(),
-                    context: None,
-                    parts: None,
-                },
+                AgentInput::user("Hi"),
                 None,
             );
             tokio::pin!(s);
@@ -2794,11 +2700,7 @@ mod tests {
             let s = agent.start(
                 &mut conversation,
                 CancellationToken::new(),
-                AgentInput::User {
-                    content: "Turn 1".into(),
-                    context: None,
-                    parts: None,
-                },
+                AgentInput::user("Turn 1"),
                 None,
             );
             tokio::pin!(s);
@@ -2812,11 +2714,7 @@ mod tests {
             let s = agent.start(
                 &mut conversation,
                 CancellationToken::new(),
-                AgentInput::User {
-                    content: "Turn 2".into(),
-                    context: None,
-                    parts: None,
-                },
+                AgentInput::user("Turn 2"),
                 None,
             );
             tokio::pin!(s);
