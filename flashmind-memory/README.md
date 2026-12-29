@@ -47,6 +47,11 @@ busy timeout. Session SQLite storage is opt-in and independent of the CLI.
 - `OpenAIEmbedding`  -  OpenAI embeddings API
 - `OpenRouterEmbedding`  -  via OpenRouter
 
+A Postgres store keeps the vectors of each model apart, under the name of the
+model. Up to version 0.6.2, all Ollama models shared the name `ollama`, and
+searches no longer find those vectors. Call `embed_missing` until it returns 0
+to make new ones, then `drop_other_vectors` to delete the old ones.
+
 ## License
 
 MPL-2.0

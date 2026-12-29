@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::Context;
 use flashmind_types::{CompletionStream, FinishReason, ImageGenRequest, StreamEvent};
 use futures_util::StreamExt;
-use reqwest::{Client, RequestBuilder};
+use reqwest::RequestBuilder;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -36,7 +36,7 @@ pub(crate) fn generate(
         if !status.is_success() { Err(anyhow::anyhow!("Z.ai image generation failed ({status}): {}", String::from_utf8_lossy(&bytes)))?; }
         let response: Response = serde_json::from_slice(&bytes).context("invalid Z.ai image response")?;
         if response.data.is_empty() { Err(anyhow::anyhow!("Z.ai returned no image"))?; }
-        let client = Client::builder().timeout(Duration::from_secs(120)).build()?;
+        let client = crate::http::http_client_builder().timeout(Duration::from_secs(120)).build()?;
         for image in response.data {
             if image.url.scheme() != "https" { Err(anyhow::anyhow!("Z.ai image URL must use HTTPS"))?; }
             let response = client.get(image.url).send().await.map_err(|error| error.without_url()).context("cannot download Z.ai image")?.error_for_status().map_err(|error| error.without_url()).context("cannot download Z.ai image")?;

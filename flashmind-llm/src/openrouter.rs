@@ -53,8 +53,6 @@ use ratelimit::Ratelimiter;
 
 // Leave room inside the shared catalog deadline to return successful categories.
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/decisions";
-const OPENROUTER_SYSTEM_ONE_URL: &str = "https://openrouter.ai/api/v1/systemone";
 
 /// Recovers the invoice when the stream did not carry a charge.
 async fn generation_usage(
@@ -212,9 +210,10 @@ pub struct OpenRouterProvider {
     rate_limiter: Arc<Ratelimiter>,
     /// App attribution headers for OpenRouter rankings.
     app: AppAttribution,
-    /// Endpoint used by [`OpenRouterProvider::decide`].
-    system_one_url: String,
-    decisions_url: String,
+    /// Endpoints used by [`OpenRouterProvider::decide`], derived from the base
+    /// URL when unset.
+    system_one_url: Option<String>,
+    decisions_url: Option<String>,
     provider_preferences: Option<ProviderPreferences>,
     model_quantizations: BTreeMap<String, Vec<Quantization>>,
     model_routing: HashMap<Model, RoutingOverride>,
@@ -398,8 +397,8 @@ impl OpenRouterProvider {
             lists_loaded_tools: Arc::new(Mutex::new(HashSet::new())),
             rate_limiter: crate::http::create_rate_limiter(rpm),
             app: AppAttribution::default(),
-            system_one_url: OPENROUTER_SYSTEM_ONE_URL.into(),
-            decisions_url: OPENROUTER_DECISIONS_URL.into(),
+            system_one_url: None,
+            decisions_url: None,
             provider_preferences: None,
             model_quantizations: BTreeMap::new(),
             model_routing: HashMap::new(),
@@ -472,7 +471,10 @@ impl OpenRouterProvider {
         self
     }
 
-    /// Override the OpenRouter `/api/v1` base URL used for model, chat and credit requests.
+    /// Override the OpenRouter `/api/v1` base URL used for every request.
+    ///
+    /// [`with_system_one_url`](Self::with_system_one_url) and
+    /// [`with_decisions_url`](Self::with_decisions_url) take precedence.
     pub fn with_base_url(mut self, url: Url) -> Self {
         self.native_base_url = url.as_str().trim_end_matches('/').to_owned();
         self
@@ -498,21 +500,42 @@ impl OpenRouterProvider {
         format!("{}/generation", self.native_base_url)
     }
 
+    fn audio_url(&self, operation: &str) -> String {
+        format!("{}/audio/{operation}", self.native_base_url)
+    }
+
+    fn system_one_url(&self) -> String {
+        self.system_one_url
+            .clone()
+            .unwrap_or_else(|| format!("{}/systemone", self.native_base_url))
+    }
+
+    /// Decisions live beside `/v1`, under `/alpha`.
+    fn decisions_url(&self) -> String {
+        self.decisions_url.clone().unwrap_or_else(|| {
+            let base = &self.native_base_url;
+            let root = base.strip_suffix("/v1").unwrap_or(base);
+            format!("{root}/alpha/decisions")
+        })
+    }
+
     fn credits_base_url(&self) -> String {
         format!("{}/", self.native_base_url)
     }
 
     /// Override the System One endpoint used by [`decide`](Self::decide).
     ///
-    /// Defaults to OpenRouter's `/api/v1/systemone`. Useful for tests and proxies.
+    /// Defaults to `systemone` under the base URL. Useful for tests and proxies.
     pub fn with_system_one_url(mut self, url: String) -> Self {
-        self.system_one_url = url;
+        self.system_one_url = Some(url);
         self
     }
 
     /// Override the Decisions endpoint used for namespaced decision model IDs.
+    ///
+    /// Defaults to `alpha/decisions` beside the `/v1` of the base URL.
     pub fn with_decisions_url(mut self, url: String) -> Self {
-        self.decisions_url = url;
+        self.decisions_url = Some(url);
         self
     }
 
@@ -524,14 +547,14 @@ impl OpenRouterProvider {
         wait_for_rate_limit(&self.rate_limiter).await;
 
         let endpoint = if request.model.starts_with("jev-") {
-            &self.system_one_url
+            self.system_one_url()
         } else {
-            &self.decisions_url
+            self.decisions_url()
         };
         let response = send_with_retry(|| {
             self.app.apply(
                 self.client
-                    .post(endpoint)
+                    .post(&endpoint)
                     .header("Authorization", format!("Bearer {}", self.api_key))
                     .json(&request),
             )
@@ -711,7 +734,7 @@ fn parse_openrouter_model_slug(model: &str) -> anyhow::Result<(&str, &str)> {
 ///
 /// `model` may be spelled as `openrouter:author/slug` or `author/slug`.
 pub async fn fetch_model_endpoints(model: &str) -> anyhow::Result<Vec<ModelEndpoint>> {
-    let client = reqwest::Client::new();
+    let client = http_client_builder().build()?;
     fetch_model_endpoints_from(&client, native::OPENROUTER_BASE_URL, None, model).await
 }
 
@@ -1144,6 +1167,7 @@ impl LlmProvider for OpenRouterProvider {
                         cache_read: price(&p.input_cache_read),
                         cache_write: price(&p.input_cache_write),
                         reference: None,
+                        ..ModelPricing::default()
                     })
                     .unwrap_or_default();
                 let max_completion_tokens = entry
@@ -1383,7 +1407,7 @@ impl LlmProvider for OpenRouterProvider {
     async fn list_voices(&self, _model: &str) -> Option<Vec<flashmind_types::Voice>> {
         fetch_voices(
             self.client
-                .get("https://openrouter.ai/api/v1/audio/voices")
+                .get(self.audio_url("voices"))
                 .bearer_auth(&self.api_key),
         )
         .await
@@ -1392,7 +1416,7 @@ impl LlmProvider for OpenRouterProvider {
     fn text_to_speech(&self, request: flashmind_types::TtsRequest) -> CompletionStream {
         let req = self
             .client
-            .post("https://openrouter.ai/api/v1/audio/speech")
+            .post(self.audio_url("speech"))
             .bearer_auth(&self.api_key);
         tts_stream(req, request, self.extra_args.clone())
     }
@@ -1400,7 +1424,7 @@ impl LlmProvider for OpenRouterProvider {
     fn transcribe(&self, request: flashmind_types::SttRequest) -> CompletionStream {
         let req = self
             .client
-            .post("https://openrouter.ai/api/v1/audio/transcriptions")
+            .post(self.audio_url("transcriptions"))
             .bearer_auth(&self.api_key);
         stt_stream(req, request)
     }
@@ -3162,6 +3186,63 @@ mod tests {
             assert_eq!(payload["model"], model);
             assert_eq!(response.answers["needs_reply"]["noul"], 0.9);
         }
+    }
+
+    #[tokio::test]
+    async fn audio_and_decisions_follow_the_base_url() {
+        let reply = |_| (200, "application/json", "{}".to_owned());
+        let server = crate::test_server::serve((0..7).map(reply).collect()).await;
+        let base = format!("{}/proxy/v1", server.url);
+        let provider =
+            OpenRouterProvider::new("test-key".into()).with_base_url(base.parse().unwrap());
+        let speech = flashmind_types::TtsRequest {
+            model: "example/speech".into(),
+            input: "Hello".into(),
+            voice: "example".into(),
+            response_format: flashmind_types::AudioFormat::Mp3,
+        };
+        let audio = || flashmind_types::SttRequest {
+            model: "example/transcribe".into(),
+            audio: b"example audio".to_vec(),
+            media_type: "audio/mp3".into(),
+            language: None,
+        };
+        let mut namespaced = jev_request();
+        namespaced.model = "example/decision".into();
+
+        // The replies are empty, so only the addresses matter.
+        let _ = provider.list_voices("example/speech").await;
+        let _: Vec<_> = provider.text_to_speech(speech).collect().await;
+        let _: Vec<_> = provider.transcribe(audio()).collect().await;
+        let _ = provider
+            .transcribe_detailed(audio(), TranscriptionOptions::default())
+            .await;
+        let _ = provider.decide(jev_request()).await;
+        let _ = provider.decide(namespaced).await;
+        let own_url = format!("{}/own", server.url);
+        let provider = OpenRouterProvider::new("test-key".into())
+            .with_system_one_url(own_url)
+            .with_base_url(base.parse().unwrap());
+        let _ = provider.decide(jev_request()).await;
+
+        let paths: Vec<_> = server
+            .requests()
+            .await
+            .iter()
+            .map(|request| request.line.split(' ').nth(1).unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/proxy/v1/audio/voices",
+                "/proxy/v1/audio/speech",
+                "/proxy/v1/audio/transcriptions",
+                "/proxy/v1/audio/transcriptions",
+                "/proxy/v1/systemone",
+                "/proxy/alpha/decisions",
+                "/own",
+            ]
+        );
     }
 
     #[tokio::test]

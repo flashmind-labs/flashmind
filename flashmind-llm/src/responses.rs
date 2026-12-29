@@ -621,6 +621,8 @@ fn response_usage(event: &Value) -> Result<Option<TokenUsage>> {
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         )?,
+        // The Responses API does not report the cache lifetime.
+        cache_creation_1h_tokens: 0,
         cache_creation_tokens: u32::try_from(
             usage
                 .pointer("/input_tokens_details/cache_write_tokens")

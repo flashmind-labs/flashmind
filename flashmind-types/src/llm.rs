@@ -282,8 +282,22 @@ pub struct ModelPricing {
     pub cache_read: Option<Decimal>,
     /// Cost per cache creation (write) input token (USD).
     pub cache_write: Option<Decimal>,
+    /// Cost per input token written to a one-hour cache (USD), where it
+    /// differs from `cache_write`.
+    pub cache_write_1h: Option<Decimal>,
+    /// The higher prices of a long prompt, where the model has them.
+    pub long_prompt: Option<LongPromptPricing>,
     /// Published reference rates, which may differ from the provider's charges.
     pub reference: Option<ReferencePricing>,
+}
+
+/// What a request costs when its prompt is long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongPromptPricing {
+    /// The most prompt tokens, cached ones included, at the normal prices.
+    pub max_normal_tokens: u32,
+    /// What every token price of a longer request is multiplied by.
+    pub multiplier: Decimal,
 }
 
 /// Reference token rates from a separately identified source.
@@ -453,6 +467,10 @@ pub struct TokenUsage {
     pub cache_read_tokens: u32,
     /// Prompt tokens written to the provider's cache.
     pub cache_creation_tokens: u32,
+    /// Tokens written to a one-hour cache, already counted in
+    /// `cache_creation_tokens`. Zero when the provider does not report them.
+    #[serde(default)]
+    pub cache_creation_1h_tokens: u32,
     /// Output tokens spent on reasoning, already counted in `completion_tokens`.
     /// Zero when the provider does not report them.
     #[serde(default)]
@@ -464,7 +482,9 @@ impl TokenUsage {
     ///
     /// Non-cached input tokens are charged at the `prompt` rate, cached reads at
     /// `cache_read` (falling back to `prompt`), and cache writes at `cache_write`
-    /// (falling back to `prompt`). Returns `None` if pricing has no prompt or
+    /// (falling back to `prompt`), or `cache_write_1h` where it is known. All
+    /// prices rise for a prompt over `long_prompt`, so pass the usage of one
+    /// request and not a sum. Returns `None` if pricing has no prompt or
     /// completion prices.
     pub fn cost(&self, pricing: &ModelPricing) -> Option<Decimal> {
         if let Some(cost) = self.billed_usd {
@@ -475,16 +495,27 @@ impl TokenUsage {
         let completion_price = pricing.completion?;
         let cache_read_price = pricing.cache_read.unwrap_or(prompt_price);
         let cache_write_price = pricing.cache_write.unwrap_or(prompt_price);
+        let cache_write_1h_price = pricing.cache_write_1h.unwrap_or(cache_write_price);
+        let multiplier = pricing
+            .long_prompt
+            .filter(|long| self.prompt_tokens > long.max_normal_tokens)
+            .map_or(Decimal::ONE, |long| long.multiplier);
 
         let non_cached = self
             .prompt_tokens
             .saturating_sub(self.cache_read_tokens + self.cache_creation_tokens);
 
+        let short_writes = self
+            .cache_creation_tokens
+            .saturating_sub(self.cache_creation_1h_tokens);
+
         Some(
-            Decimal::from(non_cached) * prompt_price
+            (Decimal::from(non_cached) * prompt_price
                 + Decimal::from(self.completion_tokens) * completion_price
                 + Decimal::from(self.cache_read_tokens) * cache_read_price
-                + Decimal::from(self.cache_creation_tokens) * cache_write_price,
+                + Decimal::from(short_writes) * cache_write_price
+                + Decimal::from(self.cache_creation_1h_tokens) * cache_write_1h_price)
+                * multiplier,
         )
     }
 }
@@ -1068,6 +1099,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(usage.reasoning_tokens, 0);
+    }
+
+    #[test]
+    fn cost_counts_one_hour_writes_and_long_prompts_at_their_own_prices() {
+        let pricing = ModelPricing {
+            prompt: Some(Decimal::from(4)),
+            completion: Some(Decimal::from(20)),
+            cache_read: Some(Decimal::ONE),
+            cache_write: Some(Decimal::from(5)),
+            cache_write_1h: Some(Decimal::from(8)),
+            long_prompt: Some(LongPromptPricing {
+                max_normal_tokens: 100,
+                multiplier: Decimal::from(5),
+            }),
+            ..ModelPricing::default()
+        };
+        let usage = |prompt_tokens| TokenUsage {
+            prompt_tokens,
+            completion_tokens: 1,
+            cache_read_tokens: 40,
+            cache_creation_tokens: 30,
+            cache_creation_1h_tokens: 10,
+            ..TokenUsage::default()
+        };
+        // 30 uncached, 40 read, 20 written for five minutes, 10 for an hour.
+        let normal = 30 * 4 + 40 + 20 * 5 + 10 * 8 + 20;
+        assert_eq!(usage(100).cost(&pricing), Some(Decimal::from(normal)));
+        assert_eq!(
+            usage(101).cost(&pricing),
+            Some(Decimal::from((normal + 4) * 5))
+        );
+
+        // Without a price of its own, a one-hour write costs what any write does.
+        let one_rate = ModelPricing {
+            cache_write_1h: None,
+            long_prompt: None,
+            ..pricing
+        };
+        assert_eq!(
+            usage(100).cost(&one_rate),
+            Some(Decimal::from(normal - 10 * 3))
+        );
     }
 
     #[test]

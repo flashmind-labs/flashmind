@@ -53,7 +53,7 @@ impl OpenRouterProvider {
     ) -> Result<TranscriptionResponse> {
         let req = self.app.apply(
             self.client
-                .post("https://openrouter.ai/api/v1/audio/transcriptions")
+                .post(self.audio_url("transcriptions"))
                 .bearer_auth(&self.api_key),
         );
         transcribe(req, request, options).await

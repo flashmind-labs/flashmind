@@ -166,6 +166,10 @@ impl EmbeddingProvider for OllamaEmbedding {
     fn name(&self) -> &str {
         "ollama"
     }
+
+    fn model(&self) -> &str {
+        &self.model
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +180,8 @@ mod tests {
     fn test_ollama_embedding_new() {
         let provider = OllamaEmbedding::new(None, "nomic-embed-text".into());
         assert_eq!(provider.name(), "ollama");
+        // Two Ollama models must not share the vectors of a Postgres store.
+        assert_eq!(provider.model(), "nomic-embed-text");
         assert_eq!(provider.base_url, DEFAULT_OLLAMA_URL.parse().unwrap());
     }
 

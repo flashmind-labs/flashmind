@@ -6,7 +6,7 @@ use flashmind_types::{AgentEvent, AgentInput, LlmProvider, Model};
 use futures_util::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
-use super::{Agent, DEFAULT_CONTEXT_WINDOW};
+use super::Agent;
 use crate::Conversation;
 
 /// Configures one run, leaving the agent's defaults unchanged.
@@ -102,8 +102,6 @@ impl<'a> AgentRunner<'a> {
             let model_changed = model != agent.llm.model;
             if model_changed || provider_changed {
                 let provider = self.provider.unwrap_or_else(|| agent.provider.clone());
-                // Unknown model windows must not inherit the previous model's window.
-                agent.context_window = DEFAULT_CONTEXT_WINDOW;
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {

@@ -18,6 +18,7 @@ use url::Url;
 
 use crate::fal_media::{FalQueue, media_model, model_segments};
 use crate::google_video::GoogleVideo;
+use crate::http::http_client_builder;
 use crate::media_download::{Image, data_image, endpoint, load_image};
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,8 +62,9 @@ impl ImageEditProvider {
                 Some(url) => url,
                 None => Url::parse(default)?,
             },
-            client: Client::builder()
+            client: http_client_builder()
                 .timeout(Duration::from_secs(180))
+                .read_timeout(Duration::from_secs(180))
                 .build()?,
             extra,
         })

@@ -28,7 +28,7 @@ use url::Url;
 
 use crate::http::{
     RequestTimer, add_extra_args, error_body, error_stream, fetch_voices, http_client_builder,
-    image_stream, send_stream_with_retry, send_with_retry, streaming_client_builder, stt_stream,
+    image_stream, send_stream_with_retry, send_with_retry, streaming_http_client, stt_stream,
     tts_stream, wait_for_rate_limit,
 };
 use crate::openai_compat::boundless_credits::Credits;
@@ -69,7 +69,6 @@ pub type TransformBodyFn = Arc<dyn Fn(&mut Value, &CompletionRequest) + Send + S
 /// constructor.
 pub struct OpenAiProvider {
     client: Client,
-    streaming_client: Client,
     base_url: Url,
     api_key: Option<String>,
     catalog: Arc<RwLock<HashMap<String, CatalogModel>>>,
@@ -118,22 +117,17 @@ impl OpenAiProvider {
         let client_builder = http_client_builder()
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(120));
-        let streaming_builder = streaming_client_builder();
 
         #[cfg(feature = "http-compression")]
-        let (client_builder, streaming_builder) = if compression {
-            (client_builder.gzip(true), streaming_builder.gzip(true))
+        let client_builder = if compression {
+            client_builder.gzip(true)
         } else {
-            (client_builder, streaming_builder)
+            client_builder
         };
 
         let client = client_builder.build().context("building HTTP client")?;
-        let streaming_client = streaming_builder
-            .build()
-            .context("building streaming HTTP client")?;
         Ok(Self {
             client,
-            streaming_client,
             base_url,
             api_key,
             catalog: Arc::new(RwLock::new(HashMap::new())),
@@ -336,7 +330,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn complete(&self, request: CompletionRequest) -> CompletionStream {
-        let client = self.streaming_client.clone();
+        let client = streaming_http_client();
         let (start_timeout, idle_timeout) = stream_timeouts_for_model(&request.model, None, None);
         let url = self.url_for_model("v1/chat/completions", request.model.name());
         let api_key = self.api_key.clone();
@@ -1503,5 +1497,15 @@ mod tests {
             .build()
             .unwrap();
         crate::test_server::assert_unreachable(&provider, "custom:example-model").await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_broken_stream_opens_a_new_connection() {
+        crate::test_server::assert_new_connection_after_a_broken_stream(
+            |url| Box::new(OpenAiProvider::builder(url).build().unwrap()),
+            "custom:example-model",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
     }
 }

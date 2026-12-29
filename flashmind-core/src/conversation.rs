@@ -954,6 +954,9 @@ fn sum(first: TokenUsage, second: TokenUsage) -> TokenUsage {
         cache_creation_tokens: first
             .cache_creation_tokens
             .saturating_add(second.cache_creation_tokens),
+        cache_creation_1h_tokens: first
+            .cache_creation_1h_tokens
+            .saturating_add(second.cache_creation_1h_tokens),
         reasoning_tokens: first
             .reasoning_tokens
             .saturating_add(second.reasoning_tokens),
@@ -4533,6 +4536,8 @@ mod tests {
                 prompt_tokens: 100,
                 completion_tokens: 10,
                 total_tokens: 110,
+                cache_creation_tokens: 9,
+                cache_creation_1h_tokens: 5,
                 billed_usd: Some(Decimal::ONE),
                 ..TokenUsage::default()
             };
@@ -4560,6 +4565,7 @@ mod tests {
             assert!(all[1].starts_with(COMPACTION_PROMPT_ITERATIVE));
             assert!(all[1].contains("\nsummary\n"), "{}", all[1]);
             assert_eq!(result.usage.prompt_tokens, 300);
+            assert_eq!(result.usage.cache_creation_1h_tokens, 15);
             assert_eq!(result.usage.billed_usd, Some(Decimal::from(3)));
             let content = conv.to_messages()[1].content.clone();
             assert_eq!(content.matches("the first request").count(), 1);

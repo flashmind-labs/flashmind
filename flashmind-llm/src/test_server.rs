@@ -1,6 +1,7 @@
 //! Local HTTP server that gives scripted replies.
 
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use flashmind_types::{
@@ -9,8 +10,9 @@ use flashmind_types::{
 };
 use futures_util::StreamExt;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::{Barrier, mpsc};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -147,6 +149,76 @@ pub(crate) async fn run<R: Into<Reply>>(
         .await
         .expect("the stream must end");
     (events, server.requests().await)
+}
+
+/// Checks that the request after a broken stream does not reuse a connection
+/// that was open before it. `complete` is the body of a whole stream.
+pub(crate) async fn assert_new_connection_after_a_broken_stream(
+    provider: impl FnOnce(Url) -> Box<dyn LlmProvider>,
+    model: &str,
+    complete: &'static str,
+) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let provider = provider(Url::parse(&url).unwrap());
+    let both_open = Arc::new(Barrier::new(2));
+    let (sender, mut reused) = mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let both_open = both_open.clone();
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                for number in 0.. {
+                    let mut length = 0;
+                    let mut line = String::new();
+                    while line != "\r\n" {
+                        line.clear();
+                        if socket.read_line(&mut line).await.unwrap() == 0 {
+                            return;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(value) = lower.strip_prefix("content-length: ") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    socket.read_exact(&mut body).await.unwrap();
+                    let body = String::from_utf8(body).unwrap();
+                    sender.send(number > 0).unwrap();
+                    if body.contains("both") {
+                        both_open.wait().await;
+                    }
+                    let broken = body.contains("broken");
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        complete.len()
+                    );
+                    socket.write_all(answer.as_bytes()).await.unwrap();
+                    if broken {
+                        return;
+                    }
+                    socket.write_all(complete.as_bytes()).await.unwrap();
+                }
+            });
+        }
+    });
+    let send = async |text: &str| {
+        let request = CompletionRequest::new(model.parse().unwrap(), vec![Message::user(text)]);
+        let events: Vec<_> = provider.complete(request).collect().await;
+        events.last().unwrap().is_ok()
+    };
+    // Two requests at once leave two open connections.
+    assert_eq!(tokio::join!(send("both"), send("both")), (true, true));
+    assert!(!send("broken").await);
+    assert!(send("again").await);
+    server.abort();
+    let mut last = None;
+    while let Ok(value) = reused.try_recv() {
+        last = Some(value);
+    }
+    assert_eq!(last, Some(false), "an old connection was reused");
 }
 
 pub(crate) fn files(events: &[anyhow::Result<StreamEvent>]) -> Vec<(&str, &[u8])> {

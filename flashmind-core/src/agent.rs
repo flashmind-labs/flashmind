@@ -264,7 +264,8 @@ pub struct Agent {
     llm: AgentLlmConfig,
     capabilities: ModelCapabilities,
     context_window: u32,
-    context_window_known: bool,
+    /// The model that reported `context_window`. `None` for the default.
+    window_model: Option<Model>,
     auto_compact: bool,
     compact_threshold: f64,
     reserve_tokens: u32,
@@ -297,7 +298,7 @@ impl Agent {
             llm: self.llm.clone(),
             capabilities: self.capabilities,
             context_window: self.context_window,
-            context_window_known: self.context_window_known,
+            window_model: self.window_model.clone(),
             auto_compact: self.auto_compact,
             compact_threshold: self.compact_threshold,
             reserve_tokens: self.reserve_tokens,
@@ -369,7 +370,7 @@ impl Agent {
             llm,
             capabilities: ModelCapabilities::default(),
             context_window: DEFAULT_CONTEXT_WINDOW,
-            context_window_known: false,
+            window_model: None,
             auto_compact: true,
             compact_threshold: 0.8,
             reserve_tokens: DEFAULT_RESERVE_TOKENS,
@@ -568,7 +569,7 @@ impl Agent {
     /// reported a window, which leaves the configured limit in charge.
     fn percent_of_window(&self, percent: u8) -> Option<u32> {
         static UNKNOWN_WINDOW: Once = Once::new();
-        if !self.context_window_known {
+        if self.window_model.as_ref() != Some(&self.llm.model) {
             UNKNOWN_WINDOW.call_once(|| {
                 tracing::warn!(
                     model = %self.llm.model,
@@ -624,22 +625,20 @@ impl Agent {
     }
 
     /// Apply features fetched for the current model without performing I/O.
-    /// Disables reasoning when the model does not support it.
+    /// Without a window, the same model keeps the one it had, and another model
+    /// gets the default. Disables reasoning when the model does not support it.
     pub fn apply_features(&mut self, capabilities: ModelCapabilities, context_window: Option<u32>) {
         self.capabilities = capabilities;
-        self.context_window_known = context_window.is_some();
-        self.context_window = match context_window {
-            Some(size) => size,
-            None => {
-                let ctx = if self.context_window == 0 {
-                    DEFAULT_CONTEXT_WINDOW
-                } else {
-                    self.context_window
-                };
-                tracing::warn!(model = %self.llm.model, ctx, "Failed to fetch context window");
-                ctx
+        if let Some(size) = context_window {
+            self.context_window = size;
+            self.window_model = Some(self.llm.model.clone());
+        } else {
+            if self.window_model.as_ref() != Some(&self.llm.model) {
+                self.context_window = DEFAULT_CONTEXT_WINDOW;
+                self.window_model = None;
             }
-        };
+            tracing::warn!(model = %self.llm.model, ctx = self.context_window, "Failed to fetch context window");
+        }
 
         if self.llm.reasoning.is_on() && !self.capabilities.reasoning {
             tracing::warn!("Disabled reasoning for {}. Not supported", self.llm.model);
@@ -1049,7 +1048,15 @@ pub fn handle_llm_error<'a>(
             .compact_with_llm_keeping_tokens(compact_provider, compact_model, keep_recent_tokens)
             .await
         {
-            Ok(Some(result)) => yield Outcome::Item(AgentEvent::Compacted(result.summary)),
+            Ok(Some(result)) => {
+                if result.usage.total_tokens > 0 || result.usage.billed_usd.is_some() {
+                    yield Outcome::Item(AgentEvent::CompactionUsage {
+                        model: compact_model.clone(),
+                        usage: result.usage,
+                    });
+                }
+                yield Outcome::Item(AgentEvent::Compacted(result.summary));
+            }
             Ok(None) => yield Outcome::Item(AgentEvent::Error(
                 "Context recovery produced no summary. Conversation unchanged.".into(),
             )),
@@ -1162,6 +1169,26 @@ mod tests {
         assert!(agent.capabilities.images);
         assert_eq!(agent.context_window, 64_000);
         assert_eq!(agent.llm.reasoning, ReasoningLevel::Off);
+    }
+
+    /// Hosts set the provider and the model, then apply what they fetched.
+    #[test]
+    fn an_unknown_window_stays_for_the_same_model_and_resets_for_another() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(vec![]));
+        let mut agent = test_agent(provider.clone());
+        agent.compaction_override = Some(CompactionOverride::Percent(50));
+        agent.apply_features(ModelCapabilities::default(), Some(1_000_000));
+
+        agent.apply_features(ModelCapabilities::default(), None);
+        assert_eq!(agent.context_window(), 1_000_000);
+        assert_eq!(agent.compaction_trigger_tokens(), 500_000);
+
+        agent.set_provider(provider);
+        agent.llm_mut().model = "ollama:replacement".parse().unwrap();
+        for _ in 0..2 {
+            agent.apply_features(ModelCapabilities::default(), None);
+            assert_eq!(agent.context_window(), DEFAULT_CONTEXT_WINDOW);
+        }
     }
 
     struct MockProvider {
@@ -1594,6 +1621,7 @@ mod tests {
             total_tokens: 110,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             billed_usd: None,
             response_model: None,
             provider: None,
@@ -2625,7 +2653,7 @@ mod tests {
     fn override_beats_the_configured_limit_for_the_trigger() {
         let mut agent = test_agent(Arc::new(MockProvider::new(vec![])));
         agent.context_window = 200_000;
-        agent.context_window_known = true;
+        agent.window_model = Some(agent.llm.model.clone());
         agent.reserve_tokens = 10_000;
         agent.compact_at_tokens = Some(50_000);
         assert_eq!(agent.compaction_trigger_tokens(), 50_000);
@@ -2646,7 +2674,7 @@ mod tests {
         let mut agent = test_agent(Arc::new(MockProvider::new(vec![])));
         agent.compact_at_tokens = Some(50_000);
         agent.compaction_override = Some(CompactionOverride::Percent(10));
-        assert!(!agent.context_window_known);
+        assert!(agent.window_model.is_none());
         assert_eq!(agent.compaction_trigger_tokens(), 50_000);
         agent.apply_features(ModelCapabilities::default(), Some(1_000_000));
         assert_eq!(agent.compaction_trigger_tokens(), 100_000);

@@ -35,8 +35,8 @@ use flashmind_types::message::{ContentPart, Message, Role};
 use flashmind_types::model::ReasoningLevel;
 use flashmind_types::{
     CompletionRequest, CompletionStream, FinishReason, LlmError, LlmErrorKind, LlmProvider,
-    ModelCapabilities, ModelInfo, ModelPricing, NativeCompaction, NativeReasoningFormat,
-    ReasoningDetails, StreamEvent, TokenUsage,
+    LongPromptPricing, ModelCapabilities, ModelInfo, ModelPricing, NativeCompaction,
+    NativeReasoningFormat, ReasoningDetails, StreamEvent, TokenUsage,
 };
 use metrics;
 use ratelimit::Ratelimiter;
@@ -44,7 +44,6 @@ use ratelimit::Ratelimiter;
 const ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1/messages";
 pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 const COMPACTION_BETA: &str = "compact-2026-09-04";
-const COMPACTION_REPLY_TOKENS: u32 = 4096;
 
 /// Default rate limit for Anthropic (requests per minute).
 const DEFAULT_RPM: u32 = 60;
@@ -420,6 +419,14 @@ struct MessageUsage {
     cache_read_input_tokens: Option<u32>,
     #[serde(default)]
     cache_creation_input_tokens: Option<u32>,
+    cache_creation: Option<CacheCreation>,
+}
+
+/// `cache_creation_input_tokens` by cache lifetime.
+#[derive(Deserialize)]
+struct CacheCreation {
+    #[serde(default)]
+    ephemeral_1h_input_tokens: u32,
 }
 
 /// Tool results that loaded tools of `deferred` carry `tool_reference` blocks;
@@ -674,7 +681,7 @@ fn build_api_request(request: &CompletionRequest) -> AnthropicRequest {
 
     let generation = ClaudeGeneration::of(request.model.capability_name());
     let adaptive = generation.is_adaptive();
-    let thinking = match request.reasoning {
+    let mut thinking = match request.reasoning {
         ReasoningLevel::Off => None,
         _ if adaptive => Some(AnthropicThinking::Adaptive),
         ReasoningLevel::Minimal => Some(AnthropicThinking::Enabled {
@@ -697,7 +704,22 @@ fn build_api_request(request: &CompletionRequest) -> AnthropicRequest {
         .flatten()
         .map(|effort| AnthropicOutputConfig { effort });
 
-    let default_max_tokens = if thinking.is_some() { 16000 } else { 4096 };
+    let max_tokens = request.max_tokens.unwrap_or(match &thinking {
+        None => 4096,
+        Some(AnthropicThinking::Enabled { budget_tokens }) if *budget_tokens >= 16000 => {
+            claude_model(request.model.capability_name())
+                .map_or(MAX_OUTPUT_TOKENS, |model| model.max_output)
+        }
+        Some(_) => 16000,
+    });
+    // The API needs the budget below the limit, and the reply needs the rest.
+    if let Some(AnthropicThinking::Enabled { budget_tokens }) = &mut thinking {
+        let largest = max_tokens / 5 * 4;
+        *budget_tokens = largest.min(*budget_tokens);
+        if largest < MIN_THINKING_TOKENS {
+            thinking = None;
+        }
+    }
     let system = system.filter(|text| !text.is_empty()).map(|text| {
         [AnthropicSystemBlock {
             text,
@@ -708,7 +730,7 @@ fn build_api_request(request: &CompletionRequest) -> AnthropicRequest {
 
     AnthropicRequest {
         model: request.model.name().to_string(),
-        max_tokens: request.max_tokens.unwrap_or(default_max_tokens),
+        max_tokens,
         system,
         messages,
         stream: true,
@@ -757,15 +779,8 @@ pub(crate) fn openrouter_request(
         api_request.stream = false;
     } else if defers_natively(request) {
         // These turns would otherwise go to Chat Completions, which allows the
-        // model's whole output and fits the thinking budget inside it.
+        // model's whole output.
         api_request.max_tokens = request.max_tokens.unwrap_or(MAX_OUTPUT_TOKENS);
-        let largest = api_request.max_tokens / 5 * 4;
-        if let Some(AnthropicThinking::Enabled { budget_tokens }) = &mut api_request.thinking {
-            *budget_tokens = largest.min(*budget_tokens);
-            if largest < MIN_THINKING_TOKENS {
-                api_request.thinking = None;
-            }
-        }
     }
     if compaction.is_some()
         && api_request
@@ -820,16 +835,19 @@ pub(crate) fn stream_messages(
 impl LlmProvider for AnthropicProvider {
     async fn compact(
         &self,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
         instructions: &str,
     ) -> anyhow::Result<Option<NativeCompaction>> {
+        let max_tokens = request.max_tokens.take();
         let mut api_request = build_api_request(&request);
-        if let Some(AnthropicThinking::Enabled { budget_tokens }) = &api_request.thinking {
-            api_request.max_tokens = api_request.max_tokens.max(
-                budget_tokens
-                    .checked_add(COMPACTION_REPLY_TOKENS)
-                    .ok_or_else(|| anyhow::anyhow!("Compaction output budget overflow"))?,
-            );
+        // Another thinking budget than in a normal turn would miss the cache,
+        // so manual thinking keeps the limit that fits it.
+        if !matches!(
+            api_request.thinking,
+            Some(AnthropicThinking::Enabled { .. })
+        ) && let Some(max_tokens) = max_tokens
+        {
+            api_request.max_tokens = max_tokens;
         }
         let mut body = serde_json::to_value(api_request)?;
         body["stream"] = Value::Bool(false);
@@ -855,9 +873,11 @@ impl LlmProvider for AnthropicProvider {
         parse_compaction(body)
     }
 
-    async fn context_window(&self, _model: &flashmind_types::Model) -> Option<u32> {
-        // All Claude models have 200k context window
-        Some(200_000)
+    async fn context_window(&self, model: &flashmind_types::Model) -> Option<u32> {
+        Some(
+            claude_model(model.capability_name())
+                .map_or(UNKNOWN_CONTEXT_WINDOW, |known| known.context_window),
+        )
     }
 
     async fn capabilities(&self, _model: &flashmind_types::Model) -> ModelCapabilities {
@@ -943,15 +963,6 @@ impl LlmProvider for AnthropicProvider {
         struct ListResponse {
             data: Vec<AnthropicModelEntry>,
         }
-        #[derive(Deserialize)]
-        struct AnthropicModelEntry {
-            id: String,
-            display_name: String,
-            #[serde(default)]
-            created_at: Option<DateTime<Utc>>,
-            #[serde(rename = "type")]
-            _type: String,
-        }
 
         let mut url = reqwest::Url::parse("https://api.anthropic.com/v1/models").ok()?;
         url.query_pairs_mut().append_pair("limit", "100");
@@ -975,88 +986,158 @@ impl LlmProvider for AnthropicProvider {
             .data
             .into_iter()
             .filter(|e| e._type == "model")
-            .map(|e| {
-                let is_reasoning = e.id.contains("think");
-                let capabilities = ModelCapabilities {
-                    tool_calling: true,
-                    images: true,
-                    documents: true,
-                    reasoning: is_reasoning,
-                    ..Default::default()
-                };
-                let categories = capabilities.categories();
-
-                // Pricing per million tokens (USD) — convert to per-token
-                let pricing = anthropic_pricing(&e.id);
-
-                ModelInfo {
-                    image: Default::default(),
-                    id: e.id,
-                    name: Some(e.display_name),
-                    created_at: e.created_at,
-                    context_length: Some(200_000),
-                    max_completion_tokens: None,
-                    capabilities,
-                    categories,
-                    pricing,
-                }
-            })
+            .map(AnthropicModelEntry::into_info)
             .collect();
 
         Some(models)
     }
 }
 
-fn anthropic_pricing(model_id: &str) -> ModelPricing {
-    let million = Decimal::from(1_000_000);
-    let per_m =
-        |input: Decimal, output: Decimal, cache_read: Decimal, cache_write: Decimal| ModelPricing {
-            prompt: Some(input / million),
-            completion: Some(output / million),
-            image: None,
-            cache_read: Some(cache_read / million),
-            cache_write: Some(cache_write / million),
-            reference: None,
-        };
+/// A model as `GET /v1/models` lists it.
+#[derive(Deserialize)]
+struct AnthropicModelEntry {
+    id: String,
+    display_name: String,
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(rename = "type")]
+    _type: String,
+    #[serde(default)]
+    max_input_tokens: Option<u32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    capabilities: Option<ApiCapabilities>,
+}
 
-    if model_id.starts_with("claude-opus-4")
-        || model_id.starts_with("claude-3-opus")
-        || model_id.starts_with("claude-3.0-opus")
-    {
-        per_m(
-            Decimal::from(15),
-            Decimal::from(75),
-            Decimal::new(15, 1),
-            Decimal::new(1875, 2),
-        )
-    } else if model_id.starts_with("claude-sonnet-4")
-        || model_id.starts_with("claude-3-7-sonnet")
-        || model_id.starts_with("claude-3.7-sonnet")
-        || model_id.starts_with("claude-3-5-sonnet")
-        || model_id.starts_with("claude-3.5-sonnet")
-    {
-        per_m(
-            Decimal::from(3),
-            Decimal::from(15),
-            Decimal::new(3, 1),
-            Decimal::new(375, 2),
-        )
-    } else if model_id.starts_with("claude-3-5-haiku") || model_id.starts_with("claude-3.5-haiku") {
-        per_m(
-            Decimal::new(80, 2),
-            Decimal::from(4),
-            Decimal::new(8, 2),
-            Decimal::from(1),
-        )
-    } else if model_id.starts_with("claude-3-haiku") || model_id.starts_with("claude-3.0-haiku") {
-        per_m(
-            Decimal::new(25, 2),
-            Decimal::new(125, 2),
-            Decimal::new(3, 2),
-            Decimal::new(3125, 4),
-        )
-    } else {
-        ModelPricing::default()
+#[derive(Deserialize)]
+struct ApiCapabilities {
+    #[serde(default)]
+    thinking: Option<ApiCapability>,
+}
+
+#[derive(Deserialize)]
+struct ApiCapability {
+    supported: bool,
+}
+
+impl AnthropicModelEntry {
+    /// The API's own limits and capabilities come first, then the known ones.
+    fn into_info(self) -> ModelInfo {
+        let known = claude_model(&self.id);
+        let capabilities = ModelCapabilities {
+            tool_calling: true,
+            images: true,
+            documents: true,
+            reasoning: self
+                .capabilities
+                .and_then(|capabilities| capabilities.thinking)
+                .map_or(
+                    known.is_some() || ClaudeGeneration::of(&self.id).is_adaptive(),
+                    |thinking| thinking.supported,
+                ),
+            ..Default::default()
+        };
+        ModelInfo {
+            image: Default::default(),
+            name: Some(self.display_name),
+            created_at: self.created_at,
+            context_length: self
+                .max_input_tokens
+                .or(known.as_ref().map(|model| model.context_window))
+                .or(Some(UNKNOWN_CONTEXT_WINDOW)),
+            max_completion_tokens: self
+                .max_tokens
+                .or(known.as_ref().map(|model| model.max_output)),
+            capabilities,
+            categories: capabilities.categories(),
+            pricing: anthropic_pricing(&self.id),
+            id: self.id,
+        }
+    }
+}
+
+/// The smallest window of any Claude model, for one that is not listed.
+const UNKNOWN_CONTEXT_WINDOW: u32 = 200_000;
+
+/// Published limits and prices of a Claude model. Prices are US cents per
+/// million tokens.
+struct ClaudeModel {
+    context_window: u32,
+    max_output: u32,
+    input: u32,
+    output: u32,
+    cache_read: u32,
+    long_prompt: Option<LongPromptPricing>,
+}
+
+/// Limits and prices from
+/// <https://platform.claude.com/docs/en/about-claude/pricing> and
+/// <https://platform.claude.com/docs/en/models/overview>, read 2026-12-29.
+/// Only exact IDs match, with or without a date, so that a new model has no
+/// price instead of the price of another one.
+fn claude_model(id: &str) -> Option<ClaudeModel> {
+    let id = match id.rsplit_once('-') {
+        Some((name, date)) if date.len() == 8 && date.parse::<u32>().is_ok() => name,
+        _ => id,
+    };
+    let current = |input, output, cache_read| ClaudeModel {
+        context_window: 1_000_000,
+        max_output: 128_000,
+        input,
+        output,
+        cache_read,
+        long_prompt: None,
+    };
+    let older = |max_output, input, output, cache_read| ClaudeModel {
+        context_window: 200_000,
+        max_output,
+        input,
+        output,
+        cache_read,
+        long_prompt: None,
+    };
+    Some(match id {
+        "claude-fable-5-2" | "claude-mythos-5-2" => current(800, 4000, 20),
+        "claude-fable-5-1" | "claude-mythos-5-1" => current(1000, 5000, 25),
+        "claude-fable-5" | "claude-mythos-5" => current(1000, 5000, 100),
+        "claude-opus-5-6" | "claude-opus-5-5" => current(400, 2000, 20),
+        "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" => {
+            current(500, 2500, 50)
+        }
+        "claude-opus-4-5" => older(64_000, 500, 2500, 50),
+        "claude-opus-4-1" | "claude-opus-4" => older(32_000, 1500, 7500, 150),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => current(200, 1000, 10),
+        "claude-sonnet-5" => current(200, 1000, 20),
+        "claude-sonnet-4-6" => current(300, 1500, 30),
+        "claude-sonnet-4-5" | "claude-sonnet-4" => older(64_000, 300, 1500, 30),
+        "claude-haiku-5-5" => ClaudeModel {
+            long_prompt: Some(LongPromptPricing {
+                max_normal_tokens: 100_000,
+                multiplier: Decimal::from(5),
+            }),
+            ..current(10, 50, 1)
+        },
+        "claude-haiku-4-5" => older(64_000, 100, 500, 10),
+        _ => return None,
+    })
+}
+
+fn anthropic_pricing(model_id: &str) -> ModelPricing {
+    let Some(model) = claude_model(model_id) else {
+        return ModelPricing::default();
+    };
+    // Cents per million tokens to dollars per token.
+    let per_token = |cents: u32| Decimal::new(i64::from(cents), 8);
+    ModelPricing {
+        prompt: Some(per_token(model.input)),
+        completion: Some(per_token(model.output)),
+        image: None,
+        cache_read: Some(per_token(model.cache_read)),
+        cache_write: Some(per_token(model.input) * Decimal::new(125, 2)),
+        cache_write_1h: Some(per_token(model.input) * Decimal::TWO),
+        long_prompt: model.long_prompt,
+        reference: None,
     }
 }
 
@@ -1127,6 +1208,12 @@ fn parse_compaction_block(
         usage.completion_tokens = add(usage.completion_tokens, count("output_tokens")?)?;
         usage.cache_read_tokens = add(usage.cache_read_tokens, read)?;
         usage.cache_creation_tokens = add(usage.cache_creation_tokens, written)?;
+        let written_1h = row
+            .pointer("/cache_creation/ephemeral_1h_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        usage.cache_creation_1h_tokens =
+            add(usage.cache_creation_1h_tokens, u32::try_from(written_1h)?)?;
     }
     usage.total_tokens = add(usage.prompt_tokens, usage.completion_tokens)?;
     Ok(Some(NativeCompaction {
@@ -1153,6 +1240,7 @@ fn process_sse_stream(
         let mut completion_tokens = 0u32;
         let mut cache_read_tokens = 0u32;
         let mut cache_creation_tokens = 0u32;
+        let mut cache_creation_1h_tokens = 0u32;
         let mut billed_usd = None;
         let mut response_model = None;
         let mut blocks = BTreeMap::<usize, Map<String, Value>>::new();
@@ -1198,6 +1286,9 @@ fn process_sse_stream(
                             response_model = msg.message.model;
                             billed_usd = usage.cost;
                             cache_creation_tokens = usage.cache_creation_input_tokens.unwrap_or(0);
+                            cache_creation_1h_tokens = usage
+                                .cache_creation
+                                .map_or(0, |written| written.ephemeral_1h_input_tokens);
                             // Anthropic reports uncached input separately from cache reads and writes.
                             prompt_tokens = usage.input_tokens.unwrap_or(0)
                                 + cache_read_tokens + cache_creation_tokens;
@@ -1323,6 +1414,7 @@ fn process_sse_stream(
                 total_tokens: prompt_tokens + completion_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                cache_creation_1h_tokens,
                 billed_usd,
                 response_model,
                 provider: None,
@@ -1451,21 +1543,188 @@ mod tests {
     }
 
     #[test]
-    fn manual_thinking_budgets_cover_every_level() {
-        for (level, budget) in [
-            (ReasoningLevel::Minimal, 1024),
-            (ReasoningLevel::Medium, 16000),
-            (ReasoningLevel::XHigh, 64000),
-            (ReasoningLevel::Max, 64000),
+    fn manual_thinking_budgets_stay_below_the_output_limit() {
+        use ReasoningLevel::{High, Low, Max, Medium, Minimal, XHigh};
+        for (model, level, max_tokens, budget, limit) in [
+            ("claude-opus-4-5", Minimal, None, Some(1024), 16_000),
+            ("claude-opus-4-5", Low, None, Some(4000), 16_000),
+            ("claude-opus-4-5", Medium, None, Some(16_000), 64_000),
+            (
+                "claude-haiku-4-5-20251001",
+                High,
+                None,
+                Some(51_200),
+                64_000,
+            ),
+            ("claude-opus-4-5", XHigh, None, Some(51_200), 64_000),
+            ("claude-opus-4-5", Max, None, Some(51_200), 64_000),
+            ("claude-opus-4-1-20250805", High, None, Some(25_600), 32_000),
+            ("claude-opus-4-5", Medium, Some(4096), Some(3276), 4096),
+            ("claude-opus-4-5", Low, Some(1000), None, 1000),
         ] {
             let mut request = CompletionRequest::new(
-                "anthropic:claude-opus-4-5".parse().unwrap(),
+                format!("anthropic:{model}").parse().unwrap(),
                 vec![Message::user("task")],
             );
             request.reasoning = level;
+            request.max_tokens = max_tokens;
             let body = serde_json::to_value(build_api_request(&request)).unwrap();
-            assert_eq!(body["thinking"]["budget_tokens"], budget, "{level}");
+            assert_eq!(
+                body["thinking"]["budget_tokens"].as_u64(),
+                budget,
+                "{model} {level} {max_tokens:?}"
+            );
+            assert_eq!(body["max_tokens"], limit, "{model} {level} {max_tokens:?}");
             assert!(body.get("output_config").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn each_claude_model_has_its_own_price_and_context_window() {
+        let provider = AnthropicProvider::new("example-key".into());
+        // Input, output, cache read and five-minute cache write, per million.
+        for (id, prices, window) in [
+            (
+                "claude-fable-5-2",
+                Some(["8", "40", "0.2", "10"]),
+                1_000_000,
+            ),
+            (
+                "claude-mythos-5-1",
+                Some(["10", "50", "0.25", "12.5"]),
+                1_000_000,
+            ),
+            ("claude-fable-5", Some(["10", "50", "1", "12.5"]), 1_000_000),
+            ("claude-opus-5-6", Some(["4", "20", "0.2", "5"]), 1_000_000),
+            ("claude-opus-5", Some(["5", "25", "0.5", "6.25"]), 1_000_000),
+            (
+                "claude-opus-4-8",
+                Some(["5", "25", "0.5", "6.25"]),
+                1_000_000,
+            ),
+            (
+                "claude-opus-4-5-20251101",
+                Some(["5", "25", "0.5", "6.25"]),
+                200_000,
+            ),
+            (
+                "claude-opus-4-1-20250805",
+                Some(["15", "75", "1.5", "18.75"]),
+                200_000,
+            ),
+            (
+                "claude-opus-4-20250514",
+                Some(["15", "75", "1.5", "18.75"]),
+                200_000,
+            ),
+            (
+                "claude-sonnet-5-5",
+                Some(["2", "10", "0.1", "2.5"]),
+                1_000_000,
+            ),
+            (
+                "claude-sonnet-5",
+                Some(["2", "10", "0.2", "2.5"]),
+                1_000_000,
+            ),
+            (
+                "claude-sonnet-4-6",
+                Some(["3", "15", "0.3", "3.75"]),
+                1_000_000,
+            ),
+            (
+                "claude-sonnet-4-5-20250929",
+                Some(["3", "15", "0.3", "3.75"]),
+                200_000,
+            ),
+            (
+                "claude-haiku-5-5",
+                Some(["0.1", "0.5", "0.01", "0.125"]),
+                1_000_000,
+            ),
+            (
+                "claude-haiku-4-5-20251001",
+                Some(["1", "5", "0.1", "1.25"]),
+                200_000,
+            ),
+            // A price that is not known must not come from a similar name.
+            ("claude-opus-4-9", None, 200_000),
+            ("claude-opus-5-7", None, 200_000),
+            ("claude-haiku-6", None, 200_000),
+            ("claude-mythos-preview", None, 200_000),
+        ] {
+            let pricing = anthropic_pricing(id);
+            let per_million = |price: Option<Decimal>| price.map(|p| p * Decimal::from(1_000_000));
+            let expected: [Option<Decimal>; 4] = match prices {
+                Some(prices) => prices.map(|price| Some(price.parse().unwrap())),
+                None => [None; 4],
+            };
+            assert_eq!(
+                [
+                    per_million(pricing.prompt),
+                    per_million(pricing.completion),
+                    per_million(pricing.cache_read),
+                    per_million(pricing.cache_write),
+                ],
+                expected,
+                "{id}"
+            );
+            let model = format!("anthropic:{id}").parse().unwrap();
+            assert_eq!(provider.context_window(&model).await, Some(window), "{id}");
+        }
+    }
+
+    #[test]
+    fn listed_models_report_reasoning_and_limits() {
+        let thinking = |supported| serde_json::json!({"thinking": {"supported": supported}});
+        for (id, limits, capabilities, expected) in [
+            // The API knows best, also about a model that is new to this crate.
+            (
+                "claude-example-9",
+                serde_json::json!(500_000),
+                thinking(true),
+                (true, 500_000, Some(500_000)),
+            ),
+            (
+                "claude-opus-5-6",
+                serde_json::json!(900_000),
+                thinking(false),
+                (false, 900_000, Some(900_000)),
+            ),
+            (
+                "claude-opus-5-6",
+                Value::Null,
+                Value::Null,
+                (true, 1_000_000, Some(128_000)),
+            ),
+            (
+                "claude-haiku-4-5-20251001",
+                Value::Null,
+                Value::Null,
+                (true, 200_000, Some(64_000)),
+            ),
+            (
+                "claude-example-9",
+                Value::Null,
+                Value::Null,
+                (false, 200_000, None),
+            ),
+        ] {
+            let entry: AnthropicModelEntry = serde_json::from_value(serde_json::json!({
+                "type": "model",
+                "id": id,
+                "display_name": "Example",
+                "created_at": "2026-01-01T00:00:00Z",
+                "max_input_tokens": limits,
+                "max_tokens": limits,
+                "capabilities": capabilities,
+            }))
+            .unwrap();
+            let info = entry.into_info();
+            let (reasoning, context, output) = expected;
+            assert_eq!(info.capabilities.reasoning, reasoning, "{id}");
+            assert_eq!(info.context_length, Some(context), "{id}");
+            assert_eq!(info.max_completion_tokens, output, "{id}");
         }
     }
 
@@ -1508,7 +1767,7 @@ mod tests {
             vec![Message::user("task")],
         );
         request.reasoning = ReasoningLevel::High;
-        request.max_tokens = Some(COMPACTION_REPLY_TOKENS);
+        request.max_tokens = Some(4096);
         assert!(
             provider
                 .compact(request, "retain work")
@@ -1522,7 +1781,7 @@ mod tests {
             serde_json::json!({"type":"adaptive"})
         );
         assert_eq!(captured.body["output_config"]["effort"], "high");
-        assert_eq!(captured.body["max_tokens"], COMPACTION_REPLY_TOKENS);
+        assert_eq!(captured.body["max_tokens"], 4096);
     }
 
     #[tokio::test]
@@ -1585,8 +1844,9 @@ mod tests {
         );
         assert_eq!(captured.body["system"][0]["text"], "original instructions");
         assert_eq!(captured.body["tools"][0]["name"], "lookup");
-        assert_eq!(captured.body["thinking"]["budget_tokens"], 64_000);
-        assert_eq!(captured.body["max_tokens"], 68_096);
+        // The budget of a normal turn, inside the most the model can write.
+        assert_eq!(captured.body["thinking"]["budget_tokens"], 51_200);
+        assert_eq!(captured.body["max_tokens"], 64_000);
         assert_eq!(
             captured.body["messages"][1]["content"],
             json!(original_blocks)
@@ -1846,6 +2106,52 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(usage.cost(&pricing), Some(Decimal::from(48)));
+    }
+
+    #[tokio::test]
+    async fn one_hour_cache_writes_are_counted_apart() {
+        let usage = serde_json::json!({
+            "input_tokens": 7,
+            "cache_creation_input_tokens": 30,
+            "cache_creation": {"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20},
+        });
+        let start = serde_json::json!({"message": {"usage": usage}});
+        let body = format!(
+            "event: message_start\ndata: {start}\n\n{FINISH}event: message_stop\ndata: {{}}\n\n"
+        );
+        let events = completion_events(body, false).await;
+        let Ok(StreamEvent::Usage(streamed)) = &events[0] else {
+            panic!("expected usage, got {:?}", events[0]);
+        };
+        assert_eq!(streamed.cache_creation_tokens, 30);
+        assert_eq!(streamed.cache_creation_1h_tokens, 20);
+
+        let compacted = parse_compaction(serde_json::json!({
+            "stop_reason": "compaction",
+            "content": [{"type": "compaction", "content": "summary", "signature": "sig"}],
+            "usage": {"iterations": [usage.clone(), usage]},
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(compacted.usage.cache_creation_tokens, 60);
+        assert_eq!(compacted.usage.cache_creation_1h_tokens, 40);
+    }
+
+    #[test]
+    fn claude_prices_cover_one_hour_writes_and_long_haiku_prompts() {
+        let million = Decimal::from(1_000_000);
+        let haiku = anthropic_pricing("claude-haiku-5-5");
+        assert_eq!(haiku.cache_write_1h, Some(Decimal::new(2, 1) / million));
+        assert_eq!(
+            haiku.long_prompt,
+            Some(LongPromptPricing {
+                max_normal_tokens: 100_000,
+                multiplier: Decimal::from(5),
+            })
+        );
+        let opus = anthropic_pricing("claude-opus-5-6");
+        assert_eq!(opus.cache_write_1h, Some(Decimal::from(8) / million));
+        assert_eq!(opus.long_prompt, None);
     }
 
     #[tokio::test]

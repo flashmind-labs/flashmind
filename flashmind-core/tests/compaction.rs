@@ -48,6 +48,11 @@ impl LlmProvider for SummaryProvider {
         Box::pin(async_stream::stream! {
             tokio::time::sleep(delay).await;
             yield Ok(StreamEvent::ContentDelta("Conversation summary.".into()));
+            yield Ok(StreamEvent::Usage(TokenUsage {
+                prompt_tokens: 100,
+                total_tokens: 100,
+                ..Default::default()
+            }));
         })
     }
 }
@@ -240,7 +245,18 @@ async fn context_overflow_recovery_only_reports_success_for_a_summary() {
                                 .any(|event| matches!(event, AgentEvent::Error(_)))
                         );
                     } else {
-                        assert!(events.iter().any(|event| matches!(event, AgentEvent::Compacted(summary) if summary.starts_with("Conversation summary."))));
+                        assert!(
+                            matches!(
+                                &events[events.len() - 2..],
+                                [
+                                    AgentEvent::CompactionUsage { model: used, usage },
+                                    AgentEvent::Compacted(summary),
+                                ] if *used == model
+                                    && usage.prompt_tokens >= 100
+                                    && summary.starts_with("Conversation summary.")
+                            ),
+                            "{events:?}"
+                        );
                         assert!(
                             conversation
                                 .entries()

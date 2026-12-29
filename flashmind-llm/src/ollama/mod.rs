@@ -79,6 +79,9 @@ impl OllamaProvider {
             .context("building HTTP client")?;
         let streaming_client = streaming_client_builder()
             .connect_timeout(Duration::from_secs(10))
+            // Every stream opens its own connection, so a retry never gets one
+            // that broke together with the last stream.
+            .pool_max_idle_per_host(0)
             .build()
             .context("building streaming HTTP client")?;
         Ok(Self {
@@ -503,5 +506,15 @@ mod tests {
         let url = crate::test_server::refused_url().await;
         let provider = OllamaProvider::new(Some(url), None).unwrap();
         crate::test_server::assert_unreachable(&provider, "ollama:example-model").await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_broken_stream_opens_a_new_connection() {
+        crate::test_server::assert_new_connection_after_a_broken_stream(
+            |url| Box::new(OllamaProvider::new(Some(url.into()), None).unwrap()),
+            "ollama:example-model",
+            "{\"message\":{\"content\":\"ok\"},\"done\":true}\n",
+        )
+        .await;
     }
 }

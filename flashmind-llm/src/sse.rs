@@ -363,6 +363,8 @@ pub(crate) fn process_chunk(
             total_tokens: u.total_tokens,
             cache_read_tokens: cached,
             cache_creation_tokens: written,
+            // These APIs do not report the cache lifetime.
+            cache_creation_1h_tokens: 0,
             reasoning_tokens: u
                 .completion_tokens_details
                 .as_ref()
