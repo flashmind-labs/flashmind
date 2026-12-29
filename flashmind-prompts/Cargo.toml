@@ -1,6 +1,6 @@
 [package]
 name = "flashmind-prompts"
-version.workspace = true
+version = "0.6.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Common prompt helpers for Flashmind agents"

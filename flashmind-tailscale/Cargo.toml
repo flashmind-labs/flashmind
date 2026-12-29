@@ -1,6 +1,6 @@
 [package]
 name = "flashmind-tailscale"
-version.workspace = true
+version = "0.6.2"
 edition.workspace = true
 rust-version.workspace = true
 description = "Tailscale local API client and Funnel helpers"

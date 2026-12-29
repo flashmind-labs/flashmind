@@ -2231,7 +2231,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2278,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-core"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2301,7 +2301,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-cron"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-llm"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-memory"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2389,14 +2389,14 @@ dependencies = [
 
 [[package]]
 name = "flashmind-prompts"
-version = "0.6.2"
+version = "0.6.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "flashmind-skills"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-tui"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "ansi-to-tui",
  "arboard",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-types"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-stream",
