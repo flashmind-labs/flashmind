@@ -369,7 +369,7 @@ fn render_inline_with_style(text: &str, base: Style) -> String {
             }
             InlineToken::Bold(t) => (base.bold(), maybe_latex(t)),
             InlineToken::Italic(t) => (base.italic(), maybe_latex(t)),
-            InlineToken::Strike(t) => (base.blink(), maybe_latex(t)),
+            InlineToken::Strike(t) => (base.strikethrough(), maybe_latex(t)),
             InlineToken::Code(t) => (base.fg(Color::Rgb(166, 190, 207)), t.into()),
             InlineToken::Link { text, url } => {
                 out.push_str(&base.fg(LINK).underline().paint(text).to_string());
@@ -972,26 +972,21 @@ mod tests {
     }
 
     #[test]
-    fn test_bold_ansi_to_tui_roundtrip() {
-        use ansi_to_tui::IntoText;
+    fn inline_styles_reach_the_ratatui_line() {
+        use ratatui::style::Modifier;
 
-        let md = "**Bold heading** and normal text";
-        let rendered = render_terminal(md);
-        let text = rendered.as_str().into_text().expect("ansi_to_tui failed");
-
-        let has_bold_span = text.lines.iter().any(|line| {
-            line.spans.iter().any(|span| {
-                span.style
-                    .add_modifier
-                    .contains(ratatui::style::Modifier::BOLD)
-                    && span.content.contains("Bold heading")
-            })
-        });
-        assert!(
-            has_bold_span,
-            "Expected a bold span with 'Bold heading' in {:?}",
-            text
-        );
+        for (md, modifier) in [
+            ("**styled words** and normal text", Modifier::BOLD),
+            ("~~styled words~~ and normal text", Modifier::CROSSED_OUT),
+        ] {
+            let lines = render_to_lines(md);
+            let span = lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains("styled words"))
+                .unwrap();
+            assert_eq!(span.style.add_modifier, modifier, "{md}");
+        }
     }
 
     #[test]

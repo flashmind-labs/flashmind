@@ -180,6 +180,8 @@ impl FileChanges {
 #[derive(Debug)]
 struct RunningTool {
     id: String,
+    /// The subagent that runs this tool, or `None` for the parent.
+    subagent: Option<String>,
     name: String,
     description: String,
     diffs: Vec<Line<'static>>,
@@ -200,6 +202,7 @@ impl RunningTool {
     fn new(id: &str, name: &str, description: &str) -> Self {
         Self {
             id: id.to_owned(),
+            subagent: None,
             name: name.to_owned(),
             description: description.to_owned(),
             diffs: Vec::new(),
@@ -365,6 +368,7 @@ impl TurnTotals {
         self.usage.total_tokens += usage.total_tokens;
         self.usage.cache_read_tokens += usage.cache_read_tokens;
         self.usage.cache_creation_tokens += usage.cache_creation_tokens;
+        self.usage.cache_creation_1h_tokens += usage.cache_creation_1h_tokens;
         self.usage.reasoning_tokens += usage.reasoning_tokens;
         if let Some(cost) = usage
             .billed_usd
@@ -380,6 +384,7 @@ impl TurnTotals {
             response_model: None,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
+            cache_creation_1h_tokens: 0,
             ..usage.clone()
         };
         if let Some(uncached) = uncached.cost(pricing) {
@@ -721,25 +726,15 @@ impl EventRenderer {
                 actions
             }
             AgentEvent::Compacted(summary) => {
-                let mut actions = self.finish_reply();
                 self.clear_running_tool();
-                actions.push(RenderAction::Append(Line::default()));
-                actions.push(RenderAction::Append(Line::from(Span::styled(
-                    "[Context compacted.]",
-                    S_DIM,
-                ))));
-                actions.extend(
-                    render_text_lines(summary, self.reply_width())
-                        .into_iter()
-                        .map(RenderAction::Append),
-                );
-                actions.push(RenderAction::Append(Line::default()));
-                actions
+                self.compacted(summary)
             }
             AgentEvent::Done(_) => self.end_turn(false),
             AgentEvent::Cancelled => self.end_turn(true),
-            AgentEvent::SpawnedEvent { task, event, .. } if !self.suppress_spawned => {
-                let mut actions = self.render(event);
+            AgentEvent::SpawnedEvent {
+                id, task, event, ..
+            } if !self.suppress_spawned => {
+                let mut actions = self.render_spawned(id, event);
                 for action in &mut actions {
                     let prefix = |line: &mut Line<'static>| {
                         line.spans
@@ -761,6 +756,74 @@ impl EventRenderer {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn compacted(&mut self, summary: &str) -> Vec<RenderAction> {
+        let mut actions = self.finish_reply();
+        actions.push(RenderAction::Append(Line::default()));
+        actions.push(RenderAction::Append(Line::from(Span::styled(
+            "[Context compacted.]",
+            S_DIM,
+        ))));
+        actions.extend(
+            render_text_lines(summary, self.reply_width())
+                .into_iter()
+                .map(RenderAction::Append),
+        );
+        actions.push(RenderAction::Append(Line::default()));
+        actions
+    }
+
+    /// Render an event of a subagent. The turn and the tools that did not come
+    /// from this subagent belong to the parent, so they stay open.
+    fn render_spawned(&mut self, subagent: &str, event: &AgentEvent) -> Vec<RenderAction> {
+        let mut actions = Vec::new();
+        let output = match event {
+            AgentEvent::ToolStart { .. } => {
+                let actions = self.render(event);
+                if let Some(tool) = self.tools.back_mut() {
+                    tool.subagent = Some(subagent.to_owned());
+                }
+                return actions;
+            }
+            AgentEvent::Done(_) => self.finish_reply(),
+            AgentEvent::Cancelled => {
+                let open: Vec<_> = self
+                    .tools
+                    .iter()
+                    .filter(|tool| {
+                        tool.subagent.as_deref() == Some(subagent) && tool.completion.is_none()
+                    })
+                    .map(|tool| (tool.id.clone(), tool.name.clone()))
+                    .collect();
+                for (id, name) in open {
+                    let interrupted = ToolCompletion::new(&name, "Interrupted", false, 0);
+                    actions.extend(self.finish_tool(&id, interrupted));
+                }
+                let mut output = self.finish_reply();
+                output.push(RenderAction::Append(Line::from(Span::styled(
+                    "Interrupted",
+                    S_DIM,
+                ))));
+                output
+            }
+            AgentEvent::Compacted(summary) => self.compacted(summary),
+            _ => return self.render(event),
+        };
+        // The next update of the running tool erases the last lines, so its
+        // block moves below the new output.
+        match self.tools.front_mut() {
+            Some(tool) if tool.line_count > 0 && !output.is_empty() => {
+                actions.push(RenderAction::ReplaceTool {
+                    erase_count: std::mem::take(&mut tool.line_count),
+                    lines: Vec::new(),
+                });
+                actions.extend(output);
+                actions.extend(self.render_tool_with_progress());
+            }
+            _ => actions.extend(output),
+        }
+        actions
     }
 
     fn file_diff(&mut self, path: &str, diff: &[DiffLine]) -> Vec<RenderAction> {

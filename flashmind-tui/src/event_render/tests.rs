@@ -288,6 +288,60 @@ fn parallel_interrupts_and_cancellation_clear_running_tools() {
 }
 
 #[test]
+fn a_subagent_event_never_ends_the_parents_turn_or_tools() {
+    for end in [
+        AgentEvent::Done("Child reply".into()),
+        AgentEvent::Cancelled,
+        AgentEvent::Compacted("Child summary".into()),
+    ] {
+        let mut renderer = new_renderer();
+        renderer.mark_turn_start();
+        let child = |event| AgentEvent::SpawnedEvent {
+            id: "child".into(),
+            task: "worker".into(),
+            model: None,
+            event: Box::new(event),
+        };
+        let mut events = vec![
+            tool_start("parent"),
+            child(tool_start("nested")),
+            child(AgentEvent::TextDelta("Child reply".into())),
+        ];
+        if !matches!(end, AgentEvent::Cancelled) {
+            events.push(child(tool_result("nested")));
+        }
+        events.push(child(end.clone()));
+        for event in &events {
+            let actions = renderer.render(event);
+            renderer.record_actions(&actions);
+        }
+        assert!(renderer.turn_elapsed().is_some(), "{end:?}");
+        assert_eq!(renderer.tools.front().unwrap().id, "parent", "{end:?}");
+
+        for event in [tool_result("parent"), AgentEvent::Done(String::new())] {
+            let actions = renderer.render(&event);
+            renderer.record_actions(&actions);
+        }
+        assert!(!renderer.tool_running(), "{end:?}");
+        let text = texts(renderer.lines()).join("\n");
+        for (part, count) in [
+            ("Command parent", 1),
+            ("Output parent", 1),
+            ("Command nested", 1),
+            ("Child reply", 1),
+            ("Done in", 1),
+        ] {
+            assert_eq!(text.matches(part).count(), count, "{end:?} {part}\n{text}");
+        }
+        assert_eq!(
+            text.contains("Interrupted"),
+            matches!(end, AgentEvent::Cancelled),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn silent_parallel_tool_does_not_erase_another_tools_live_lines() {
     let mut renderer = new_renderer();
     let start = renderer.render(&tool_start("a"));

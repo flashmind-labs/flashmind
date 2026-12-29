@@ -469,9 +469,13 @@ impl<'a> Repl<'a> {
         self.draw_input()
     }
 
-    /// Set the renderer width for right-aligned elapsed times and separators.
+    /// Fit right-aligned elapsed times, separators and tables to a terminal
+    /// `width` columns wide, less the margins and the scrollbar.
     pub fn set_renderer_width(&mut self, width: usize) {
-        self.renderer.set_width(width);
+        let width = u16::try_from(width).unwrap_or(u16::MAX);
+        let area = chat_area(Rect::new(0, 0, width, 1));
+        self.renderer
+            .set_width(area.width.saturating_sub(1) as usize);
     }
 
     /// Add one request's usage to the summary shown when the turn ends.

@@ -631,6 +631,32 @@ mod tests {
         assert!(repl.history_before.is_some_and(|offset| offset > 9_000));
     }
 
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn restored_rules_and_tables_fit_the_transcript() {
+        use crate::transcript::layout_line;
+        use crate::widgets::repl::render::chat_area;
+        use ratatui::layout::Rect;
+
+        let cell = "wide ".repeat(30);
+        let reply = format!("Above\n\n---\n\n| a | b |\n|---|---|\n| {cell} | {cell} |\n\nEnd\n");
+        for width in [40, 60, 80, 100, 120, 200] {
+            let mut repl = Repl::new(config());
+            // As the command line starts, before the first draw.
+            repl.set_renderer_width(width.into());
+            repl.show_history(vec![
+                HistoryEvent::Agent(AgentEvent::TextDelta(reply.clone())),
+                HistoryEvent::Agent(AgentEvent::Done(String::new())),
+            ])
+            .unwrap();
+            let body = chat_area(Rect::new(0, 0, width, 24)).width - 1;
+            for line in repl.tui.transcript_lines() {
+                let rows = layout_line(&line, body).len();
+                assert_eq!(rows, 1, "at {width}: {line}");
+            }
+        }
+    }
+
     struct Pages {
         pages: Mutex<Vec<Vec<usize>>>,
         asked: Mutex<Vec<u64>>,
