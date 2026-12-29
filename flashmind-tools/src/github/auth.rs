@@ -32,6 +32,12 @@ pub struct GitHubCredentials {
 // ---------------------------------------------------------------------------
 
 /// Build the GitHub OAuth2 authorization URL for the interactive consent flow.
+///
+/// The read-only tools ask for the same scopes: an OAuth App has no scope
+/// that only reads private repositories, so `repo` also allows writes. For a
+/// token that cannot write, use the client ID of a GitHub App with read-only
+/// permissions: those apply instead of the scopes. GitHub does not list App
+/// tokens as supported for notifications.
 pub fn auth_url(creds: &GitHubCredentials) -> String {
     format!(
         "https://github.com/login/oauth/authorize?\

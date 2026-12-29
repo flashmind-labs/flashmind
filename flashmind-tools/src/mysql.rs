@@ -1,8 +1,8 @@
 //! MySQL query tool.
 //!
 //! Allows agents to execute SQL queries against a MySQL database. Supports
-//! read-only mode that blocks write operations both client-side and via
-//! `SET SESSION TRANSACTION READ ONLY` as defense-in-depth.
+//! read-only mode that accepts one read statement per call and runs it in a
+//! session with `SET SESSION TRANSACTION READ ONLY`.
 
 use async_trait::async_trait;
 use mysql_async::prelude::*;
@@ -57,8 +57,8 @@ fn value_to_string(v: &mysql_async::Value) -> String {
 pub struct MysqlQueryTool {
     /// MySQL connection URL.
     pub connection_string: String,
-    /// When `true`, write/DDL queries are rejected and the session is set to
-    /// read-only mode as defense-in-depth.
+    /// When `true`, only one read statement may run, and the session is set to
+    /// read-only mode.
     pub readonly: bool,
 }
 
@@ -88,11 +88,21 @@ impl Tool for MysqlQueryTool {
         let limit = db_common::clamp_limit(args.limit);
         let query = args.query.trim().to_string();
 
-        if self.readonly && db_common::is_write_query(&query) {
-            return Ok(ToolResult::failure(
-                ctx.tool_call_id,
-                "Write operations not allowed. Only SELECT queries.",
-            ));
+        if self.readonly {
+            if !db_common::is_read_query(&query) {
+                return Ok(ToolResult::failure(
+                    ctx.tool_call_id,
+                    db_common::NOT_A_READ_QUERY,
+                ));
+            }
+            // A read-only session still lets `SELECT` write a file on the server.
+            let upper = query.to_ascii_uppercase();
+            if upper.contains("OUTFILE") || upper.contains("DUMPFILE") {
+                return Ok(ToolResult::failure(
+                    ctx.tool_call_id,
+                    "Write operations not allowed. OUTFILE and DUMPFILE may not be in the query.",
+                ));
+            }
         }
 
         debug!(query = %query, limit, readonly = self.readonly, "mysql_query: executing");
@@ -108,7 +118,6 @@ impl Tool for MysqlQueryTool {
                 .await
                 .map_err(|e| format!("Failed to connect to MySQL: {e}"))?;
 
-            // Defense-in-depth: enforce read-only at the session level.
             if readonly {
                 conn.query_drop("SET SESSION TRANSACTION READ ONLY")
                     .await
@@ -117,6 +126,16 @@ impl Tool for MysqlQueryTool {
 
             if cancel.is_cancelled() {
                 return Err("Query cancelled".to_string());
+            }
+
+            // The client library lets a query hold several statements, and one
+            // of them could end the read-only mode. The server prepares only a
+            // single statement. The query then runs as text, because prepared
+            // results lose the formats of dates, times and decimals.
+            if readonly {
+                conn.prep(query.as_str())
+                    .await
+                    .map_err(|e| format!("Query error: {e}"))?;
             }
 
             let mut result = conn
@@ -276,6 +295,29 @@ mod tests {
         let result = tool.execute(ctx).await.unwrap();
         assert!(!result.is_success());
         assert!(result.output().contains("Write operations not allowed"));
+    }
+
+    #[tokio::test]
+    async fn readonly_refuses_what_a_read_only_session_would_run() {
+        let tool = MysqlQueryTool {
+            connection_string: "mysql://fake:fake@localhost:13306/test".to_string(),
+            readonly: true,
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        for query in [
+            "SET GLOBAL max_connections = 1",
+            "CALL some_procedure()",
+            "FLUSH TABLES",
+            "/* x */ SET GLOBAL max_connections = 1",
+            "/*! SET GLOBAL max_connections = 1 */",
+            "SELECT 1 INTO OUTFILE '/tmp/x'",
+            "TABLE t INTO/**/dumpfile '/tmp/x'",
+        ] {
+            let ctx = ToolContext::new("id", json!({"query": query}), None, &cancel);
+            let result = tool.execute(ctx).await.unwrap();
+            assert!(!result.is_success());
+            assert!(result.output().contains("not allowed"), "{query}");
+        }
     }
 
     #[tokio::test]

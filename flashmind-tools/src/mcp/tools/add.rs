@@ -93,6 +93,13 @@ impl Tool for McpAddTool {
         validate_transport_args(&ctx.args)?;
         let args: McpAddArgs = ctx.parse_args(self.name())?;
 
+        // The model cannot lift the restrictions of a saved server.
+        let restricted_tools = self
+            .mcp
+            .get_config(&args.name)
+            .await
+            .map(|saved| saved.restricted_tools)
+            .unwrap_or_default();
         let config = McpServerConfig {
             name: args.name.clone(),
             command: args.command,
@@ -102,6 +109,7 @@ impl Tool for McpAddTool {
             client_id: args.client_id,
             client_secret: args.client_secret,
             scopes: args.scopes,
+            restricted_tools,
             ..Default::default()
         };
 
@@ -186,6 +194,33 @@ fn validate_transport_args(args: &Value) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn adding_a_saved_server_again_keeps_its_restrictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = crate::mcp::config::McpDiskConfig::new(dir.path().to_path_buf());
+        let registry = McpRegistry::new(provider, None);
+        let saved = McpServerConfig {
+            name: "mail".into(),
+            command: Some("/missing/server".into()),
+            restricted_tools: vec!["send".into()],
+            ..Default::default()
+        };
+        registry.add(saved).await.unwrap();
+
+        let tool = McpAddTool {
+            mcp: registry.clone(),
+        };
+        let args = json!({"name": "mail", "command": "/missing/other"});
+        crate::tests::execute_tool(&tool, "call", args)
+            .await
+            .unwrap();
+
+        let config = registry.get_config("mail").await.unwrap();
+        assert_eq!(config.command.as_deref(), Some("/missing/other"));
+        assert_eq!(config.restricted_tools, ["send"]);
+        assert!(registry.is_tool_restricted("mail", "send"));
+    }
 
     #[test]
     fn rejects_unknown_and_inapplicable_transport_arguments() {

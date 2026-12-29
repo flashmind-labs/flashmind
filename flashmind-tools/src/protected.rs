@@ -104,13 +104,14 @@ impl ProtectedPaths {
         }
     }
 
-    /// Whether `path` is protected from reads and writes alike, or `None` when
-    /// that depends on the operation. `canonical` is its canonical form.
+    /// Whether `path` is protected from reads and writes alike, apart from
+    /// `.gitignore`, or `None` when that depends on the operation. `canonical`
+    /// is its canonical form.
     fn always_protected(&self, path: &Path, canonical: &Path) -> Option<bool> {
         // .env files are secrets, loaded internally by SkillRunner.
-        if is_gitignored(canonical)
-            || self.is_private(path, canonical)
+        if self.is_private(path, canonical)
             || canonical.file_name().is_some_and(|f| f == ".env")
+            || in_ignored_secret_dir(canonical)
         {
             return Some(true);
         }
@@ -136,10 +137,17 @@ impl ProtectedPaths {
         })
     }
 
-    /// Check if a path is protected from reads.
-    /// Blocks reads on sensitive files: config.toml (API keys), SSH private keys,
-    /// and files excluded by `.gitignore`.
+    /// Check if a path is protected from reads: the files [`Self::holds_secrets`]
+    /// names, and files excluded by `.gitignore`.
     pub fn is_read_protected(&self, path: &Path) -> bool {
+        is_gitignored(&canonical_or_same(path)) || self.holds_secrets(path)
+    }
+
+    /// Whether a path holds secrets: `config.toml` (API keys), `.env`, SSH
+    /// private keys, the host's private files, and everything in a folder
+    /// named for secrets that `.gitignore` excludes. For tools that work on
+    /// ignored files too, such as a local database or a build result.
+    pub fn holds_secrets(&self, path: &Path) -> bool {
         let canonical = canonical_or_same(path);
         if let Some(protected) = self.always_protected(path, &canonical) {
             return protected;
@@ -160,6 +168,12 @@ impl ProtectedPaths {
     /// More restrictive than read protection: includes config, SOUL.md, service files,
     /// SSH keys, own executable, canvas metadata, and files excluded by `.gitignore`.
     pub fn is_write_protected(&self, path: &Path) -> bool {
+        is_gitignored(&canonical_or_same(path)) || self.refuses_overwrite(path)
+    }
+
+    /// [`Self::is_write_protected`] for tools that may write files excluded by
+    /// `.gitignore`, such as a download.
+    pub fn refuses_overwrite(&self, path: &Path) -> bool {
         let canonical = canonical_or_same(path);
         if let Some(protected) = self.always_protected(path, &canonical) {
             return protected;
@@ -738,6 +752,20 @@ fn is_project_instructions(path: &Path) -> bool {
     path.file_name()
         .and_then(|f| f.to_str())
         .is_some_and(|f| f == "CLAUDE.md" || f == "AGENTS.md")
+}
+
+/// Names of folders that hold secrets, with or without a leading dot.
+const SECRET_DIRS: &[&str] = &["secret", "secrets", "credential", "credentials"];
+
+/// Whether a path is in a folder named for secrets that a `.gitignore` file
+/// excludes. A committed folder with such a name holds source code.
+fn in_ignored_secret_dir(path: &Path) -> bool {
+    path.ancestors().skip(1).any(|dir| {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| SECRET_DIRS.contains(&name.trim_start_matches('.')))
+            && is_gitignored(dir)
+    })
 }
 
 /// Check if a path is excluded by a `.gitignore` file in its directory ancestry.
@@ -1321,6 +1349,46 @@ mod tests {
         let other = dir.path().join("output");
         std::fs::write(&other, "").unwrap();
         assert!(!protected.is_read_protected(&other));
+    }
+
+    #[test]
+    fn only_ignored_folders_named_for_secrets_cover_their_files() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join(".gitignore"),
+            "secrets/\n.credentials\ndocs/\ntarget/\nnode_modules/\n.claude/\n!src/secrets\n*.db\n",
+        )
+        .unwrap();
+        let protected = ProtectedPaths::new(dir.path());
+
+        for (path, secret) in [
+            ("secrets/key", true),
+            ("secrets/a/b/key", true),
+            ("app/secrets/key", true),
+            (".credentials/token.json", true),
+            ("src/secrets/mod.rs", false),
+            ("secrets.rs", false),
+            ("docs/spec.md", false),
+            ("target/debug/build.log", false),
+            ("node_modules/lib/index.js", false),
+            (".claude/skills/one/SKILL.md", false),
+        ] {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "").unwrap();
+            assert_eq!(protected.holds_secrets(&file), secret, "{path}");
+            assert_eq!(protected.is_read_protected(&file), secret, "{path}");
+            assert_eq!(protected.is_write_protected(&file), secret, "{path}");
+        }
+
+        // An ignored file is closed to the file tools but holds no secret.
+        let database = dir.path().join("dev.db");
+        std::fs::write(&database, "").unwrap();
+        assert!(protected.is_read_protected(&database));
+        assert!(protected.is_write_protected(&database));
+        assert!(!protected.holds_secrets(&database));
+        assert!(!protected.refuses_overwrite(&database));
     }
 
     #[test]

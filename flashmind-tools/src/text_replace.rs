@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::file_diff::diff_vec;
-use crate::file_ops::{number_lines, resolve_path};
+use crate::file_ops::{expand_tilde, number_lines, resolve_path};
 use crate::protected::ProtectedPaths;
 use flashmind_types::tool::ToolContext;
 use flashmind_types::tool::{Tool, ToolResult};
@@ -82,7 +82,7 @@ impl StrReplaceTool {
         working_dir: Option<&PathBuf>,
         edits: &[TextEdit],
     ) -> ToolResult {
-        let resolved_path = resolve_path(path, working_dir);
+        let resolved_path = resolve_path(&expand_tilde(path), working_dir);
         if self.protected.is_write_protected(&resolved_path) {
             tracing::warn!(path = %resolved_path.display(), "edit blocked: write-protected path");
             return ToolResult::failure(
@@ -132,7 +132,7 @@ impl StrReplaceTool {
     async fn replace(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: StrReplaceArgs = ctx.parse_args(self.name())?;
 
-        let resolved_path = resolve_path(&args.path, ctx.working_dir);
+        let resolved_path = resolve_path(&expand_tilde(&args.path), ctx.working_dir);
 
         tracing::debug!(path = %resolved_path.display(), "str_replace requested");
 

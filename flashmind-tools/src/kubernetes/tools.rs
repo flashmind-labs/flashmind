@@ -11,7 +11,10 @@ use async_trait::async_trait;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::{Event, Pod, Service};
 use kube::Client;
-use kube::api::{Api, DeleteParams, ListParams, LogParams, Patch, PatchParams};
+use kube::api::{
+    Api, DeleteParams, DynamicObject, GroupVersionKind, ListParams, LogParams, Patch, PatchParams,
+};
+use kube::discovery::Scope;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -812,6 +815,37 @@ struct ApplyManifestArgs {
     manifest: String,
 }
 
+/// The API of `gvk`, and the namespace it uses, which is `None` for a
+/// cluster-wide kind. The cluster says which one it is, so this also works for
+/// custom resources.
+async fn api_for(
+    client: &Client,
+    gvk: &GroupVersionKind,
+    namespace: &str,
+) -> anyhow::Result<(Api<DynamicObject>, Option<String>)> {
+    let (resource, capabilities) = kube::discovery::pinned_kind(client, gvk).await?;
+    Ok(match capabilities.scope {
+        Scope::Cluster => (Api::all_with(client.clone(), &resource), None),
+        Scope::Namespaced => (
+            Api::namespaced_with(client.clone(), namespace, &resource),
+            Some(namespace.to_string()),
+        ),
+    })
+}
+
+/// Reads YAML, or JSON that YAML does not take, such as JSON with tabs.
+fn parse_manifest(manifest: &str) -> anyhow::Result<DynamicObject> {
+    serde_yaml::from_str(manifest).or_else(|yaml_error| {
+        serde_json::from_str(manifest).map_err(|json_error| {
+            if manifest.trim_start().starts_with('{') {
+                anyhow::anyhow!("Failed to parse manifest: {json_error}")
+            } else {
+                anyhow::anyhow!("Failed to parse manifest: {yaml_error}")
+            }
+        })
+    })
+}
+
 #[async_trait]
 impl Tool for K8sApplyManifestTool {
     fn name(&self) -> &str {
@@ -845,9 +879,7 @@ impl Tool for K8sApplyManifestTool {
         debug!("k8s_apply_manifest");
 
         // Parse the manifest into a DynamicObject.
-        let resource: kube::api::DynamicObject = serde_yaml::from_str(&args.manifest)
-            .or_else(|_| serde_json::from_str(&args.manifest))
-            .map_err(|e| anyhow::anyhow!("Failed to parse manifest: {e}"))?;
+        let resource = parse_manifest(&args.manifest)?;
 
         // Extract type metadata to build the API resource.
         let types = resource
@@ -855,8 +887,7 @@ impl Tool for K8sApplyManifestTool {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Manifest must include apiVersion and kind"))?;
 
-        let api_resource =
-            kube::api::ApiResource::from_gvk(&kube::api::GroupVersionKind::try_from(types)?);
+        let gvk = GroupVersionKind::try_from(types)?;
 
         let name = resource
             .metadata
@@ -870,19 +901,24 @@ impl Tool for K8sApplyManifestTool {
             .as_deref()
             .unwrap_or(&self.default_namespace);
 
-        let api: Api<kube::api::DynamicObject> =
-            Api::namespaced_with((*self.client).clone(), ns, &api_resource);
+        let (api, scope) = api_for(&self.client, &gvk, ns).await?;
 
         let pp = PatchParams::apply("flashmind").force();
         let result = api.patch(name, &pp, &Patch::Apply(&resource)).await?;
 
         let kind = &types.kind;
         let result_name = result.metadata.name.as_deref().unwrap_or(name);
-        let result_ns = result.metadata.namespace.as_deref().unwrap_or(ns);
+        let place = match scope {
+            Some(ns) => format!(
+                "in namespace {}",
+                result.metadata.namespace.as_deref().unwrap_or(&ns)
+            ),
+            None => "cluster-wide".to_string(),
+        };
 
         Ok(ToolResult::success(
             ctx.tool_call_id,
-            format!("{kind}/{result_name} applied in namespace {result_ns}"),
+            format!("{kind}/{result_name} applied {place}"),
         ))
     }
 
@@ -983,15 +1019,14 @@ impl Tool for K8sDeleteResourceTool {
         debug!(kind = %args.kind, name = %args.name, namespace = ns, "k8s_delete_resource");
 
         let gvk = kind_to_gvk(&args.kind)?;
-        let api_resource = kube::api::ApiResource::from_gvk(&gvk);
-        let api: Api<kube::api::DynamicObject> =
-            Api::namespaced_with((*self.client).clone(), ns, &api_resource);
+        let (api, scope) = api_for(&self.client, &gvk, ns).await?;
 
         api.delete(&args.name, &DeleteParams::default()).await?;
 
+        let place = scope.map_or(String::new(), |ns| format!(" from namespace {ns}"));
         Ok(ToolResult::success(
             ctx.tool_call_id,
-            format!("{}/{} deleted from namespace {ns}", args.kind, args.name),
+            format!("{}/{} deleted{place}", args.kind, args.name),
         ))
     }
 
@@ -1213,6 +1248,93 @@ impl Tool for K8sExecInPodTool {
             })
             .unwrap_or_else(|| "...".into());
         format!("Executing `{cmd}` in pod {name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    /// A client of an API server that knows namespaces and pods, answers every
+    /// other request with an object, and sends the request lines it gets.
+    async fn fake_cluster() -> (Arc<Client>, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 8192];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]);
+                let line = request.lines().next().unwrap_or_default().to_string();
+                let body = if line.starts_with("GET /api/v1 ") {
+                    json!({"kind": "APIResourceList", "groupVersion": "v1", "resources": [
+                        {"name": "namespaces", "singularName": "", "namespaced": false,
+                         "kind": "Namespace", "verbs": ["delete", "patch"]},
+                        {"name": "pods", "singularName": "", "namespaced": true,
+                         "kind": "Pod", "verbs": ["delete", "patch"]},
+                    ]})
+                } else {
+                    json!({"apiVersion": "v1", "kind": "Any", "metadata": {"name": "sample"}})
+                }
+                .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                let _ = sender.send(line);
+            }
+        });
+        let config = kube::Config::new(url.parse().unwrap());
+        (Arc::new(Client::try_from(config).unwrap()), receiver)
+    }
+
+    #[tokio::test]
+    async fn apply_and_delete_use_the_scope_of_the_kind() {
+        let (client, mut requests) = fake_cluster().await;
+        let apply = K8sApplyManifestTool {
+            client: client.clone(),
+            default_namespace: "work".into(),
+        };
+        let delete = K8sDeleteResourceTool {
+            client,
+            default_namespace: "work".into(),
+        };
+        let cancel = CancellationToken::new();
+        for (kind, path) in [
+            ("Namespace", "/api/v1/namespaces/sample"),
+            ("Pod", "/api/v1/namespaces/work/pods/sample"),
+        ] {
+            let manifest = format!("apiVersion: v1\nkind: {kind}\nmetadata:\n  name: sample\n");
+            for (tool, args, verb) in [
+                (&apply as &dyn Tool, json!({"manifest": manifest}), "PATCH"),
+                (&delete, json!({"kind": kind, "name": "sample"}), "DELETE"),
+            ] {
+                let ctx = ToolContext::new("id", args, None, &cancel);
+                let result = tool.execute(ctx).await.unwrap();
+                assert_eq!(result.output().contains("namespace work"), kind == "Pod");
+                let mut line = requests.recv().await.unwrap();
+                while line.starts_with("GET ") {
+                    line = requests.recv().await.unwrap();
+                }
+                let target = line.split([' ', '?']).nth(1).unwrap();
+                assert_eq!((line.split(' ').next(), target), (Some(verb), path));
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_errors_name_the_problem_in_the_given_format() {
+        let error = |manifest| parse_manifest(manifest).unwrap_err().to_string();
+        assert!(error("kind: Pod\n  name: a: b\n").contains("mapping values are not allowed"));
+        assert!(error("{\"kind\": \"Pod\",}x").contains("trailing comma"));
+        // YAML does not take tabs as indentation, JSON does.
+        assert!(parse_manifest("{\n\t\"metadata\": {}\n}").is_ok());
     }
 }
 

@@ -121,19 +121,7 @@ impl Tool for McpExecuteTool {
         }
 
         match self.mcp.call_tool(server, tool, params).await {
-            Ok(result) => {
-                let text: String = result
-                    .content
-                    .iter()
-                    .filter_map(|c| c.as_text())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if result.is_error {
-                    Ok(ToolResult::failure(ctx.tool_call_id, text))
-                } else {
-                    Ok(ToolResult::success(ctx.tool_call_id, text))
-                }
-            }
+            Ok(result) => Ok(result.into_tool_result(ctx.tool_call_id)),
             Err(e) => {
                 tracing::warn!(server, tool, error = %e, "MCP tool call failed");
                 Ok(ToolResult::failure(
@@ -247,6 +235,87 @@ mod tests {
     }
 
     use super::*;
+    use crate::mcp::config::{McpDiskConfig, McpServerConfig};
+
+    async fn call(registry: &McpRegistry, tool: &str, params: Value) -> ToolResult {
+        let tool_args = json!({"server": "mail", "tool": tool, "params": params});
+        let execute = McpExecuteTool::new(registry.clone());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ctx = ToolContext::new("call", tool_args, None, &cancel);
+        execute.execute(ctx).await.unwrap()
+    }
+
+    /// A server that cannot start, so a call that passes the gate fails.
+    fn mail(restricted: &[&str]) -> McpServerConfig {
+        McpServerConfig {
+            name: "mail".into(),
+            command: Some("/missing/server".into()),
+            restricted_tools: restricted.iter().map(|name| name.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn restrictions_hold_before_the_first_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = McpDiskConfig::new(dir.path().to_path_buf());
+        let registry = McpRegistry::new(provider.clone(), None);
+        let asks = async |registry: &McpRegistry, tool: &str| {
+            call(registry, tool, json!({})).await.is_interrupt()
+        };
+
+        registry.add(mail(&["send"])).await.unwrap();
+        assert!(asks(&registry, "send").await);
+        assert!(!asks(&registry, "search").await);
+
+        // The same config, read from disk by a new process.
+        let restarted = McpRegistry::new(provider, None);
+        restarted.load_saved().await;
+        assert!(asks(&restarted, "send").await);
+
+        // A changed config replaces the list, also with an empty one.
+        registry.add(mail(&["delete"])).await.unwrap();
+        assert!(asks(&registry, "delete").await);
+        assert!(!asks(&registry, "send").await);
+        registry.add(mail(&[])).await.unwrap();
+        assert!(!asks(&registry, "delete").await);
+
+        // A host's own list is not in the config, so saving one keeps it.
+        registry.set_restrictions("mail", ["send".to_owned()].into());
+        registry.add(mail(&[])).await.unwrap();
+        assert!(asks(&registry, "send").await);
+
+        // An approval ends with the server it was given for.
+        registry
+            .session_approved_for("mail")
+            .write()
+            .unwrap()
+            .insert("send".into());
+        assert!(!asks(&registry, "send").await);
+        registry.remove("mail").await.unwrap();
+        registry.add(mail(&[])).await.unwrap();
+        assert!(asks(&registry, "send").await);
+    }
+
+    #[tokio::test]
+    async fn an_image_in_the_result_becomes_an_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = McpRegistry::new(McpDiskConfig::new(dir.path().to_path_buf()), None);
+        let config = McpServerConfig {
+            command: Some("python3".into()),
+            args: vec!["-c".into(), include_str!("../test_server.py").into()],
+            ..mail(&[])
+        };
+        registry.add(config).await.unwrap();
+
+        let result = call(&registry, "start_agent", json!({"task": "image"})).await;
+        assert!(result.is_success(), "{}", result.output());
+        assert!(matches!(
+            result.content().last(),
+            Some(flashmind_types::ContentPart::Image { data, .. }) if data == "QUJD"
+        ));
+        registry.shutdown_all().await;
+    }
 
     #[test]
     fn object_params_pass_through() {

@@ -27,7 +27,8 @@ use crate::tool_sync::PendingTools;
 
 /// Auth tool that handles the Slack OAuth2 authorization code flow.
 ///
-/// Only registered when no valid cached token exists. Credentials are
+/// Also registered next to the service tools, to sign in again when the
+/// cached token stops working. Credentials are
 /// provided inline via `SlackConfig`.
 pub struct SlackAuthTool {
     /// Configuration including credentials and token path.
@@ -46,7 +47,8 @@ impl Tool for SlackAuthTool {
 
     fn description(&self) -> &str {
         "Authenticate with Slack. Call without arguments to get the \
-         authorization URL, then call again with the code to complete sign-in."
+         authorization URL, then call again with the code to complete sign-in. \
+         Not needed while the other tools work."
     }
 
     fn parameters(&self) -> Value {
@@ -58,7 +60,11 @@ impl Tool for SlackAuthTool {
 
         match args.code {
             None => {
-                let url = auth::auth_url(&self.config.credentials);
+                let url = if self.readonly {
+                    auth::readonly_auth_url(&self.config.credentials)
+                } else {
+                    auth::auth_url(&self.config.credentials)
+                };
                 Ok(ToolResult::interrupt(
                     ctx.tool_call_id,
                     Arc::new(OAuthInterrupt {
@@ -106,5 +112,38 @@ impl SlackAuthTool {
         let tools = super::tools::service_tools(client, self.readonly);
         self.pending_tools.lock().unwrap().extend(tools);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ToolBuilder;
+
+    #[tokio::test]
+    async fn the_sign_in_url_asks_for_the_scopes_of_the_registered_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = SlackConfig {
+            credentials: auth::SlackCredentials {
+                client_id: "id".into(),
+                client_secret: "secret".into(),
+                redirect_uri: "http://localhost".into(),
+            },
+            token_path: dir.path().join("none.json"),
+        };
+        let read = "channels:read,channels:history,groups:read,groups:history,search:read";
+        for (builder, expected) in [
+            (
+                ToolBuilder::new().slack_readonly(config.clone()),
+                read.to_string(),
+            ),
+            (
+                ToolBuilder::new().slack(config),
+                format!("{read},chat:write,reactions:write"),
+            ),
+        ] {
+            let url = crate::oauth::test_support::auth_url_of(&builder.build(), "slack_auth").await;
+            assert_eq!(url["user_scope"], expected);
+        }
     }
 }

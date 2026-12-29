@@ -32,12 +32,22 @@ pub struct SlackCredentials {
 // Token acquisition
 // ---------------------------------------------------------------------------
 
+/// User scopes of the read tools.
+const READ_SCOPES: &str = "channels:read,channels:history,groups:read,groups:history,search:read";
+
 /// Build the Slack OAuth v2 authorization URL for the interactive consent flow.
 ///
 /// Uses `user_scope` (not `scope`) to request a user token rather than a bot token.
 pub fn auth_url(creds: &SlackCredentials) -> String {
-    let user_scope = "channels:read,channels:history,groups:read,groups:history,search:read,chat:write,reactions:write";
+    auth_url_for(creds, &format!("{READ_SCOPES},chat:write,reactions:write"))
+}
 
+/// Like [`auth_url`], but asks only for the scopes of the read tools.
+pub fn readonly_auth_url(creds: &SlackCredentials) -> String {
+    auth_url_for(creds, READ_SCOPES)
+}
+
+fn auth_url_for(creds: &SlackCredentials, user_scope: &str) -> String {
     format!(
         "https://slack.com/oauth/v2/authorize?\
          client_id={}&user_scope={}&redirect_uri={}",

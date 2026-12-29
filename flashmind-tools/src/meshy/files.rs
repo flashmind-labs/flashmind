@@ -8,6 +8,9 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value};
 use tokio::io::AsyncReadExt;
 
+use crate::file_ops::resolve_shareable;
+use crate::protected::ProtectedPaths;
+
 const MAX_MODEL_BYTES: u64 = 100_000_000;
 const MAX_IMAGE_BYTES: u64 = 20_000_000;
 
@@ -23,17 +26,18 @@ pub enum FileKind {
 pub(super) async fn inline_local_files(
     args: &mut Map<String, Value>,
     fields: &[(&str, FileKind)],
+    protected: &ProtectedPaths,
     working_dir: Option<&PathBuf>,
 ) -> anyhow::Result<()> {
     for (field, kind) in fields {
         match args.get_mut(*field) {
             Some(Value::String(value)) => {
-                *value = inline_one(value, *kind, working_dir).await?;
+                *value = inline_one(value, *kind, protected, working_dir).await?;
             }
             Some(Value::Array(values)) => {
                 for value in values {
                     if let Value::String(text) = value {
-                        *text = inline_one(text, *kind, working_dir).await?;
+                        *text = inline_one(text, *kind, protected, working_dir).await?;
                     }
                 }
             }
@@ -46,13 +50,14 @@ pub(super) async fn inline_local_files(
 async fn inline_one(
     value: &str,
     kind: FileKind,
+    protected: &ProtectedPaths,
     working_dir: Option<&PathBuf>,
 ) -> anyhow::Result<String> {
     let lower = value.get(..8).unwrap_or(value).to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") {
         return Ok(value.to_owned());
     }
-    let path = working_dir.map_or_else(|| PathBuf::from(value), |dir| dir.join(value));
+    let path = resolve_shareable(protected, value, working_dir)?;
     let (mime, limit) = match kind {
         FileKind::Model => (model_mime(&path)?, MAX_MODEL_BYTES),
         FileKind::Image => (image_mime(&path)?, MAX_IMAGE_BYTES),
@@ -128,6 +133,7 @@ mod tests {
         inline_local_files(
             &mut args,
             &[("model_url", FileKind::Model), ("images", FileKind::Image)],
+            &ProtectedPaths::new(dir.path()),
             Some(&working_dir),
         )
         .await
@@ -145,20 +151,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_wrong_types_missing_and_empty_files() {
+    async fn rejects_wrong_types_and_missing_empty_or_protected_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
         std::fs::write(dir.path().join("empty.glb"), b"").unwrap();
+        std::fs::write(dir.path().join("private.glb"), b"glTF").unwrap();
+        let protected =
+            ProtectedPaths::new(dir.path()).with_private([dir.path().join("private.glb")]);
         let working_dir = dir.path().to_path_buf();
         for (name, kind) in [
             ("a.txt", FileKind::Model),
             ("a.txt", FileKind::Image),
             ("empty.glb", FileKind::Model),
             ("missing.glb", FileKind::Model),
+            ("private.glb", FileKind::Model),
         ] {
             let mut args = json!({ "f": name }).as_object().unwrap().clone();
             assert!(
-                inline_local_files(&mut args, &[("f", kind)], Some(&working_dir))
+                inline_local_files(&mut args, &[("f", kind)], &protected, Some(&working_dir))
                     .await
                     .is_err(),
                 "{name}"

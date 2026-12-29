@@ -128,22 +128,22 @@ pub(super) fn register_extra(
     if builder.offline {
         return builder;
     }
-    match GenerateThreeDTool::from_keys(&keys, output_dir.clone()) {
+    match GenerateThreeDTool::from_keys(&keys, output_dir.clone(), builder.protected.clone()) {
         Ok(Some(tool)) => builder.registry.register(Arc::new(tool)),
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "Could not initialize 3D tool"),
     }
-    match RigThreeDTool::from_keys(&keys, output_dir.clone()) {
+    match RigThreeDTool::from_keys(&keys, output_dir.clone(), builder.protected.clone()) {
         Ok(Some(tool)) => builder.registry.register(Arc::new(tool)),
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "Could not initialize 3D rigging tool"),
     }
-    match AnimateThreeDTool::from_keys(&keys, output_dir.clone()) {
+    match AnimateThreeDTool::from_keys(&keys, output_dir.clone(), builder.protected.clone()) {
         Ok(Some(tool)) => builder.registry.register(Arc::new(tool)),
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "Could not initialize 3D animation tool"),
     }
-    match crate::meshy::tools_from_keys(&keys, output_dir) {
+    match crate::meshy::tools_from_keys(&keys, output_dir, &builder.protected) {
         Ok(tools) => {
             for tool in tools {
                 builder.registry.register(tool);
@@ -240,6 +240,7 @@ fn register_provider_tools(
         builder.registry.register(Arc::new(TranscribeTool::new(
             Some(default),
             providers.clone(),
+            builder.protected.clone(),
         )));
     }
 }
@@ -525,6 +526,41 @@ mod tests {
                     assert_eq!(result.output(), "transcribed");
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn transcribe_refuses_protected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [".env", "private.mp3"] {
+            std::fs::write(dir.path().join(name), [10, 11, 12]).unwrap();
+        }
+        let guard = crate::protected::ProtectedPaths::new(dir.path())
+            .with_private([dir.path().join("private.mp3")]);
+        let providers: ProviderRegistry = Arc::new(
+            [(
+                Provider::OpenAi,
+                Arc::new(FakeProvider) as Arc<dyn LlmProvider>,
+            )]
+            .into(),
+        );
+        let builder = || ToolBuilder::new().with_providers(providers.clone());
+        let mut media = builder().core(None, &Arc::new(guard));
+        register_provider_tools(&mut media, providers.clone(), dir.path());
+
+        let audio = builder().audio(None, None, dir.path().to_path_buf());
+        for (registry, name) in [
+            (media.build(), "private.mp3"),
+            // No guard from the host.
+            (audio.build(), ".env"),
+        ] {
+            let args = json!({"file_path": dir.path().join(name), "model": "openai:whisper-1"});
+            let transcribe = registry.get("transcribe").unwrap().clone();
+            let result = crate::tests::execute_tool(&*transcribe, "call", args)
+                .await
+                .unwrap();
+            assert!(!result.is_success(), "{name}: {}", result.output());
+            assert!(result.output().contains("protected"), "{}", result.output());
         }
     }
 }

@@ -64,7 +64,6 @@ pub struct SlackConfig {
 /// so no refresh flow is needed.
 pub struct SlackClient {
     http: Client,
-    config: SlackConfig,
     token: Option<CachedToken>,
 }
 
@@ -75,7 +74,6 @@ impl SlackClient {
 
         Ok(Self {
             http: http_client(),
-            config,
             token: cached,
         })
     }
@@ -88,11 +86,8 @@ impl SlackClient {
         }
 
         bail!(
-            "No cached Slack token found. Run the authorization flow first:\n\
-             1. Visit: {}\n\
-             2. Authorize and copy the code\n\
-             3. Use the slack_auth tool to exchange the code for a token",
-            auth::auth_url(&self.config.credentials)
+            "No cached Slack token found. Run the authorization flow first \
+             using the slack_auth tool."
         );
     }
 
@@ -147,17 +142,8 @@ impl SlackClient {
 #[cfg(test)]
 impl SlackClient {
     pub fn new_for_test() -> Self {
-        let credentials = auth::SlackCredentials {
-            client_id: "test-client-id".into(),
-            client_secret: "test-client-secret".into(),
-            redirect_uri: "http://localhost".into(),
-        };
         Self {
             http: http_client(),
-            config: SlackConfig {
-                credentials,
-                token_path: "/dev/null".into(),
-            },
             token: None,
         }
     }

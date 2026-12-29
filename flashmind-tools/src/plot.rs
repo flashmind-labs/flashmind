@@ -460,7 +460,7 @@ where
             .iter()
             .flat_map(|s| s.y.iter())
             .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
+            .fold(0.0_f64, f64::max);
         max * 1.1
     });
 
@@ -795,6 +795,19 @@ mod tests {
             let svg = std::fs::read_to_string(path).unwrap();
             assert!(svg.contains("Visible series name"), "{chart_type}");
         }
+    }
+
+    #[test]
+    fn bar_chart_with_only_negative_values_reaches_zero() {
+        let directory = TempDir::new().unwrap();
+        let args: PlotArgs = serde_json::from_value(
+            json!({"chart_type":"bar","series":[{"name":"one","y":[-5, -10]}]}),
+        )
+        .unwrap();
+        let path = render_chart(&args, &directory.path().to_path_buf()).unwrap();
+        let svg = std::fs::read_to_string(path).unwrap();
+        let labels: Vec<&str> = svg.lines().map(str::trim).collect();
+        assert!(labels.contains(&"0.0"), "no zero on the y axis: {svg}");
     }
 
     #[test]

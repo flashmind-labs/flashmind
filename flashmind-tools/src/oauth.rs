@@ -108,12 +108,13 @@ pub fn load_token(path: &Path) -> Result<Option<CachedToken>> {
     Ok(Some(token))
 }
 
-/// Check whether a valid (non-expired) cached token exists at `path`.
+/// Check whether a usable cached token exists at `path`: one that has not
+/// expired, or that has a refresh token to renew it on first use.
 pub fn has_valid_cached_token(path: &Path) -> bool {
     load_token(path)
         .ok()
         .flatten()
-        .is_some_and(|t| !t.is_expired())
+        .is_some_and(|t| !t.is_expired() || t.refresh_token.is_some())
 }
 
 /// Persist an OAuth token to disk, creating parent directories as needed.
@@ -151,6 +152,85 @@ impl From<TokenResponse> for CachedToken {
             refresh_token: resp.refresh_token,
             expires_at: Utc::now().timestamp() + resp.expires_in.unwrap_or(3600),
         }
+    }
+}
+
+/// Helpers for the tests of the OAuth integrations.
+#[cfg(all(test, feature = "http"))]
+#[allow(dead_code, reason = "each integration uses some of them")]
+pub(crate) mod test_support {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Saves a token that has expired and returns its path.
+    pub(crate) fn save_expired(dir: &Path, refresh_token: Option<&str>) -> std::path::PathBuf {
+        let path = dir.join("token.json");
+        let token = CachedToken {
+            access_token: "old".into(),
+            refresh_token: refresh_token.map(str::to_owned),
+            expires_at: 0,
+        };
+        save_token(&path, &token).unwrap();
+        path
+    }
+
+    /// The query parameters of the authorization URL the auth tool `name` gives.
+    pub(crate) async fn auth_url_of(
+        tools: &flashmind_types::tool::ToolRegistry,
+        name: &str,
+    ) -> std::collections::HashMap<String, String> {
+        let tool = tools.get(name).unwrap().as_ref();
+        let result = crate::tests::execute_tool(tool, "call", serde_json::json!({}))
+            .await
+            .unwrap();
+        let output = result.output();
+        let url = output
+            .split_whitespace()
+            .find(|word| word.starts_with("https://"))
+            .unwrap();
+        let url = url::Url::parse(url).unwrap();
+        url.query_pairs().into_owned().collect()
+    }
+
+    /// Answers one request with `status` and a token named "new". Returns its
+    /// URL and a task that gives the request.
+    pub(crate) async fn token_endpoint(
+        status: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let request = tokio::spawn(async move {
+            // Other tests probe free ports, so skip what is not a token request.
+            let (mut socket, request) = loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                let mut part = [0; 4096];
+                // Every form these tests send holds its grant type.
+                while !request.contains("grant_type=") {
+                    match socket.read(&mut part).await {
+                        Ok(n) if n > 0 => {
+                            request.push_str(&String::from_utf8_lossy(&part[..n]));
+                        }
+                        _ => break,
+                    }
+                    if !request.starts_with("POST /token") {
+                        break;
+                    }
+                }
+                if request.contains("grant_type=") {
+                    break (socket, request);
+                }
+            };
+            let body = r#"{"access_token":"new","expires_in":3600}"#;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            request
+        });
+        (url, request)
     }
 }
 

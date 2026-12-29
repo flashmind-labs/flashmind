@@ -312,6 +312,7 @@ async fn transcribe_forwards_every_declared_parameter_and_rejects_extras() {
     let tool = TranscribeTool::new(
         Some("openai:default".parse().unwrap()),
         providers(&requests),
+        Arc::new(crate::protected::ProtectedPaths::new(dir.path())),
     );
     assert_contract(&tool, json!({"model": "openrouter:selected", "file_path": path, "language": "fr"}), &requests, json!({
         "provider": "openrouter", "operation": "transcribe", "body": {

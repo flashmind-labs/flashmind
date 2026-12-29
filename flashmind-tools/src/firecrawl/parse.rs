@@ -1,6 +1,6 @@
 //! Firecrawl v2 local document parsing tool (`POST /v2/parse`, `GET /v2/parse/formats`).
 
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -13,6 +13,9 @@ use tokio::io::AsyncReadExt;
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
+use crate::file_ops::resolve_shareable;
+use crate::protected::ProtectedPaths;
+
 use super::client::{
     FirecrawlApi, REQUEST_MARGIN, REQUEST_TIMEOUT, ScrapeData, Tags, deserialize_format_list,
     insert_opt, normalize_scrape_formats, pretty_capped, render_scrape_data,
@@ -24,12 +27,15 @@ const MAX_PARSE_BYTES: u64 = 50 * 1024 * 1024;
 /// Parses local documents (PDF, DOCX, XLSX, PPTX, HTML, CSV, EPUB, etc.) via Firecrawl `/v2/parse`.
 pub struct FirecrawlParseTool {
     api: FirecrawlApi,
+    /// Files it must not upload.
+    protected: Arc<ProtectedPaths>,
 }
 
 impl FirecrawlParseTool {
-    pub fn new(api_key: String) -> Self {
+    pub fn new(api_key: String, protected: Arc<ProtectedPaths>) -> Self {
         Self {
             api: FirecrawlApi::new(api_key),
+            protected,
         }
     }
 }
@@ -121,9 +127,8 @@ impl Tool for FirecrawlParseTool {
         let file_path = args.file_path.ok_or_else(|| {
             anyhow::anyhow!("firecrawl_parse: 'file_path' is required for action='parse'")
         })?;
-        let path = ctx
-            .working_dir
-            .map_or_else(|| PathBuf::from(&file_path), |dir| dir.join(&file_path));
+        let path = resolve_shareable(&self.protected, &file_path, ctx.working_dir)
+            .context("firecrawl_parse")?;
 
         let file = tokio::fs::File::open(&path)
             .await
@@ -260,6 +265,7 @@ mod tests {
 
         let tool = FirecrawlParseTool {
             api: FirecrawlApi::with_base_url("key".into(), server.base_url),
+            protected: Arc::new(ProtectedPaths::new(dir.path())),
         };
         let cancel = CancellationToken::new();
         let cwd = dir.path().to_path_buf();
@@ -274,6 +280,18 @@ mod tests {
             .unwrap();
         assert!(r1.is_success(), "{}", r1.output());
         assert!(r1.output().contains("# Report"));
+
+        std::fs::write(dir.path().join(".env"), "KEY=value").unwrap();
+        let refused = tool
+            .execute(ToolContext::new(
+                "c3",
+                json!({"file_path": ".env"}),
+                Some(&cwd),
+                &cancel,
+            ))
+            .await
+            .unwrap_err();
+        assert!(format!("{refused:#}").contains("protected"), "{refused:#}");
 
         let r2 = crate::tests::execute_tool(&tool, "c2", json!({"action": "formats"}))
             .await

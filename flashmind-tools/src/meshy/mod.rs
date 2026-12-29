@@ -18,6 +18,7 @@ use flashmind_llm::three_d::ThreeDClient;
 use flashmind_types::ApiKey;
 
 use crate::Tool;
+use crate::protected::ProtectedPaths;
 use crate::three_d::delivery::Delivery;
 use crate::three_d::{AnimateThreeDTool, GenerateThreeDTool, RigThreeDTool, meshy_client};
 
@@ -26,16 +27,18 @@ pub use files::FileKind;
 pub use query::MeshyQueryTool;
 pub use task::{MeshyFetchTool, MeshyTaskTool};
 
-/// Every Meshy tool for the configured key; empty without a Meshy key.
+/// Every Meshy tool for the configured key; empty without a Meshy key. They do not
+/// upload the files `protected` names as secret.
 pub fn tools_from_keys(
     keys: impl Fn(ApiKey) -> Option<String>,
     output_dir: PathBuf,
+    protected: &Arc<ProtectedPaths>,
 ) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
     let Some(client) = meshy_client(keys)? else {
         return Ok(Vec::new());
     };
     let delivery = Delivery::linked(output_dir);
-    let mut tools = spec_tools(&client, &delivery);
+    let mut tools = spec_tools(&client, &delivery, protected);
     tools.push(Arc::new(MeshyFetchTool::new(client, delivery)));
     Ok(tools)
 }
@@ -46,24 +49,42 @@ pub fn tools_from_keys(
 pub fn hosted_tools(
     client: &ThreeDClient,
     output_dir: &Path,
+    protected: &Arc<ProtectedPaths>,
 ) -> anyhow::Result<Vec<Arc<dyn Tool>>> {
     let delivery = Delivery::hosted(output_dir.to_path_buf());
     let mut tools: Vec<Arc<dyn Tool>> = vec![
-        Arc::new(GenerateThreeDTool::meshy(client.clone(), delivery.clone())?),
-        Arc::new(RigThreeDTool::new(client.clone(), delivery.clone())),
-        Arc::new(AnimateThreeDTool::new(client.clone(), delivery.clone())),
+        Arc::new(GenerateThreeDTool::meshy(
+            client.clone(),
+            delivery.clone(),
+            protected.clone(),
+        )?),
+        Arc::new(RigThreeDTool::new(
+            client.clone(),
+            delivery.clone(),
+            protected.clone(),
+        )),
+        Arc::new(AnimateThreeDTool::new(
+            client.clone(),
+            delivery.clone(),
+            protected.clone(),
+        )),
         Arc::new(MeshyFetchTool::new(client.clone(), delivery.clone())),
     ];
-    tools.extend(spec_tools(client, &delivery));
+    tools.extend(spec_tools(client, &delivery, protected));
     Ok(tools)
 }
 
-fn spec_tools(client: &ThreeDClient, delivery: &Delivery) -> Vec<Arc<dyn Tool>> {
+fn spec_tools(
+    client: &ThreeDClient,
+    delivery: &Delivery,
+    protected: &Arc<ProtectedPaths>,
+) -> Vec<Arc<dyn Tool>> {
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     for spec in specs::TASKS {
         tools.push(Arc::new(MeshyTaskTool::new(
             client.clone(),
             delivery.clone(),
+            protected.clone(),
             spec,
         )));
     }

@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use flashmind_types::tool::Tool;
 
+use crate::protected::ProtectedPaths;
 use crate::search_cache::SearchCacheRef;
 
 pub use agent::FirecrawlAgentTool;
@@ -33,7 +34,12 @@ pub use search::{
 pub use team::FirecrawlAccountTool;
 
 /// Build the full set of Firecrawl v2 tools sharing `cache` for result pagination.
-pub fn tools(api_key: String, cache: SearchCacheRef) -> Vec<Arc<dyn Tool>> {
+/// `firecrawl_parse` does not upload the files `protected` names as secret.
+pub fn tools(
+    api_key: String,
+    cache: SearchCacheRef,
+    protected: Arc<ProtectedPaths>,
+) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(WebSearchTool::new(api_key.clone(), cache.clone())),
         Arc::new(FirecrawlDeveloperSearchTool::new(api_key.clone())),
@@ -46,7 +52,7 @@ pub fn tools(api_key: String, cache: SearchCacheRef) -> Vec<Arc<dyn Tool>> {
         Arc::new(WebMapTool::new(api_key.clone())),
         Arc::new(FirecrawlAgentTool::new(api_key.clone())),
         Arc::new(FirecrawlInteractTool::new(api_key.clone())),
-        Arc::new(FirecrawlParseTool::new(api_key.clone())),
+        Arc::new(FirecrawlParseTool::new(api_key.clone(), protected)),
         Arc::new(FirecrawlMonitorTool::new(api_key.clone())),
         Arc::new(FirecrawlAccountTool::new(api_key)),
     ]

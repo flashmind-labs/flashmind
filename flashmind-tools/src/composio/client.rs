@@ -7,7 +7,7 @@ use reqwest::{Method, RequestBuilder, Response};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::utils::{RetryOutcome, http_client, send_with_retry, send_with_retry_inspecting};
+use crate::utils::{http_client, send_action_with_retry, send_with_retry};
 
 use super::types::{
     AuthConfigInfo, AuthConfigsListResponse, ComposioPage, ComposioSession, ComposioToolDef,
@@ -364,15 +364,7 @@ impl ComposioClient {
             "arguments": arguments,
         });
 
-        let resp = send_with_retry(|| self.request(Method::POST, &url).json(&body))
-            .await
-            .context("Composio execute_tool_in_session request failed")?;
-
-        self.check(resp, "session execute")
-            .await?
-            .json()
-            .await
-            .context("failed to parse Composio session execute response")
+        self.send_action(&url, &body, "session execute").await
     }
 
     // ---------------------------------------------------------------------------
@@ -664,10 +656,6 @@ impl ComposioClient {
     // ---------------------------------------------------------------------------
 
     /// Execute a Composio tool by slug.
-    ///
-    /// Uses [`send_with_retry_inspecting`] to bail immediately on non-transient
-    /// server errors (e.g. expired/corrupted connected accounts) instead of
-    /// burning the full retry budget.
     pub async fn execute_tool(&self, slug: &str, arguments: Value) -> Result<ExecuteResponse> {
         let url = self.url(&format!("tools/execute/{slug}"));
 
@@ -679,27 +667,36 @@ impl ComposioClient {
             body["entity_id"] = json!(id);
         }
 
-        let outcome = send_with_retry_inspecting(
-            || self.request(Method::POST, &url).json(&body),
-            is_non_transient_composio_error,
-        )
-        .await
-        .context("Composio execute_tool request failed")?;
+        self.send_action(&url, &body, "execute").await
+    }
 
-        match outcome {
-            RetryOutcome::Aborted { status, body } => {
-                let body = self.redact(body);
-                bail!("Composio execute returned {status}: {body}");
-            }
-            RetryOutcome::Response(resp) => self
-                .check(resp, "execute")
-                .await?
-                .json()
-                .await
-                .context("failed to parse Composio execute response"),
-        }
+    /// Send a call that runs a tool.
+    ///
+    /// It can send an email or make a payment, so it is sent again only when
+    /// Composio cannot have run it, see [`send_action_with_retry`].
+    async fn send_action(&self, url: &Url, body: &Value, label: &str) -> Result<ExecuteResponse> {
+        let resp = send_action_with_retry(|| self.request(Method::POST, url).json(body))
+            .await
+            .map_err(|e| {
+                let note = if e.is_connect() { "" } else { MAY_HAVE_RUN };
+                anyhow::Error::new(e).context(format!("Composio {label} request failed{note}"))
+            })?;
+
+        let server_error = resp.status().is_server_error();
+        self.check(resp, label)
+            .await
+            .map_err(|e| match server_error {
+                true => e.context(format!("Composio {label} failed{MAY_HAVE_RUN}")),
+                false => e,
+            })?
+            .json()
+            .await
+            .with_context(|| format!("failed to parse Composio {label} response{MAY_HAVE_RUN}"))
     }
 }
+
+/// Added to the error of a call that Composio may have carried out.
+const MAY_HAVE_RUN: &str = " (the action may have run: check before you try it again)";
 
 /// Error-context strings for one paginated tools endpoint.
 struct PageLabels {
@@ -712,8 +709,7 @@ struct PageLabels {
 }
 
 /// Composio error slugs that will never succeed on retry (corrupted tokens,
-/// revoked access, etc.).  When one of these appears in a 5xx body we bail
-/// immediately instead of burning the full retry budget.
+/// revoked access, etc.): the user has to connect the account again.
 pub(super) fn is_non_transient_composio_error(body: &str) -> bool {
     const NON_TRANSIENT: &[&str] = &[
         "ConnectedAccount_InternalServerError",
@@ -795,5 +791,98 @@ mod tests {
             client.url("trigger_instances/ti_abc123").as_str(),
             "https://backend.composio.dev/api/v3.1/trigger_instances/ti_abc123"
         );
+    }
+
+    use crate::three_d::test_server::answer;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    /// Runs one tool against a server that gives `replies`, then `{}` forever.
+    /// Returns the result and the number of requests.
+    async fn execute_with(
+        in_session: bool,
+        replies: &[(&str, &str)],
+    ) -> (Result<ExecuteResponse>, usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = ComposioClient::new(
+            "key".into(),
+            None,
+            Some(format!("http://{}", listener.local_addr().unwrap())),
+        );
+        client.http = crate::utils::http_client_builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let requests = std::cell::Cell::new(0);
+        let server = async {
+            for (status, body) in replies.iter().chain(std::iter::repeat(&("200 OK", "{}"))) {
+                if *status == "no reply" {
+                    let _unanswered = listener.accept().await.unwrap();
+                    requests.set(requests.get() + 1);
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                } else {
+                    answer(&listener, status, body).await;
+                    requests.set(requests.get() + 1);
+                }
+            }
+        };
+        let call = async {
+            let slug = "GMAIL_SEND_EMAIL";
+            match in_session {
+                true => client.execute_tool_in_session("id", slug, json!({})).await,
+                false => client.execute_tool(slug, json!({})).await,
+            }
+        };
+        let result = tokio::select! {
+            result = call => result,
+            () = server => unreachable!("the server never stops"),
+        };
+        (result, requests.get())
+    }
+
+    #[tokio::test]
+    async fn a_call_that_may_have_run_is_not_sent_again() {
+        for (status, body, expected) in [
+            ("503 Service Unavailable", "busy", "busy"),
+            (
+                "500 Internal Server Error",
+                "ConnectedAccount_InternalServerError",
+                "ConnectedAccount_InternalServerError",
+            ),
+            ("no reply", "", "request failed"),
+            ("200 OK", "not json", "failed to parse"),
+        ] {
+            for in_session in [false, true] {
+                let (result, requests) = execute_with(in_session, &[(status, body)]).await;
+                let error = format!("{:#}", result.unwrap_err());
+                assert_eq!(requests, 1, "{status}: {error}");
+                assert!(error.contains(expected), "{error}");
+                assert!(error.contains("may have run"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_call_waits_as_long_as_the_server_asks() {
+        let start = std::time::Instant::now();
+        let (result, requests) = execute_with(
+            false,
+            &[("429 Too Many Requests\r\nRetry-After: 0", "slow down")],
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(requests, 2);
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // Longer than the retry budget: say so now instead of waiting.
+        let (result, requests) = execute_with(
+            false,
+            &[("429 Too Many Requests\r\nRetry-After: 3600", "slow down")],
+        )
+        .await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert_eq!(requests, 1);
+        assert!(error.contains("429"), "{error}");
+        assert!(!error.contains("may have run"), "{error}");
     }
 }

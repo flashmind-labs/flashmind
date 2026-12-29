@@ -78,7 +78,12 @@ impl GitHubClient {
             // GitHub tokens typically don't expire; only refresh if we have a refresh_token
             if let Some(refresh) = &existing.refresh_token {
                 debug!("refreshing GitHub OAuth token");
-                let mut refreshed = auth::refresh_token(&self.config.credentials, refresh).await?;
+                let mut refreshed = auth::refresh_token(&self.config.credentials, refresh)
+                    .await
+                    .context(
+                        "could not renew the GitHub sign-in; if this happens again, \
+                         sign in again with the github_auth tool",
+                    )?;
                 if refreshed.refresh_token.is_none() {
                     refreshed.refresh_token = existing.refresh_token.clone();
                 }
@@ -93,8 +98,7 @@ impl GitHubClient {
 
             bail!(
                 "GitHub token expired and no refresh token available. \
-                 Delete {} and re-authenticate.",
-                self.config.token_path.display()
+                 Sign in again with the github_auth tool."
             );
         }
 

@@ -204,7 +204,10 @@ impl Tool for McpToolWrapper {
     /// failures.
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         if !self.mcp.skips_permissions()
-            && self.restricted.contains(&self.tool_name)
+            && (self.restricted.contains(&self.tool_name)
+                || self
+                    .mcp
+                    .is_tool_restricted(&self.server_name, &self.tool_name))
             && !self
                 .session_approved
                 .read()
@@ -418,6 +421,18 @@ mod tests {
         registry.set_skip_permissions(false);
         let ctx = ToolContext::new("call_3", json!({}), None, &cancel);
         assert!(wrappers[0].execute(ctx).await.unwrap().is_interrupt());
+
+        // A restriction set after the wrapper was made applies too.
+        let unrestricted = make_mcp_tool_wrappers(
+            &registry,
+            "gmail",
+            &tool_defs,
+            Default::default(),
+            Default::default(),
+        );
+        registry.set_restrictions("gmail", ["send_email".to_owned()].into());
+        let ctx = ToolContext::new("call_4", json!({}), None, &cancel);
+        assert!(unrestricted[0].execute(ctx).await.unwrap().is_interrupt());
     }
 
     #[tokio::test]

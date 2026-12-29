@@ -115,7 +115,10 @@ impl CalDavClient {
                     CalDavAuth::OAuth { credentials } => credentials,
                     _ => bail!("access_token called but auth mode is not OAuth"),
                 };
-                let refreshed = auth::refresh_token(creds, refresh).await?;
+                let refreshed = auth::refresh_token(creds, refresh).await.context(
+                    "could not renew the CalDAV sign-in; if this happens again, \
+                     sign in again with the caldav_auth tool",
+                )?;
 
                 if let Some(path) = &self.token_path {
                     oauth::save_token(path, &refreshed)

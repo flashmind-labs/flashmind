@@ -156,9 +156,9 @@ pub struct Label {
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-/// Decode a base64url-encoded Gmail message body to a UTF-8 string.
+/// Decode a base64url-encoded Gmail message body, padded or not, to a UTF-8 string.
 pub fn decode_body(data: &str) -> anyhow::Result<String> {
-    let bytes = URL_SAFE_NO_PAD.decode(data)?;
+    let bytes = URL_SAFE_NO_PAD.decode(data.trim_end_matches('='))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -179,4 +179,22 @@ fn extract_text_from_part(part: &MessagePart) -> Option<String> {
         return decode_body(data).ok();
     }
     part.parts.iter().find_map(extract_text_from_part)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_body_decodes_with_and_without_padding() {
+        for data in ["aGk_", "aGk_IQ==", "aGk_IQ"] {
+            let payload: MessagePayload = serde_json::from_value(serde_json::json!({
+                "mimeType": "multipart/alternative",
+                "parts": [{"mimeType": "text/plain", "body": {"data": data}}]
+            }))
+            .unwrap();
+            let text = extract_text(&payload);
+            assert!(text.is_some_and(|text| text.starts_with("hi?")), "{data}");
+        }
+    }
 }

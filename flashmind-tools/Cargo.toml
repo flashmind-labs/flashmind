@@ -36,7 +36,7 @@ mcp = ["http", "dep:rmcp"]
 gmail = ["http", "dep:jsonwebtoken", "dep:urlencoding", "reqwest/form"]
 google-calendar = ["http", "dep:jsonwebtoken", "dep:urlencoding", "reqwest/form"]
 google-contacts = ["http", "dep:jsonwebtoken", "dep:urlencoding", "reqwest/form"]
-outlook = ["http", "dep:urlencoding", "reqwest/form"]
+outlook = ["http", "dep:sha2", "dep:urlencoding", "reqwest/form"]
 caldav = ["http", "dep:urlencoding", "dep:quick-xml", "reqwest/form"]
 github = ["http", "dep:urlencoding", "reqwest/form"]
 slack = ["http", "dep:urlencoding", "reqwest/form"]
@@ -104,6 +104,7 @@ serde_yaml = { workspace = true, optional = true }
 plotters = { version = "0.3", optional = true, default-features = false, features = ["svg_backend", "bitmap_backend", "bitmap_encoder", "line_series", "area_series", "ttf"] }
 ratelimit = { workspace = true, optional = true }
 rust_decimal = { workspace = true }
+sha2 = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
 # No Temporal (time zone data), Float16Array or Math.sumPrecise: scripts

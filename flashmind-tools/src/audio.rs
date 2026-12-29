@@ -1,11 +1,13 @@
 //! Audio tools — TTS (text-to-speech) and STT (speech-to-text / transcription).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::image_gen::save_output;
+use crate::protected::ProtectedPaths;
 use crate::utils::truncate_utf8;
 use flashmind_types::StreamEvent;
 use flashmind_types::llm::{AudioFormat, SttRequest, TtsRequest};
@@ -205,13 +207,19 @@ struct TranscribeArgs {
 pub struct TranscribeTool {
     default_model: Option<Model>,
     providers: ProviderRegistry,
+    protected: Arc<ProtectedPaths>,
 }
 
 impl TranscribeTool {
-    pub fn new(default_model: Option<Model>, providers: ProviderRegistry) -> Self {
+    pub fn new(
+        default_model: Option<Model>,
+        providers: ProviderRegistry,
+        protected: Arc<ProtectedPaths>,
+    ) -> Self {
         Self {
             default_model,
             providers,
+            protected,
         }
     }
 }
@@ -270,6 +278,12 @@ impl Tool for TranscribeTool {
             || PathBuf::from(&args.file_path),
             |dir| dir.join(&args.file_path),
         );
+        if self.protected.is_read_protected(&path) {
+            return Ok(ToolResult::failure(
+                ctx.tool_call_id,
+                format!("Error: Cannot read protected file: {}", args.file_path),
+            ));
+        }
         if !path.exists() {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,

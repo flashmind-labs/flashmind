@@ -13,6 +13,13 @@ use super::client::{GoogleClient, GoogleConfig};
 
 pub const BASE_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 pub const SCOPE: &str = "https://mail.google.com/";
+/// Scope of the read tools: messages, drafts and labels.
+pub const READONLY_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+
+/// The scope to request for all tools, or for the read tools only.
+pub(crate) fn scope(readonly: bool) -> &'static str {
+    if readonly { READONLY_SCOPE } else { SCOPE }
+}
 
 // ---------------------------------------------------------------------------
 // Client

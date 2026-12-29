@@ -27,7 +27,8 @@ use crate::tool_sync::PendingTools;
 
 /// Auth tool that handles the GitHub OAuth2 authorization code flow.
 ///
-/// Only registered when no valid cached token exists. Credentials are
+/// Also registered next to the service tools, to sign in again when the
+/// cached token stops working. Credentials are
 /// provided inline via `GitHubConfig`.
 pub struct GitHubAuthTool {
     /// Configuration including credentials and token path.
@@ -46,7 +47,8 @@ impl Tool for GitHubAuthTool {
 
     fn description(&self) -> &str {
         "Authenticate with GitHub. Call without arguments to get the \
-         authorization URL, then call again with the code to complete sign-in."
+         authorization URL, then call again with the code to complete sign-in. \
+         Not needed while the other tools work."
     }
 
     fn parameters(&self) -> Value {

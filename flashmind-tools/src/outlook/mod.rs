@@ -109,12 +109,8 @@ pub struct OutlookClient {
 impl OutlookClient {
     /// Create a new client with the given credentials and cached token (if any).
     pub fn new(config: OutlookConfig, scopes: &[&str]) -> Result<Self> {
-        let mut credentials = config.credentials.clone();
-
         // Store the scopes needed for token refresh
-        if credentials.scopes.is_empty() {
-            credentials.scopes = scopes.iter().map(|s| s.to_string()).collect();
-        }
+        let credentials = config.credentials.with_default_scopes(scopes);
 
         let cached = oauth::load_token(&config.token_path).context("loading cached token")?;
 
@@ -141,7 +137,12 @@ impl OutlookClient {
         if let Some(existing) = guard.as_ref() {
             if let Some(refresh) = &existing.refresh_token {
                 debug!("refreshing Outlook OAuth token");
-                let refreshed = auth::refresh_token(&self.credentials, refresh).await?;
+                let refreshed = auth::refresh_token(&self.credentials, refresh)
+                    .await
+                    .context(
+                        "could not renew the Outlook sign-in; if this happens again, \
+                         sign in again with the outlook_auth tool",
+                    )?;
 
                 oauth::save_token(&self.token_path, &refreshed)
                     .unwrap_or_else(|e| warn!("failed to persist token: {e}"));
@@ -152,17 +153,13 @@ impl OutlookClient {
             }
             bail!(
                 "OAuth token expired and no refresh token available. \
-                 Delete {} and re-authenticate.",
-                self.token_path.display()
+                 Sign in again with the outlook_auth tool."
             );
         }
 
         bail!(
-            "No cached Outlook token found. Run the authorization flow first:\n\
-             1. Visit: {}\n\
-             2. Authorize and copy the code\n\
-             3. Use the outlook_auth tool to exchange the code for a token",
-            auth::auth_url(&self.credentials)
+            "No cached Outlook token found. Run the authorization flow first \
+             using the outlook_auth tool."
         );
     }
 

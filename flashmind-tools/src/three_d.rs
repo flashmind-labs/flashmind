@@ -1,6 +1,7 @@
 //! Generate GLB assets from text or reference images, then rig and animate them.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -16,6 +17,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use crate::file_ops::resolve_shareable;
+use crate::protected::ProtectedPaths;
 use crate::{Tool, ToolContext, ToolResult};
 use delivery::Delivery;
 use paid::{Started, paid_secs, settle};
@@ -109,13 +112,20 @@ struct GenerateThreeDArgs {
 pub struct GenerateThreeDTool {
     clients: Vec<(Model, ThreeDClient)>,
     delivery: Delivery,
+    /// Files it must not upload.
+    protected: Arc<ProtectedPaths>,
 }
 
 impl GenerateThreeDTool {
-    pub(crate) fn meshy(client: ThreeDClient, delivery: Delivery) -> anyhow::Result<Self> {
+    pub(crate) fn meshy(
+        client: ThreeDClient,
+        delivery: Delivery,
+        protected: Arc<ProtectedPaths>,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             clients: vec![("meshy:latest".parse()?, client)],
             delivery,
+            protected,
         })
     }
 
@@ -123,6 +133,7 @@ impl GenerateThreeDTool {
     pub fn from_keys(
         keys: impl Fn(ApiKey) -> Option<String>,
         output_dir: PathBuf,
+        protected: Arc<ProtectedPaths>,
     ) -> anyhow::Result<Option<Self>> {
         let mut clients = Vec::new();
         for (kind, provider, default) in [
@@ -136,6 +147,7 @@ impl GenerateThreeDTool {
         Ok((!clients.is_empty()).then_some(Self {
             clients,
             delivery: Delivery::linked(output_dir),
+            protected,
         }))
     }
 
@@ -158,7 +170,13 @@ impl GenerateThreeDTool {
                 args.images
                     .iter()
                     .map(|image| {
-                        locate(image, ctx.working_dir, ThreeDImage::Url, ThreeDImage::File)
+                        locate(
+                            image,
+                            &self.protected,
+                            ctx.working_dir,
+                            ThreeDImage::Url,
+                            ThreeDImage::File,
+                        )
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?,
             ),
@@ -257,11 +275,13 @@ fn usual_height(body: RigBody) -> Option<f64> {
 fn character(
     glb: Option<&str>,
     task: Option<String>,
+    protected: &ProtectedPaths,
     ctx: &ToolContext<'_>,
 ) -> anyhow::Result<RigSource> {
     match (glb, task) {
         (Some(glb), None) => Ok(RigSource::Model(locate(
             glb,
+            protected,
             ctx.working_dir,
             RigInput::Url,
             RigInput::File,
@@ -275,19 +295,31 @@ fn character(
 pub struct RigThreeDTool {
     client: ThreeDClient,
     delivery: Delivery,
+    /// Files it must not upload.
+    protected: Arc<ProtectedPaths>,
 }
 
 impl RigThreeDTool {
-    pub(crate) fn new(client: ThreeDClient, delivery: Delivery) -> Self {
-        Self { client, delivery }
+    pub(crate) fn new(
+        client: ThreeDClient,
+        delivery: Delivery,
+        protected: Arc<ProtectedPaths>,
+    ) -> Self {
+        Self {
+            client,
+            delivery,
+            protected,
+        }
     }
 
     /// Configure Meshy from the supplied keys; `None` without a Meshy key.
     pub fn from_keys(
         keys: impl Fn(ApiKey) -> Option<String>,
         output_dir: PathBuf,
+        protected: Arc<ProtectedPaths>,
     ) -> anyhow::Result<Option<Self>> {
-        Ok(meshy_client(keys)?.map(|client| Self::new(client, Delivery::linked(output_dir))))
+        Ok(meshy_client(keys)?
+            .map(|client| Self::new(client, Delivery::linked(output_dir), protected)))
     }
 }
 
@@ -321,7 +353,12 @@ impl Tool for RigThreeDTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: RigThreeDArgs = ctx.parse_args(self.name())?;
-        let input = character(args.glb.as_deref(), args.input_task_id, &ctx)?;
+        let input = character(
+            args.glb.as_deref(),
+            args.input_task_id,
+            &self.protected,
+            &ctx,
+        )?;
         let options = RigOptions {
             remesh: args.remesh,
             height_meters: args.height_meters.or(usual_height(args.body)),
@@ -364,19 +401,31 @@ fn default_duration() -> f64 {
 pub struct AnimateThreeDTool {
     client: ThreeDClient,
     delivery: Delivery,
+    /// Files it must not upload.
+    protected: Arc<ProtectedPaths>,
 }
 
 impl AnimateThreeDTool {
-    pub(crate) fn new(client: ThreeDClient, delivery: Delivery) -> Self {
-        Self { client, delivery }
+    pub(crate) fn new(
+        client: ThreeDClient,
+        delivery: Delivery,
+        protected: Arc<ProtectedPaths>,
+    ) -> Self {
+        Self {
+            client,
+            delivery,
+            protected,
+        }
     }
 
     /// Configure Meshy from the supplied keys; `None` without a Meshy key.
     pub fn from_keys(
         keys: impl Fn(ApiKey) -> Option<String>,
         output_dir: PathBuf,
+        protected: Arc<ProtectedPaths>,
     ) -> anyhow::Result<Option<Self>> {
-        Ok(meshy_client(keys)?.map(|client| Self::new(client, Delivery::linked(output_dir))))
+        Ok(meshy_client(keys)?
+            .map(|client| Self::new(client, Delivery::linked(output_dir), protected)))
     }
 }
 
@@ -415,7 +464,13 @@ impl Tool for AnimateThreeDTool {
         let args: AnimateThreeDArgs = ctx.parse_args(self.name())?;
         let target = match (args.glb, args.rig_task_id) {
             (Some(glb), None) => AnimationTarget::Model {
-                input: locate(&glb, ctx.working_dir, RigInput::Url, RigInput::File)?,
+                input: locate(
+                    &glb,
+                    &self.protected,
+                    ctx.working_dir,
+                    RigInput::Url,
+                    RigInput::File,
+                )?,
                 remesh: args.remesh,
                 height_meters: args.height_meters.unwrap_or(1.7),
             },
@@ -446,6 +501,7 @@ impl Tool for AnimateThreeDTool {
 /// An HTTP(S) URL, or a path relative to the working directory.
 fn locate<T>(
     value: &str,
+    protected: &ProtectedPaths,
     working_dir: Option<&PathBuf>,
     url: impl FnOnce(Url) -> T,
     file: impl FnOnce(PathBuf) -> T,
@@ -453,25 +509,56 @@ fn locate<T>(
     match Url::parse(value) {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Ok(url(parsed)),
         Ok(_) => bail!("URL must use HTTP or HTTPS"),
-        Err(url::ParseError::RelativeUrlWithoutBase) => Ok(file(
-            working_dir.map_or_else(|| PathBuf::from(value), |dir| dir.join(value)),
-        )),
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            Ok(file(resolve_shareable(protected, value, working_dir)?))
+        }
         Err(error) => Err(error).context("invalid URL"),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::test_server::{answer, listen, serve};
     use super::*;
     use flashmind_types::Provider;
     use tokio_util::sync::CancellationToken;
 
+    fn guard() -> Arc<ProtectedPaths> {
+        Arc::new(ProtectedPaths::new(Path::new("/")))
+    }
+
+    #[tokio::test]
+    async fn local_inputs_may_be_ignored_but_not_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "*.glb\nsecrets/\n").unwrap();
+        std::fs::create_dir(dir.path().join("secrets")).unwrap();
+        std::fs::write(dir.path().join("hero.glb"), "glTF").unwrap();
+        std::fs::write(dir.path().join("secrets/hero.glb"), "glTF").unwrap();
+        let working_dir = dir.path().to_path_buf();
+        let find = |path: &str| {
+            locate(
+                path,
+                &guard(),
+                Some(&working_dir),
+                RigInput::Url,
+                RigInput::File,
+            )
+        };
+        assert!(
+            matches!(find("hero.glb"), Ok(RigInput::File(path)) if path == working_dir.join("hero.glb"))
+        );
+        let error = find("secrets/hero.glb").err().unwrap().to_string();
+        assert!(error.contains("protected"), "{error}");
+    }
+
     #[test]
     fn polycount_and_unknown_arguments_reach_the_request() {
-        let tool = GenerateThreeDTool::from_keys(|_| Some("example-key".into()), PathBuf::new())
-            .unwrap()
-            .unwrap();
+        let tool =
+            GenerateThreeDTool::from_keys(|_| Some("example-key".into()), PathBuf::new(), guard())
+                .unwrap()
+                .unwrap();
         let cancel = CancellationToken::new();
         for (model, field) in [
             ("meshy:latest", "target_polycount"),
@@ -531,9 +618,10 @@ mod tests {
 
     #[test]
     fn every_schema_property_reaches_text_or_image_requests() {
-        let tool = GenerateThreeDTool::from_keys(|_| Some("example-key".into()), PathBuf::new())
-            .unwrap()
-            .unwrap();
+        let tool =
+            GenerateThreeDTool::from_keys(|_| Some("example-key".into()), PathBuf::new(), guard())
+                .unwrap()
+                .unwrap();
         let cancel = CancellationToken::new();
         let mut exercised = std::collections::BTreeSet::new();
         for input in [
@@ -583,6 +671,7 @@ mod tests {
         let tool = GenerateThreeDTool::from_keys(
             |key| (key == ApiKey::Meshy).then(|| "fake-key".into()),
             working_dir.clone(),
+            guard(),
         )
         .unwrap()
         .unwrap();
@@ -651,6 +740,7 @@ mod tests {
             let tool = GenerateThreeDTool {
                 clients: vec![(model.parse().unwrap(), client)],
                 delivery: Delivery::linked("output".into()),
+                protected: guard(),
             };
             let server = serve(
                 &listener,
@@ -711,6 +801,7 @@ mod tests {
             let tool = GenerateThreeDTool {
                 clients: vec![(id.parse().unwrap(), client)],
                 delivery: Delivery::linked(PathBuf::new()),
+                protected: guard(),
             };
             let server = answer(&listener, "400 Bad Request", "unknown model from provider");
             let cancel = CancellationToken::new();
@@ -736,9 +827,10 @@ mod tests {
 
     #[test]
     fn model_ids_are_free_strings_and_only_tripo_latest_is_mapped() {
-        let tool = GenerateThreeDTool::from_keys(|_| Some("fake-key".into()), PathBuf::new())
-            .unwrap()
-            .unwrap();
+        let tool =
+            GenerateThreeDTool::from_keys(|_| Some("fake-key".into()), PathBuf::new(), guard())
+                .unwrap()
+                .unwrap();
         let cancel = CancellationToken::new();
         assert!(
             tool.parameters()["properties"]["model"]
@@ -773,6 +865,7 @@ mod tests {
         let tool = RigThreeDTool {
             client,
             delivery: Delivery::linked("output".into()),
+            protected: guard(),
         };
         let server = serve(
             &listener,
@@ -818,12 +911,13 @@ mod tests {
         assert!(
             RigThreeDTool::from_keys(
                 |key| (key == ApiKey::Tripo).then(|| "fake-key".into()),
-                PathBuf::new()
+                PathBuf::new(),
+                guard(),
             )
             .unwrap()
             .is_none()
         );
-        let tool = RigThreeDTool::from_keys(|_| Some("fake-key".into()), PathBuf::new())
+        let tool = RigThreeDTool::from_keys(|_| Some("fake-key".into()), PathBuf::new(), guard())
             .unwrap()
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -848,9 +942,10 @@ mod tests {
 
     #[test]
     fn schema_exposes_text_or_images_and_both_defaults() {
-        let tool = GenerateThreeDTool::from_keys(|_| Some("fake-key".into()), PathBuf::new())
-            .unwrap()
-            .unwrap();
+        let tool =
+            GenerateThreeDTool::from_keys(|_| Some("fake-key".into()), PathBuf::new(), guard())
+                .unwrap()
+                .unwrap();
         assert_eq!(tool.name(), "generate_3d");
         assert_eq!(tool.parameters()["properties"]["images"]["maxItems"], 4);
         assert_eq!(tool.parameters()["oneOf"].as_array().unwrap().len(), 2);
@@ -859,9 +954,10 @@ mod tests {
 
     #[tokio::test]
     async fn animate_needs_one_character_and_one_motion() {
-        let tool = AnimateThreeDTool::from_keys(|_| Some("fake-key".into()), PathBuf::new())
-            .unwrap()
-            .unwrap();
+        let tool =
+            AnimateThreeDTool::from_keys(|_| Some("fake-key".into()), PathBuf::new(), guard())
+                .unwrap()
+                .unwrap();
         let cancel = CancellationToken::new();
         for args in [
             json!({"prompt": "wave"}),

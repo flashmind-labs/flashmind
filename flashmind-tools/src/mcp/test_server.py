@@ -18,6 +18,8 @@ for line in sys.stdin:
     if "id" not in request:
         continue
     method = request["method"]
+    if method == os.environ.get("HANG_ON"):
+        continue
     response = {"jsonrpc": "2.0", "id": request["id"]}
     if method == "initialize":
         result = {
@@ -61,6 +63,8 @@ for line in sys.stdin:
             })}],
             "isError": params["name"] == "fail",
         }
+        if params.get("arguments", {}).get("task") == "image":
+            result["content"].append({"type": "image", "mimeType": "image/png", "data": "QUJD"})
     else:
         result = {}
     response["result"] = result

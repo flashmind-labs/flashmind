@@ -129,6 +129,9 @@ impl Tool for ClickHouseQueryTool {
 
         debug!(query = %query, url = %url, "clickhouse_query: sending request");
 
+        // `Client::new` panics without a TLS provider. The shared client would
+        // stop long queries and not trust the certificates of the system.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::new();
         let mut req = client.post(&url).body(query);
 
@@ -154,6 +157,11 @@ impl Tool for ClickHouseQueryTool {
             .text()
             .await
             .map_err(|e| anyhow::anyhow!("clickhouse_query: failed to read response body: {e}"))?;
+
+        // The reply to a write or DDL statement has no body.
+        if body.trim().is_empty() {
+            return Ok(ToolResult::success(ctx.tool_call_id, "(no results)"));
+        }
 
         let parsed: ClickHouseResponse = serde_json::from_str(&body)
             .map_err(|e| anyhow::anyhow!("clickhouse_query: failed to parse response: {e}"))?;
@@ -277,6 +285,39 @@ mod tests {
         let result = tool.execute(ctx).await;
         // Should fail with connection error, not a write-block error.
         assert!(result.is_err() || !result.unwrap().output().contains("Write operations"));
+    }
+
+    #[tokio::test]
+    async fn empty_reply_of_a_write_is_a_success_without_rows() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let tool = ClickHouseQueryTool {
+            config: ClickHouseConfig {
+                url,
+                user: None,
+                password: None,
+                database: None,
+            },
+            readonly: false,
+        };
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let query = json!({"query": "INSERT INTO t VALUES (1)"});
+        let ctx = ToolContext::new("id", query, None, &cancel);
+        let result = tool.execute(ctx).await.unwrap();
+        server.await.unwrap();
+        assert!(result.is_success());
+        assert_eq!(result.output(), "(no results)");
     }
 
     #[test]

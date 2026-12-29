@@ -105,15 +105,15 @@ pub fn parse_events(ical_data: &str) -> Vec<EventInfo> {
         if let Some(val) = extract_property(trimmed, "UID") {
             uid = val;
         } else if let Some(val) = extract_property(trimmed, "SUMMARY") {
-            summary = val;
+            summary = unescape_text(&val);
         } else if let Some(val) = extract_property(trimmed, "DTSTART") {
             dtstart = val;
         } else if let Some(val) = extract_property(trimmed, "DTEND") {
             dtend = Some(val);
         } else if let Some(val) = extract_property(trimmed, "LOCATION") {
-            location = Some(val);
+            location = Some(unescape_text(&val));
         } else if let Some(val) = extract_property(trimmed, "DESCRIPTION") {
-            description = Some(val);
+            description = Some(unescape_text(&val));
         } else if let Some(val) = extract_property(trimmed, "RRULE") {
             rrule = Some(val);
         }
@@ -160,14 +160,71 @@ fn unfold_lines(data: &str) -> String {
     result
 }
 
+/// Undo the RFC 5545 escapes of a text value.
+fn unescape_text(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'N') => text.push('\n'),
+            Some(escaped @ ('\\' | ';' | ',')) => text.push(escaped),
+            // Not an escape: keep it as it is.
+            Some(other) => text.extend(['\\', other]),
+            None => text.push('\\'),
+        }
+    }
+    text
+}
+
 // ---------------------------------------------------------------------------
 // iCalendar generation
 // ---------------------------------------------------------------------------
 
+/// Escape a text value as RFC 5545 requires, so it stays one property.
+fn escape_text(text: &str) -> String {
+    let mut value = String::with_capacity(text.len());
+    for c in text.replace("\r\n", "\n").chars() {
+        match c {
+            '\n' | '\r' => value.push_str("\\n"),
+            '\\' | ';' | ',' => value.extend(['\\', c]),
+            '\t' => value.push(c),
+            c if c.is_control() => {}
+            c => value.push(c),
+        }
+    }
+    value
+}
+
+/// Remove the line breaks and control characters of a value that has no
+/// escapes, so it cannot start another property.
+fn one_line(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Fold a line so that no part is longer than the 75 bytes RFC 5545 allows.
+fn fold_line(line: &str) -> String {
+    let mut folded = String::with_capacity(line.len());
+    let mut width = 0;
+    for c in line.chars() {
+        if width + c.len_utf8() > 75 {
+            folded.push_str("\r\n ");
+            width = 1;
+        }
+        folded.push(c);
+        width += c.len_utf8();
+    }
+    folded
+}
+
 /// Build a complete VCALENDAR document containing a single VEVENT.
 ///
 /// `dtstart` and `dtend` should be in iCalendar format (e.g. `20240115T100000Z`
-/// or `20240115` for all-day events).
+/// or `20240115` for all-day events). Text is escaped and long lines are
+/// folded; line breaks in the other values are removed.
 #[allow(clippy::too_many_arguments)]
 pub fn build_vevent(
     uid: &str,
@@ -185,33 +242,40 @@ pub fn build_vevent(
         "VERSION:2.0".to_string(),
         "PRODID:-//Flashmind//CalDAV//EN".to_string(),
         "BEGIN:VEVENT".to_string(),
-        format!("UID:{uid}"),
+        format!("UID:{}", one_line(uid)),
         format!("DTSTAMP:{dtstamp}"),
-        format!("DTSTART:{dtstart}"),
-        format!("DTEND:{dtend}"),
-        format!("SUMMARY:{summary}"),
+        format!("DTSTART:{}", one_line(dtstart)),
+        format!("DTEND:{}", one_line(dtend)),
+        format!("SUMMARY:{}", escape_text(summary)),
     ];
 
     if let Some(loc) = location {
-        lines.push(format!("LOCATION:{loc}"));
+        lines.push(format!("LOCATION:{}", escape_text(loc)));
     }
     if let Some(desc) = description {
-        lines.push(format!("DESCRIPTION:{desc}"));
+        lines.push(format!("DESCRIPTION:{}", escape_text(desc)));
     }
     if let Some(attendee_list) = attendees {
         for attendee in attendee_list {
-            lines.push(format!("ATTENDEE;CN={attendee}:mailto:{attendee}"));
+            let attendee = one_line(attendee);
+            // A parameter value cannot hold a quote, and needs quotes around these.
+            let mut name = attendee.replace('"', "");
+            if name.contains([';', ':', ',']) {
+                name = format!("\"{name}\"");
+            }
+            lines.push(format!("ATTENDEE;CN={name}:mailto:{attendee}"));
         }
     }
     if let Some(rule) = rrule {
-        lines.push(format!("RRULE:{rule}"));
+        lines.push(format!("RRULE:{}", one_line(rule)));
     }
 
     lines.push("END:VEVENT".to_string());
     lines.push("END:VCALENDAR".to_string());
 
     // iCalendar uses CRLF line endings
-    lines.join("\r\n") + "\r\n"
+    let folded: Vec<String> = lines.iter().map(|line| fold_line(line)).collect();
+    folded.join("\r\n") + "\r\n"
 }
 
 // ---------------------------------------------------------------------------
@@ -394,5 +458,64 @@ END:VCALENDAR\r\n";
         assert_eq!(events[0].uid, "roundtrip@example.com");
         assert_eq!(events[0].summary, "Roundtrip Test");
         assert_eq!(events[0].location.as_deref(), Some("Room 101"));
+    }
+
+    #[test]
+    fn special_characters_survive_a_round_trip_as_one_property() {
+        let summary = "Plan, review; ship\\now\nATTENDEE:mailto:x@example.com";
+        let location = "Room 1\r\nEND:VEVENT";
+        let description = "é".repeat(100) + "\rlast \u{1}line";
+        let attendees = ["a\r\nRRULE:FREQ=DAILY".to_string(), "b;\"c:d".to_string()];
+        let ical = build_vevent(
+            "uid\r\nX-A:1",
+            summary,
+            "20240115T100000Z\nX-B:1",
+            "20240115T110000Z\rX-C:1",
+            Some(location),
+            Some(&description),
+            Some(&attendees),
+            Some("FREQ=WEEKLY\r\nX-D:1"),
+        );
+
+        for line in ical.split("\r\n") {
+            assert!(line.len() <= 75, "{line}");
+            assert!(!line.contains(['\r', '\n']), "{line:?}");
+        }
+        let unfolded = unfold_lines(&ical);
+        let names: Vec<&str> = unfolded
+            .lines()
+            .map(|line| line.split([':', ';']).next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "BEGIN",
+                "VERSION",
+                "PRODID",
+                "BEGIN",
+                "UID",
+                "DTSTAMP",
+                "DTSTART",
+                "DTEND",
+                "SUMMARY",
+                "LOCATION",
+                "DESCRIPTION",
+                "ATTENDEE",
+                "ATTENDEE",
+                "RRULE",
+                "END",
+                "END"
+            ]
+        );
+        assert!(unfolded.contains("SUMMARY:Plan\\, review\\; ship\\\\now\\nATTENDEE"));
+        assert!(unfolded.contains("ATTENDEE;CN=\"b;c:d\":mailto:"));
+
+        let event = &parse_events(&ical)[0];
+        assert_eq!(event.summary, summary);
+        assert_eq!(event.location.as_deref(), Some("Room 1\nEND:VEVENT"));
+        assert_eq!(
+            event.description.as_deref(),
+            Some(("é".repeat(100) + "\nlast line").as_str())
+        );
     }
 }

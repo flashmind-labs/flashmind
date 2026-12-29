@@ -19,7 +19,7 @@ use tokio::sync::RwLock;
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
-use crate::installer::SkillInstaller;
+use crate::installer::{SkillInstaller, skill_dir};
 use crate::registry::DiskSkillProvider;
 use crate::runner::SkillRunner;
 use crate::skill::{Skill, SkillProvider};
@@ -327,7 +327,7 @@ impl Tool for SkillSaveTool {
         let existed = provider.get(&args.name).is_some();
         drop(provider);
 
-        let skill_dir = base_dir.join(&args.name);
+        let skill_dir = skill_dir(&base_dir, &args.name)?;
         tokio::fs::create_dir_all(&skill_dir).await?;
 
         let content = format!(
@@ -449,6 +449,65 @@ mod tests {
             result.output(),
             "Skill not found: report. Available skills: report-writer, alpha, zeta."
         );
+    }
+
+    /// Runs skill_save and skill_install with `name`, each in its own parent folder.
+    async fn save_and_install(name: &str) -> Vec<(tempfile::TempDir, ToolResult)> {
+        let mut results = Vec::new();
+        for save in [true, false] {
+            let parent = tempfile::tempdir().unwrap();
+            let skills = parent.path().join("a/skills");
+            std::fs::create_dir_all(&skills).unwrap();
+            let provider = DiskSkillProvider::discover(vec![skills]).await.unwrap();
+            let provider = Arc::new(RwLock::new(provider));
+            let cancel = CancellationToken::new();
+            let args = json!({"name": name, "description": "d", "procedure": "p"});
+            let ctx = ToolContext::new("call", args, None, &cancel);
+            let result = if save {
+                SkillSaveTool { provider }.execute(ctx).await
+            } else {
+                SkillInstallTool { provider }.execute(ctx).await
+            };
+            let result = result.unwrap_or_else(|e| ToolResult::failure("call", e.to_string()));
+            results.push((parent, result));
+        }
+        results
+    }
+
+    #[tokio::test]
+    async fn skill_names_that_are_not_one_folder_are_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let absolute = outside.path().join("x");
+        for name in [
+            "../../x",
+            "..\\..\\x",
+            "a/b",
+            "a\\b",
+            "..",
+            ".",
+            ".. ",
+            "...",
+            "",
+            absolute.to_str().unwrap(),
+        ] {
+            for (parent, result) in save_and_install(name).await {
+                assert!(!result.is_success(), "{name:?}: {}", result.output());
+                assert!(!parent.path().join("x").exists(), "{name:?}");
+                let skills = parent.path().join("a/skills");
+                assert_eq!(std::fs::read_dir(skills).unwrap().count(), 0, "{name:?}");
+            }
+        }
+        assert!(!absolute.exists());
+    }
+
+    #[tokio::test]
+    async fn skill_names_keep_spaces_and_dots() {
+        for name in ["deploy", "my skill v1.2", ".hidden", "a..b"] {
+            for (parent, result) in save_and_install(name).await {
+                assert!(result.is_success(), "{name:?}: {}", result.output());
+                assert!(parent.path().join("a/skills").join(name).is_dir());
+            }
+        }
     }
 
     #[tokio::test]

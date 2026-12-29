@@ -105,6 +105,9 @@ pub use crate::tool_sync::PendingTools;
 pub struct ToolBuilder {
     registry: ToolRegistry,
     providers: ProviderRegistry,
+    /// Keeps tools that read or send a local file away from protected ones.
+    /// [`Self::core`] sets the host's own guard, for the tools added after it.
+    protected: Arc<ProtectedPaths>,
     offline: bool,
     #[cfg(feature = "mcp")]
     mcp_registry: Option<McpRegistry>,
@@ -129,6 +132,7 @@ impl ToolBuilder {
         Self {
             registry: ToolRegistry::new(),
             providers: Arc::new(std::collections::HashMap::new()),
+            protected: Arc::new(ProtectedPaths::new("/".as_ref())),
             offline: false,
             #[cfg(feature = "mcp")]
             mcp_registry: None,
@@ -169,13 +173,16 @@ impl ToolBuilder {
     /// Register the minimal core tool set: `read_lines`, `glob`, `grep`,
     /// `str_replace`, `str_replace_regex`, `attach`.
     pub fn core(mut self, ocr_model: Option<Model>, protected: &Arc<ProtectedPaths>) -> Self {
+        self.protected = protected.clone();
         self.registry.register(Arc::new(ReadLinesTool {
             protected: protected.clone(),
         }));
         self.registry.register(Arc::new(GlobTool {
             protected: protected.clone(),
         }));
-        self.registry.register(Arc::new(GrepTool));
+        self.registry.register(Arc::new(GrepTool {
+            protected: protected.clone(),
+        }));
         self.registry.register(Arc::new(StrReplaceTool {
             protected: protected.clone(),
         }));
@@ -268,7 +275,7 @@ impl ToolBuilder {
             let search_cache: SearchCacheRef = Arc::new(RwLock::new(SearchResultCache::new()));
             self.registry
                 .register(Arc::new(WebSearchReadTool::new(search_cache.clone())));
-            for tool in firecrawl::tools(api_key, search_cache) {
+            for tool in firecrawl::tools(api_key, search_cache, self.protected.clone()) {
                 self.registry.register(tool);
             }
         }
@@ -288,8 +295,10 @@ impl ToolBuilder {
         mut self,
         servers: BTreeMap<String, crate::lsp::LanguageServerConfig>,
     ) -> Self {
-        self.registry
-            .register(Arc::new(LspTool::new(LspManager::with_servers(servers))));
+        self.registry.register(Arc::new(LspTool::new(
+            LspManager::with_servers(servers),
+            self.protected.clone(),
+        )));
         self
     }
 
@@ -302,7 +311,9 @@ impl ToolBuilder {
     /// Register the `sqlite_query` tool for read-only SQL access.
     #[cfg(feature = "sqlite")]
     pub fn sqlite(mut self) -> Self {
-        self.registry.register(Arc::new(SqliteQueryTool));
+        self.registry.register(Arc::new(SqliteQueryTool {
+            protected: self.protected.clone(),
+        }));
         self
     }
 
@@ -321,6 +332,10 @@ impl ToolBuilder {
     }
 
     /// Register audio tools: `tts`, `transcribe`, and `list_voices`.
+    ///
+    /// `transcribe` refuses the files that the guard given to [`Self::core`]
+    /// or [`Self::file_ops`] protects, so call one of them first. Without
+    /// them it refuses `.env` files, SSH keys and gitignored files.
     pub fn audio(
         mut self,
         model: Option<Model>,
@@ -336,6 +351,7 @@ impl ToolBuilder {
         self.registry.register(Arc::new(TranscribeTool::new(
             None,
             Arc::clone(&self.providers),
+            self.protected.clone(),
         )));
         self.registry.register(Arc::new(ListVoicesTool::new(
             audio_config,
@@ -411,6 +427,8 @@ impl ToolBuilder {
     }
 
     /// Register every media and decision tool `keys` has a key for.
+    ///
+    /// Call [`Self::core`] or [`Self::file_ops`] first, as for [`Self::audio`].
     #[cfg(feature = "http")]
     pub fn media(self, keys: impl Fn(ApiKey) -> Option<String>, output_dir: PathBuf) -> Self {
         media::register(self, keys, output_dir)
@@ -552,7 +570,7 @@ impl ToolBuilder {
     /// Google API tools (Gmail, Calendar, Contacts) — all tools including write.
     ///
     /// If a valid cached token exists, registers service tools immediately.
-    /// Otherwise, registers only the `google_auth` tool which handles the
+    /// With user OAuth, also registers the `google_auth` tool which handles the
     /// OAuth flow and dynamically adds service tools on successful auth.
     #[cfg(any(
         feature = "gmail",
@@ -590,21 +608,20 @@ impl ToolBuilder {
         // Collect scopes for all enabled services
         let scopes: Vec<&'static str> = [
             #[cfg(feature = "gmail")]
-            crate::google::gmail::SCOPE,
+            crate::google::gmail::scope(readonly),
             #[cfg(feature = "google-calendar")]
-            crate::google::calendar::SCOPE,
+            crate::google::calendar::scope(readonly),
             #[cfg(feature = "google-contacts")]
-            crate::google::contacts::SCOPE,
+            crate::google::contacts::scope(readonly),
         ]
         .to_vec();
 
-        // Check if we have a valid cached token
-        let has_token = oauth::has_valid_cached_token(&config.token_path);
-
-        if has_token || matches!(config.credentials, Credentials::ServiceAccount { .. }) {
+        let service_account = matches!(config.credentials, Credentials::ServiceAccount { .. });
+        if service_account || oauth::has_valid_cached_token(&config.token_path) {
             self = self.google_register_services(config, readonly);
-        } else {
-            // No valid token + user OAuth — register auth tool
+        }
+        if !service_account {
+            // Also with a token, to sign in again when it stops working
             self.registry.register(Arc::new(GoogleAuthTool {
                 config: config.clone(),
                 scopes,
@@ -623,10 +640,12 @@ impl ToolBuilder {
         feature = "google-contacts"
     ))]
     fn google_register_services(mut self, config: &GoogleConfig, readonly: bool) -> Self {
+        use crate::google::client::GoogleClient;
+
         #[cfg(feature = "gmail")]
         {
             use crate::google::gmail::{self, tools::*};
-            match gmail::new_client(config) {
+            match GoogleClient::new(config.clone(), gmail::BASE_URL, gmail::scope(readonly)) {
                 Ok(c) => {
                     let client = Arc::new(c);
                     self.registry.register(Arc::new(GmailSearchThreadsTool {
@@ -678,7 +697,11 @@ impl ToolBuilder {
         #[cfg(feature = "google-calendar")]
         {
             use crate::google::calendar::{self, tools::*};
-            match calendar::new_client(config) {
+            match GoogleClient::new(
+                config.clone(),
+                calendar::BASE_URL,
+                calendar::scope(readonly),
+            ) {
                 Ok(c) => {
                     let client = Arc::new(c);
                     self.registry.register(Arc::new(GcalListCalendarsTool {
@@ -709,7 +732,11 @@ impl ToolBuilder {
         #[cfg(feature = "google-contacts")]
         {
             use crate::google::contacts::{self, tools::*};
-            match contacts::new_client(config) {
+            match GoogleClient::new(
+                config.clone(),
+                contacts::BASE_URL,
+                contacts::scope(readonly),
+            ) {
                 Ok(c) => {
                     let client = Arc::new(c);
                     self.registry.register(Arc::new(GcontactsListTool {
@@ -743,7 +770,7 @@ impl ToolBuilder {
     /// Microsoft Outlook tools (Mail, Calendar, Contacts) — all tools including write.
     ///
     /// If a valid cached token exists, registers service tools immediately.
-    /// Otherwise, registers only the `outlook_auth` tool for interactive OAuth.
+    /// Always registers the `outlook_auth` tool for interactive OAuth.
     #[cfg(feature = "outlook")]
     pub fn outlook(self, config: OutlookConfig) -> Self {
         self.outlook_impl(config, false)
@@ -767,14 +794,15 @@ impl ToolBuilder {
         let has_token = oauth::has_valid_cached_token(&config.token_path);
 
         if has_token {
-            self = self.outlook_register_services(config, readonly);
-        } else {
-            self.registry.register(Arc::new(OutlookAuthTool {
-                config,
-                readonly,
-                pending_tools: self.pending_tools.clone(),
-            }));
+            self = self.outlook_register_services(config.clone(), readonly);
         }
+        // Also with a token, to sign in again when it stops working
+        self.registry.register(Arc::new(OutlookAuthTool {
+            config,
+            readonly,
+            pending_tools: self.pending_tools.clone(),
+            code_verifier: Default::default(),
+        }));
 
         self
     }
@@ -857,7 +885,7 @@ impl ToolBuilder {
     /// GitHub tools (repos, issues, PRs, notifications) — all tools including write.
     ///
     /// If a valid cached token exists, registers service tools immediately.
-    /// Otherwise, registers only the `github_auth` tool for interactive OAuth.
+    /// Always registers the `github_auth` tool for interactive OAuth.
     #[cfg(feature = "github")]
     pub fn github(self, config: crate::github::GitHubConfig) -> Self {
         self.github_impl(config, false)
@@ -881,14 +909,14 @@ impl ToolBuilder {
         let has_token = oauth::has_valid_cached_token(&config.token_path);
 
         if has_token {
-            self = self.github_register_services(config, readonly);
-        } else {
-            self.registry.register(Arc::new(GitHubAuthTool {
-                config,
-                readonly,
-                pending_tools: self.pending_tools.clone(),
-            }));
+            self = self.github_register_services(config.clone(), readonly);
         }
+        // Also with a token, to sign in again when it stops working
+        self.registry.register(Arc::new(GitHubAuthTool {
+            config,
+            readonly,
+            pending_tools: self.pending_tools.clone(),
+        }));
 
         self
     }
@@ -914,7 +942,7 @@ impl ToolBuilder {
     /// Slack tools (channels, messages, search, reactions) — all tools including write.
     ///
     /// If a valid cached token exists, registers service tools immediately.
-    /// Otherwise, registers only the `slack_auth` tool for interactive OAuth.
+    /// Always registers the `slack_auth` tool for interactive OAuth.
     #[cfg(feature = "slack")]
     pub fn slack(self, config: crate::slack::SlackConfig) -> Self {
         self.slack_impl(config, false)
@@ -938,14 +966,14 @@ impl ToolBuilder {
         let has_token = oauth::has_valid_cached_token(&config.token_path);
 
         if has_token {
-            self = self.slack_register_services(config, readonly);
-        } else {
-            self.registry.register(Arc::new(SlackAuthTool {
-                config,
-                readonly,
-                pending_tools: self.pending_tools.clone(),
-            }));
+            self = self.slack_register_services(config.clone(), readonly);
         }
+        // Also with a token, to sign in again when it stops working
+        self.registry.register(Arc::new(SlackAuthTool {
+            config,
+            readonly,
+            pending_tools: self.pending_tools.clone(),
+        }));
 
         self
     }
@@ -1044,8 +1072,8 @@ impl ToolBuilder {
     /// tools including write.
     ///
     /// For Basic auth, registers service tools directly.
-    /// For OAuth, checks for a cached token and registers either service tools
-    /// or just the `caldav_auth` tool.
+    /// For OAuth, registers the `caldav_auth` tool, and the service tools when
+    /// there is a cached token.
     #[cfg(feature = "caldav")]
     pub fn caldav(self, config: crate::caldav::CalDavConfig) -> Self {
         self.caldav_impl(config, false)
@@ -1074,15 +1102,15 @@ impl ToolBuilder {
                     let has_token = crate::oauth::has_valid_cached_token(token_path);
 
                     if has_token {
-                        self = self.caldav_register_services(config, readonly);
-                    } else {
-                        use crate::caldav::auth_tool::CalDavAuthTool;
-                        self.registry.register(Arc::new(CalDavAuthTool {
-                            config,
-                            readonly,
-                            pending_tools: self.pending_tools.clone(),
-                        }));
+                        self = self.caldav_register_services(config.clone(), readonly);
                     }
+                    // Also with a token, to sign in again when it stops working
+                    use crate::caldav::auth_tool::CalDavAuthTool;
+                    self.registry.register(Arc::new(CalDavAuthTool {
+                        config,
+                        readonly,
+                        pending_tools: self.pending_tools.clone(),
+                    }));
                 } else {
                     tracing::warn!("skipping CalDAV tools: OAuth mode requires token_path");
                 }
@@ -1385,7 +1413,7 @@ impl ToolBuilder {
         self.ssh_impl(config, false)
     }
 
-    /// SSH tools — read-only (exec with read-only description, download).
+    /// Read-only SSH tools: exec of inspection commands only, and download.
     #[cfg(feature = "ssh")]
     pub fn ssh_readonly(self, config: crate::ssh::SshConfig) -> Self {
         self.ssh_impl(config, true)
@@ -1418,12 +1446,14 @@ impl ToolBuilder {
         self.registry.register(Arc::new(SshDownloadTool {
             profiles: profiles.clone(),
             sessions: sessions.clone(),
+            protected: self.protected.clone(),
         }));
 
         if !readonly {
             self.registry.register(Arc::new(SshUploadTool {
                 profiles: profiles.clone(),
                 sessions: sessions.clone(),
+                protected: self.protected.clone(),
             }));
         }
 

@@ -45,6 +45,31 @@ pub fn is_write_query(sql: &str) -> bool {
     WRITE_KEYWORDS.iter().any(|kw| upper.starts_with(kw))
 }
 
+/// Statements that only read, by their first word.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+const READ_KEYWORDS: &[&str] = &[
+    "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "TABLE", "VALUES",
+];
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) const NOT_A_READ_QUERY: &str = "Write operations not allowed. Start the query with \
+     SELECT, WITH, SHOW, EXPLAIN, DESCRIBE, TABLE or VALUES, without a comment before it.";
+
+/// Returns `true` if `sql` begins with a word of [`READ_KEYWORDS`]. The server
+/// must still refuse writes: `WITH` and `EXPLAIN ANALYZE` can start one. This
+/// stops what a read-only transaction lets through, such as `CALL`, `DO`,
+/// `SET GLOBAL` and `COPY ... TO PROGRAM`.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+pub(crate) fn is_read_query(sql: &str) -> bool {
+    let sql = sql.trim_start_matches(|c: char| c == '(' || c.is_ascii_whitespace());
+    let end = sql
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(sql.len());
+    READ_KEYWORDS
+        .iter()
+        .any(|keyword| sql[..end].eq_ignore_ascii_case(keyword))
+}
+
 /// Most bytes of a text cell shown before it is cut with `...`.
 const MAX_CELL_BYTES: usize = 200;
 
@@ -142,6 +167,29 @@ mod tests {
         assert!(is_write_query("drop table t"));
         assert!(!is_write_query("SELECT * FROM t"));
         assert!(!is_write_query("EXPLAIN SELECT 1"));
+    }
+
+    #[cfg(any(feature = "postgres", feature = "mysql"))]
+    #[test]
+    fn read_queries_start_with_a_read_keyword() {
+        for sql in [
+            "SELECT 1",
+            "select*from t",
+            " ( (SELECT 1) UNION (SELECT 2))",
+            "SELECT/* x */1",
+            "desc t",
+        ] {
+            assert!(is_read_query(sql), "{sql}");
+        }
+        for sql in [
+            "",
+            "selection",
+            "CALL p()",
+            "-- x\nSELECT 1",
+            "/*!SELECT*/ 1",
+        ] {
+            assert!(!is_read_query(sql), "{sql}");
+        }
     }
 
     #[test]

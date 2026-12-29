@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use crate::file_diff::diff_vec;
-use crate::file_ops::resolve_path;
+use crate::file_ops::{expand_tilde, resolve_path};
 use crate::protected::ProtectedPaths;
 use flashmind_types::tool::ToolContext;
 use flashmind_types::tool::{Tool, ToolResult};
@@ -68,7 +68,7 @@ impl Tool for StrReplaceRegexTool {
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let args: StrReplaceRegexArgs = ctx.parse_args(self.name())?;
 
-        let resolved_path = resolve_path(&args.path, ctx.working_dir);
+        let resolved_path = resolve_path(&expand_tilde(&args.path), ctx.working_dir);
 
         tracing::debug!(path = %resolved_path.display(), pattern = %args.pattern, "str_replace_regex requested");
 

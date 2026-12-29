@@ -31,7 +31,8 @@ use super::auth::{self, Credentials};
 pub struct GoogleConfig {
     /// OAuth credentials for authentication.
     pub credentials: Credentials,
-    /// Path where the cached OAuth token is persisted between runs.
+    /// Path where the token of a user sign-in is persisted between runs.
+    /// Not used for a service account.
     pub token_path: PathBuf,
 }
 
@@ -55,7 +56,14 @@ pub struct GoogleClient {
 impl GoogleClient {
     /// Create a new client with the given credentials and cached token (if any).
     pub fn new(config: GoogleConfig, base_url: &'static str, scope: &'static str) -> Result<Self> {
-        let cached = oauth::load_token(&config.token_path).context("loading cached token")?;
+        // Only a user token is kept on disk. The clients of a service account
+        // have different scopes, and each can request a new token at any time.
+        let cached = match &config.credentials {
+            Credentials::UserOAuth(_) => {
+                oauth::load_token(&config.token_path).context("loading cached token")?
+            }
+            Credentials::ServiceAccount { .. } => None,
+        };
 
         Ok(Self {
             http: http_client(),
@@ -70,7 +78,7 @@ impl GoogleClient {
         clippy::await_holding_invalid_type,
         reason = "callers share one refresh"
     )]
-    async fn access_token(&self) -> Result<String> {
+    pub(super) async fn access_token(&self) -> Result<String> {
         let mut guard = self.token.lock().await;
         if let Some(tok) = guard.as_ref()
             && !tok.is_expired()
@@ -86,28 +94,29 @@ impl GoogleClient {
                 if let Some(existing) = guard.as_ref() {
                     if let Some(refresh) = &existing.refresh_token {
                         debug!("refreshing OAuth token");
-                        auth::refresh_token(creds, refresh).await?
+                        auth::refresh_token(creds, refresh).await.context(
+                            "could not renew the Google sign-in; if this happens again, \
+                             sign in again with the google_auth tool",
+                        )?
                     } else {
                         bail!(
                             "OAuth token expired and no refresh token available. \
-                             Delete {} and re-authenticate.",
-                            self.config.token_path.display()
+                             Sign in again with the google_auth tool."
                         );
                     }
                 } else {
                     bail!(
-                        "No cached token found. Run the authorization flow first:\n\
-                         1. Visit: {}\n\
-                         2. Authorize and copy the code\n\
-                         3. Use the auth tool to exchange the code for a token",
-                        auth::auth_url(creds, self.scope)
+                        "No cached Google token found. Run the authorization flow first \
+                         using the google_auth tool."
                     );
                 }
             }
         };
 
-        oauth::save_token(&self.config.token_path, &new_token)
-            .unwrap_or_else(|e| warn!("failed to persist token: {e}"));
+        if matches!(self.config.credentials, Credentials::UserOAuth(_)) {
+            oauth::save_token(&self.config.token_path, &new_token)
+                .unwrap_or_else(|e| warn!("failed to persist token: {e}"));
+        }
 
         let access = new_token.access_token.clone();
         *guard = Some(new_token);
@@ -225,5 +234,45 @@ impl GoogleClient {
             },
             token: AsyncMutex::new(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oauth::test_support::token_endpoint;
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    use rsa::{Generate, PrivateKey};
+
+    #[tokio::test]
+    async fn a_service_account_does_not_share_its_token_through_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token.json");
+        let other = CachedToken {
+            access_token: "token of another scope".into(),
+            refresh_token: None,
+            expires_at: i64::MAX,
+        };
+        oauth::save_token(&token_path, &other).unwrap();
+        let (url, _request) = token_endpoint("200 OK").await;
+        let config = GoogleConfig {
+            credentials: Credentials::ServiceAccount {
+                key: ServiceAccountKey {
+                    client_email: "service-account@example.com".into(),
+                    private_key: PrivateKey::generate()
+                        .to_pkcs8_pem(LineEnding::LF)
+                        .unwrap()
+                        .to_string(),
+                    token_uri: Some(url),
+                },
+                impersonate: None,
+            },
+            token_path: token_path.clone(),
+        };
+
+        let client = GoogleClient::new(config, "http://unused", "scope").unwrap();
+        assert_eq!(client.access_token().await.unwrap(), "new");
+        let saved = oauth::load_token(&token_path).unwrap().unwrap();
+        assert_eq!(saved.access_token, other.access_token);
     }
 }

@@ -40,16 +40,15 @@ impl Tool for McpListTool {
         }
 
         let mut output = String::new();
-        for (name, tools, error) in &servers {
+        for (name, tools, status) in &servers {
             output.push_str(&format!("## {name}\n"));
-            if let Some(err) = error {
-                output.push_str(&format!("  Error: {err}\n"));
+            if let Some(status) = status {
+                output.push_str(&format!("  Status: {status}\n"));
             } else if tools.is_empty() {
                 output.push_str("  (no tools)\n");
-            } else {
-                for tool in tools {
-                    output.push_str(&format!("  - {tool}\n"));
-                }
+            }
+            for tool in tools {
+                output.push_str(&format!("  - {tool}\n"));
             }
             output.push('\n');
         }
@@ -81,5 +80,34 @@ mod tests {
             .await
             .expect_err("unknown argument must fail");
         assert!(error.to_string().contains("unknown argument `typo`"));
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_server_shows_its_cached_tools() {
+        use crate::mcp::{McpDiskConfig, McpServerConfig, McpToolDef};
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = McpRegistry::new(McpDiskConfig::new(dir.path().to_path_buf()), None);
+        let config = McpServerConfig {
+            name: "mail".into(),
+            command: Some("/missing/server".into()),
+            cached_tools: vec![McpToolDef {
+                name: "search".into(),
+                description: None,
+                input_schema: json!({"type": "object"}),
+                annotations: Default::default(),
+            }],
+            ..Default::default()
+        };
+        registry.add(config).await.unwrap();
+        registry.load_saved().await;
+
+        let result = crate::tests::execute_tool(&McpListTool { mcp: registry }, "call", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.output(),
+            "## mail\n  Status: not connected, connects on the next call\n  - search\n\n"
+        );
     }
 }

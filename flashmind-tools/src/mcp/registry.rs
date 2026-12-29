@@ -105,6 +105,9 @@ impl McpRegistry {
         };
 
         for cfg in &saved {
+            if !cfg.restricted_tools.is_empty() {
+                self.set_restrictions(&cfg.name, cfg.restricted_tools.iter().cloned().collect());
+            }
             self.configs
                 .lock()
                 .await
@@ -112,13 +115,6 @@ impl McpRegistry {
 
             if !cfg.cached_tools.is_empty() {
                 tracing::info!(server = %cfg.name, tools = cfg.cached_tools.len(), "registering cached MCP tools");
-
-                if !cfg.restricted_tools.is_empty() {
-                    self.set_restrictions(
-                        &cfg.name,
-                        cfg.restricted_tools.iter().cloned().collect(),
-                    );
-                }
 
                 self.current_tools
                     .lock()
@@ -154,6 +150,10 @@ impl McpRegistry {
     /// [`connect`](Self::connect) afterwards if you want to establish the
     /// connection immediately.
     ///
+    /// The config's `restricted_tools` apply at once and replace those of a
+    /// config saved before. An empty list keeps what a host set with
+    /// [`set_restrictions`](Self::set_restrictions).
+    ///
     /// ```ignore
     /// registry.add(config).await?;
     /// let tools = registry.reconnect("my-server").await?;
@@ -161,15 +161,25 @@ impl McpRegistry {
     /// ```
     pub async fn add(&self, config: McpServerConfig) -> Result<()> {
         self.provider.save_config(&config).await?;
-        self.configs
-            .lock()
-            .await
-            .insert(config.name.clone(), config);
+        let mut configs = self.configs.lock().await;
+        let had_restrictions = configs
+            .get(&config.name)
+            .is_some_and(|saved| !saved.restricted_tools.is_empty());
+        if had_restrictions || !config.restricted_tools.is_empty() {
+            self.set_restrictions(
+                &config.name,
+                config.restricted_tools.iter().cloned().collect(),
+            );
+        }
+        configs.insert(config.name.clone(), config);
         Ok(())
     }
 
     /// Remove a server: disconnect, delete config from disk, and queue an
     /// [`McpToolOp::Unregister`] so the agent drops its tool wrappers.
+    ///
+    /// Session approvals end with it. Restrictions stay in this registry, so
+    /// adding the server again does not lift them, but the saved list is gone.
     pub async fn remove(&self, name: &str) -> Result<()> {
         self.drop_connection(name, None).await;
 
@@ -183,6 +193,7 @@ impl McpRegistry {
                 server_name: name.to_string(),
             });
         self.current_tools.lock().unwrap().remove(name);
+        self.session_sets.lock().unwrap().remove(name);
 
         tracing::info!(server = %name, "MCP server removed");
         Ok(())
@@ -361,7 +372,11 @@ impl McpRegistry {
                 result.push((name.clone(), conn.tool_names.clone(), None));
             } else if let Some(tools) = cached.get(name) {
                 let names = tools.iter().map(|t| t.name.clone()).collect();
-                result.push((name.clone(), names, Some("connecting...".into())));
+                result.push((
+                    name.clone(),
+                    names,
+                    Some("not connected, connects on the next call".into()),
+                ));
             } else {
                 let transport = if cfg.command.is_some() {
                     "stdio"
@@ -502,6 +517,7 @@ impl McpRegistry {
             )
         };
 
+        transport::ensure_tls_provider();
         let mut oauth_state = OAuthState::new(&url, None)
             .await
             .context("OAuth metadata discovery failed")?;
@@ -654,9 +670,9 @@ impl McpRegistry {
     }
 
     async fn list_server_tools(service: &Peer<RoleClient>) -> Result<Vec<McpToolDef>> {
-        let tools = service
-            .list_all_tools()
+        let tools = tokio::time::timeout(transport::CONNECTION_TIMEOUT, service.list_all_tools())
             .await
+            .context("MCP tool discovery timed out")?
             .map_err(|error| without_url_details(&error.to_string()))
             .map_err(|error| anyhow::anyhow!("failed to list tools: {error}"))?;
         Ok(tools.iter().map(tool_def_from_rmcp).collect())
@@ -930,6 +946,33 @@ mod tests {
         assert!(error.to_string().contains("timed out"), "{error}");
         tokio::time::resume();
         registry.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_stdio_server_that_never_answers_times_out() {
+        for (method, expected) in [
+            ("initialize", "MCP initialization timed out"),
+            ("tools/list", "MCP tool discovery timed out"),
+        ] {
+            let registry = make_registry();
+            let connecting = registry.connect(McpServerConfig {
+                name: "silent".into(),
+                command: Some("python3".into()),
+                args: vec!["-c".into(), include_str!("test_server.py").into()],
+                env: HashMap::from([("HANG_ON".into(), method.into())]),
+                ..Default::default()
+            });
+            tokio::pin!(connecting);
+            // Start the server and send the request that gets no answer.
+            let sent = tokio::time::timeout(Duration::from_secs(2), &mut connecting).await;
+            assert!(sent.is_err(), "{method}");
+
+            tokio::time::pause();
+            let result = tokio::time::timeout(Duration::from_secs(120), connecting).await;
+            tokio::time::resume();
+            let error = result.expect("it waited").unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[tokio::test]

@@ -76,6 +76,22 @@ pub fn expand_tilde(path: &str) -> Cow<'_, str> {
     Cow::Borrowed(path)
 }
 
+/// The file `path` names, for a tool that hands its content on: expand `~`,
+/// resolve against `working_dir` and refuse files that hold secrets.
+#[cfg(any(feature = "http", feature = "sqlite", feature = "ssh"))]
+pub(crate) fn resolve_shareable(
+    protected: &ProtectedPaths,
+    path: &str,
+    working_dir: Option<&PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    let resolved = resolve_path(&expand_tilde(path), working_dir);
+    anyhow::ensure!(
+        !protected.holds_secrets(&resolved),
+        "Cannot read protected file: {path}"
+    );
+    Ok(resolved)
+}
+
 /// Read a text file the way the file tools do: expand `~`, resolve against
 /// `working_dir` and refuse read-protected paths. Errors name the path.
 pub async fn read_text_file(

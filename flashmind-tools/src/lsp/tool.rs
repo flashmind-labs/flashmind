@@ -15,6 +15,8 @@ use url::Url;
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
+use crate::protected::ProtectedPaths;
+
 use super::client::{LspClient, file_uri};
 use super::manager::LspManager;
 use super::protocol::{
@@ -74,18 +76,19 @@ fn validate_operation_args(args: &Value) -> anyhow::Result<()> {
 /// Semantic code navigation backed by installed language servers.
 pub struct LspTool {
     manager: Arc<LspManager>,
+    /// Files whose text it must not quote.
+    protected: Arc<ProtectedPaths>,
 }
 
 impl LspTool {
     /// Create the tool. Servers start on first use.
-    pub fn new(manager: LspManager) -> Self {
-        Self {
-            manager: Arc::new(manager),
-        }
+    pub fn new(manager: LspManager, protected: Arc<ProtectedPaths>) -> Self {
+        Self::with_manager(Arc::new(manager), protected)
     }
+
     /// Share server processes with tools that request diagnostics after edits.
-    pub fn with_manager(manager: Arc<LspManager>) -> Self {
-        Self { manager }
+    pub fn with_manager(manager: Arc<LspManager>, protected: Arc<ProtectedPaths>) -> Self {
+        Self { manager, protected }
     }
 }
 
@@ -100,6 +103,7 @@ struct Call<'a> {
     client: &'a LspClient,
     cancel: &'a CancellationToken,
     working_dir: Option<&'a Path>,
+    protected: &'a ProtectedPaths,
     max_results: usize,
 }
 
@@ -179,6 +183,12 @@ impl Tool for LspTool {
                 if !path.is_file() {
                     return Ok(ToolResult::failure(id, format!("No such file: {file}")));
                 }
+                if self.protected.holds_secrets(&path) {
+                    return Ok(ToolResult::failure(
+                        id,
+                        format!("Cannot read protected file: {file}"),
+                    ));
+                }
                 Some(path)
             }
             None => None,
@@ -220,6 +230,7 @@ impl Tool for LspTool {
             client: &client,
             cancel: ctx.cancel_token(),
             working_dir,
+            protected: &self.protected,
             max_results: args.max_results.unwrap_or(DEFAULT_MAX_RESULTS),
         };
         let output = match run(&call, &args, file.as_deref()).await {
@@ -433,15 +444,11 @@ fn render_locations(call: &Call<'_>, title: &str, locations: &[Location]) -> Str
     if locations.is_empty() {
         return format!("No {title}.");
     }
-    let mut sources = SourceCache::default();
+    let mut sources = SourceCache::new(call.protected, call.working_dir);
     let mut out = format!("{} {title}:\n", locations.len());
     for location in locations.iter().take(call.max_results) {
         let line = location.range.start.line as usize;
-        let _ = writeln!(
-            out,
-            "{}",
-            sources.render(&location.uri, line, call.working_dir)
-        );
+        let _ = writeln!(out, "{}", sources.render(&location.uri, line));
     }
     push_overflow(&mut out, locations.len(), call.max_results);
     out.trim_end().to_string()
@@ -451,7 +458,7 @@ fn render_symbols(call: &Call<'_>, title: &str, symbols: &[WorkspaceSymbol]) -> 
     if symbols.is_empty() {
         return format!("No {title}.");
     }
-    let mut sources = SourceCache::default();
+    let mut sources = SourceCache::new(call.protected, call.working_dir);
     let mut out = format!("{} {title}:\n", symbols.len());
     for symbol in symbols.iter().take(call.max_results) {
         let container = symbol
@@ -461,11 +468,7 @@ fn render_symbols(call: &Call<'_>, title: &str, symbols: &[WorkspaceSymbol]) -> 
             .map(|name| format!(" in {name}"))
             .unwrap_or_default();
         let place = match symbol.location.range {
-            Some(range) => sources.render(
-                &symbol.location.uri,
-                range.start.line as usize,
-                call.working_dir,
-            ),
+            Some(range) => sources.render(&symbol.location.uri, range.start.line as usize),
             None => uri_to_path(&symbol.location.uri)
                 .map(|path| display_path(&path, call.working_dir))
                 .unwrap_or_else(|| symbol.location.uri.clone()),
@@ -492,21 +495,32 @@ fn push_overflow(out: &mut String, total: usize, shown: usize) {
 }
 
 /// Reads each file once per call to quote result lines.
-#[derive(Default)]
-struct SourceCache {
+struct SourceCache<'a> {
+    protected: &'a ProtectedPaths,
+    working_dir: Option<&'a Path>,
     files: HashMap<String, Option<Vec<String>>>,
 }
 
-impl SourceCache {
-    /// `path:line: source`, with the path relative to the working dir when possible.
-    fn render(&mut self, uri: &str, line: usize, working_dir: Option<&Path>) -> String {
+impl<'a> SourceCache<'a> {
+    fn new(protected: &'a ProtectedPaths, working_dir: Option<&'a Path>) -> Self {
+        Self {
+            protected,
+            working_dir,
+            files: HashMap::new(),
+        }
+    }
+
+    /// `path:line: source`, with the path relative to the working dir when
+    /// possible, and without the source of a protected file.
+    fn render(&mut self, uri: &str, line: usize) -> String {
         let Some(path) = uri_to_path(uri) else {
             return format!("{uri}:{}", line + 1);
         };
-        let display = display_path(&path, working_dir);
+        let display = display_path(&path, self.working_dir);
         let lines = self.files.entry(uri.to_string()).or_insert_with(|| {
-            std::fs::read_to_string(&path)
-                .ok()
+            (!self.protected.holds_secrets(&path))
+                .then(|| std::fs::read_to_string(&path).ok())
+                .flatten()
                 .map(|text| text.lines().map(str::to_string).collect())
         });
         match lines.as_ref().and_then(|lines| lines.get(line)) {
@@ -668,6 +682,26 @@ pub fn make() -> Square {
 }
 ";
 
+    fn guard() -> Arc<ProtectedPaths> {
+        Arc::new(ProtectedPaths::new(Path::new("/")))
+    }
+
+    #[test]
+    fn locations_do_not_quote_secret_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".env");
+        std::fs::write(&file, "KEY=value").unwrap();
+        std::fs::write(dir.path().join("app.py"), "app = 1").unwrap();
+        let guard = guard();
+        let mut sources = SourceCache::new(&guard, Some(dir.path()));
+        let mut render = |name: &str| {
+            let uri = Url::from_file_path(dir.path().join(name)).unwrap();
+            sources.render(uri.as_str(), 0)
+        };
+        assert_eq!(render("app.py"), "app.py:1: app = 1");
+        assert_eq!(render(".env"), ".env:1");
+    }
+
     async fn call(tool: &LspTool, dir: &PathBuf, args: Value) -> ToolResult {
         let cancel = CancellationToken::new();
         let ctx = ToolContext::new("call", args, Some(dir), &cancel);
@@ -707,7 +741,7 @@ pub fn make() -> Square {
                     disabled: false,
                 },
             )]));
-            let tool = LspTool::new(manager);
+            let tool = LspTool::new(manager, guard());
             let hover = call(
                 &tool,
                 &root,
@@ -716,6 +750,14 @@ pub fn make() -> Square {
             .await;
             assert!(hover.is_success(), "{}", hover.output());
             assert_eq!(hover.output(), "python");
+            std::fs::write(root.join(".env"), "KEY=value").unwrap();
+            let secret = call(
+                &tool,
+                &root,
+                json!({"operation":"diagnostics", "file":".env"}),
+            )
+            .await;
+            assert!(secret.output().contains("protected"), "{}", secret.output());
             let first = call(
                 &tool,
                 &root,
@@ -765,7 +807,7 @@ pub fn make() -> Square {
         )
         .expect("write manifest");
         std::fs::write(root.join("src/lib.rs"), FIXTURE_LIB).expect("write lib");
-        let tool = LspTool::new(LspManager::new(command));
+        let tool = LspTool::new(LspManager::new(command), guard());
 
         let output = call(&tool, &root, json!({"operation": "definition", "symbol": "Square", "file": "src/lib.rs", "line": 21})).await;
         assert!(output.is_success(), "{}", output.output());

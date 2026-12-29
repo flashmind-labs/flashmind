@@ -10,6 +10,7 @@
 //! [`SshSessionManager`] holds live sessions and can be cloned by the consumer
 //! for custom cleanup.
 
+mod readonly;
 pub mod tools;
 
 use std::path::PathBuf;

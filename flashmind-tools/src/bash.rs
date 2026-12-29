@@ -597,9 +597,18 @@ impl BashTool {
         confirmed: bool,
     ) -> Option<ToolResult> {
         for rule in &self.forbidden_cmds {
-            if let Ok(re) = Regex::new(&rule.command)
-                && re.is_match(command)
-            {
+            let Ok(re) = Regex::new(&rule.command) else {
+                tracing::warn!(rule = %rule.command, "forbidden command rule is not a valid regex");
+                return Some(ToolResult::failure(
+                    call_id,
+                    format!(
+                        "Not run: the forbidden command rule `{}` ({}) is not a valid regex, so no \
+                         command can be checked against it. Ask the user to correct the rule.",
+                        rule.command, rule.reason
+                    ),
+                ));
+            };
+            if re.is_match(command) {
                 tracing::warn!(reason = %rule.reason, "forbidden command blocked");
                 return Some(ToolResult::failure(
                     call_id,
@@ -2616,6 +2625,22 @@ read -r line <&3"#,
             .await
             .unwrap();
         assert!(result.is_success());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_forbidden_rule_refuses_every_command() {
+        let mut tool = make_tool();
+        tool.forbidden_cmds.push(ForbiddenCmd {
+            command: "^rm (".to_string(),
+            reason: "No deletes".to_string(),
+            reconsider: false,
+        });
+        let args = json!({ "command": "echo hello" });
+        let result = crate::tests::execute_tool(&tool, "test-id", args)
+            .await
+            .unwrap();
+        assert!(!result.is_success());
+        assert!(result.output().contains("^rm ("), "{}", result.output());
     }
 
     #[tokio::test]

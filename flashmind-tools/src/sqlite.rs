@@ -7,11 +7,13 @@ use async_trait::async_trait;
 use rusqlite::types::ValueRef;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
 use crate::db_common;
+use crate::file_ops::resolve_shareable;
+use crate::protected::ProtectedPaths;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,7 +24,10 @@ struct SqliteQueryArgs {
 }
 
 /// Read-only SQLite query tool.
-pub struct SqliteQueryTool;
+pub struct SqliteQueryTool {
+    /// Databases it must not open.
+    pub protected: Arc<ProtectedPaths>,
+}
 
 #[async_trait]
 impl Tool for SqliteQueryTool {
@@ -67,7 +72,7 @@ impl Tool for SqliteQueryTool {
         let args: SqliteQueryArgs = ctx.parse_args(self.name())?;
         let limit = db_common::clamp_limit(args.limit);
 
-        let db_path = PathBuf::from(&args.path);
+        let db_path = resolve_shareable(&self.protected, &args.path, ctx.working_dir)?;
         if !db_path.exists() {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,
@@ -197,6 +202,12 @@ mod tests {
     use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
 
+    fn tool(dir: &std::path::Path) -> SqliteQueryTool {
+        SqliteQueryTool {
+            protected: Arc::new(ProtectedPaths::new(dir)),
+        }
+    }
+
     fn make_test_db(path: &std::path::Path) {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch("CREATE TABLE t (id INTEGER); INSERT INTO t VALUES (1);")
@@ -209,7 +220,7 @@ mod tests {
         let db = dir.path().join("test.db");
         make_test_db(&db);
 
-        let tool = SqliteQueryTool;
+        let tool = tool(dir.path());
         let cancel = CancellationToken::new();
         let ctx = ToolContext::new(
             "id",
@@ -224,12 +235,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opens_ignored_databases_but_not_ones_with_secrets() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "*.db\nsecrets/\n").unwrap();
+        std::fs::create_dir(dir.path().join("secrets")).unwrap();
+        for name in ["dev.db", "secrets/keys.db"] {
+            make_test_db(&dir.path().join(name));
+        }
+        let tool = tool(dir.path());
+        let cancel = CancellationToken::new();
+        let working_dir = dir.path().to_path_buf();
+        let query = async |path: &str| {
+            let args = json!({"path": path, "query": "SELECT * FROM t"});
+            tool.execute(ToolContext::new("id", args, Some(&working_dir), &cancel))
+                .await
+        };
+        assert!(query("dev.db").await.unwrap().is_success());
+        let error = query("secrets/keys.db").await.unwrap_err().to_string();
+        assert!(error.contains("protected"), "{error}");
+    }
+
+    #[tokio::test]
     async fn test_sqlite_returns_failure_when_pre_cancelled() {
         let dir = tempdir().unwrap();
         let db = dir.path().join("test.db");
         make_test_db(&db);
 
-        let tool = SqliteQueryTool;
+        let tool = tool(dir.path());
         let cancel = CancellationToken::new();
         cancel.cancel();
         let ctx = ToolContext::new(
@@ -264,7 +296,7 @@ mod tests {
         let db = dir.path().join("test.db");
         make_test_db(&db);
 
-        let tool = SqliteQueryTool;
+        let tool = tool(dir.path());
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
         let path_str = db.to_str().unwrap().to_string();

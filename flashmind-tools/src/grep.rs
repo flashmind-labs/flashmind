@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::file_ops::expand_tilde;
+use crate::protected::ProtectedPaths;
 use flashmind_types::tool::ToolContext;
 use flashmind_types::tool::{Tool, ToolResult};
 
@@ -39,7 +41,7 @@ struct GrepArgs {
     include: Option<String>,
     #[serde(default)]
     output: GrepOutput,
-    /// Also search hidden and gitignored files.
+    /// Also search hidden and gitignored files, except protected ones.
     include_ignored: Option<bool>,
 }
 
@@ -57,7 +59,9 @@ enum GrepOutput {
 }
 
 /// Regex-powered file content search tool.
-pub struct GrepTool;
+pub struct GrepTool {
+    pub protected: Arc<ProtectedPaths>,
+}
 
 /// Collect files to search based on the path argument.
 ///
@@ -66,9 +70,7 @@ pub struct GrepTool;
 ///   files unless `include_ignored`.
 /// - Files are returned as-is.
 fn collect_files(path_arg: &str, base: &Path, include_ignored: bool) -> Vec<PathBuf> {
-    let is_glob = path_arg.contains('*') || path_arg.contains('?') || path_arg.contains('[');
-
-    if is_glob {
+    if path_arg.contains(['*', '?', '[']) {
         let full_pattern = if Path::new(path_arg).is_absolute() {
             path_arg.to_string()
         } else {
@@ -97,6 +99,35 @@ fn collect_files(path_arg: &str, base: &Path, include_ignored: bool) -> Vec<Path
             vec![]
         }
     }
+}
+
+/// Which of `files` are protected from reads. The check reads directories and
+/// `.gitignore` files, so it takes longer than most searches: use every core.
+fn protected_files(files: &[PathBuf], protected: &ProtectedPaths, stop: &AtomicBool) -> Vec<bool> {
+    let mut blocked = vec![false; files.len()];
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let share = files.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (files, blocked) in files.chunks(share).zip(blocked.chunks_mut(share)) {
+            scope.spawn(move || {
+                for (file, blocked) in files.iter().zip(blocked) {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    *blocked = protected.is_read_protected(file);
+                }
+            });
+        }
+    });
+    blocked
+}
+
+/// The line that says how much a search left out.
+fn skipped_note(count: usize) -> String {
+    format!(
+        "\n\n[Protected files skipped: {count}. The file tools cannot read files that hold \
+         keys or that a .gitignore pattern names.]"
+    )
 }
 
 /// Parse a comma-separated `include` list. A pattern matches anywhere in the
@@ -131,6 +162,8 @@ struct Collector {
     results: usize,
     matched_lines: usize,
     truncated: bool,
+    /// Files left out because they are protected from reads.
+    skipped: usize,
 }
 
 impl Collector {
@@ -262,7 +295,7 @@ impl Tool for GrepTool {
                 },
                 "include_ignored": {
                     "type": "boolean",
-                    "description": "Also search hidden and gitignored files (default: false)"
+                    "description": "Also search hidden and gitignored files (default: false). Protected files stay skipped."
                 }
             },
             "required": ["pattern", "path"]
@@ -307,13 +340,32 @@ impl Tool for GrepTool {
         let cancelled_inner = cancelled.clone();
         let cancel_token = ctx.cancel_token().clone();
 
-        let path_arg = args.path.clone();
+        let path_arg = expand_tilde(&args.path).into_owned();
+        let named = base.join(&path_arg);
+        if named.is_file() && self.protected.is_read_protected(&named) {
+            tracing::warn!(path = %path_arg, "grep blocked: protected path");
+            return Ok(ToolResult::failure(
+                ctx.tool_call_id,
+                format!("Error: Cannot search protected path: {}", args.path),
+            ));
+        }
+        let protected = self.protected.clone();
         let include_ignored = args.include_ignored == Some(true);
         let before = args.before.or(args.context).unwrap_or(0);
         let after = args.after.or(args.context).unwrap_or(0);
         let output = args.output;
         let search_handle = tokio::task::spawn_blocking(move || {
-            let files = collect_files(&path_arg, &base, include_ignored);
+            let mut files = collect_files(&path_arg, &base, include_ignored);
+            let display = |path: &Path| {
+                path.strip_prefix(&base)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string()
+            };
+            files.retain(|path| included(&include, &display(path)));
+            // Checked before the search, so the count tells nothing about what
+            // a protected file holds.
+            let blocked = protected_files(&files, &protected, &cancelled_inner);
             tracing::debug!(?files, "collected files for search");
 
             let mut collector = Collector {
@@ -323,6 +375,7 @@ impl Tool for GrepTool {
                 results: 0,
                 matched_lines: 0,
                 truncated: false,
+                skipped: blocked.iter().filter(|blocked| **blocked).count(),
             };
             let mut searcher = SearcherBuilder::new()
                 .line_number(true)
@@ -331,19 +384,15 @@ impl Tool for GrepTool {
                 .binary_detection(BinaryDetection::quit(b'\x00'))
                 .build();
 
-            for file_path in &files {
+            for (file_path, blocked) in files.iter().zip(blocked) {
                 if cancelled_inner.load(Ordering::Relaxed) || collector.truncated {
                     break;
                 }
 
-                let display_path = file_path
-                    .strip_prefix(&base)
-                    .unwrap_or(file_path)
-                    .to_string_lossy()
-                    .to_string();
-                if !included(&include, &display_path) {
+                if blocked {
                     continue;
                 }
+                let display_path = display(file_path);
                 if collector.full() {
                     // Look for one more match so truncation is reported
                     // only when results were really left out.
@@ -409,7 +458,7 @@ impl Tool for GrepTool {
             }
         };
 
-        let output = if collector.results == 0 {
+        let mut output = if collector.results == 0 {
             format!("No matches found for pattern: {}", args.pattern)
         } else {
             let unit = match collector.output {
@@ -433,6 +482,9 @@ impl Tool for GrepTool {
             }
             out
         };
+        if collector.skipped > 0 {
+            output.push_str(&skipped_note(collector.skipped));
+        }
 
         metrics::counter!("tools.grep.calls").increment(1);
         metrics::histogram!("tools.grep.duration_seconds").record(start.elapsed().as_secs_f64());
@@ -468,6 +520,12 @@ mod tests {
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
+    fn grep_tool(base: &Path) -> GrepTool {
+        GrepTool {
+            protected: Arc::new(ProtectedPaths::new(base)),
+        }
+    }
+
     fn make_ctx<'a>(
         tool_call_id: &'a str,
         args: Value,
@@ -486,7 +544,7 @@ mod tests {
         )
         .unwrap();
 
-        let tool = GrepTool;
+        let tool = grep_tool(dir.path());
         let cancel_token = CancellationToken::new();
         let wd = dir.path().to_path_buf();
 
@@ -520,7 +578,7 @@ mod tests {
         fs::create_dir_all(dir.path().join("sub")).unwrap();
         fs::write(dir.path().join("sub/nested.rs"), "fn nested() {}\n").unwrap();
 
-        let tool = GrepTool;
+        let tool = grep_tool(dir.path());
         let cancel_token = CancellationToken::new();
         let wd = dir.path().to_path_buf();
 
@@ -551,7 +609,7 @@ mod tests {
         fs::write(dir.path().join("src/sub/b.rs"), "struct Bar;\n").unwrap();
         fs::write(dir.path().join("src/readme.md"), "# struct ignored\n").unwrap();
 
-        let tool = GrepTool;
+        let tool = grep_tool(dir.path());
         let cancel_token = CancellationToken::new();
         let wd = dir.path().to_path_buf();
 
@@ -578,7 +636,7 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("empty.rs"), "fn nothing() {}\n").unwrap();
 
-        let tool = GrepTool;
+        let tool = grep_tool(dir.path());
         let cancel_token = CancellationToken::new();
         let wd = dir.path().to_path_buf();
 
@@ -602,7 +660,7 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("file.rs"), "content\n").unwrap();
 
-        let tool = GrepTool;
+        let tool = grep_tool(dir.path());
         let cancel_token = CancellationToken::new();
         let wd = dir.path().to_path_buf();
 
@@ -624,7 +682,7 @@ mod tests {
     async fn grep(dir: &Path, args: Value) -> ToolResult {
         let cancel_token = CancellationToken::new();
         let wd = dir.to_path_buf();
-        GrepTool
+        grep_tool(dir)
             .execute(make_ctx("t", args, Some(&wd), &cancel_token))
             .await
             .unwrap()
@@ -697,27 +755,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hidden_and_ignored_files_need_include_ignored() {
+    async fn hidden_files_need_include_ignored_and_protected_files_are_skipped() {
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".git")).unwrap();
         fs::write(dir.path().join(".gitignore"), "build/\n").unwrap();
         fs::create_dir_all(dir.path().join("build")).unwrap();
         fs::write(dir.path().join("build/out.txt"), "needle\n").unwrap();
         fs::write(dir.path().join(".env"), "needle\n").unwrap();
+        fs::write(dir.path().join("config.toml"), "needle\n").unwrap();
+        fs::write(dir.path().join(".hidden"), "needle\n").unwrap();
         fs::write(dir.path().join("main.txt"), "needle\n").unwrap();
-        let default = grep(dir.path(), json!({"pattern": "needle", "path": "."})).await;
+        let default = grep(
+            dir.path(),
+            json!({"pattern": "needle", "path": ".", "include": "*.txt"}),
+        )
+        .await;
         assert_eq!(default.output(), "main.txt:1: needle\n\n1 matches");
         let all = grep(
             dir.path(),
             json!({"pattern": "needle", "path": ".", "include_ignored": true}),
         )
         .await;
-        assert!(all.output().contains(".env:1:"), "{}", all.output());
-        assert!(
-            all.output().contains("build/out.txt:1:"),
-            "{}",
-            all.output()
+        assert_eq!(
+            all.output(),
+            format!(
+                ".hidden:1: needle\nbuild/out.txt:1: needle\nmain.txt:1: needle\n\n3 matches{}",
+                skipped_note(2)
+            )
         );
+
+        // The count does not depend on what a protected file holds.
+        for path in [".", "*.toml"] {
+            let none = grep(dir.path(), json!({"pattern": "absent", "path": path})).await;
+            let found = grep(
+                dir.path(),
+                json!({"pattern": "needle", "path": path, "output": "files"}),
+            )
+            .await;
+            assert!(
+                !found.output().contains("config.toml"),
+                "{}",
+                found.output()
+            );
+            for result in [none, found] {
+                assert!(
+                    result.output().ends_with(&skipped_note(1)),
+                    "{path}: {}",
+                    result.output()
+                );
+            }
+        }
+        let ignored_folder = grep(dir.path(), json!({"pattern": "needle", "path": "build"})).await;
+        assert!(ignored_folder.output().contains("1 matches"));
+        for path in ["config.toml", ".env"] {
+            let named = grep(dir.path(), json!({"pattern": "needle", "path": path})).await;
+            assert!(!named.is_success(), "{path}: {}", named.output());
+            assert!(!named.output().contains("needle"), "{}", named.output());
+        }
     }
 
     #[tokio::test]
@@ -729,7 +823,7 @@ mod tests {
             .collect::<String>();
         fs::write(dir.path().join("many.txt"), content).unwrap();
 
-        let tool = GrepTool;
+        let tool = grep_tool(dir.path());
         let cancel_token = CancellationToken::new();
         let wd = dir.path().to_path_buf();
 
@@ -758,7 +852,8 @@ mod tests {
     #[tokio::test]
     async fn test_search_truncate_utf8_pattern() {
         // Test searching for the actual truncate_utf8 function in src/utils
-        let tool = GrepTool;
+        let dir = tempdir().unwrap();
+        let tool = grep_tool(dir.path());
         let cancel_token = CancellationToken::new();
         let wd = std::env::current_dir().unwrap();
 
@@ -783,7 +878,7 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("test.txt"), "Hello WORLD hello").unwrap();
 
-        let tool = GrepTool;
+        let tool = grep_tool(dir.path());
         let cancel_token = CancellationToken::new();
         let wd = dir.path().to_path_buf();
 
@@ -809,7 +904,7 @@ mod tests {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("test.txt"), "cat catalog category concat").unwrap();
 
-        let tool = GrepTool;
+        let tool = grep_tool(dir.path());
         let cancel_token = CancellationToken::new();
         let wd = dir.path().to_path_buf();
 

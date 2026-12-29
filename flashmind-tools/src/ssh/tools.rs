@@ -19,6 +19,8 @@ use flashmind_types::Tool;
 use flashmind_types::tool::{ToolContext, ToolResult};
 
 use super::{SshProfile, SshSessionManager, connect};
+use crate::file_ops::{expand_tilde, resolve_path, resolve_shareable};
+use crate::protected::ProtectedPaths;
 use crate::utils::truncate_utf8;
 
 /// Maximum output length before truncation (chars).
@@ -215,7 +217,7 @@ impl Tool for SshCloseTool {
 pub struct SshExecTool {
     /// Available SSH connection profiles.
     pub profiles: Arc<Vec<SshProfile>>,
-    /// When `true` the tool description emphasises read-only usage.
+    /// When `true` only a short list of inspection commands may run.
     pub readonly: bool,
     /// Shared session store.
     pub sessions: SshSessionManager,
@@ -238,8 +240,9 @@ impl Tool for SshExecTool {
     fn description(&self) -> &str {
         if self.readonly {
             "Execute a read-only command on a remote host via SSH. \
-             Use this for inspecting system state, reading logs, checking \
-             status, etc. Avoid commands that modify the remote system. \
+             Only inspection commands such as ls, cat, grep, find, ps, df, \
+             journalctl and systemctl status may run, one per call or joined \
+             with `|`. Redirections, variables and unquoted globs are refused. \
              Pass session_id from ssh_open to reuse a persistent connection."
         } else {
             "Execute a command on a remote host via SSH. \
@@ -277,6 +280,15 @@ impl Tool for SshExecTool {
 
         let args: ExecArgs = ctx.parse_args(self.name())?;
         let profile = find_profile(&self.profiles, &args.profile)?;
+
+        if self.readonly
+            && let Err(reason) = super::readonly::check(&args.command)
+        {
+            return Ok(ToolResult::failure(
+                ctx.tool_call_id,
+                format!("Command refused in read-only mode: {reason}."),
+            ));
+        }
 
         debug!(profile = %args.profile, command = %args.command, session = ?args.session_id, "ssh_exec");
 
@@ -352,6 +364,8 @@ pub struct SshUploadTool {
     pub profiles: Arc<Vec<SshProfile>>,
     /// Shared session store.
     pub sessions: SshSessionManager,
+    /// Local files it must not send.
+    pub protected: Arc<ProtectedPaths>,
 }
 
 #[derive(Deserialize)]
@@ -407,6 +421,7 @@ impl Tool for SshUploadTool {
         }
 
         let args: UploadArgs = ctx.parse_args(self.name())?;
+        let local_path = resolve_shareable(&self.protected, &args.local_path, ctx.working_dir)?;
         let profile = find_profile(&self.profiles, &args.profile)?;
 
         debug!(
@@ -417,7 +432,7 @@ impl Tool for SshUploadTool {
             "ssh_upload"
         );
 
-        let data = tokio::fs::read(&args.local_path)
+        let data = tokio::fs::read(&local_path)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to read local file '{}': {e}", args.local_path))?;
         let size = data.len();
@@ -484,6 +499,8 @@ pub struct SshDownloadTool {
     pub profiles: Arc<Vec<SshProfile>>,
     /// Shared session store.
     pub sessions: SshSessionManager,
+    /// Local files it must not overwrite.
+    pub protected: Arc<ProtectedPaths>,
 }
 
 #[derive(Deserialize)]
@@ -541,6 +558,12 @@ impl Tool for SshDownloadTool {
         const MAX_DOWNLOAD_SIZE: usize = 100 * 1024 * 1024; // 100 MB
 
         let args: DownloadArgs = ctx.parse_args(self.name())?;
+        let local_path = resolve_path(&expand_tilde(&args.local_path), ctx.working_dir);
+        anyhow::ensure!(
+            !self.protected.refuses_overwrite(&local_path),
+            "Cannot write protected file: {}",
+            args.local_path
+        );
         let profile = find_profile(&self.profiles, &args.profile)?;
 
         debug!(
@@ -602,7 +625,7 @@ impl Tool for SshDownloadTool {
         }
 
         let size = stdout_buf.len();
-        tokio::fs::write(&args.local_path, &stdout_buf)
+        tokio::fs::write(&local_path, &stdout_buf)
             .await
             .map_err(|e| {
                 anyhow::anyhow!("Failed to write local file '{}': {e}", args.local_path)
@@ -641,6 +664,72 @@ mod tests {
         let out = truncate(&s);
         assert!(out.ends_with("\n\n[output truncated]"));
         assert!(out.len() <= MAX_OUTPUT_CHARS + "\n\n[output truncated]".len());
+    }
+
+    fn profiles() -> Arc<Vec<SshProfile>> {
+        Arc::new(vec![SshProfile {
+            name: "sample".into(),
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "user".into(),
+            auth: super::super::SshAuth::Agent,
+        }])
+    }
+
+    #[tokio::test]
+    async fn transfers_refuse_protected_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "*.tar\n").unwrap();
+        for name in [".env", "SOUL.md", "build.tar"] {
+            std::fs::write(dir.path().join(name), "kept").unwrap();
+        }
+        let protected = Arc::new(ProtectedPaths::new(dir.path()));
+        let upload = SshUploadTool {
+            profiles: profiles(),
+            sessions: SshSessionManager::new(),
+            protected: protected.clone(),
+        };
+        let download = SshDownloadTool {
+            profiles: profiles(),
+            sessions: SshSessionManager::new(),
+            protected,
+        };
+        let working_dir = dir.path().to_path_buf();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        // A transfer that is allowed goes on to the connection, which fails.
+        for (tool, local_path, refused) in [
+            (&upload as &dyn Tool, ".env", true),
+            (&upload, "build.tar", false),
+            (&download, ".env", true),
+            (&download, "SOUL.md", true),
+            (&download, "build.tar", false),
+        ] {
+            let args =
+                json!({"profile": "sample", "local_path": local_path, "remote_path": "/tmp/x"});
+            let ctx = ToolContext::new("id", args, Some(&working_dir), &cancel);
+            let error = tool.execute(ctx).await.unwrap_err().to_string();
+            assert_eq!(
+                error.contains("protected file"),
+                refused,
+                "{} {local_path}: {error}",
+                tool.name()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn readonly_exec_refuses_before_it_connects() {
+        let tool = SshExecTool {
+            profiles: profiles(),
+            readonly: true,
+            sessions: SshSessionManager::new(),
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let args = json!({"profile": "sample", "command": "rm -r x"});
+        let ctx = ToolContext::new("id", args, None, &cancel);
+        let result = tool.execute(ctx).await.unwrap();
+        assert!(!result.is_success());
+        assert!(result.output().contains("`rm`"), "{}", result.output());
     }
 }
 

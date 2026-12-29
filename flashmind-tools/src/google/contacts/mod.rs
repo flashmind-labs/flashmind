@@ -12,6 +12,13 @@ use super::client::{GoogleClient, GoogleConfig};
 
 pub const BASE_URL: &str = "https://people.googleapis.com/v1";
 pub const SCOPE: &str = "https://www.googleapis.com/auth/contacts";
+/// Scope of the read tools.
+pub const READONLY_SCOPE: &str = "https://www.googleapis.com/auth/contacts.readonly";
+
+/// The scope to request for all tools, or for the read tools only.
+pub(crate) fn scope(readonly: bool) -> &'static str {
+    if readonly { READONLY_SCOPE } else { SCOPE }
+}
 
 /// Type alias for a Google client configured for the People API.
 pub type ContactsClient = GoogleClient;

@@ -1,6 +1,7 @@
 //! A tool for one Meshy task endpoint: submit, wait, and save the result files.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use anyhow::bail;
 use async_trait::async_trait;
@@ -8,6 +9,7 @@ use flashmind_llm::three_d::{MeshyV2Task, ThreeDClient};
 use serde_json::{Map, Value, json};
 
 use super::files::{FileKind, inline_local_files};
+use crate::protected::ProtectedPaths;
 use crate::three_d::delivery::Delivery;
 use crate::three_d::paid::{FETCH, Started, paid_secs, settle};
 use crate::{Tool, ToolContext, ToolResult};
@@ -54,15 +56,23 @@ pub(super) const CREATIVE_LAB_PRODUCTS: [&str; 9] = [
 pub struct MeshyTaskTool {
     client: ThreeDClient,
     delivery: Delivery,
+    /// Files it must not upload.
+    protected: Arc<ProtectedPaths>,
     spec: &'static TaskSpec,
     schema: Value,
 }
 
 impl MeshyTaskTool {
-    pub(super) fn new(client: ThreeDClient, delivery: Delivery, spec: &'static TaskSpec) -> Self {
+    pub(super) fn new(
+        client: ThreeDClient,
+        delivery: Delivery,
+        protected: Arc<ProtectedPaths>,
+        spec: &'static TaskSpec,
+    ) -> Self {
         Self {
             client,
             delivery,
+            protected,
             spec,
             schema: (spec.schema)(),
         }
@@ -133,7 +143,7 @@ impl Tool for MeshyTaskTool {
         for (key, value) in self.spec.defaults {
             args.entry(*key).or_insert_with(|| json!(value));
         }
-        inline_local_files(&mut args, self.spec.files, ctx.working_dir).await?;
+        inline_local_files(&mut args, self.spec.files, &self.protected, ctx.working_dir).await?;
 
         let started = Started::with(lab);
         let work = self.run(args, |id| started.add(&ctx, id));
@@ -328,13 +338,17 @@ mod tests {
         );
     }
 
+    fn guard() -> Arc<ProtectedPaths> {
+        Arc::new(ProtectedPaths::new("/".as_ref()))
+    }
+
     async fn tool_for(name: &str) -> (MeshyTaskTool, TcpListener) {
         let (client, listener) = listen(ThreeDProvider::Meshy).await;
         let spec = super::super::specs::TASKS
             .iter()
             .find(|spec| spec.name == name)
             .unwrap();
-        let tool = MeshyTaskTool::new(client, Delivery::linked("out".into()), spec);
+        let tool = MeshyTaskTool::new(client, Delivery::linked("out".into()), guard(), spec);
         (tool, listener)
     }
 
@@ -587,7 +601,8 @@ mod tests {
     #[tokio::test]
     async fn a_failure_late_in_a_chain_names_what_was_paid() {
         let (client, listener) = listen(ThreeDProvider::Meshy).await;
-        let tool = crate::three_d::AnimateThreeDTool::new(client, Delivery::hosted("out".into()));
+        let tool =
+            crate::three_d::AnimateThreeDTool::new(client, Delivery::hosted("out".into()), guard());
         let server = serve(
             &listener,
             vec![

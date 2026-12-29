@@ -2,13 +2,15 @@
 //!
 //! Allows agents to query a PostgreSQL database via `tokio-postgres`.
 //! Connections are opened per query and optionally forced read-only via
-//! `SET default_transaction_read_only = on`.
+//! a read-only transaction.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::task::JoinHandle;
+use tokio_postgres::SimpleQueryMessage;
+use tokio_postgres::types::Type;
 
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
@@ -28,28 +30,14 @@ pub struct PostgresConfig {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Try to extract a human-readable string from a single cell.
-fn cell_to_string(row: &tokio_postgres::Row, idx: usize) -> String {
-    // Try common types in order of likelihood.
-    if let Ok(v) = row.try_get::<_, Option<String>>(idx) {
-        return v.map_or("NULL".to_string(), |s| db_common::cap_cell(s.into()));
+/// Show a cell from the text that the server sends for it.
+fn cell_to_string(value: Option<&str>, is_bool: bool) -> String {
+    match value {
+        None => "NULL".to_string(),
+        Some("t") if is_bool => "true".to_string(),
+        Some("f") if is_bool => "false".to_string(),
+        Some(text) => db_common::cap_cell(text.into()),
     }
-    if let Ok(v) = row.try_get::<_, Option<i64>>(idx) {
-        return v.map_or("NULL".to_string(), |n| n.to_string());
-    }
-    if let Ok(v) = row.try_get::<_, Option<i32>>(idx) {
-        return v.map_or("NULL".to_string(), |n| n.to_string());
-    }
-    if let Ok(v) = row.try_get::<_, Option<f64>>(idx) {
-        return v.map_or("NULL".to_string(), |n| format!("{n:.4}"));
-    }
-    if let Ok(v) = row.try_get::<_, Option<f32>>(idx) {
-        return v.map_or("NULL".to_string(), |n| format!("{n:.4}"));
-    }
-    if let Ok(v) = row.try_get::<_, Option<bool>>(idx) {
-        return v.map_or("NULL".to_string(), |b| b.to_string());
-    }
-    "?".to_string()
 }
 
 /// Drive a tokio-postgres connection future in the background, as the
@@ -73,8 +61,7 @@ where
 pub struct PostgresQueryTool {
     /// Connection string (`postgresql://…`).
     pub connection_string: String,
-    /// When `true`, write queries are rejected and the session is forced
-    /// read-only as defense-in-depth.
+    /// When `true`, only read statements may run, in a read-only transaction.
     pub readonly: bool,
 }
 
@@ -104,10 +91,10 @@ impl Tool for PostgresQueryTool {
         let limit = db_common::clamp_limit(args.limit);
         let query = args.query.trim().to_string();
 
-        if self.readonly && db_common::is_write_query(&query) {
+        if self.readonly && !db_common::is_read_query(&query) {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,
-                "Write operations not allowed. Only SELECT queries.",
+                db_common::NOT_A_READ_QUERY,
             ));
         }
 
@@ -181,34 +168,38 @@ impl PostgresQueryTool {
         limit: usize,
         readonly: bool,
     ) -> anyhow::Result<String> {
+        // A transaction, unlike a session default, cannot be ended or made
+        // writable by a function that the query calls.
         if readonly {
-            client
-                .execute("SET default_transaction_read_only = on", &[])
-                .await?;
+            client.batch_execute("BEGIN READ ONLY").await?;
         }
 
-        let rows = client.query(query, &[]).await?;
+        // The server prepares only a single statement, so the text that runs
+        // below cannot hold a second one. It runs as text because the server
+        // then formats every type itself.
+        let statement = client.prepare(query).await?;
+        let messages = client.simple_query(query).await?;
 
-        // Extract column names from the first row or the statement metadata.
-        let columns: Vec<String> = if rows.is_empty() {
-            Vec::new()
-        } else {
-            rows[0]
-                .columns()
-                .iter()
-                .map(|c| c.name().to_string())
-                .collect()
-        };
-
-        if columns.is_empty() {
-            return Ok("(no results)".to_string());
-        }
-
-        let col_count = columns.len();
-        let string_rows: Vec<Vec<String>> = rows
+        let columns: Vec<String> = statement
+            .columns()
             .iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        let string_rows: Vec<Vec<String>> = messages
+            .iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => Some(row),
+                _ => None,
+            })
             .take(limit)
-            .map(|row| (0..col_count).map(|i| cell_to_string(row, i)).collect())
+            .map(|row| {
+                statement
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| cell_to_string(row.get(i), *c.type_() == Type::BOOL))
+                    .collect()
+            })
             .collect();
 
         Ok(db_common::format_table(&columns, &string_rows, 60))
@@ -240,6 +231,10 @@ mod tests {
             "DROP TABLE t",
             "UPDATE t SET x = 1",
             "create table t (id int)",
+            "DO $$ BEGIN COMMIT; DELETE FROM t; END $$",
+            "COPY t TO PROGRAM 'x'",
+            "CALL some_procedure()",
+            "/* x */ COPY t TO PROGRAM 'x'",
         ] {
             let ctx = ToolContext::new("id", json!({"query": stmt}), None, &cancel);
             let result = tool.execute(ctx).await.unwrap();

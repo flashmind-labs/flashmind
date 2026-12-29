@@ -114,6 +114,12 @@ impl Service<RoleClient> for McpClient {
     }
 }
 
+/// Give reqwest a TLS provider when the host installed none. Without one,
+/// building a client panics, also for the clients rmcp builds itself.
+pub(super) fn ensure_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 pub(crate) async fn connect_http(
     provider: &Arc<dyn McpConfigProvider>,
     server_name: &str,
@@ -122,6 +128,7 @@ pub(crate) async fn connect_http(
     bearer_token: Option<&str>,
     requires_auth: bool,
 ) -> Result<McpService> {
+    ensure_tls_provider();
     if let Some(token) = bearer_token {
         let result = timeout(CONNECTION_TIMEOUT, try_connect_bearer(url, token)).await;
         match result {
@@ -379,9 +386,9 @@ pub(crate) async fn connect_stdio(
         .spawn()
         .with_context(|| format!("failed to spawn MCP server: {resolved}"))?;
 
-    client_info()
-        .serve(transport)
+    timeout(CONNECTION_TIMEOUT, client_info().serve(transport))
         .await
+        .context("MCP initialization timed out")?
         .context("MCP initialize failed")
 }
 
