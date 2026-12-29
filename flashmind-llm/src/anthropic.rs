@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_stream::stream;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use eventsource_stream::{EventStreamError, Eventsource};
+use eventsource_stream::EventStreamError;
 use futures_util::Stream;
 #[cfg(test)]
 use futures_util::StreamExt;
@@ -27,8 +27,8 @@ use crate::http::{
     wait_for_rate_limit,
 };
 use crate::sse::{
-    StreamWatchdog, completion_request_error, content_filter_error, stream_error_kind,
-    stream_timeouts_for_model,
+    StreamWatchdog, completion_request_error, content_filter_error, server_events,
+    stream_error_kind, stream_timeouts_for_model,
 };
 use crate::wire_types::ApiCacheControl;
 use flashmind_types::message::{ContentPart, Message, Role};
@@ -1230,7 +1230,7 @@ fn process_sse_stream(
     idle_timeout: Duration,
 ) -> impl Stream<Item = anyhow::Result<StreamEvent>> {
     let events = stream! {
-        let stream = response.bytes_stream().eventsource();
+        let stream = server_events(response.bytes_stream());
         futures_util::pin_mut!(stream);
         let mut watchdog = StreamWatchdog::new(start_timeout, idle_timeout);
         let mut finish_reason = FinishReason::Stop;

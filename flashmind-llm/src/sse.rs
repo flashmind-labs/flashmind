@@ -13,6 +13,7 @@
 use std::time::Duration;
 
 use async_stream::stream;
+use bytes::Bytes;
 use eventsource_stream::{Event, EventStreamError, Eventsource};
 use futures_util::{Stream, StreamExt};
 
@@ -499,11 +500,39 @@ pub(crate) fn tracked_sse_stream(
         "Starting SSE stream processing"
     );
     process_sse_events(
-        response.bytes_stream().eventsource(),
+        server_events(response.bytes_stream()),
         generation_id,
         start_timeout,
         idle_timeout,
     )
+}
+
+/// The events of an SSE body. Passes the body on without its byte order mark,
+/// at which `eventsource_stream` 0.2.3 panics (RUSTSEC-2026-0733).
+pub(crate) fn server_events<E>(
+    body: impl Stream<Item = Result<Bytes, E>>,
+) -> impl Stream<Item = Result<Event, EventStreamError<E>>> {
+    const MARK: &[u8] = "\u{feff}".as_bytes();
+    stream! {
+        futures_util::pin_mut!(body);
+        // The start of the body, while it can still be part of a mark.
+        let mut start = Some(Vec::new());
+        while let Some(chunk) = body.next().await {
+            let (Some(held), Ok(bytes)) = (&mut start, &chunk) else {
+                yield chunk;
+                continue;
+            };
+            held.extend_from_slice(bytes);
+            while held.starts_with(MARK) {
+                held.drain(..MARK.len());
+            }
+            if !MARK.starts_with(held) {
+                yield Ok(Bytes::from(std::mem::take(held)));
+                start = None;
+            }
+        }
+    }
+    .eventsource()
 }
 
 pub(crate) fn process_sse_events(
@@ -835,6 +864,35 @@ pub(crate) mod tests {
                 .iter()
                 .any(|event| matches!(event, Ok(StreamEvent::Finished(_))))
         );
+    }
+
+    #[tokio::test]
+    async fn a_byte_order_mark_does_not_stop_the_events() {
+        use futures_util::StreamExt;
+        let chunks: [&[&[u8]]; 4] = [
+            &[b"data: one\n\ndata: two\n\n"],
+            &[b"\xef\xbb\xbfdata: one\n\n", b"data: two\n\n"],
+            &[
+                b"\xef",
+                b"\xbb",
+                b"\xbf",
+                b"data: one\n\ndata: ",
+                b"two\n\n",
+            ],
+            &[b"\xef\xbb\xbf\xef\xbb", b"\xbfdata: one\n\ndata: two\n\n"],
+        ];
+        for chunks in chunks {
+            let body = futures_util::stream::iter(
+                chunks
+                    .iter()
+                    .map(|chunk| anyhow::Ok(bytes::Bytes::from_static(chunk))),
+            );
+            let events: Vec<String> = super::server_events(body)
+                .map(|event| event.unwrap().data)
+                .collect()
+                .await;
+            assert_eq!(events, ["one", "two"], "{chunks:?}");
+        }
     }
 
     #[test]

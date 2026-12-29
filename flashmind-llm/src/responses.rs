@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
 use flashmind_types::llm::ImageModelCapabilities;
 use flashmind_types::{
     CompletionRequest, CompletionStream, ContentPart, FinishReason, ImageEditRequest,
@@ -22,7 +21,9 @@ use serde_json::{Value, json};
 
 use crate::deferred::Native;
 use crate::http::{error_body, error_stream, send_stream_with_retry};
-use crate::sse::{StreamWatchdog, completion_request_error, stream_timeouts_for_model};
+use crate::sse::{
+    StreamWatchdog, completion_request_error, server_events, stream_timeouts_for_model,
+};
 
 /// Supplies an authorization token, refreshing it when necessary.
 #[async_trait]
@@ -425,7 +426,7 @@ pub(crate) fn tracked_response_stream<'a>(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     async_stream::try_stream! {
-        let stream = response.bytes_stream().eventsource();
+        let stream = server_events(response.bytes_stream());
         futures_util::pin_mut!(stream);
         let mut watchdog = StreamWatchdog::new(start_timeout, idle_timeout);
         let mut reasoning = ReasoningSegmentTracker::default();

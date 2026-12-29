@@ -46,6 +46,7 @@
 - After a switch to a model whose context window is unknown, flsh no longer
   keeps the window of the model before.
 - A summary made because the context was full counts in the session cost.
+- A byte order mark at the start of a model's reply no longer crashes flsh.
 - After a broken stream, OpenAI-compatible and Ollama models retry on a new
   connection.
 - Images and PDFs from an MCP tool reach the model.
