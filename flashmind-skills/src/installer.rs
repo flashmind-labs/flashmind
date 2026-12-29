@@ -9,7 +9,7 @@ pub(crate) fn skill_dir(base_dir: &Path, name: &str) -> anyhow::Result<PathBuf> 
     // reads "C:x" as a path on another drive.
     let plain = !name.trim_end_matches(['.', ' ']).is_empty()
         && !name.contains(['/', '\\', '\0'])
-        && !(cfg!(windows) && name.contains(':'));
+        && (!cfg!(windows) || !name.contains(':'));
     anyhow::ensure!(
         plain,
         "invalid skill name {name:?}: use one plain folder name without path separators"
