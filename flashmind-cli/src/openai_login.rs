@@ -205,7 +205,7 @@ fn strip_inline_credentials(path: &Path, contents: &str) -> Result<()> {
     ] {
         auth.remove(key);
     }
-    atomic_write(path, doc.to_string().as_bytes())
+    crate::config::write_config(path, &doc.to_string())
 }
 
 fn load_credentials_at(
@@ -631,6 +631,27 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_config_stays_a_link_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("settings.toml");
+        std::fs::write(
+            &target,
+            "[providers.openai.chat_auth]\naccess_token = 'a'\n",
+        )
+        .unwrap();
+        let link = directory.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        strip_inline_credentials(&link, &std::fs::read_to_string(&link).unwrap()).unwrap();
+        assert!(link.is_symlink());
+        let saved = std::fs::read_to_string(&target).unwrap();
+        assert!(!saved.contains("access_token"), "{saved}");
+        let mode = target.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

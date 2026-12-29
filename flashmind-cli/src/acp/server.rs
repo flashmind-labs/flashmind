@@ -50,6 +50,8 @@ use super::steering::{self, SteeringRequest, SteeringResponse};
 use super::system::SystemInstructions;
 use super::updates::{Held, Updates, chunk};
 use super::usage::Meter;
+use crate::config::AutoCompactSettings;
+use crate::interactive::sync_changed_workspace;
 use crate::lock;
 use crate::presence::{Presence, Updates as PresenceUpdates};
 use crate::prompt::{current_git_branch, prompt_input};
@@ -426,7 +428,8 @@ impl Server {
             .save_model()
             .await
             .map_err(|error| failed("could not save the model", &error))?;
-        let presence = Presence::with_locator(&opened.key, cwd, self.presence_file.clone());
+        let presence =
+            Presence::with_locator(&opened.key, &working_dir, self.presence_file.clone());
         if let Some(saved) = &opened.title {
             presence.updates().title(&opened.key, saved);
         }
@@ -826,6 +829,8 @@ struct Session {
     settings: Arc<Settings>,
     cx: ConnectionTo<Client>,
     id: SessionId,
+    /// The client's directory, which the system prompt describes. A worktree
+    /// switch moves the agent, not this: see [`Session::working_dir`].
     cwd: PathBuf,
     opened: Opened,
     notifications: Option<Notifications>,
@@ -845,6 +850,11 @@ struct Session {
 }
 
 impl Session {
+    /// Where the agent works now.
+    fn working_dir(&self) -> &Path {
+        self.opened.agent.working_dir().unwrap_or(&self.cwd)
+    }
+
     /// Sends the updates of a spawned agent's event between turns.
     fn publish_idle(&mut self, event: &AgentEvent) -> Result<(), Error> {
         self.idle_output().publish(event)
@@ -1065,7 +1075,7 @@ impl Session {
                     ("cost", format!("${}", self.opened.meter.total().total_cost)),
                     ("session", self.opened.key.clone()),
                 ];
-                if let Some(branch) = current_git_branch(Some(&self.cwd)) {
+                if let Some(branch) = current_git_branch(Some(self.working_dir())) {
                     rows.push(("branch", branch));
                 }
                 table(&rows)
@@ -1089,7 +1099,7 @@ impl Session {
                 let markdown = export_transcript(&self.opened.saved.store, &self.opened.key)
                     .await
                     .map_err(|error| failed("could not read the transcript", &error))?;
-                tokio::fs::write(self.cwd.join(&path), markdown)
+                tokio::fs::write(self.working_dir().join(&path), markdown)
                     .await
                     .map_err(|error| {
                         Error::internal_error().data(format!("export failed: {error}"))
@@ -1112,17 +1122,16 @@ impl Session {
                 format!("Renamed the session to {args}")
             }
             "/autocompact" => {
-                match args {
-                    "" => {}
-                    "on" => agent.set_auto_compact(true),
-                    "off" => agent.set_auto_compact(false),
-                    tokens => {
-                        let tokens = tokens.parse().map_err(|_| {
+                if !args.is_empty() {
+                    let tokens = match args {
+                        "on" | "off" => agent.compact_at_tokens(),
+                        tokens => Some(tokens.parse().map_err(|_| {
                             Error::invalid_params().data("usage: /autocompact [on|off|<tokens>]")
-                        })?;
-                        agent.set_auto_compact(true);
-                        agent.set_compact_at_tokens(Some(tokens));
-                    }
+                        })?),
+                    };
+                    let enabled = args != "off";
+                    self.settings
+                        .set_auto_compact(agent, AutoCompactSettings { enabled, tokens });
                 }
                 if agent.auto_compact() {
                     format!(
@@ -1197,6 +1206,7 @@ impl Session {
         let _cancel_guard = CancelTurnOnDrop(cancel.clone());
         let cancel = &cancel;
         self.settings.apply(&mut self.opened).await;
+        let working_dir = self.working_dir().to_path_buf();
         let conversation = &mut self.opened.conversation;
         let steering = matches!(owner, Owner::Steering(_));
         let wake = matches!(owner, Owner::Wake);
@@ -1210,7 +1220,7 @@ impl Session {
             conversation.add(steering::entry(&request.prompt));
             AgentInput::Resume
         } else {
-            let mut input = prompt_input(&self.cwd, text.to_owned());
+            let mut input = prompt_input(&working_dir, text.to_owned()).await;
             if let AgentInput::User { parts, .. } = &mut input {
                 *parts = prompt_images(&request.prompt);
             }
@@ -1255,7 +1265,6 @@ impl Session {
             inbox: &mut self.inbox,
             cancel,
             skills,
-            cwd: &self.cwd,
         });
         let turn = steering::Turn::begin(self.steering.clone(), cancel.clone());
         let mut run = run.woken_by(turn.input_waiting());
@@ -1297,13 +1306,14 @@ impl Session {
                 }
                 match boundary {
                     Ok(RunBoundary::BeforeModel) => {
+                        sync_changed_workspace(agent, conversation, &self.cwd);
                         if let Some(notifications) = &mut self.notifications
                             && notifications.deliver(conversation)
                         {
                             checkpoint.save(conversation).await?;
                         }
                         checkpoint
-                            .deliver(&turn, joining.as_mut(), conversation, false)
+                            .deliver(&turn, joining.as_mut(), agent, conversation, false)
                             .await?;
                         // An input that joined may follow a model pick.
                         if joining
@@ -1371,7 +1381,7 @@ impl Session {
                         // Keep acceptance open when delegated results require another
                         // model request. Otherwise delivery and closure share a lock.
                         if checkpoint
-                            .deliver(&turn, joining.as_mut(), conversation, !delivered)
+                            .deliver(&turn, joining.as_mut(), agent, conversation, !delivered)
                             .await?
                             || delivered
                         {
@@ -1421,15 +1431,7 @@ impl Session {
                 .await
                 .map_err(|error| failed("could not save the session directory", &error))?;
         }
-        for request in meter.requests.drain(..) {
-            saved.store.record_request(key, request);
-        }
-        saved
-            .store
-            .update_session_usage_by_model(key, meter.total(), meter.last(), &meter.unsaved)
-            .await
-            .map_err(|error| failed("could not save session usage", &error))?;
-        meter.unsaved.clear();
+        save_usage(saved, key, meter).await?;
         if matches!(result, Ok(StopReason::EndTurn))
             && let Some(balance) = crate::credits::fetch(agent.provider()).await
         {
@@ -1504,6 +1506,8 @@ impl Session {
         self.settings.apply(&mut self.opened).await;
         let result = self.compact_stream(cancel).await;
         self.save_transcript().await?;
+        let opened = &mut self.opened;
+        save_usage(&opened.saved, &opened.key, &mut opened.meter).await?;
         result
     }
 
@@ -1511,6 +1515,7 @@ impl Session {
         let Opened {
             agent,
             conversation,
+            meter,
             ..
         } = &mut self.opened;
         let model = agent.llm().model.clone();
@@ -1519,6 +1524,12 @@ impl Session {
             compact_manually(conversation, agent.provider(), &model).take_until(cancel.cancelled());
         futures_util::pin_mut!(stream);
         while let Some(event) = stream.next().await {
+            if meter.record(&event)
+                && let Some(update) = meter.update(agent.context_window())
+            {
+                self.cx
+                    .send_notification(SessionNotification::new(self.id.clone(), update))?;
+            }
             let said = match event {
                 AgentEvent::Compacted(_) => "Compacted the conversation.".to_owned(),
                 AgentEvent::Status(status) => status,
@@ -1551,6 +1562,20 @@ impl Session {
     }
 }
 
+/// Saves what `meter` counted since the last save.
+async fn save_usage(saved: &Saved, key: &str, meter: &mut Meter) -> Result<(), Error> {
+    for request in meter.requests.drain(..) {
+        saved.store.record_request(key, request);
+    }
+    saved
+        .store
+        .update_session_usage_by_model(key, meter.total(), meter.last(), &meter.unsaved)
+        .await
+        .map_err(|error| failed("could not save session usage", &error))?;
+    meter.unsaved.clear();
+    Ok(())
+}
+
 struct Transcript<'a> {
     key: &'a str,
     saved: &'a Saved,
@@ -1571,12 +1596,14 @@ impl Transcript<'_> {
         &self,
         turn: &steering::Turn,
         mut joining: Option<&mut Joining<'_>>,
+        agent: &flashmind_core::Agent,
         conversation: &mut Conversation,
         settling: bool,
     ) -> Result<bool, Error> {
         let mut queued = Vec::new();
+        let cwd = agent.working_dir().unwrap_or(Path::new("."));
         if let Some(joining) = joining.as_deref_mut() {
-            joining.take(&mut queued);
+            joining.take(cwd, &mut queued).await;
         }
         let pending = turn.take_pending(settling && queued.is_empty());
         // A prompt sent before one of these steers is queued by now, and
@@ -1584,7 +1611,7 @@ impl Transcript<'_> {
         if !pending.is_empty()
             && let Some(joining) = joining
         {
-            joining.take(&mut queued);
+            joining.take(cwd, &mut queued).await;
         }
         if queued.is_empty() && pending.is_empty() {
             return Ok(false);
@@ -1658,13 +1685,12 @@ struct Joining<'a> {
     inbox: &'a mut Inbox,
     cancel: &'a CancellationToken,
     skills: &'a [Skill],
-    cwd: &'a Path,
 }
 
 impl Joining<'_> {
     /// Moves the queued inputs the turn can take over into `taken`, up to the
-    /// first it cannot, which keeps its place.
-    fn take(&mut self, taken: &mut Vec<Joined>) {
+    /// first it cannot, which keeps its place. Their mentions are in `cwd`.
+    async fn take(&mut self, cwd: &Path, taken: &mut Vec<Joined>) {
         while self.inbox.held.is_none() {
             let Ok(prompt) = self.inbox.queue.try_recv() else {
                 break;
@@ -1685,7 +1711,7 @@ impl Joining<'_> {
                 Owner::Prompt(responder) if !self.runs_itself(&text) => {
                     self.inbox.joined.push(responder);
                     self.inbox.first.get_or_insert_with(|| text.clone());
-                    let mut input = prompt_input(self.cwd, text);
+                    let mut input = prompt_input(cwd, text).await;
                     if let AgentInput::User { parts, .. } = &mut input {
                         *parts = prompt_images(&prompt.request.prompt);
                     }

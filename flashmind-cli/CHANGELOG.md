@@ -1,5 +1,61 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `--prompt` with a command, such as `flsh -p "..." resume`, is an error. The
+  command ignored the prompt before.
+- `grep` and `find` skip protected files.
+- Files in an ignored folder named `secret`, `secrets`, `credential` or
+  `credentials`, with or without a leading dot, are protected.
+- Restricted MCP tools always ask first.
+
+### Fixed
+
+- `flsh setup` changes only its own settings and keeps the comments and other
+  settings in `config.toml`.
+- `flsh setup` no longer saves `OPENAI_BASE_URL` and `OLLAMA_URL` from the
+  environment, and `--api-key` is saved for the provider you select.
+- ChatGPT sign-in keeps a `config.toml` that is a link.
+- Images pasted for a model without vision go to a private temporary folder,
+  and flsh says when it cannot save them.
+- `vision_model` describes images for a model without vision.
+- `flsh -p` shows no cost when a subagent used a model whose price it does not
+  know. It used the price of the main model before.
+- `/compact` counts in the session cost.
+- A failed `flsh -p` run stops its MCP servers and prints how to resume it.
+- `flsh -p` and editor sessions follow the project instructions of a worktree
+  after they switch to it.
+- In editor sessions, `@` mentions, `/export` and `/status` use the current
+  worktree.
+- In editor sessions, `/autocompact` stays in force after a model or config
+  change.
+- An editor session opens within about 30 seconds when the model server does
+  not answer. It could take four minutes before.
+- Headings, `#42` and script comments in a prompt no longer start a content
+  search.
+- Lines and wide tables in a resumed session fit the window.
+- Strikethrough text no longer blinks.
+- Claude models have their own prices and context windows. Claude 4.6 and later
+  use 1M tokens, so automatic compaction starts later.
+- The cost of a Claude model counts one-hour cache writes at their own price,
+  and Claude Haiku 5.5 prompts over 100,000 tokens at the higher prices.
+- `firecrawl_parse` does not upload protected files, and `lsp` does not quote
+  them.
+- After a switch to a model whose context window is unknown, flsh no longer
+  keeps the window of the model before.
+- A summary made because the context was full counts in the session cost.
+- After a broken stream, OpenAI-compatible and Ollama models retry on a new
+  connection.
+- Images and PDFs from an MCP tool reach the model.
+- An MCP server that never answers stops after 30 seconds.
+- The input bar stays on the screen while flsh switches models or agents and
+  while it enriches an agent's prompt, which Esc now stops.
+- `flsh decide`, `flsh transcribe`, `flsh setup` and `flsh models --providers`
+  use the `url` of `[providers.openrouter]`. They sent the key to
+  openrouter.ai before.
+
 ## 0.8.0 - 2026-12-28
 
 ### Added

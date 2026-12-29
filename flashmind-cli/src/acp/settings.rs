@@ -4,7 +4,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -24,6 +24,8 @@ use super::{
     server::failed,
     usage::Meter,
 };
+use crate::config::AutoCompactSettings;
+use crate::lock;
 use crate::provider::fetch_pricing;
 
 type AsyncMutex<T> = tokio::sync::Mutex<T>;
@@ -44,6 +46,8 @@ struct Selection {
 pub(super) struct Settings {
     level: AsyncMutex<ReasoningLevel>,
     images: AtomicBool,
+    /// What `/autocompact` set for this session. It outranks the config.
+    auto_compact: Mutex<Option<AutoCompactSettings>>,
     applied_version: AtomicU64,
     selected: AsyncMutex<Selection>,
     store: SessionStore,
@@ -59,6 +63,7 @@ impl Settings {
         Self {
             level: AsyncMutex::new(opened.agent.llm().reasoning),
             images: AtomicBool::new(opened.agent.capabilities().images),
+            auto_compact: Mutex::default(),
             applied_version: AtomicU64::new(opened.config_version),
             selected: AsyncMutex::new(Selection {
                 model,
@@ -191,13 +196,13 @@ impl Settings {
             agent.apply_features(selected.capabilities, selected.context_window);
             self.images
                 .store(selected.capabilities.images, Ordering::Relaxed);
-            self.opener.configure_model(agent);
+            self.configure_model(agent);
             meter.switch_model(selected.model.clone(), selected.pricing.clone());
             self.applied_version
                 .store(selected.config_version, Ordering::Relaxed);
         } else if reconfigured {
             agent.set_provider(selected.provider.clone());
-            self.opener.configure_model(agent);
+            self.configure_model(agent);
             self.applied_version
                 .store(selected.config_version, Ordering::Relaxed);
         }
@@ -220,6 +225,23 @@ impl Settings {
         }
         agent.llm_mut().reasoning = *self.level.lock().await;
         switched
+    }
+
+    /// Sets when `agent` compacts, for the rest of the session.
+    pub(super) fn set_auto_compact(&self, agent: &mut Agent, choice: AutoCompactSettings) {
+        *lock(&self.auto_compact) = Some(choice);
+        agent.set_auto_compact(choice.enabled);
+        agent.set_compact_at_tokens(choice.tokens);
+    }
+
+    /// Puts the config's rules for the agent's model on it, except those the
+    /// session chose itself.
+    fn configure_model(&self, agent: &mut Agent) {
+        self.opener.configure_model(agent);
+        let choice = *lock(&self.auto_compact);
+        if let Some(choice) = choice {
+            self.set_auto_compact(agent, choice);
+        }
     }
 
     pub(super) fn images(&self) -> bool {

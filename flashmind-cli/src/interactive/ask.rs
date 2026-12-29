@@ -45,7 +45,9 @@ impl AskUser {
             .and_then(|choice| choices.get(choice.selected))
             .map_or(Answer::No, |(answer, _)| *answer);
         if let Some(notice) = question.answer(answer) {
-            self.tui.println(&Line::from(format!("  {notice}")))?;
+            // The session draws it with its next frame.
+            self.tui
+                .append_lines(&[Line::from(format!("  {notice}"))])?;
         }
         Ok(answer == Answer::Stop)
     }

@@ -4,10 +4,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use ratatui::widgets::Paragraph;
+use toml_edit::{DocumentMut, Item, Table, Value};
 
-use flashmind_llm::{
-    AnthropicProvider, MistralProvider, OllamaProvider, OpenAiProvider, OpenRouterProvider,
-};
+use flashmind_llm::{AnthropicProvider, MistralProvider, OllamaProvider, OpenAiProvider};
 use flashmind_tui::widgets::{
     ChoiceOption, ChoicePicker, ChoicePickerAction, ChoiceResponse, EXIT_HINT, ExitConfirm,
 };
@@ -17,7 +16,7 @@ use flashmind_types::{
     ReasoningLevel,
 };
 
-use crate::config::Config;
+use crate::config::{Config, expand_inline_table};
 use crate::paths::config_dir;
 
 // ---------------------------------------------------------------------------
@@ -415,6 +414,43 @@ fn pick_model(
 // Setup wizard
 // ---------------------------------------------------------------------------
 
+/// Set `key`, keeping the comments around a value it already has.
+fn set(table: &mut Table, key: &str, value: impl Into<Value>) {
+    let mut value = value.into();
+    if let Some(old) = table.get(key).and_then(Item::as_value) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    table[key] = Item::Value(value);
+}
+
+/// The table `[parent.name]`. A new one goes to the end of the file, after the
+/// comments there, so an example for another table stays out of it.
+fn section<'a>(doc: &'a mut DocumentMut, parent: &str, name: &str) -> Result<&'a mut Table> {
+    let added = doc.get(parent).and_then(|item| item.get(name)).is_none();
+    let trailing = doc.trailing().as_str().unwrap_or_default().to_owned();
+    if added {
+        doc.set_trailing("");
+    }
+    let mut implicit = Table::new();
+    implicit.set_implicit(true);
+    doc.entry(parent).or_insert(Item::Table(implicit));
+    let (mut key, item) = doc.get_key_value_mut(parent).context("missing table")?;
+    expand_inline_table(&mut key, item);
+    let tables = item
+        .as_table_mut()
+        .with_context(|| format!("{parent} must be a table"))?;
+    if added {
+        let mut table = Table::new();
+        table.set_position(Some(isize::MAX));
+        table.decor_mut().set_prefix(format!("{trailing}\n"));
+        tables.insert(name, Item::Table(table));
+    }
+    let (mut key, item) = tables.get_key_value_mut(name).context("missing table")?;
+    expand_inline_table(&mut key, item);
+    item.as_table_mut()
+        .with_context(|| format!("{parent}.{name} must be a table"))
+}
+
 const PROVIDERS: &[(&str, Provider)] = &[
     ("Ollama (local, no API key)", Provider::Ollama),
     ("OpenRouter (many models, one key)", Provider::OpenRouter),
@@ -611,8 +647,21 @@ impl<'a> Wizard<'a> {
         }
     }
 
+    /// The key given with `--api-key`, for whichever provider is selected.
+    fn flag_key(&self) -> Option<&str> {
+        let key = self.config.endpoint_override.api_key.as_ref()?;
+        (self.provider() != Provider::Ollama).then_some(&key.0)
+    }
+
     fn existing_key(&self) -> Option<String> {
-        self.config.api_key_for(&self.provider()).map(str::to_owned)
+        self.flag_key()
+            .or_else(|| self.config.api_key_for(&self.provider()))
+            .map(str::to_owned)
+    }
+
+    /// The key to save: one the user gave to this setup.
+    fn new_key(&self) -> Option<&str> {
+        self.flag_key().or(self.entered_key.as_deref())
     }
 
     fn api_key(&self) -> Option<String> {
@@ -761,7 +810,10 @@ impl<'a> Wizard<'a> {
         let require_key = || api_key.clone().context("API key is required");
         let llm_provider: Arc<dyn LlmProvider> = match self.provider() {
             Provider::Ollama => Arc::new(OllamaProvider::new(config.ollama_url.clone(), None)?),
-            Provider::OpenRouter => Arc::new(OpenRouterProvider::new(require_key()?)),
+            Provider::OpenRouter => Arc::new(crate::provider::openrouter_provider(
+                &require_key()?,
+                config,
+            )),
             Provider::Anthropic => Arc::new(AnthropicProvider::new(require_key()?)),
             Provider::OpenAi => {
                 let base = config
@@ -790,53 +842,65 @@ impl<'a> Wizard<'a> {
         Ok(models)
     }
 
-    fn config_for_save(&self) -> Result<Config> {
+    fn model_string(&self) -> Result<String> {
         let provider = self.provider();
-        let model = self.model().context("no model selected")?;
-        let reasoning = if model.capabilities.reasoning {
-            <ReasoningLevel as strum::VariantArray>::VARIANTS
-                .get(self.reasoning_idx)
-                .copied()
-                .unwrap_or_default()
+        let id = &self.model().context("no model selected")?.id;
+        Ok(if id.starts_with(&format!("{provider}:")) {
+            id.clone()
         } else {
-            ReasoningLevel::Off
-        };
+            format!("{provider}:{id}")
+        })
+    }
 
-        let mut config = self.config.clone();
-        config.model = Some(if model.id.starts_with(&format!("{provider}:")) {
-            model.id.clone()
-        } else {
-            format!("{provider}:{}", model.id)
-        });
-        config.reasoning = reasoning.is_on().then_some(reasoning);
-        // A key from the environment stays there.
-        if !config.env_keys.contains_key(&provider.to_string())
-            && let Some(key) = self.api_key()
-        {
-            config
-                .providers
-                .entry(provider.to_string())
-                .or_default()
-                .api_key = Some(crate::ApiKey(key));
-        }
-        match provider {
-            Provider::OpenRouter => {
-                config.openrouter_api_key = None;
-                config.openrouter.routing = self.routing.clone();
+    /// Put the choices into `doc` and leave its other settings alone.
+    fn edit_config(&self, doc: &mut DocumentMut) -> Result<()> {
+        let provider = self.provider();
+        set(doc, "model", self.model_string()?);
+        let reasoning = <ReasoningLevel as strum::VariantArray>::VARIANTS
+            .get(self.reasoning_idx)
+            .filter(|level| self.applies(Step::Reasoning) && level.is_on());
+        match reasoning {
+            Some(level) => set(doc, "reasoning", level.to_string()),
+            None => {
+                doc.remove("reasoning");
             }
-            Provider::Anthropic => config.anthropic_api_key = None,
-            Provider::OpenAi => config.openai_api_key = None,
-            Provider::Mistral => config.mistral_api_key = None,
-            _ => {}
         }
-        Ok(config)
+        // A key from the environment stays there, and one from the file needs
+        // no change.
+        if let Some(key) = self.new_key() {
+            set(
+                section(doc, "providers", &provider.to_string())?,
+                "api_key",
+                key,
+            );
+            doc.remove(&format!("{provider}_api_key"));
+        }
+        if provider == Provider::OpenAi
+            && let Some(url) = &self.config.endpoint_override.url
+        {
+            set(doc, "openai_base_url", url.as_str());
+        }
+        if provider == Provider::OpenRouter
+            && let Some(routing) = &self.routing
+        {
+            let mut chosen: DocumentMut = toml::to_string(routing)?.parse()?;
+            let routing = section(doc, "openrouter", "routing")?;
+            for key in ["zdr", "sort", "quantizations"] {
+                match chosen.remove(key).and_then(|item| item.into_value().ok()) {
+                    Some(value) => set(routing, key, value),
+                    None => {
+                        routing.remove(key);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn save(self, tui: &mut flashmind_tui::Tui) -> Result<()> {
-        let config = self.config_for_save()?;
-        let model_str = config.model.as_deref().context("no model selected")?;
+        let model_str = self.model_string()?;
         let config_path = config_dir()?.join("config.toml");
-        crate::config::write_config(&config_path, &toml::to_string(&config)?)?;
+        crate::config::update_config(|doc| self.edit_config(doc))?;
 
         tui.println(&ratatui::text::Line::default())?;
         tui.println(&ratatui::text::Line::from(ratatui::text::Span::styled(
@@ -1178,63 +1242,149 @@ mod tests {
         wizard.reasoning_idx = 6;
         assert_eq!(wizard.next_after(Step::Model), Some(Step::Reasoning));
         assert_eq!(wizard.next_after(Step::Reasoning), None);
-        assert_eq!(
-            wizard.config_for_save().unwrap().reasoning,
-            Some(ReasoningLevel::Max)
-        );
+        let reasoning = |wizard: &Wizard| {
+            let mut doc = "reasoning = \"low\"".parse().unwrap();
+            wizard.edit_config(&mut doc).unwrap();
+            let config: Config = toml::from_str(&doc.to_string()).unwrap();
+            config.reasoning
+        };
+        assert_eq!(reasoning(&wizard), Some(ReasoningLevel::Max));
 
         wizard.models[0].capabilities.reasoning = false;
         assert_eq!(wizard.next_after(Step::Model), None);
-        assert_eq!(wizard.config_for_save().unwrap().reasoning, None);
+        assert_eq!(reasoning(&wizard), None);
+    }
+
+    /// `text` as setup saves it after the user picked the provider at
+    /// `provider_idx` and `example/model`.
+    fn saved(wizard: &mut Wizard, provider_idx: usize, text: &str) -> String {
+        wizard.provider_idx = provider_idx;
+        wizard.models = vec![setup_model(false)];
+        wizard.model_idx = Some(0);
+        let mut doc = text.parse().unwrap();
+        wizard.edit_config(&mut doc).unwrap();
+        doc.to_string()
     }
 
     #[test]
-    fn setup_save_preserves_optional_settings_and_other_provider_keys() {
-        let config: Config = toml::from_str(
-            r#"
-            system_prompt = "Example prompt"
-            reasoning = "high"
-            openrouter_api_key = "example-openrouter-key"
-            anthropic_api_key = "example-anthropic-key"
-            openai_base_url = "https://example.com/v1"
-            vision_model = "ollama:example-vision"
-            skill_dirs = ["/path/to/skills"]
-            pet = "off"
-            [openrouter.routing]
-            zdr = true
-            sort = "throughput"
-            "#,
-        )
-        .unwrap();
+    fn setup_changes_only_its_own_settings() {
+        let text = r#"# My settings.
+model = "ollama:old"  # the daily one
+reasoning = "high"
+openai_api_key = "old-spelling"
+openai_base_url = "https://example.com/v1"
+pet = "off"
+future_setting = 3
+
+# Kept for later.
+[providers.venice]
+api_key = "example-venice-key"
+
+[openrouter]
+routing = { zdr = true, order = ["example"] }  # privacy
+"#;
+        let mut config: Config = toml::from_str(text).unwrap();
+        config.endpoint_override.api_key = Some(crate::ApiKey("example-openai-key".into()));
+        let output = saved(&mut Wizard::new(&config), 3, text);
+        assert_eq!(
+            output,
+            text.replace("ollama:old", "openai:example/model")
+                .replace("reasoning = \"high\"\n", "")
+                .replace("openai_api_key = \"old-spelling\"\n", "")
+                + "\n[providers.openai]\napi_key = \"example-openai-key\"\n"
+        );
+
+        let config: Config = toml::from_str(text).unwrap();
         let mut wizard = Wizard::new(&config);
-        wizard.provider_idx = 3;
-        wizard.entered_key = Some("example-openai-key".into());
-        wizard.models = vec![setup_model(false)];
-        wizard.model_idx = Some(0);
-        let saved: Config =
-            toml::from_str(&toml::to_string(&wizard.config_for_save().unwrap()).unwrap()).unwrap();
-        assert_eq!(saved.model.as_deref(), Some("openai:example/model"));
-        wizard.models[0].id = "openai:example/model".into();
-        assert_eq!(
-            wizard.config_for_save().unwrap().model.as_deref(),
-            Some("openai:example/model")
-        );
-        assert!(saved.reasoning.is_none());
-        assert_eq!(
-            saved.api_key_for(&Provider::OpenAi),
-            Some("example-openai-key")
-        );
-        let mut expected = config;
-        expected.model = saved.model.clone();
-        expected.reasoning = None;
-        expected
-            .providers
-            .entry("openai".into())
-            .or_default()
-            .api_key = Some(crate::ApiKey("example-openai-key".into()));
-        assert_eq!(
-            serde_json::to_value(&saved).unwrap(),
-            serde_json::to_value(&expected).unwrap()
-        );
+        wizard.entered_key = Some("example-openrouter-key".into());
+        wizard.routing = Some(ProviderPreferences {
+            zdr: Some(false),
+            sort: Some(ProviderSort::Price),
+            ..Default::default()
+        });
+        let output = saved(&mut wizard, 1, text);
+        for kept in [
+            "# My settings.",
+            "# the daily one",
+            "future_setting = 3",
+            "# Kept for later.",
+            "# privacy",
+            "old-spelling",
+        ] {
+            assert!(output.contains(kept), "{kept}: {output}");
+        }
+        let routing = toml::from_str::<Config>(&output)
+            .unwrap()
+            .openrouter
+            .routing;
+        let routing = routing.unwrap();
+        assert_eq!(routing.zdr, Some(false));
+        assert_eq!(routing.sort, Some(ProviderSort::Price));
+        assert_eq!(routing.order, ["example"]);
+    }
+
+    #[test]
+    fn a_first_setup_keeps_the_examples_in_their_sections() {
+        let text = "# model = \"ollama:example\"\n\n# [autocompact]\n# enable = true\n";
+        let config = Config::default();
+        for (text, expected) in [
+            (
+                "",
+                "model = \"anthropic:example/model\"\n\n[providers.anthropic]\napi_key = \"k\"\n"
+                    .to_owned(),
+            ),
+            (
+                text,
+                format!(
+                    "model = \"anthropic:example/model\"\n{text}\n[providers.anthropic]\napi_key = \"k\"\n"
+                ),
+            ),
+        ] {
+            let mut wizard = Wizard::new(&config);
+            wizard.entered_key = Some("k".into());
+            assert_eq!(saved(&mut wizard, 2, text), expected);
+        }
+    }
+
+    #[test]
+    fn values_from_the_environment_are_not_saved() {
+        let text = "anthropic_api_key = \"in-the-file\"\n";
+        let mut config: Config = toml::from_str(text).unwrap();
+        config.openai_base_url = Some("https://env.example/v1".into());
+        config.ollama_url = Some("http://env.example".into());
+        config
+            .env_keys
+            .insert("anthropic".into(), crate::ApiKey("env-key".into()));
+        let output = saved(&mut Wizard::new(&config), 2, text);
+        assert!(!output.contains("env"), "{output}");
+        assert!(output.contains("in-the-file"), "{output}");
+    }
+
+    #[test]
+    fn flags_are_saved_for_the_selected_provider() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "flsh",
+            "setup",
+            "--api-key",
+            "flag-key",
+            "--base-url",
+            "https://proxy.example/v1",
+        ])
+        .unwrap();
+        let config = cli.apply_provider_overrides(Config::default());
+        for (index, (_, provider)) in PROVIDERS.iter().enumerate() {
+            let mut wizard = Wizard::new(&config);
+            wizard.provider_idx = index;
+            assert!(!wizard.applies(Step::ApiKey), "{provider}");
+            let saved: Config = toml::from_str(&saved(&mut wizard, index, "")).unwrap();
+            assert_eq!(
+                saved.api_key_for(provider),
+                (*provider != Provider::Ollama).then_some("flag-key")
+            );
+            let openai = *provider == Provider::OpenAi;
+            assert_eq!(saved.api_key_for(&Provider::OpenAi).is_some(), openai);
+            assert_eq!(saved.openai_base_url.is_some(), openai);
+        }
     }
 }

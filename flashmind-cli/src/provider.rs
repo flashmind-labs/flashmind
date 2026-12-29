@@ -26,6 +26,20 @@ pub fn resolve_model(cli: &Cli, config: &Config) -> Result<Model> {
         .with_context(|| format!("invalid model string: {raw}"))
 }
 
+/// An OpenRouter client for `key` that sends it only to the configured URL.
+pub(crate) fn openrouter_provider(key: &str, config: &Config) -> OpenRouterProvider {
+    let provider = OpenRouterProvider::new(key.to_owned());
+    let url = config.endpoint_override.url.as_ref().or_else(|| {
+        config
+            .compatible_provider("openrouter")
+            .and_then(|entry| entry.url.as_ref())
+    });
+    match url {
+        Some(url) => provider.with_base_url(url.clone()),
+        None => provider,
+    }
+}
+
 pub fn build_provider(provider: &Provider, config: &Config) -> Result<Arc<dyn LlmProvider>> {
     let extra = &config.endpoint_override.extra_args;
     if !extra.is_empty()
@@ -45,14 +59,7 @@ pub fn build_provider(provider: &Provider, config: &Config) -> Result<Arc<dyn Ll
             let key = config
                 .api_key_for(provider)
                 .context("providers.openrouter.api_key required for OpenRouter models")?;
-            let mut provider = OpenRouterProvider::new(key.to_owned());
-            if let Some(url) = config.endpoint_override.url.as_ref().or_else(|| {
-                config
-                    .compatible_provider("openrouter")
-                    .and_then(|entry| entry.url.as_ref())
-            }) {
-                provider = provider.with_base_url(url.clone());
-            }
+            let mut provider = openrouter_provider(key, config);
             if !extra.is_empty() {
                 provider = provider.with_extra_args(extra.clone());
             }

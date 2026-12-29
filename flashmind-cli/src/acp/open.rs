@@ -69,9 +69,9 @@ pub(crate) struct Opened {
     pub notices: Vec<String>,
 }
 
-/// How long the model's price may take to arrive before the session opens
-/// without it.
-const PRICING_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the model's features and its price may take to arrive before the
+/// session opens without them.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Opens flsh sessions; tests open them over a stub model.
 #[async_trait]
@@ -201,14 +201,18 @@ impl Opener for FlshOpener {
         manager.set_child_transcripts(Arc::new(ChildSaver::new(store.clone(), &key)));
         let provider = agent.provider_arc().clone();
         let pricing = async {
-            tokio::time::timeout(PRICING_TIMEOUT, fetch_pricing(&provider, &model))
+            tokio::time::timeout(METADATA_TIMEOUT, fetch_pricing(&provider, &model))
                 .await
                 .unwrap_or_else(|_| {
                     tracing::warn!(%model, "the model's price timed out; cost is not reported");
                     ModelPricing::default()
                 })
         };
-        let ((), pricing) = tokio::join!(agent.refresh_features(), pricing);
+        let features = tokio::time::timeout(METADATA_TIMEOUT, agent.refresh_features());
+        let (features, pricing) = tokio::join!(features, pricing);
+        if features.is_err() {
+            tracing::warn!(%model, "the model's features timed out; using the defaults");
+        }
         if resume.is_some()
             && let Some(level) = store.reasoning(&key).await?
         {

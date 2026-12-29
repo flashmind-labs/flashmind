@@ -165,7 +165,9 @@ pub fn register_file_tools(
         files: GlobTool {
             protected: protected.clone(),
         },
-        contents: GrepTool,
+        contents: GrepTool {
+            protected: protected.clone(),
+        },
     }));
     registry.alias("file_read", "read");
     registry.alias("read_lines", "read");

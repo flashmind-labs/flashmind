@@ -1,9 +1,11 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Command, Output};
 
-/// Answers every chat request with `Done.` and every other one with 404.
-fn serve(stream: TcpStream) -> std::io::Result<()> {
+/// Answers every chat request with `Done.`, or an error when it `fails`, and
+/// every other one with 404.
+fn serve(stream: TcpStream, fails: bool) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     let (mut line, mut length, mut post) = (String::new(), 0, false);
     while reader.read_line(&mut line)? > 2 {
@@ -15,7 +17,9 @@ fn serve(stream: TcpStream) -> std::io::Result<()> {
         line.clear();
     }
     reader.read_exact(&mut vec![0; length])?;
-    let (status, body) = if post {
+    let (status, body) = if post && fails {
+        ("400 Bad Request", "Example model failure.".to_owned())
+    } else if post {
         let chunk = r#"{"id":"x","choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]}"#;
         ("200 OK", format!("data: {chunk}\n\ndata: [DONE]\n\n"))
     } else {
@@ -29,22 +33,27 @@ fn serve(stream: TcpStream) -> std::io::Result<()> {
 }
 
 fn run(config: &str, args: &[&str]) -> Output {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), config).unwrap();
+    let args: Vec<&str> = [&["--ephemeral"], args].concat();
+    run_in(home.path(), &args, false)
+}
+
+fn run_in(home: &Path, args: &[&str], fails: bool) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            std::thread::spawn(move || serve(stream));
+            std::thread::spawn(move || serve(stream, fails));
         }
     });
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("config.toml"), config).unwrap();
     Command::new(env!("CARGO_BIN_EXE_flsh"))
         .args(["-m", "openai:example", "--base-url", &url, "--key", "k"])
-        .args(["--ephemeral", "--prompt", "Hello"])
+        .args(["--prompt", "Hello"])
         .args(args)
-        .current_dir(home.path())
-        .env("FLASHMIND_HOME", home.path())
-        .env("HOME", home.path())
+        .current_dir(home)
+        .env("FLASHMIND_HOME", home)
+        .env("HOME", home)
         .output()
         .unwrap()
 }
@@ -85,6 +94,33 @@ env = { API_KEY = "example-secret" }
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success());
     assert!(stderr.contains("MCP server 'broken'"), "{stderr}");
+}
+
+#[test]
+fn a_failed_run_stops_its_servers_and_can_be_resumed() {
+    let home = tempfile::tempdir().unwrap();
+    // Takes a moment to stop after its input ends, then says that it did.
+    let server = format!(
+        "import runpy, sys, time\nsys.argv = sys.argv[:1]\nrunpy.run_path({:?})\n\
+         time.sleep(0.3)\nopen('stopped', 'w').close()\n",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../flashmind-tools/src/mcp/test_server.py"
+        ),
+    );
+    std::fs::write(home.path().join("server.py"), server).unwrap();
+    let config = "[[mcp_servers]]\nname = 'fixture'\ncommand = 'python3'\n\
+                  args = ['server.py']\nrequired = true\n";
+    std::fs::write(home.path().join("config.toml"), config).unwrap();
+    let output = run_in(home.path(), &["--title-model", "off"], true);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("Error: ") && stderr.contains("Example model failure."),
+        "{stderr}"
+    );
+    assert!(home.path().join("stopped").exists(), "{stderr}");
+    assert!(stderr.contains("Resume: flsh resume "), "{stderr}");
 }
 
 #[test]

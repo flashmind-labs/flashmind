@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use flashmind_llm::decisions::{DecisionApi, DecisionProvider, NativeDecisionProvider};
-use flashmind_llm::{JEV_LATEST_MODEL, JevRequest, OpenRouterProvider};
+use flashmind_llm::{JEV_LATEST_MODEL, JevRequest};
 use flashmind_types::Provider;
 
 use crate::config::Config;
@@ -60,7 +60,7 @@ pub(crate) async fn run(args: &DecideArgs, model: Option<&str>, config: &Config)
         .context(backend.key_error())?;
     match backend {
         DecisionBackend::OpenRouter => {
-            let provider = OpenRouterProvider::new(key.to_owned());
+            let provider = crate::provider::openrouter_provider(key, config);
             let response = provider.decide(request).await?;
             serde_json::to_writer(io::stdout(), &response).context("cannot write response")?;
             println!();

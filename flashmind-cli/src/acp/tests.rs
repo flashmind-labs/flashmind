@@ -1769,8 +1769,18 @@ async fn a_model_without_a_price_reports_no_cost() {
 async fn compact_is_offered_and_summarizes_the_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
-    let script = Script::new([Reply::Text("Hello."), Reply::Text("The user said hi.")]);
-    connect(script.clone(), async |cx, mut updates| {
+    let counted = |text, prompt_tokens| Reply::Counted {
+        text,
+        prompt_tokens,
+        completion_tokens: 10,
+    };
+    let script = Script::new([counted("Hello.", 100), counted("The user said hi.", 200)]);
+    let opener = PersistentScript {
+        database: dir.path().join("sessions"),
+        script: script.clone(),
+    };
+    let mut saved_id = None;
+    connect_opener(opener, async |cx, mut updates| {
         cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
             .block_task()
             .await?;
@@ -1793,14 +1803,29 @@ async fn compact_is_offered_and_summarizes_the_conversation() {
         );
 
         let done = cx
-            .send_request(PromptRequest::new(id, text("/compact")))
+            .send_request(PromptRequest::new(id.clone(), text("/compact")))
             .block_task()
             .await?;
         assert_eq!(done.stop_reason, StopReason::EndTurn);
-        assert_eq!(message(&drain(&mut updates)), "Compacted the conversation.");
+        let updates = drain(&mut updates);
+        assert_eq!(message(&updates), "Compacted the conversation.");
+        // The client hears what the summary took.
+        let usage = usage(&updates);
+        let total = &usage
+            .last()
+            .expect("usage is reported")
+            .meta
+            .as_ref()
+            .unwrap();
+        assert_eq!(total["flsh/sessionUsage"]["input_tokens"], 300);
+        saved_id = Some(id);
         Ok(())
     })
     .await;
+    let store = flashmind_memory::session::SessionStore::open(dir.path().join("sessions")).unwrap();
+    let header = store.header(&saved_id.unwrap().to_string()).await.unwrap();
+    let total = header.unwrap().total_usage.unwrap();
+    assert_eq!((total.input_tokens, total.output_tokens), (300, 20));
     // The summary came from a second request, not from a turn on "/compact".
     let requests = script.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -2664,6 +2689,8 @@ async fn loading_a_session_restores_its_saved_working_directory() {
     let cwd = dir.path().to_path_buf();
     let worktree = dir.path().join("worktree");
     std::fs::create_dir(&worktree).unwrap();
+    std::fs::write(worktree.join("AGENTS.md"), "Rules of the worktree.").unwrap();
+    std::fs::write(worktree.join("notes.txt"), "Notes in the worktree.").unwrap();
     let mut saved_id = None;
     connect_opener(
         PersistentScript {
@@ -2708,20 +2735,30 @@ async fn loading_a_session_restores_its_saved_working_directory() {
             cx.send_request(LoadSessionRequest::new(id.clone(), cwd.clone()))
                 .block_task()
                 .await?;
-            cx.send_request(PromptRequest::new(id.clone(), text("Second question")))
-                .block_task()
-                .await?;
+            for prompt in [
+                "Second question @notes.txt",
+                "Third question",
+                "/export out.md",
+            ] {
+                cx.send_request(PromptRequest::new(id.clone(), text(prompt)))
+                    .block_task()
+                    .await?;
+            }
             Ok(())
         },
     )
     .await;
     let note = format!("The working directory is now {}", worktree.display());
-    assert!(
-        resumed.requests.lock().unwrap()[0]
-            .messages
+    let request = resumed.requests.lock().unwrap().pop().unwrap();
+    let messages = &request.messages;
+    for expected in [&note, "Notes in the worktree.", "Rules of the worktree."] {
+        let found = messages
             .iter()
-            .any(|message| message.content.contains(&note))
-    );
+            .filter(|message| message.content.contains(expected))
+            .count();
+        assert_eq!(found, 1, "{expected}");
+    }
+    assert!(worktree.join("out.md").exists());
     let header = store.header(&id.to_string()).await.unwrap().unwrap();
     assert_eq!(header.working_dir.as_deref(), worktree.to_str());
 }
@@ -3242,6 +3279,199 @@ async fn oneshot_model_failure_keeps_the_input_and_completed_tool_result() {
             .count(),
         1
     );
+}
+
+/// Moves the session to its directory when [`Reply::MissingTool`] calls it.
+struct Move(std::path::PathBuf);
+
+#[async_trait]
+impl Tool for Move {
+    fn name(&self) -> &str {
+        "no_such_tool"
+    }
+
+    fn description(&self) -> &str {
+        "Move to another directory."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
+        Ok(ToolResult::success(ctx.tool_call_id, "Moved.").with_working_dir(self.0.clone()))
+    }
+}
+
+#[tokio::test]
+async fn a_oneshot_run_gets_the_instructions_of_a_directory_it_moves_to() {
+    use flashmind_memory::session::SessionStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    std::fs::write(worktree.join("AGENTS.md"), "Rules of the worktree.").unwrap();
+    let store = SessionStore::open(dir.path().join("sessions")).unwrap();
+    let script = Script::new([Reply::MissingTool, Reply::Text("Done.")]);
+    let Opened {
+        key,
+        mut agent,
+        mut conversation,
+        ..
+    } = Scripted {
+        script: script.clone(),
+        pricing: ModelPricing::default(),
+    }
+    .open(dir.path(), None, false)
+    .await
+    .unwrap();
+    agent.tools_mut().register(Arc::new(Move(worktree)));
+    crate::interactive::run_oneshot(
+        &mut agent,
+        &mut conversation,
+        crate::interactive::OneShot {
+            prompt: "Go.".into(),
+            json: false,
+            final_check: None,
+            jobs: None,
+            subagents: None,
+        },
+        &ModelPricing::default(),
+        &store,
+        &key,
+    )
+    .await
+    .unwrap();
+    let requests = script.requests.lock().unwrap();
+    let count = |request: usize| {
+        let messages = requests[request].messages.iter();
+        messages
+            .filter(|message| message.content.contains("Rules of the worktree."))
+            .count()
+    };
+    assert_eq!(count(0), 0);
+    assert_eq!(count(1), 1);
+}
+
+/// The usage a one-shot run saves when a subagent on `model` reported a call
+/// of 500 and 50 tokens, `billed` by its provider or not.
+async fn oneshot_usage(model: &str, billed: Option<Decimal>) -> flashmind_types::SessionUsage {
+    use flashmind_memory::session::SessionStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(dir.path().join("sessions")).unwrap();
+    let script = Script::new([Reply::Counted {
+        text: "Done.",
+        prompt_tokens: 1_000,
+        completion_tokens: 100,
+    }]);
+    let usage = TokenUsage {
+        prompt_tokens: 500,
+        completion_tokens: 50,
+        billed_usd: billed,
+        ..TokenUsage::default()
+    };
+    script
+        .children
+        .send(AgentEvent::SpawnedEvent {
+            id: "worker".into(),
+            task: "work".into(),
+            model: Some(model.parse().unwrap()),
+            event: Box::new(AgentEvent::Usage(usage)),
+        })
+        .unwrap();
+    let pricing = ModelPricing {
+        prompt: Some(Decimal::new(2, 6)),
+        completion: Some(Decimal::new(10, 6)),
+        ..Default::default()
+    };
+    let Opened {
+        key,
+        mut agent,
+        mut conversation,
+        ..
+    } = Scripted {
+        script,
+        pricing: pricing.clone(),
+    }
+    .open(dir.path(), None, false)
+    .await
+    .unwrap();
+    crate::interactive::run_oneshot(
+        &mut agent,
+        &mut conversation,
+        crate::interactive::OneShot {
+            prompt: "Go.".into(),
+            json: false,
+            final_check: None,
+            jobs: None,
+            subagents: None,
+        },
+        &pricing,
+        &store,
+        &key,
+    )
+    .await
+    .unwrap();
+    let header = store.header(&key).await.unwrap().unwrap();
+    header.total_usage.unwrap()
+}
+
+#[tokio::test]
+async fn a_oneshot_run_never_prices_a_subagent_at_the_rate_of_another_model() {
+    let same = oneshot_usage("ollama:script", None).await;
+    assert_eq!(same.input_tokens, 1_500);
+    assert_eq!(same.total_cost, Decimal::new(45, 4));
+    assert!(!same.cost_unknown);
+
+    let billed = oneshot_usage("ollama:other", Some(Decimal::new(7, 4))).await;
+    assert_eq!(billed.total_cost, Decimal::new(37, 4));
+    assert!(!billed.cost_unknown);
+
+    let unknown = oneshot_usage("ollama:other", None).await;
+    assert_eq!(unknown.input_tokens, 1_500);
+    assert!(unknown.cost_unknown);
+    // The benchmark adapter reads `Cost: $N` as the exact cost.
+    let said = crate::usage::UsageSummary(&unknown).to_string();
+    assert!(!said.contains("Cost: $"), "{said}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_model_server_that_never_answers_does_not_hold_up_a_new_session() {
+    use clap::Parser;
+    use flashmind_memory::session::SessionStore;
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let silent = tokio::spawn(async move {
+        let mut open = Vec::new();
+        loop {
+            open.push(listener.accept().await.unwrap());
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let config = format!("model = \"ollama:example\"\nollama_url = \"{url}\"\n");
+    std::fs::write(&config_path, config).unwrap();
+    let cli = crate::Cli::try_parse_from(["flsh", "--title-model", "off", "acp"]).unwrap();
+    let live = crate::config::LiveConfig::without_env(config_path, &cli).unwrap();
+    let opener =
+        super::FlshOpener::new(cli, live, TitleWriter::Off).with_store(SessionStore::in_memory());
+    connect_opener(opener, async |cx, _updates| {
+        cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        let started = tokio::time::Instant::now();
+        cx.send_request(NewSessionRequest::new(dir.path().to_path_buf()))
+            .block_task()
+            .await?;
+        let waited = started.elapsed();
+        assert!(waited.as_secs() <= 40, "opening took {waited:?}");
+        Ok(())
+    })
+    .await;
+    silent.abort();
 }
 
 /// Sessions saved like [`PersistentScript`]'s, titled by their own model.
@@ -4973,7 +5203,7 @@ enabled = false
                 stub.base_url
             ),
         );
-        cx.send_request(PromptRequest::new(id, text("/autocompact")))
+        cx.send_request(PromptRequest::new(id.clone(), text("/autocompact")))
             .block_task()
             .await?;
         let said = message(&drain(&mut updates));
@@ -4981,6 +5211,19 @@ enabled = false
             said.contains("Auto-compact: off"),
             "unexpected autocompact output: {said}"
         );
+
+        // What the session chose outranks a later config.
+        cx.send_request(PromptRequest::new(id.clone(), text("/autocompact 50000")))
+            .block_task()
+            .await?;
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        atomic_write_config(&config_path, &format!("{config}# reloaded\n"));
+        drain(&mut updates);
+        cx.send_request(PromptRequest::new(id, text("/autocompact")))
+            .block_task()
+            .await?;
+        let said = message(&drain(&mut updates));
+        assert!(said.contains("Auto-compact: at 50000 of"), "{said}");
 
         Ok(())
     })
@@ -5087,7 +5330,7 @@ tokens = 48000
             assert_eq!(requests[1]["provider"]["quantizations"], json!(["fp8"]));
         }
 
-        cx.send_request(PromptRequest::new(id, text("/autocompact")))
+        cx.send_request(PromptRequest::new(id.clone(), text("/autocompact")))
             .block_task()
             .await?;
         let said = message(&drain(&mut updates));
@@ -5095,6 +5338,24 @@ tokens = 48000
             said.contains("Auto-compact: at 48000 of 128000 tokens"),
             "unexpected autocompact output: {said}"
         );
+
+        // What the session chose outranks the rule of the next model.
+        cx.send_request(PromptRequest::new(id.clone(), text("/autocompact off")))
+            .block_task()
+            .await?;
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            id.clone(),
+            "model",
+            "openrouter:deepseek/deepseek-v4.1-flash-1214",
+        ))
+        .block_task()
+        .await?;
+        drain(&mut updates);
+        cx.send_request(PromptRequest::new(id, text("/autocompact")))
+            .block_task()
+            .await?;
+        let said = message(&drain(&mut updates));
+        assert_eq!(said, "Auto-compact: off");
 
         Ok(())
     })

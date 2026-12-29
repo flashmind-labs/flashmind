@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use flashmind_llm::openrouter::{ModelEndpoint, OpenRouterProvider, fetch_model_endpoints};
+use flashmind_llm::openrouter::{ModelEndpoint, fetch_model_endpoints};
 use flashmind_tools::{ToolBuilder, list_models::list_models};
 use flashmind_types::{ApiKey, ModelCategory, ModelInfo, Provider, ProviderRegistry};
 
@@ -58,7 +58,7 @@ pub(crate) async fn run(
 pub(crate) async fn run_providers(model: &str, json: bool, config: &Config) -> Result<()> {
     let endpoints = match config.api_key_for(&Provider::OpenRouter) {
         Some(key) => {
-            OpenRouterProvider::new(key.to_owned())
+            crate::provider::openrouter_provider(key, config)
                 .model_endpoints(model)
                 .await?
         }
@@ -195,6 +195,41 @@ mod tests {
                     .all(|model| model.id.starts_with(&format!("{provider}:")))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn upstream_providers_come_from_the_configured_openrouter_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config: Config = toml::from_str(&format!(
+            "[providers.openrouter]\napi_key = 'example-key'\nurl = 'http://{}/v1'\n",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let read = socket.read(&mut request).await.unwrap();
+            let body = r#"{"data":{"endpoints":[]}}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request[..read]).to_lowercase()
+        };
+        let (result, request) = tokio::join!(
+            run_providers("openrouter:example/model", true, &config),
+            server
+        );
+        result.unwrap();
+        assert!(
+            request.starts_with("get /v1/models/example/model"),
+            "{request}"
+        );
+        assert!(request.contains("bearer example-key"), "{request}");
     }
 
     #[test]

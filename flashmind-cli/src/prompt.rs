@@ -288,11 +288,10 @@ pub(crate) fn current_git_branch(cwd: Option<&Path>) -> Option<String> {
 
 /// A prompt as the agent's input, with the files and searches its
 /// @mentions name attached as context.
-pub(crate) fn prompt_input(cwd: &Path, prompt: String) -> AgentInput {
+pub(crate) async fn prompt_input(cwd: &Path, prompt: String) -> AgentInput {
     let mentions = crate::mention::extract_mentions(&prompt);
     let mut context = crate::mention::build_context_block(cwd, &mentions);
-    let searches = crate::mention::extract_content_searches(&prompt);
-    if let Some(search_ctx) = crate::mention::build_search_context_block(cwd, &searches) {
+    if let Some(search_ctx) = crate::mention::search_context(cwd, &prompt).await {
         context = Some(match context {
             Some(c) => format!("{c}\n{search_ctx}"),
             None => search_ctx,

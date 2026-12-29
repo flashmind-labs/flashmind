@@ -199,10 +199,14 @@ pub fn extract_mentions(text: &str) -> Vec<MentionRef> {
     out
 }
 
-/// Parse `#query` tokens out of `text` for content search.
+/// Parse `#query` tokens out of `text` for content search. A query has a
+/// letter, and `##`, `#!` and `#[` start a heading, a script or an attribute.
 pub fn extract_content_searches(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for token in sigil_tokens(text, b'#') {
+        if token.starts_with(['#', '!', '[']) || !token.contains(char::is_alphabetic) {
+            continue;
+        }
         if !out.iter().any(|query| query == token) {
             out.push(token.to_string());
         }
@@ -373,6 +377,22 @@ pub(crate) fn is_context_block(content: &str) -> bool {
     content.starts_with(FILES_INTRO) || content.starts_with(SEARCH_INTRO)
 }
 
+/// The results of the `#query` searches in `prompt`. They read many files, so
+/// they run on a blocking thread.
+pub async fn search_context(cwd: &Path, prompt: &str) -> Option<String> {
+    let queries = extract_content_searches(prompt);
+    if queries.is_empty() {
+        return None;
+    }
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || build_search_context_block(&cwd, &queries))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "content search failed");
+            None
+        })
+}
+
 /// Build context from `#query` content search results.
 pub fn build_search_context_block(cwd: &Path, queries: &[String]) -> Option<String> {
     if queries.is_empty() {
@@ -469,6 +489,24 @@ mod tests {
         );
         assert!(extract_content_searches("no hash").is_empty());
         assert_eq!(extract_content_searches("#foo #bar"), vec!["foo", "bar"]);
+        assert_eq!(
+            extract_content_searches("Fix this:\n#größe\nand #2fa_code, #_private"),
+            vec!["größe", "2fa_code", "_private"]
+        );
+    }
+
+    #[test]
+    fn pasted_headings_comments_and_issue_numbers_start_no_search() {
+        for text in [
+            "# Title\n\n## Heading\n### More ###\n####",
+            "See #42, #1.2 and (#7).",
+            "#!/usr/bin/env python3\n# A comment.\n    # Another one.\nprint(1)  # done",
+            "#!/bin/sh\n#\n#----\n######\necho $#",
+            "#[derive(Debug)]\nstruct Example;\n#![allow(unused)]",
+            "##Heading without a space",
+        ] {
+            assert_eq!(extract_content_searches(text), Vec::<String>::new());
+        }
     }
 
     #[test]

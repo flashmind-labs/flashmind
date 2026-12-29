@@ -163,9 +163,9 @@ It overrides the config file and per-model rules, and subagents inherit it.
 from every directory between the filesystem root and the working directory.
 Subagents get them too, for the directory they start in. Each file is limited
 to 32 KiB: the model sees the start and is told to read the rest. It is also
-told to look for these files in deeper directories before it changes them. In
-interactive chat they are sent again only when the working directory or the
-prompt changes.
+told to look for these files in deeper directories before it changes them. They
+are sent again only when the working directory changes, or when `/system` or a
+persona replaces the prompt in interactive chat.
 
 A tool result is limited to 64 KiB. A longer one keeps its start and its end,
 and names a file with the full output. `read` stops at a line instead and says

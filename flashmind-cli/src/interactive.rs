@@ -200,10 +200,9 @@ pub(crate) fn conversation_display_events(entries: &[ConversationEntry]) -> Vec<
     events
 }
 
-fn save_pasted_images(images: &[PastedImage]) -> Vec<PathBuf> {
+/// Save `images` in `dir`, for a model that needs a tool to look at them.
+fn save_pasted_images(images: &[PastedImage], dir: &Path) -> Result<Vec<PathBuf>> {
     use base64::Engine;
-    let dir = PathBuf::from("/tmp/flashmind-images");
-    let _ = std::fs::create_dir_all(&dir);
     let mut paths = Vec::with_capacity(images.len());
     for img in images {
         let ext = match img.media_type.as_str() {
@@ -214,13 +213,35 @@ fn save_pasted_images(images: &[PastedImage]) -> Vec<PathBuf> {
         };
         let name = format!("{}.{ext}", uuid::Uuid::new_v4().as_simple());
         let path = dir.join(name);
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&img.data)
-            && std::fs::write(&path, &bytes).is_ok()
-        {
-            paths.push(path);
-        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&img.data)
+            .context("the pasted data is not valid")?;
+        std::fs::write(&path, &bytes)
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        paths.push(path);
     }
-    paths
+    Ok(paths)
+}
+
+/// `text` with a note on where its pasted images are, or that they are lost
+/// when `saved` is empty.
+fn with_saved_images(text: &str, saved: &[PathBuf]) -> String {
+    let paths: Vec<String> = saved.iter().map(|p| p.display().to_string()).collect();
+    match paths.as_slice() {
+        [] => format!(
+            "{text}\n\n[The user pasted images that could not be saved, so you cannot see them.]"
+        ),
+        [path] => format!(
+            "{text}\n\n[The user shared an image saved at {path}. \
+             Use the `attach` tool to analyze it.]"
+        ),
+        paths => format!(
+            "{text}\n\n[The user shared {} images saved at: {}. \
+             Use the `attach` tool to analyze them.]",
+            paths.len(),
+            paths.join(", ")
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -510,9 +531,16 @@ pub async fn run_oneshot(
         println!("{session}");
     }
     let mut usage = SessionUsage::default();
+    let model = agent.llm().model.clone();
     let mut render = |event: AgentEvent| -> Result<()> {
         if let Some(request_usage) = event_usage(&event) {
-            usage.add(request_usage, pricing);
+            // Only the run's own model has a known price here. A request on
+            // another model counts what its provider billed.
+            if event_model(&event, &model) == &model {
+                usage.add(request_usage, pricing);
+            } else {
+                usage.add(request_usage, &ModelPricing::default());
+            }
         }
         if json {
             println!("{}", serde_json::to_string(&event)?);
@@ -526,12 +554,15 @@ pub async fn run_oneshot(
         Ok(())
     };
     let cancel = CancellationToken::new();
+    // The system prompt was written for this directory.
     let cwd = agent.working_dir().unwrap_or(Path::new(".")).to_path_buf();
     let mut watch = jobs.map(crate::oneshot_jobs::JobWatch::new);
     let mut notifications = subagents.map(Notifications::new);
     // A final check is a second user turn, sent once the first one has ended.
-    let mut inputs = std::collections::VecDeque::from([prompt_input(&cwd, prompt)]);
-    inputs.extend(final_check.map(|check| prompt_input(&cwd, check.to_owned())));
+    let mut inputs = std::collections::VecDeque::from([prompt_input(&cwd, prompt).await]);
+    if let Some(check) = final_check {
+        inputs.push_back(prompt_input(&cwd, check.to_owned()).await);
+    }
     let mut result: Result<String> = Ok(String::new());
     while let Some(input) = inputs.pop_front() {
         let mut run = AgentRun::new(conversation, input, None);
@@ -583,6 +614,7 @@ pub async fn run_oneshot(
                     }
                     RunBoundary::Done(content) => return Ok(content),
                     RunBoundary::BeforeModel => {
+                        sync_changed_workspace(agent, conversation, &cwd);
                         if let Some(note) = watch.as_mut().and_then(|watch| watch.ended_note()) {
                             conversation.add(ConversationEntry::system_message(note));
                         }
@@ -618,7 +650,7 @@ pub async fn run_oneshot(
             .as_mut()
             .and_then(|watch| watch.still_running_prompt())
         {
-            inputs.push_front(prompt_input(&cwd, prompt));
+            inputs.push_front(prompt_input(&cwd, prompt).await);
         } else if let Some(notifications) = &mut notifications
             && (notifications.has_finished() || notifications.active_count().await > 0)
         {
@@ -795,7 +827,7 @@ async fn handle_model_command(
         let Some(choice) = switch_model_interactively(agent, input, config, repl).await? else {
             return Ok(None);
         };
-        tui.println(&Line::from(Span::styled(
+        repl.println(Line::from(Span::styled(
             format!(
                 "  Switched to {} {}",
                 choice.model.name(),
@@ -811,7 +843,7 @@ async fn handle_model_command(
         |(_, provider)| !matches!(provider, Provider::Custom(name) if name == "elevenlabs"),
     );
     if providers.is_empty() {
-        tui.println(&Line::from(
+        repl.println(Line::from(
             "  No providers configured. Run `flsh setup` first.",
         ))?;
         return Ok(None);
@@ -842,7 +874,7 @@ async fn handle_model_command(
 
     let tmp_provider = build_provider(&chosen_provider, config)?;
 
-    tui.println(&Line::from(format!(
+    repl.println(Line::from(format!(
         "  Fetching models from {}...",
         tmp_provider.name()
     )))?;
@@ -867,7 +899,7 @@ async fn handle_model_command(
         None => return Ok(None),
     };
     if models.is_empty() {
-        tui.println(&Line::from("  No models found."))?;
+        repl.println(Line::from("  No models found."))?;
         return Ok(None);
     }
 
@@ -884,7 +916,7 @@ async fn handle_model_command(
         return Ok(None);
     };
 
-    tui.println(&Line::from(Span::styled(
+    repl.println(Line::from(Span::styled(
         format!(
             "  Switched to {} {}",
             model.name(),
@@ -1043,6 +1075,7 @@ async fn compact_conversation(
     agent: &Agent,
     conversation: &mut Conversation,
     repl: &mut Repl<'_>,
+    mut accounting: UsageAccounting<'_>,
 ) -> Result<()> {
     conversation.set_compaction_context(agent.llm(), agent.tools().definitions());
     let cancel = CancellationToken::new();
@@ -1050,9 +1083,15 @@ async fn compact_conversation(
         cancellable_compaction(conversation, agent.provider(), &agent.llm().model, &cancel);
     tokio::pin!(stream);
     repl.set_activity("compacting");
-    repl.stream_events(&cancel, stream).await?;
+    stream_accounted_events(repl, &cancel, stream, &mut accounting).await?;
     repl.clear_activity();
-    Ok(())
+    persist_cost_usage(
+        accounting.store,
+        accounting.session_key,
+        accounting.total,
+        repl.last_usage(),
+    )
+    .await
 }
 
 pub async fn run_interactive(
@@ -1082,6 +1121,8 @@ pub async fn run_interactive(
 
     let mut session_config = config.clone();
     let config = &mut session_config;
+    // Removed when the session ends.
+    let mut ephemeral_images = Vec::new();
 
     let mut skill_context = crate::tools::skill_instructions(
         &crate::tools::skill_index(&*skill_provider.read().await, config, &always_skills.loaded),
@@ -1158,7 +1199,7 @@ pub async fn run_interactive(
         }
     }
     if let Ok((w, _)) = ratatui::crossterm::terminal::size() {
-        repl.set_renderer_width(w.saturating_sub(1) as usize);
+        repl.set_renderer_width(w.into());
     }
     let mut session_key = state.session_key;
     let children = Arc::new(crate::session::ChildSaver::new(store.clone(), &session_key));
@@ -1328,6 +1369,7 @@ pub async fn run_interactive(
                         }
                         "create" => crate::agents::create_agent_flow(
                             &mut tui,
+                            &mut repl,
                             agent,
                             &agent_store,
                             (!name.is_empty()).then_some(name),
@@ -1507,7 +1549,17 @@ pub async fn run_interactive(
                 }
                 "compact" | "retry" => {
                     let resume = if cmd == "compact" {
-                        compact_conversation(agent, conversation, &mut repl).await?;
+                        let accounting = UsageAccounting {
+                            total: &mut usage,
+                            active: &active,
+                            catalog: &model_completion,
+                            store,
+                            session_key: &session_key,
+                            presence: &presence_updates,
+                            ask: &mut ask,
+                        };
+                        compact_conversation(agent, conversation, &mut repl, accounting).await?;
+                        refresh_status(&mut repl, &active, current_reasoning, &usage, agent);
                         append_unsaved(store, &session_key, conversation).await?;
                         steer(&mut repl, conversation)?
                     } else {
@@ -1881,30 +1933,37 @@ pub async fn run_interactive(
             if let Some(ctx) = crate::mention::build_context_block(&cwd, &mentions) {
                 conversation.add(ConversationEntry::system_message(ctx));
             }
-            let searches = crate::mention::extract_content_searches(&text);
-            if let Some(ctx) = crate::mention::build_search_context_block(&cwd, &searches) {
+            if let Some(ctx) = crate::mention::search_context(&cwd, &text).await {
                 conversation.add(ConversationEntry::system_message(ctx));
             }
             if pasted_images.is_empty() || agent.capabilities().images {
                 conversation.add(user_entry(&text, pasted_images));
             } else {
-                let saved = save_pasted_images(&pasted_images);
-                let paths: Vec<String> = saved.iter().map(|p| p.display().to_string()).collect();
-                let hint = if paths.len() == 1 {
-                    format!(
-                        "{text}\n\n[The user shared an image saved at {}. \
-                         Use the `attach` tool to analyze it.]",
-                        paths[0]
-                    )
-                } else {
-                    format!(
-                        "{text}\n\n[The user shared {} images saved at: {}. \
-                         Use the `attach` tool to analyze them.]",
-                        paths.len(),
-                        paths.join(", ")
-                    )
+                // Only this user can read a new temporary directory.
+                let saved = tempfile::Builder::new()
+                    .prefix("flsh-images-")
+                    .tempdir()
+                    .context("no temporary directory")
+                    .and_then(|dir| Ok((save_pasted_images(&pasted_images, dir.path())?, dir)));
+                let saved = match saved {
+                    Ok((saved, dir)) => {
+                        if state.ephemeral {
+                            ephemeral_images.push(dir);
+                        } else {
+                            // The transcript names these files.
+                            let _ = dir.keep();
+                        }
+                        saved
+                    }
+                    Err(error) => {
+                        repl.println(Line::from(Span::styled(
+                            format!("  Could not save the pasted images: {error:#}"),
+                            S_TOOL_FAIL,
+                        )))?;
+                        Vec::new()
+                    }
                 };
-                conversation.add(ConversationEntry::user(&hint));
+                conversation.add(ConversationEntry::user(with_saved_images(&text, &saved)));
             }
             // The prompt is saved now, so the screen can read it back after
             // it has dropped it.
@@ -2207,6 +2266,15 @@ async fn run_turn_loop(
 // ---------------------------------------------------------------------------
 // Turn-loop helpers
 // ---------------------------------------------------------------------------
+
+/// [`sync_workspace_context`] for a session whose system prompt was written
+/// for `start`: adds nothing while the agent has not left that directory.
+pub(crate) fn sync_changed_workspace(agent: &Agent, conversation: &mut Conversation, start: &Path) {
+    let noted = |entry: &ConversationEntry| matches!(&entry.kind, EntryKind::Developer { tag, .. } if tag.as_deref() == Some("workspace"));
+    if agent.working_dir() != Some(start) || conversation.entries().iter().any(noted) {
+        sync_workspace_context(agent, conversation);
+    }
+}
 
 fn sync_workspace_context(agent: &Agent, conversation: &mut Conversation) {
     let Some(path) = agent.working_dir() else {
@@ -2956,6 +3024,34 @@ mod tests {
     }
 
     #[test]
+    fn a_session_without_a_directory_switch_gets_no_workspace_note() {
+        let root = tempfile::tempdir().unwrap();
+        let start = root.path().join("start");
+        let worktree = root.path().join("worktree");
+        std::fs::create_dir_all(&start).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join("AGENTS.md"), "Rules of the worktree.").unwrap();
+        let mut agent = Agent::builder(Arc::new(StalledProvider))
+            .working_dir(start.clone())
+            .build_sync();
+        let mut conversation = Conversation::with_system("Example prompt.");
+        sync_changed_workspace(&agent, &mut conversation, &start);
+        assert!(workspace_notes(&conversation).is_empty());
+
+        agent.set_working_dir(worktree);
+        sync_changed_workspace(&agent, &mut conversation, &start);
+        sync_changed_workspace(&agent, &mut conversation, &start);
+        let notes = workspace_notes(&conversation);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("Rules of the worktree."));
+
+        // Back at the start, the instructions of the worktree are withdrawn.
+        agent.set_working_dir(start.clone());
+        sync_changed_workspace(&agent, &mut conversation, &start);
+        assert_eq!(workspace_notes(&conversation).len(), 2);
+    }
+
+    #[test]
     fn a_stopped_turn_warns_about_work_that_may_be_half_done() {
         let mut conversation = Conversation::new();
         mark_cancelled_turn(&mut conversation);
@@ -3192,6 +3288,7 @@ mod tests {
             total_tokens: 1020,
             cache_read_tokens: 800,
             cache_creation_tokens: 100,
+            cache_creation_1h_tokens: 0,
             billed_usd: None,
             response_model: None,
             provider: None,
@@ -3555,6 +3652,98 @@ mod tests {
             header["metadata"]["working_dir"],
             directory.path().to_str().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_manual_compaction_counts_in_the_session_total() {
+        struct Summarizer;
+
+        #[async_trait::async_trait]
+        impl LlmProvider for Summarizer {
+            fn name(&self) -> &str {
+                "summarizer"
+            }
+            fn provider(&self) -> Provider {
+                Provider::Ollama
+            }
+            fn complete(&self, _: CompletionRequest) -> flashmind_types::CompletionStream {
+                use flashmind_types::{FinishReason, StreamEvent};
+                Box::pin(futures_util::stream::iter([
+                    Ok(StreamEvent::ContentDelta("Example summary.".into())),
+                    Ok(StreamEvent::Usage(TokenUsage {
+                        prompt_tokens: 200,
+                        completion_tokens: 10,
+                        total_tokens: 210,
+                        ..Default::default()
+                    })),
+                    Ok(StreamEvent::Finished(FinishReason::Stop)),
+                ]))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::session::open_session_directory(directory.path().join("sessions"))
+            .await
+            .unwrap();
+        let presence = crate::presence::Presence::with_locator(
+            "example-session",
+            directory.path(),
+            Some(directory.path().join("absent-presence.json")),
+        );
+        let agent = Agent::builder(Arc::new(Summarizer)).build_sync();
+        let mut conversation = Conversation::with_system("Example prompt.");
+        conversation.add(ConversationEntry::user("Example question"));
+        conversation.add(ConversationEntry::assistant("Example answer"));
+        let mut total = SessionUsage::default();
+        let active = ModelChoice {
+            pricing: ModelPricing::default(),
+            model: agent.llm().model.clone(),
+            context_window: None,
+        };
+        let accounting = UsageAccounting {
+            total: &mut total,
+            active: &active,
+            catalog: &crate::model_completion::ModelCompletion::default(),
+            store: &store,
+            session_key: "example-session",
+            presence: &presence.updates(),
+            ask: &mut ask::AskUser {
+                questions: None,
+                tui: Tui::default(),
+            },
+        };
+        let mut repl = Repl::new(Default::default());
+        let compacted =
+            compact_conversation(&agent, &mut conversation, &mut repl, accounting).await;
+        if compacted.is_err() {
+            // Without a terminal the renderer fails before it polls the model.
+            return;
+        }
+        assert_eq!((total.input_tokens, total.output_tokens), (200, 10));
+        let header = store.header("example-session").await.unwrap().unwrap();
+        assert_eq!(header.total_usage.unwrap().input_tokens, 200);
+    }
+
+    #[test]
+    fn pasted_images_are_saved_for_the_attach_tool_or_reported() {
+        let image = |data: &str| PastedImage {
+            media_type: "image/png".into(),
+            data: data.into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let images = [image("aGk="), image("eW8=")];
+        let saved = save_pasted_images(&images, dir.path()).unwrap();
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), b"hi");
+        assert_eq!(std::fs::read(&saved[1]).unwrap(), b"yo");
+        let prompt = with_saved_images("Look.", &saved);
+        for path in &saved {
+            assert!(prompt.contains(path.to_str().unwrap()), "{prompt}");
+        }
+
+        assert!(save_pasted_images(&images, &dir.path().join("missing")).is_err());
+        assert!(save_pasted_images(&[image("?")], dir.path()).is_err());
+        let prompt = with_saved_images("Look.", &[]);
+        assert!(prompt.contains("could not be saved"), "{prompt}");
     }
 
     #[test]

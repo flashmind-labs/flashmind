@@ -215,6 +215,20 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Cli {
+    /// Refuse the flags of a new chat with a command, which would ignore them.
+    fn check_flags(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.ephemeral || self.command.is_none(),
+            "--ephemeral is only supported for new chat sessions"
+        );
+        anyhow::ensure!(
+            self.prompt.is_none() || self.command.is_none(),
+            "--prompt starts a new chat and takes no command. Use `flsh -p PROMPT` alone, \
+             or `flsh resume` to continue a session interactively"
+        );
+        Ok(())
+    }
+
     pub(crate) fn apply_provider_overrides(&self, mut config: Config) -> Config {
         config.endpoint_override.extra_args = self
             .extra_args
@@ -414,13 +428,10 @@ async fn main() -> Result<()> {
     }));
 
     let mut cli = Cli::parse();
+    cli.check_flags()?;
     if cli.prompt.as_deref() == Some("-") {
         cli.prompt = Some(media::input_text(None)?);
     }
-    anyhow::ensure!(
-        !cli.ephemeral || cli.command.is_none(),
-        "--ephemeral is only supported for new chat sessions"
-    );
     match cli.command {
         Some(Command::Decide(ref args)) => {
             let mut config = cli.apply_provider_overrides(load_config()?);
@@ -538,7 +549,7 @@ async fn main() -> Result<()> {
                 let key = config
                     .api_key_for(&model.provider)
                     .ok_or_else(|| anyhow::anyhow!("OpenRouter API key required"))?;
-                let provider = flashmind_llm::OpenRouterProvider::new(key.to_owned());
+                let provider = provider::openrouter_provider(key, &config);
                 return media::transcribe(&provider, &model, args.clone()).await;
             }
             let (_, provider) = media_provider(&cli)?;
@@ -624,7 +635,7 @@ async fn main() -> Result<()> {
         if let Some(dir) = agent.working_dir().filter(|dir| dir.to_str().is_some()) {
             store.update_working_dir(&session_key, dir).await?;
         }
-        run_oneshot(
+        let result = run_oneshot(
             &mut agent,
             &mut conversation,
             OneShot {
@@ -641,11 +652,17 @@ async fn main() -> Result<()> {
             &store,
             &session_key,
         )
-        .await?;
-        if let Some(dir) = agent.working_dir().filter(|dir| dir.to_str().is_some()) {
-            store.update_working_dir(&session_key, dir).await?;
-        }
+        .await;
+        // A failed run can be resumed too, where it stopped.
+        let saved = match agent.working_dir().filter(|dir| dir.to_str().is_some()) {
+            Some(dir) => store.update_working_dir(&session_key, dir).await,
+            None => Ok(()),
+        };
         if let Some(title) = title {
+            if result.is_err() {
+                // It asks the model that just failed.
+                title.abort();
+            }
             let _ = title.await;
         }
         if !cli.ephemeral {
@@ -653,6 +670,8 @@ async fn main() -> Result<()> {
         }
         presence.shutdown().await;
         tool_sync.shutdown().await;
+        result?;
+        saved?;
         let running = jobs.running();
         if running > 0 {
             eprintln!("Left {running} background process(es) running.");
@@ -980,6 +999,31 @@ mod cli_tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn a_prompt_takes_no_command() {
+        for command in [
+            #[cfg(feature = "acp")]
+            vec!["acp"],
+            vec!["resume", "0a1b2c3d"],
+            vec!["setup"],
+            vec!["models"],
+            vec!["text", "hello"],
+        ] {
+            let parse = |flags: &[&str]| {
+                Cli::try_parse_from([&["flsh"], flags, command.as_slice()].concat()).unwrap()
+            };
+            let error = parse(&["-p", "x"]).check_flags().unwrap_err().to_string();
+            assert!(error.contains("flsh -p PROMPT"), "{error}");
+            assert!(error.contains("flsh resume"), "{error}");
+            parse(&[]).check_flags().unwrap();
+        }
+        // `-p` after `models` names a provider.
+        let cli = Cli::try_parse_from(["flsh", "models", "-p", "openrouter"]).unwrap();
+        cli.check_flags().unwrap();
+        let cli = Cli::try_parse_from(["flsh", "-p", "x", "--ephemeral"]).unwrap();
+        cli.check_flags().unwrap();
     }
 
     #[test]

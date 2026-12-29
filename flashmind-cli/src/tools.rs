@@ -161,15 +161,8 @@ async fn build_coding_tools(
             }),
     );
     let lsp = Arc::new(LspManager::with_servers(config.lsp.clone()));
-    let mut builder = ToolBuilder::new()
-        .file_ops(vision_model.clone(), &protected)
-        .worktrees(None)
-        .subagents_with_instructions(manager.clone(), provider, Some(llm.clone()), instructions)
-        .js()
-        // No Brave key: Firecrawl covers search as well as scraping, and one
-        // provider with a key is worth more than two with a half-configured one.
-        .search(None, config.firecrawl_key().map(str::to_owned));
-
+    let mut builder = ToolBuilder::new();
+    // First, because a tool gets the providers known when it is added.
     if let Some(ref vm) = vision_model
         && let Ok(provider) = crate::provider::build_provider(&vm.provider, config)
     {
@@ -177,6 +170,14 @@ async fn build_coding_tools(
         providers.insert(vm.provider.clone(), provider);
         builder = builder.with_providers(Arc::new(providers));
     }
+    builder = builder
+        .file_ops(vision_model.clone(), &protected)
+        .worktrees(None)
+        .subagents_with_instructions(manager.clone(), provider, Some(llm.clone()), instructions)
+        .js()
+        // No Brave key: Firecrawl covers search as well as scraping, and one
+        // provider with a key is worth more than two with a half-configured one.
+        .search(None, config.firecrawl_key().map(str::to_owned));
 
     let (mut registry, sync) = builder.models().build_with_sync().await;
     match crate::agents::AgentStore::open() {
@@ -206,7 +207,10 @@ async fn build_coding_tools(
         registry.alias(alias, "exec");
     }
     registry.alias("codemode", "js");
-    registry.register(Arc::new(LspTool::with_manager(lsp.clone())));
+    registry.register(Arc::new(LspTool::with_manager(
+        lsp.clone(),
+        protected.clone(),
+    )));
     register_file_tools(&mut registry, &protected, Some(lsp));
     registry.register(Arc::new(SkillLoadTool {
         provider: skill_provider.clone(),
@@ -427,6 +431,7 @@ mod tests {
                     total_tokens: 1020,
                     cache_read_tokens: 800,
                     cache_creation_tokens: 100,
+                    cache_creation_1h_tokens: 0,
                     billed_usd: None,
                     response_model: None,
                     provider: None,
@@ -597,6 +602,52 @@ mod tests {
             // Never print the output: it could be a real file.
             assert!(read.output().contains("protected"));
         }
+    }
+
+    #[tokio::test]
+    async fn vision_model_describes_images_for_a_text_only_model() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            vision_model: Some("ollama:example-vision".into()),
+            ollama_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+            ..Config::default()
+        };
+        // Answers both the model lookup and the chat request.
+        let server = tokio::spawn(async move {
+            let body = r#"{"capabilities":["vision"],"message":{"role":"assistant","content":"A red fox."},"done":true}"#;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 4096]).await.unwrap();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fox.png");
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n").unwrap();
+        // A model whose server cannot be reached counts as text-only.
+        let provider =
+            Arc::new(OllamaProvider::new(Some("http://127.0.0.1:1".into()), None).unwrap());
+        let llm = AgentLlmConfig::new("ollama:example".parse().unwrap());
+        let ToolSetup { registry, .. } = build_tools(&config, provider.clone(), llm.clone()).await;
+        let call = ToolCall {
+            id: "call".into(),
+            name: "attach".into(),
+            arguments: json!({"path": path}),
+        };
+        let cancel = CancellationToken::new();
+        let ctx = ToolContext::new(&call.id, call.arguments.clone(), None, &cancel)
+            .with_llm(&llm)
+            .with_provider(provider);
+        let result = registry.execute_in_context(&call, ctx).await;
+        server.abort();
+        assert_eq!(result.output(), "A red fox.");
     }
 
     #[tokio::test]

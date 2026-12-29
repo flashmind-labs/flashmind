@@ -20,9 +20,9 @@ use flashmind_core::Agent;
 use flashmind_tools::persona::{
     self, MarkdownPersonas, Persona, PersonaSource, delegate_instructions,
 };
-use flashmind_tui::Tui;
 use flashmind_tui::styles::{S_AGENT, S_DIM};
 use flashmind_tui::widgets::{ChoiceOption, ChoicePicker};
+use flashmind_tui::{Repl, Tui};
 use flashmind_types::{CompletionRequest, LlmProvider, Message, Model, ReasoningLevel};
 
 use crate::config::Config;
@@ -171,7 +171,8 @@ fn validate_name(name: &str) -> std::result::Result<(), String> {
 
 /// Switch the active session to `def`'s model and reasoning level when the
 /// agent specifies them. The caller sets the system prompt. Returns what
-/// changed so the caller can update its status bar.
+/// changed so the caller can update its status bar. The notices show with the
+/// next frame the session draws.
 pub async fn apply_agent(
     agent: &mut Agent,
     config: &Config,
@@ -179,7 +180,7 @@ pub async fn apply_agent(
     tui: &mut Tui,
 ) -> Result<AppliedAgent> {
     for notice in &def.notices {
-        tui.println(&ratatui::text::Line::from(format!("  {notice}")))?;
+        tui.append_lines(&[ratatui::text::Line::from(format!("  {notice}"))])?;
     }
     let model = match &def.model {
         Some(m) => Some(apply_model(agent, m, config).await?),
@@ -189,10 +190,10 @@ pub async fn apply_agent(
         agent.llm_mut().reasoning = level;
     }
 
-    tui.println(&ratatui::text::Line::from(ratatui::text::Span::styled(
+    tui.append_lines(&[ratatui::text::Line::from(ratatui::text::Span::styled(
         format!("  Agent: {}", def.name),
         S_AGENT,
-    )))?;
+    ))])?;
 
     Ok(AppliedAgent {
         model,
@@ -209,6 +210,7 @@ pub async fn apply_agent(
 /// saved agent, or `None` if the user cancelled.
 pub async fn create_agent_flow(
     tui: &mut Tui,
+    repl: &mut Repl<'_>,
     agent: &mut Agent,
     store: &AgentStore,
     name: Option<&str>,
@@ -228,14 +230,14 @@ pub async fn create_agent_flow(
             match run_choice(tui, &mut picker)? {
                 Some(resp) if !resp.input.trim().is_empty() => resp.input.trim().to_string(),
                 _ => {
-                    tui.println(&ratatui::text::Line::from("  Cancelled."))?;
+                    repl.println(ratatui::text::Line::from("  Cancelled."))?;
                     return Ok(None);
                 }
             }
         }
     };
     if let Err(e) = validate_name(&name) {
-        tui.println(&ratatui::text::Line::from(format!("  Invalid name: {e}")))?;
+        repl.println(ratatui::text::Line::from(format!("  Invalid name: {e}")))?;
         return Ok(None);
     }
 
@@ -248,7 +250,7 @@ pub async fn create_agent_flow(
         match run_prompt_editor(tui, &mut editor)? {
             Some(PromptAction::Submit) => {
                 if editor.buffer.trim().is_empty() {
-                    tui.println(&ratatui::text::Line::from(
+                    repl.println(ratatui::text::Line::from(
                         "  System prompt cannot be empty. Cancelled.",
                     ))?;
                     return Ok(None);
@@ -259,20 +261,22 @@ pub async fn create_agent_flow(
                 if editor.buffer.trim().is_empty() {
                     continue;
                 }
-                tui.println(&ratatui::text::Line::from(ratatui::text::Span::styled(
-                    "  Enriching prompt…",
-                    S_DIM,
-                )))?;
-                match enrich_prompt(agent.provider_arc(), &agent.llm().model, &editor.buffer).await
-                {
-                    Ok(better) => editor.buffer = better,
-                    Err(e) => {
-                        tui.println(&ratatui::text::Line::from(format!("  Enrich failed: {e}")))?;
+                let enriched = repl
+                    .run_cancellable_task(
+                        "enriching prompt",
+                        enrich_prompt(agent.provider_arc(), &agent.llm().model, &editor.buffer),
+                    )
+                    .await?;
+                match enriched {
+                    Some(Ok(better)) => editor.buffer = better,
+                    Some(Err(e)) => {
+                        repl.println(ratatui::text::Line::from(format!("  Enrich failed: {e}")))?;
                     }
+                    None => {}
                 }
             }
             None => {
-                tui.println(&ratatui::text::Line::from("  Cancelled."))?;
+                repl.println(ratatui::text::Line::from("  Cancelled."))?;
                 return Ok(None);
             }
         }
@@ -289,7 +293,7 @@ pub async fn create_agent_flow(
     };
     store.save(&def)?;
 
-    tui.println(&ratatui::text::Line::from(ratatui::text::Span::styled(
+    repl.println(ratatui::text::Line::from(ratatui::text::Span::styled(
         format!("  Created agent '{name}'. Invoke it with /{name}"),
         S_AGENT,
     )))?;
