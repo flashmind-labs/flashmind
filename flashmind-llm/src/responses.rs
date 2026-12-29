@@ -19,6 +19,7 @@ use futures_util::{Stream, StreamExt};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 
+use crate::ContextWindowCache;
 use crate::deferred::Native;
 use crate::http::{error_body, error_stream, send_stream_with_retry};
 use crate::sse::{
@@ -37,6 +38,8 @@ pub struct ResponsesProvider {
     tokens: Arc<dyn AccessTokenSource>,
     base_url: String,
     api_provider: Option<Arc<dyn LlmProvider>>,
+    /// Windows of the plan's models, from the model list.
+    windows: ContextWindowCache,
     /// Set once the endpoint refuses tools placed inside the conversation.
     lists_loaded_tools: Arc<AtomicBool>,
 }
@@ -69,6 +72,7 @@ impl ResponsesProvider {
             tokens,
             base_url: "https://api.openai.com/v1".into(),
             api_provider: None,
+            windows: ContextWindowCache::new(),
             lists_loaded_tools: Arc::default(),
         }
     }
@@ -91,10 +95,18 @@ impl LlmProvider for ResponsesProvider {
     }
 
     async fn context_window(&self, model: &Model) -> Option<u32> {
-        match &self.api_provider {
-            Some(provider) => provider.context_window(model).await,
-            None => None,
+        if let Some(provider) = &self.api_provider {
+            return provider.context_window(model).await;
         }
+
+        let name = model.capability_name();
+
+        if let Some(window) = self.windows.get(name) {
+            return Some(window);
+        }
+
+        self.list_models().await?;
+        self.windows.get(name)
     }
 
     async fn capabilities(&self, model: &Model) -> ModelCapabilities {
@@ -131,14 +143,21 @@ impl LlmProvider for ResponsesProvider {
                     if entry.get("visibility")?.as_str()? != "list" {
                         return None;
                     }
+                    let id = entry.get("slug")?.as_str()?.to_owned();
+                    let context_length = plan_window(entry);
+
+                    if let Some(window) = context_length {
+                        self.windows.set(&id, window);
+                    }
+
                     Some(ModelInfo {
-                        id: entry.get("slug")?.as_str()?.to_owned(),
+                        id,
                         name: entry
                             .get("display_name")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
                         created_at: None,
-                        context_length: None,
+                        context_length,
                         max_completion_tokens: None,
                         capabilities,
                         categories: capabilities.categories(),
@@ -300,6 +319,15 @@ impl LlmProvider for ResponsesProvider {
             |provider| provider.generate_video(request),
         )
     }
+}
+
+/// The most tokens a plan model takes. `context_window` is only what OpenAI's own
+/// apps default to; a request may fill `max_context_window`.
+fn plan_window(entry: &Value) -> Option<u32> {
+    ["max_context_window", "context_window"]
+        .into_iter()
+        .filter_map(|field| u32::try_from(entry.get(field)?.as_u64()?).ok())
+        .find(|window| *window > 0)
 }
 
 pub(crate) fn parse_compaction(body: Value) -> Result<NativeCompaction> {
@@ -1236,16 +1264,41 @@ mod tests {
 
     #[tokio::test]
     async fn lists_visible_models_for_the_plan() {
-        let body = r#"{"models":[{"slug":"example-model","display_name":"Example","visibility":"list"},{"slug":"hidden-model","visibility":"hide"}]}"#;
+        let body = r#"{"models":[
+            {"slug":"example-model","display_name":"Example","visibility":"list","context_window":272000,"max_context_window":872000},
+            {"slug":"small-model","visibility":"list","context_window":128000},
+            {"slug":"unknown-model","visibility":"list"},
+            {"slug":"hidden-model","visibility":"hide"}
+        ]}"#;
         let server = serve_one(200, "application/json", body.into()).await;
         let mut provider = ResponsesProvider::new(Arc::new(TestToken));
         provider.base_url = format!("{}/v1", server.url);
-        let models = provider.list_models().await.unwrap();
+        // Asking for a window fetches the list once and keeps it for the next model.
+        let window = async |id: &str| {
+            let model = format!("openai:{id}").parse().unwrap();
+            provider.context_window(&model).await
+        };
+        assert_eq!(window("example-model").await, Some(872_000));
+        assert_eq!(window("small-model").await, Some(128_000));
         let sent = server.request().await;
         assert!(sent.line.starts_with("GET /v1/models "));
         assert!(sent.headers.contains("authorization: bearer example-token"));
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "example-model");
+
+        let server = serve_one(200, "application/json", body.into()).await;
+        provider.base_url = format!("{}/v1", server.url);
+        let models = provider.list_models().await.unwrap();
+        let listed: Vec<_> = models
+            .iter()
+            .map(|model| (model.id.as_str(), model.context_length))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("example-model", Some(872_000)),
+                ("small-model", Some(128_000)),
+                ("unknown-model", None),
+            ]
+        );
     }
 
     #[tokio::test]

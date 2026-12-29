@@ -11,7 +11,7 @@ use tracing::debug;
 
 use flashmind_types::llm::{CompletionRequest, LlmProvider, ProviderRegistry, StreamEvent};
 use flashmind_types::message::{ContentPart, Message};
-use flashmind_types::model::{Model, ReasoningLevel, SamplingParams};
+use flashmind_types::model::{AgentLlmConfig, Model, ReasoningLevel, SamplingParams};
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
 use crate::file_ops::{expand_tilde, resolve_path};
@@ -92,6 +92,7 @@ async fn describe_image(
     model: &Model,
     media_type: &str,
     data: &str,
+    agent: Option<&AgentLlmConfig>,
 ) -> anyhow::Result<String> {
     let image_part = ContentPart::Image {
         media_type: media_type.to_string(),
@@ -117,8 +118,8 @@ async fn describe_image(
         modalities: vec![],
         audio_config: None,
         image_config: None,
-        user: None,
-        provider_preferences: None,
+        user: agent.and_then(|llm| llm.user.clone()),
+        provider_preferences: agent.and_then(|llm| llm.provider_preferences.clone()),
         session_id: None,
     };
 
@@ -245,7 +246,8 @@ impl Tool for ImageReadTool {
                 format!("Model {model} does not support images."),
             ));
         }
-        let description = describe_image(provider.as_ref(), &model, mime, &base64_data).await?;
+        let description =
+            describe_image(provider.as_ref(), &model, mime, &base64_data, ctx.llm).await?;
         if description.trim().is_empty() {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,

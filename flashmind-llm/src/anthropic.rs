@@ -21,6 +21,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::ContextWindowCache;
 use crate::deferred::Native;
 use crate::http::{
     RequestTimer, error_body, http_client_builder, send_stream_with_retry, streaming_http_client,
@@ -42,6 +43,7 @@ use metrics;
 use ratelimit::Ratelimiter;
 
 const ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1/messages";
+const ANTHROPIC_MODELS_URL: &str = "https://api.anthropic.com/v1/models";
 pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 const COMPACTION_BETA: &str = "compact-2026-09-04";
 
@@ -61,7 +63,10 @@ const DEFAULT_RPM: u32 = 60;
 pub struct AnthropicProvider {
     client: Client,
     api_url: String,
+    models_url: String,
     api_key: String,
+    /// Windows of the listed models, for one this crate does not know.
+    windows: ContextWindowCache,
     /// Request rate limiter.
     rate_limiter: Arc<Ratelimiter>,
 }
@@ -87,7 +92,9 @@ impl AnthropicProvider {
         Self {
             client,
             api_url: ANTHROPIC_API_URL.into(),
+            models_url: ANTHROPIC_MODELS_URL.into(),
             api_key,
+            windows: ContextWindowCache::new(),
             rate_limiter,
         }
     }
@@ -874,10 +881,18 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn context_window(&self, model: &flashmind_types::Model) -> Option<u32> {
-        Some(
-            claude_model(model.capability_name())
-                .map_or(UNKNOWN_CONTEXT_WINDOW, |known| known.context_window),
-        )
+        let name = model.capability_name();
+
+        if let Some(known) = claude_model(name) {
+            return Some(known.context_window);
+        }
+
+        // A model newer than this crate: the API knows its window.
+        if self.windows.get(name).is_none() {
+            self.list_models().await;
+        }
+
+        self.windows.get(name).or(Some(UNKNOWN_CONTEXT_WINDOW))
     }
 
     async fn capabilities(&self, _model: &flashmind_types::Model) -> ModelCapabilities {
@@ -964,7 +979,7 @@ impl LlmProvider for AnthropicProvider {
             data: Vec<AnthropicModelEntry>,
         }
 
-        let mut url = reqwest::Url::parse("https://api.anthropic.com/v1/models").ok()?;
+        let mut url = reqwest::Url::parse(&self.models_url).ok()?;
         url.query_pairs_mut().append_pair("limit", "100");
 
         let resp = self
@@ -988,6 +1003,12 @@ impl LlmProvider for AnthropicProvider {
             .filter(|e| e._type == "model")
             .map(AnthropicModelEntry::into_info)
             .collect();
+
+        for model in &models {
+            if let Some(window) = model.context_length {
+                self.windows.set(&model.id, window);
+            }
+        }
 
         Some(models)
     }
@@ -1476,6 +1497,7 @@ fn append_block_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::{refused_url, serve_one};
     use flashmind_types::ToolDefinition;
     use flashmind_types::message::{ContentPart, ToolCall};
 
@@ -1580,8 +1602,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_model_new_to_this_crate_gets_its_window_from_the_api() {
+        let body = r#"{"data":[{"type":"model","id":"claude-example-9","display_name":"Example","max_input_tokens":500000}]}"#;
+        let server = serve_one(200, "application/json", body.into()).await;
+        let mut provider = AnthropicProvider::new("example-key".into());
+        provider.models_url = format!("{}/v1/models", server.url);
+        let model = "anthropic:claude-example-9".parse().unwrap();
+
+        assert_eq!(provider.context_window(&model).await, Some(500_000));
+        // The second answer comes from the cache: the server takes one request.
+        assert_eq!(provider.context_window(&model).await, Some(500_000));
+        assert!(server.request().await.line.starts_with("GET /v1/models?"));
+    }
+
+    #[tokio::test]
     async fn each_claude_model_has_its_own_price_and_context_window() {
-        let provider = AnthropicProvider::new("example-key".into());
+        let mut provider = AnthropicProvider::new("example-key".into());
+        // Unlisted models ask the API, which is out of reach here.
+        provider.models_url = format!("{}/v1/models", refused_url().await);
         // Input, output, cache read and five-minute cache write, per million.
         for (id, prices, window) in [
             (

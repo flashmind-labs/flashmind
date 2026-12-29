@@ -977,12 +977,14 @@ fn finish_with(messages: &mut Vec<Message>, instruction: &str) {
     }
 }
 
-/// Ask for a summary of `part`, or for an update of `prior` with it.
+/// Ask for a summary of `part`, or for an update of `prior` with it. The request
+/// is made for the user of `agent`, on the hosts its requests may use.
 fn summary_request(
     model: &Model,
     prior: Option<&str>,
     part: Vec<Message>,
     max_output_tokens: u32,
+    agent: Option<&AgentLlmConfig>,
 ) -> CompletionRequest {
     let mut messages = Vec::with_capacity(part.len() + 3);
     messages.push(Message::system(match prior {
@@ -1009,8 +1011,9 @@ fn summary_request(
         modalities: vec![],
         audio_config: None,
         image_config: None,
-        user: None,
-        provider_preferences: None,
+        user: agent.and_then(|llm| llm.user.clone()),
+        provider_preferences: agent.and_then(|llm| llm.provider_preferences.clone()),
+        // The summary shares no prefix with the agent's requests to cache.
         session_id: None,
     }
 }
@@ -1983,7 +1986,15 @@ impl Conversation {
             request.tools = context.tools.clone();
             request
         } else {
-            CompletionRequest::new(model.clone(), messages)
+            let mut request = CompletionRequest::new(model.clone(), messages);
+
+            // Another model compacts, still for the same user and on the same hosts.
+            if let Some(CompactionContext { llm, .. }) = &self.compaction_context {
+                request.user = llm.user.clone();
+                request.provider_preferences = llm.provider_preferences.clone();
+            }
+
+            request
         };
         request.max_tokens = Some(RESPONSE_BUDGET_TOKENS);
         request
@@ -2138,6 +2149,7 @@ impl Conversation {
     /// Summarize `to_summarize` with as many requests as it takes to fit the
     /// model's `window`, each one updating the summary so far.
     async fn summarize_in_parts(
+        &self,
         provider: &dyn LlmProvider,
         model: &Model,
         to_summarize: &[&ConversationEntry],
@@ -2216,6 +2228,7 @@ impl Conversation {
 
         let count = parts.len();
         let mut usage = TokenUsage::default();
+        let agent = self.compaction_context.as_ref().map(|context| &context.llm);
         for (index, part) in parts.into_iter().enumerate() {
             tracing::info!(
                 model = %model,
@@ -2226,7 +2239,8 @@ impl Conversation {
                 max_output_tokens,
                 "Compaction: sending LLM request"
             );
-            let request = summary_request(model, summary.as_deref(), part, max_output_tokens);
+            let request =
+                summary_request(model, summary.as_deref(), part, max_output_tokens, agent);
             let (text, used) = match request_summary(provider, request).await {
                 Ok(Some(written)) => written,
                 failed if index == 0 => return failed,
@@ -2290,7 +2304,7 @@ impl Conversation {
         {
             Some(written) => Some(written),
             None => {
-                Self::summarize_in_parts(provider, model, &to_summarize, window, max_output_tokens)
+                self.summarize_in_parts(provider, model, &to_summarize, window, max_output_tokens)
                     .await?
             }
         };
@@ -2460,7 +2474,7 @@ impl Default for Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flashmind_types::Role;
+    use flashmind_types::{ProviderPreferences, Role};
 
     #[test]
     fn tool_images_follow_all_results_and_survive_session_serialization() {
@@ -3699,6 +3713,35 @@ mod tests {
             );
             assert!(provider.captured().lock().unwrap().is_empty());
             assert_eq!(conv.entries().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn a_summary_is_made_for_the_agents_user_on_its_hosts() {
+            let llm = AgentLlmConfig::new("ollama:agent".parse().unwrap())
+                .with_user("example-user")
+                .with_provider_preferences(ProviderPreferences {
+                    zdr: Some(true),
+                    ..Default::default()
+                });
+
+            // Also when another model writes it.
+            for model in [llm.model.clone(), "ollama:other".parse().unwrap()] {
+                let mut conv = Conversation::with_system("sys");
+                conv.add(ConversationEntry::user("a question"));
+                conv.set_compaction_context(&llm, vec![]);
+                let provider = MockProvider::replying("summary");
+                conv.compact_with_llm_keeping(&provider, &model, 0)
+                    .await
+                    .unwrap()
+                    .expect("a summary");
+
+                let captured = provider.captured();
+                let requests = captured.lock().unwrap();
+                assert_eq!(requests[0].model, model);
+                assert_eq!(requests[0].user, llm.user);
+                let preferences = requests[0].provider_preferences.as_ref().unwrap();
+                assert_eq!(preferences.zdr, Some(true));
+            }
         }
 
         #[tokio::test]

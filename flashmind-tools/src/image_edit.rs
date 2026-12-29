@@ -151,8 +151,8 @@ impl Tool for ImageEditTool {
                 modalities: vec![Modality::Image, Modality::Text],
                 audio_config: None,
                 image_config: Some(image_config),
-                user: None,
-                provider_preferences: None,
+                user: ctx.llm.and_then(|llm| llm.user.clone()),
+                provider_preferences: ctx.llm.and_then(|llm| llm.provider_preferences.clone()),
                 session_id: None,
             };
 
