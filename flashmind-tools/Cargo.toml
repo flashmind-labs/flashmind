@@ -75,6 +75,7 @@ regex = { workspace = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde"] }
 base64 = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 glob = { workspace = true }
 similar = "3"
 grep-regex = "0.1"

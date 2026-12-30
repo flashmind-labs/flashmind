@@ -62,7 +62,10 @@ impl LlmProvider for CaptureProvider {
             "generate_image",
             json!({
                 "model": request.model, "prompt": request.prompt, "size": request.size,
-                "quality": request.quality, "style": request.style, "n": request.n,
+                "aspect_ratio": request.aspect_ratio, "quality": request.quality,
+                "style": request.style, "n": request.n,
+                "reference_images": request.input_references,
+                "output_format": request.output_format,
             }),
         )
     }
@@ -72,7 +75,9 @@ impl LlmProvider for CaptureProvider {
             "edit_image",
             json!({
                 "model": request.model, "prompt": request.prompt, "size": request.resolution,
-                "aspect_ratio": request.aspect_ratio, "reference_images": request.images,
+                "aspect_ratio": request.aspect_ratio, "quality": request.quality,
+                "mask": request.mask, "output_format": request.output_format,
+                "reference_images": request.images,
             }),
         )
     }
@@ -126,8 +131,10 @@ fn providers(requests: &Arc<Requests>) -> flashmind_types::llm::ProviderRegistry
         [
             Provider::OpenAi,
             Provider::OpenRouter,
+            Provider::Ollama,
             Provider::Custom("google".into()),
             Provider::Custom("fal".into()),
+            Provider::Custom("venice".into()),
         ]
         .into_iter()
         .map(|provider| {
@@ -188,7 +195,9 @@ async fn generate_image_forwards_every_declared_parameter_and_rejects_extras() {
     );
     let args = json!({
         "model": "openrouter:selected", "prompt": "Paint a chair", "size": "1024x1024",
-        "quality": "hd", "style": "vivid", "n": 2,
+        "aspect_ratio": "16:9", "quality": "hd", "style": "vivid", "n": 2,
+        "reference_images": ["https://example.com/style.png"],
+        "output_format": "webp",
     });
     let mut body = args.clone();
     body["model"] = json!("selected");
@@ -212,24 +221,61 @@ async fn image_edit_forwards_every_declared_parameter_on_native_and_chat_paths()
         dir.path().into(),
         providers(&requests),
     );
-    for provider in ["openai", "google", "fal", "openrouter"] {
+    for provider in ["openai", "google", "fal", "openrouter", "venice", "ollama"] {
         let args = json!({
             "model": format!("{provider}:selected"), "prompt": "Paint it blue",
-            "size": "2K", "aspect_ratio": "16:9",
+            "size": "2K", "aspect_ratio": "16:9", "quality": "high",
+            "mask": "https://example.com/mask.png", "output_format": "png",
             "reference_images": ["https://example.com/reference.png"],
+            "edit_boxes": [],
         });
-        let mut body = args.clone();
-        body["model"] = json!("selected");
-        if provider == "openrouter" {
-            body["reference_images"] =
-                json!([{"type": "image_url", "url": "https://example.com/reference.png"}]);
-        }
-        assert_contract(&tool, args, &requests, json!({
-            "provider": provider, "operation": if provider == "openrouter" { "complete" } else { "edit_image" },
-            "body": body,
-        })).await;
+        let expected_body = if provider == "ollama" {
+            json!({
+                "model": "selected",
+                "prompt": "Paint it blue",
+                "reference_images": [{"type": "image_url", "url": "https://example.com/reference.png"}],
+                "aspect_ratio": "16:9",
+                "size": "2K",
+            })
+        } else {
+            json!({
+                "model": "selected",
+                "prompt": "Paint it blue",
+                "size": "2K",
+                "aspect_ratio": "16:9",
+                "quality": "high",
+                "mask": "https://example.com/mask.png",
+                "output_format": "png",
+                "reference_images": ["https://example.com/reference.png"],
+            })
+        };
+        assert_contract(
+            &tool,
+            args,
+            &requests,
+            json!({
+                "provider": provider,
+                "operation": if provider == "ollama" { "complete" } else { "edit_image" },
+                "body": expected_body,
+            }),
+        )
+        .await;
         requests.0.lock().unwrap().clear();
     }
+
+    let cancel = CancellationToken::new();
+    let bad_box = json!({
+        "model": "fal:selected",
+        "prompt": "Paint it blue",
+        "reference_images": ["https://example.com/reference.png"],
+        "edit_boxes": [{"ymin": 100, "xmin": 100, "ymax": 500, "xmax": 500, "extra": 1}],
+    });
+    let error = tool
+        .execute(ToolContext::new("contract", bad_box, None, &cancel))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("extra"), "{error:#}");
+    assert!(requests.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

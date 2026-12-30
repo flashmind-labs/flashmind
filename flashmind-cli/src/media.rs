@@ -14,9 +14,9 @@ use flashmind_llm::openrouter::{
     TimestampGranularity, TranscriptionOptions, TranscriptionResponse,
 };
 use flashmind_types::llm::{
-    AudioFormat, CompletionRequest, CompletionStream, FinishReason, FrameImage, ImageEditRequest,
-    ImageGenConfig, ImageGenRequest, ImageOutputFormat, LlmProvider, StreamEvent, SttRequest,
-    TtsRequest, VideoGenRequest, mime_from_extension,
+    AudioFormat, CompletionRequest, CompletionStream, EditBox, FinishReason, FrameImage,
+    ImageEditRequest, ImageGenConfig, ImageGenRequest, ImageOutputFormat, LlmProvider,
+    MAX_EDIT_BOXES, StreamEvent, SttRequest, TtsRequest, VideoGenRequest, mime_from_extension,
 };
 use flashmind_types::message::{ContentPart, Message};
 use flashmind_types::model::{Model, ReasoningLevel};
@@ -84,6 +84,9 @@ pub(crate) struct ImageGenArgs {
     /// Output format, when supported by the selected model.
     #[arg(long, value_parser = parse_name::<ImageOutputFormat>)]
     format: Option<ImageOutputFormat>,
+    /// Lock untouched pixels outside normalized 0..1000 ymin,xmin,ymax,xmax region(s) on the first image. Repeatable.
+    #[arg(long = "edit-box", value_name = "YMIN,XMIN,YMAX,XMAX")]
+    edit_boxes: Vec<EditBox>,
 }
 
 #[derive(Subcommand, Clone)]
@@ -118,6 +121,9 @@ pub(crate) struct ImageEditArgs {
     /// Output format, when supported by the selected model.
     #[arg(long, value_parser = parse_name::<ImageOutputFormat>)]
     format: Option<ImageOutputFormat>,
+    /// Lock untouched pixels outside normalized 0..1000 ymin,xmin,ymax,xmax region(s) on the first image. Repeatable.
+    #[arg(long = "edit-box", value_name = "YMIN,XMIN,YMAX,XMAX")]
+    edit_boxes: Vec<EditBox>,
 }
 
 #[derive(Args, Clone)]
@@ -283,6 +289,30 @@ fn image_url(value: &str) -> Result<String> {
     }
     ImageGenConfig::data_uri_from_path(Path::new(value))
         .with_context(|| format!("cannot read {value}"))
+}
+
+async fn load_image_bytes(value: &str) -> Result<Vec<u8>> {
+    if let Some(rest) = value.strip_prefix("data:") {
+        let (_, encoded) = rest
+            .split_once(";base64,")
+            .context("data URI image must be base64 encoded")?;
+        return STANDARD
+            .decode(encoded)
+            .context("invalid base64 data in image data URI");
+    }
+    if value.starts_with("http://") || value.starts_with("https://") {
+        let response = reqwest::get(value)
+            .await
+            .with_context(|| format!("cannot fetch {value}"))?
+            .error_for_status()
+            .with_context(|| format!("cannot fetch {value}"))?;
+        let bytes = response
+            .bytes()
+            .await
+            .with_context(|| format!("cannot read {value}"))?;
+        return Ok(bytes.to_vec());
+    }
+    fs::read(value).with_context(|| format!("cannot read {value}"))
 }
 
 fn video_url(value: &str) -> Result<String> {
@@ -525,6 +555,19 @@ pub(crate) async fn image_edit(
     {
         bail!("mask must be a PNG file or PNG data URL");
     }
+    if args.edit_boxes.len() > MAX_EDIT_BOXES {
+        bail!("at most {MAX_EDIT_BOXES} --edit-box regions are supported");
+    }
+    for (index, region) in args.edit_boxes.iter().enumerate() {
+        region.validate(index).map_err(anyhow::Error::msg)?;
+    }
+    let base_bytes = if args.edit_boxes.is_empty() {
+        None
+    } else {
+        Some(load_image_bytes(&args.image[0]).await?)
+    };
+    let requested_format = args.format;
+    let edit_boxes = args.edit_boxes;
     let request = ImageEditRequest {
         model: model.capability_name().to_owned(),
         prompt: input_text(args.prompt)?,
@@ -543,10 +586,42 @@ pub(crate) async fn image_edit(
         aspect_ratio: args.aspect_ratio,
         quality: args.quality,
         mask: args.mask.as_deref().map(image_url).transpose()?,
-        output_format: args.format,
+        output_format: requested_format,
     };
     let mut saver = Saver::new(args.output, "image");
-    drain(provider.edit_image(request), &mut saver, false).await?;
+    let stream = provider.edit_image(request);
+    let stream: CompletionStream = if let Some(base) = base_bytes {
+        Box::pin(async_stream::try_stream! {
+            tokio::pin!(stream);
+            while let Some(event) = stream.next().await {
+                match event? {
+                    StreamEvent::FileAttachment { filename, data, .. } => {
+                        let base_copy = base.clone();
+                        let boxes_copy = edit_boxes.clone();
+                        let (stitched, mime) = tokio::task::spawn_blocking(move || {
+                            flashmind_tools::image_edit::stitch_edit_boxes(
+                                &base_copy,
+                                &data,
+                                &boxes_copy,
+                                requested_format,
+                            )
+                        })
+                        .await
+                        .context("edit-box stitch task failed")??;
+                        yield StreamEvent::FileAttachment {
+                            filename,
+                            media_type: mime.to_owned(),
+                            data: stitched,
+                        };
+                    }
+                    other => yield other,
+                }
+            }
+        })
+    } else {
+        stream
+    };
+    drain(stream, &mut saver, false).await?;
     crate::credits::report(provider.as_ref()).await;
     Ok(())
 }
@@ -796,6 +871,35 @@ mod tests {
     fn keeps_remote_image_urls() {
         let url = "https://example.com/frame.png";
         assert_eq!(image_url(url).expect("URLs pass through"), url);
+    }
+
+    #[tokio::test]
+    async fn loads_base_image_bytes_and_parses_edit_boxes() {
+        let box_spec: EditBox = "120,250,640,800".parse().unwrap();
+        assert_eq!(
+            box_spec,
+            EditBox {
+                ymin: 120,
+                xmin: 250,
+                ymax: 640,
+                xmax: 800,
+            }
+        );
+        assert!("700,250,640,800".parse::<EditBox>().is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.png");
+        fs::write(&file, [1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            load_image_bytes(file.to_str().unwrap()).await.unwrap(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            load_image_bytes("data:image/png;base64,AQIDBA==")
+                .await
+                .unwrap(),
+            vec![1, 2, 3, 4]
+        );
     }
 
     #[test]

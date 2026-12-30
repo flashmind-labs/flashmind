@@ -69,10 +69,11 @@ pub use event::{
 pub use interaction_mode::InteractionMode;
 pub use llm::{
     AudioFormat, AudioInputFormat, AudioOutputConfig, CompletionRequest, CompletionResponse,
-    CompletionStream, FinishReason, FrameImage, ImageEditRequest, ImageGenConfig, ImageGenRequest,
-    ImageOutputFormat, LlmProvider, LongPromptPricing, Modality, ModelCapabilities, ModelCategory,
-    ModelInfo, ModelPricing, NativeCompaction, ProviderRegistry, StreamEvent, SttRequest,
-    TokenUsage, ToolDefinition, TtsRequest, VideoGenRequest, Voice, mime_from_extension,
+    CompletionStream, EDIT_BOX_SCALE, EditBox, FinishReason, FrameImage, ImageEditRequest,
+    ImageGenConfig, ImageGenRequest, ImageOutputFormat, LlmProvider, LongPromptPricing,
+    MAX_EDIT_BOXES, Modality, ModelCapabilities, ModelCategory, ModelInfo, ModelPricing,
+    NativeCompaction, ProviderRegistry, StreamEvent, SttRequest, TokenUsage, ToolDefinition,
+    TtsRequest, VideoGenRequest, Voice, mime_from_extension,
 };
 pub use message::{ContentPart, Message, Role, ToolCall, ToolResult};
 pub use model::{

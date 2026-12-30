@@ -818,7 +818,15 @@ pub fn mime_from_extension(path: &std::path::Path) -> &'static str {
 
 /// Image format requested from a provider.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, strum::Display, strum::EnumString,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    strum::Display,
+    strum::EnumString,
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -863,6 +871,82 @@ pub struct ImageGenRequest {
     pub input_references: Vec<String>,
     /// Requested output format, if supported by the provider.
     pub output_format: Option<ImageOutputFormat>,
+}
+
+/// Coordinate scale (`0..=1000`) for [`EditBox`] region bounds.
+pub const EDIT_BOX_SCALE: u16 = 1000;
+
+/// Maximum number of [`EditBox`] regions accepted in one edit call.
+pub const MAX_EDIT_BOXES: usize = 16;
+
+/// Normalized `0..=1000` `[ymin, xmin, ymax, xmax]` region box on a base image
+/// whose interior may change while pixels outside feathered bounds stay locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditBox {
+    /// Top edge (`0..=1000`, strictly less than `ymax`).
+    pub ymin: u16,
+    /// Left edge (`0..=1000`, strictly less than `xmax`).
+    pub xmin: u16,
+    /// Bottom edge (`0..=1000`, strictly greater than `ymin`).
+    pub ymax: u16,
+    /// Right edge (`0..=1000`, strictly greater than `xmin`).
+    pub xmax: u16,
+}
+
+impl EditBox {
+    /// Validates that coordinates lie within `0..=1000` and form a non-empty rectangle.
+    pub fn validate(self, index: usize) -> Result<(), String> {
+        if self.ymax > EDIT_BOX_SCALE || self.xmax > EDIT_BOX_SCALE {
+            return Err(format!(
+                "edit_boxes[{index}] coordinates must be between 0 and {EDIT_BOX_SCALE}."
+            ));
+        }
+
+        if self.ymin >= self.ymax || self.xmin >= self.xmax {
+            return Err(format!(
+                "edit_boxes[{index}] must have ymin < ymax and xmin < xmax."
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for EditBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[{}, {}, {}, {}]",
+            self.ymin, self.xmin, self.ymax, self.xmax
+        )
+    }
+}
+
+impl std::str::FromStr for EditBox {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+
+        if parts.len() != 4 {
+            return Err("expected ymin,xmin,ymax,xmax (four integers in 0..=1000)".to_owned());
+        }
+
+        let parse_coord = |part: &str, name: &str| -> Result<u16, String> {
+            part.parse::<u16>()
+                .map_err(|_| format!("invalid {name} '{part}': expected integer in 0..=1000"))
+        };
+        let region = Self {
+            ymin: parse_coord(parts[0], "ymin")?,
+            xmin: parse_coord(parts[1], "xmin")?,
+            ymax: parse_coord(parts[2], "ymax")?,
+            xmax: parse_coord(parts[3], "xmax")?,
+        };
+        region.validate(0)?;
+        Ok(region)
+    }
 }
 
 /// Parameters for editing one or more images.
@@ -1361,5 +1445,30 @@ mod tests {
     #[test]
     fn audio_format_default() {
         assert_eq!(AudioFormat::default().to_string(), "mp3");
+    }
+
+    #[test]
+    fn edit_box_and_image_output_format_validate_and_round_trip() {
+        let region: EditBox = "[100, 200, 800, 900]".parse().unwrap();
+        assert_eq!(region.to_string(), "[100, 200, 800, 900]");
+        assert_eq!(
+            serde_json::from_value::<EditBox>(serde_json::json!({
+                "ymin": 100, "xmin": 200, "ymax": 800, "xmax": 900
+            }))
+            .unwrap(),
+            region
+        );
+        assert!("100,200,1001,900".parse::<EditBox>().is_err());
+        assert!("500,200,500,900".parse::<EditBox>().is_err());
+        assert!(
+            serde_json::from_value::<EditBox>(serde_json::json!({
+                "ymin": 10, "xmin": 20, "ymax": 80, "xmax": 90, "extra": true
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::from_str::<ImageOutputFormat>(r#""webp""#).unwrap(),
+            ImageOutputFormat::Webp
+        );
     }
 }

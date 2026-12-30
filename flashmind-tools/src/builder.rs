@@ -410,16 +410,18 @@ impl ToolBuilder {
         {
             self = media::register_extra(self, ApiKey::read_env, output_dir.clone());
         }
-        self.registry.register(Arc::new(ImageEditTool::new(
-            image_model.clone(),
-            output_dir.clone(),
-            Arc::clone(&self.providers),
-        )));
-        self.registry.register(Arc::new(GenerateImageTool::new(
-            image_model,
-            output_dir.clone(),
-            Arc::clone(&self.providers),
-        )));
+        self.registry.register(Arc::new(
+            ImageEditTool::new(
+                image_model.clone(),
+                output_dir.clone(),
+                Arc::clone(&self.providers),
+            )
+            .with_protected(self.protected.clone()),
+        ));
+        self.registry.register(Arc::new(
+            GenerateImageTool::new(image_model, output_dir.clone(), Arc::clone(&self.providers))
+                .with_protected(self.protected.clone()),
+        ));
         self.registry.register(Arc::new(GenerateVideoTool::new(
             video_model,
             output_dir,

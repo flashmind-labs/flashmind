@@ -176,11 +176,10 @@ fn register_provider_tools(
         (fal(), "fal-ai/flux-2"),
         (venice(), "flux-3-1-image-fast"),
     ]) {
-        builder.registry.register(Arc::new(GenerateImageTool::new(
-            Some(default),
-            output_dir.to_path_buf(),
-            providers.clone(),
-        )));
+        builder.registry.register(Arc::new(
+            GenerateImageTool::new(Some(default), output_dir.to_path_buf(), providers.clone())
+                .with_protected(builder.protected.clone()),
+        ));
     }
     if let Some(default) = choose(&[
         (Provider::OpenRouter, "google/gemini-nano-banana-3"),
@@ -189,11 +188,10 @@ fn register_provider_tools(
         (fal(), "fal-ai/flux-2/edit"),
         (venice(), "flux-3-1-image-fast-edit"),
     ]) {
-        builder.registry.register(Arc::new(ImageEditTool::new(
-            Some(default),
-            output_dir.to_path_buf(),
-            providers.clone(),
-        )));
+        builder.registry.register(Arc::new(
+            ImageEditTool::new(Some(default), output_dir.to_path_buf(), providers.clone())
+                .with_protected(builder.protected.clone()),
+        ));
     }
     // The cheaper models of each service, because a video costs far more than an image.
     if let Some(default) = choose(&[
