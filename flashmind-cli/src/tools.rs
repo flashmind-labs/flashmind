@@ -295,7 +295,7 @@ fn is_hidden(skill: &flashmind_skills::Skill, hidden: &[String]) -> bool {
 }
 
 /// `description` on one line, cut at a word to [`SKILL_DESCRIPTION_CHARS`].
-fn short_description(description: &str) -> String {
+pub(crate) fn short_description(description: &str) -> String {
     let text = description.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.chars().count() <= SKILL_DESCRIPTION_CHARS {
         return text;

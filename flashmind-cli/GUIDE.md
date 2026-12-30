@@ -111,7 +111,8 @@ flsh resume
 The agent can use tools, including file editing and shell commands. Shell
 commands run without approval prompts unless you add
 [command rules](#limit-shell-commands). Use `--tools` with a comma-separated list
-to restrict the tools available. In a session, `/undo` removes the last exchange
+to restrict the tools available, also with `flsh resume`; `flsh tools` lists
+their names. In a session, `/undo` removes the last exchange
 from the conversation and puts your message back into the input, and `/retry`
 sends it again; neither undoes file changes.
 Use `flsh --help` and the interactive `/help` for more options.

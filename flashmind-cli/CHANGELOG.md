@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `flsh tools` lists the tools a session gets, MCP tools included.
+- `--tools` also works after a command, such as `flsh resume --tools read,exec`.
+
 ## 0.8.1 - 2026-12-29
 
 ### Changed

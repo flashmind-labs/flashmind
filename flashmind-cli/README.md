@@ -25,6 +25,8 @@ the setup flow or environment variables, and keep them out of source control.
 
 All available tools are enabled by default. Pass `--tools` with a
 comma-separated list to choose a subset, or `--tools all` for the full set.
+`flsh tools` lists the names. `flsh resume --tools read,exec` limits a resumed
+session.
 
 See the [flsh guide](GUIDE.md) for setup, commands, and examples.
 

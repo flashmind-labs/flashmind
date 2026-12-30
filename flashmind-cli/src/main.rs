@@ -70,7 +70,8 @@ use crate::paths::skill_flag_dirs;
 use crate::provider::{build_provider, fetch_pricing, resolve_model};
 use crate::setup::run_setup;
 use crate::tools::{
-    AlwaysOnSkills, ToolSetup, always_on_skills, build_tools, skill_index, skill_instructions,
+    AlwaysOnSkills, ToolSetup, always_on_skills, build_tools, short_description, skill_index,
+    skill_instructions,
 };
 use flashmind_tools::background::Jobs;
 
@@ -126,8 +127,8 @@ pub struct Cli {
     #[arg(long)]
     pub system: Option<String>,
 
-    /// Comma-separated tools to enable; use "all" for the full set
-    #[arg(short, long, value_delimiter = ',')]
+    /// Comma-separated tools to enable; use "all" for the full set. `flsh tools` lists them
+    #[arg(short, long, global = true, value_delimiter = ',')]
     pub tools: Option<Vec<String>>,
 
     /// Append every tool call to FILE as a JSON line before it runs
@@ -307,6 +308,8 @@ enum Command {
         #[arg(long, requires = "providers_for")]
         json: bool,
     },
+    /// List the tools a session gets, MCP tools included
+    Tools,
     /// List voices available from a provider
     Voices {
         /// Provider to query (custom providers are also accepted)
@@ -489,6 +492,10 @@ async fn main() -> Result<()> {
                 &config,
             )
             .await;
+        }
+        Some(Command::Tools) => {
+            let config = cli.apply_provider_overrides(load_config()?);
+            return list_tools(&cli, &config).await;
         }
         Some(Command::Voices { ref provider }) => {
             let config = cli.apply_provider_overrides(load_config()?);
@@ -700,6 +707,21 @@ async fn main() -> Result<()> {
         .await?;
     }
 
+    Ok(())
+}
+
+/// Print each tool a new session gets, with what it does.
+async fn list_tools(cli: &Cli, config: &Config) -> Result<()> {
+    let model = resolve_model(cli, config)?;
+    let startup = start_session(cli, config, &model, &std::env::current_dir()?, true).await?;
+    for failure in &startup.mcp_failures {
+        eprintln!("{failure}");
+    }
+    startup.tool_sync.shutdown().await;
+    let mut stdout = io::stdout().lock();
+    for (name, description) in startup.agent.tools().list_with_descriptions() {
+        writeln!(stdout, "{name}\t{}", short_description(description))?;
+    }
     Ok(())
 }
 
@@ -1667,7 +1689,13 @@ mod cli_tests {
         }
         let all = Cli::try_parse_from(["flsh", "--tools", "all"]).unwrap();
         assert_eq!(all.tools.unwrap(), ["all"]);
-        let selected = Cli::try_parse_from(["flsh", "--tools", "read,exec"]).unwrap();
-        assert_eq!(selected.tools.unwrap(), ["read", "exec"]);
+        for args in [
+            vec!["flsh", "--tools", "read,exec"],
+            vec!["flsh", "--tools", "read,exec", "resume"],
+            vec!["flsh", "resume", "--tools", "read,exec", "example-session"],
+        ] {
+            let selected = Cli::try_parse_from(args).unwrap();
+            assert_eq!(selected.tools.unwrap(), ["read", "exec"]);
+        }
     }
 }

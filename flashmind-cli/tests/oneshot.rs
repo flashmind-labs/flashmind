@@ -145,3 +145,45 @@ url = "http://user:example-password@127.0.0.1:9/example-path?key=example-query"
     assert!(said.contains("OAuth"), "{said}");
     assert!(!said.contains("example-"), "{said}");
 }
+
+#[test]
+fn the_tools_command_lists_the_tools_a_session_gets() {
+    let home = tempfile::tempdir().unwrap();
+    let server = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../flashmind-tools/src/mcp/test_server.py"
+    );
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[[mcp_servers]]\nname = 'fixture'\ncommand = 'python3'\nargs = ['{server}']\n\
+             [[mcp_servers]]\nname = 'broken'\ncommand = '/nonexistent/mcp-server'\n"
+        ),
+    )
+    .unwrap();
+    let list = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_flsh"))
+            .args(["-m", "ollama:example"])
+            .args(args)
+            .current_dir(home.path())
+            .env("FLASHMIND_HOME", home.path())
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("MCP server 'broken'"), "{stderr}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        stdout
+            .lines()
+            .map(|line| line.split_once('\t').unwrap().0.to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let all = list(&["tools"]);
+    for name in ["exec", "read", "mcp__fixture__start_agent"] {
+        assert!(all.iter().any(|tool| tool == name), "{name}: {all:?}");
+    }
+    assert!(all.is_sorted(), "{all:?}");
+    assert_eq!(list(&["--tools", "read", "tools"]), ["read"]);
+}
