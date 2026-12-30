@@ -19,12 +19,7 @@ use flashmind_types::model::Model;
 use flashmind_types::tool::{CommandAllowList, ToolRegistry};
 #[cfg(feature = "subagent")]
 use flashmind_types::{AgentLlmConfig, LlmProvider};
-#[cfg(any(
-    feature = "http",
-    feature = "subagent",
-    feature = "skills",
-    feature = "js"
-))]
+#[cfg(any(feature = "http", feature = "subagent", feature = "js"))]
 use tokio::sync::RwLock;
 
 #[cfg(feature = "subagent")]
@@ -53,7 +48,6 @@ use crate::grep::GrepTool;
 use crate::http::HttpRequestTool;
 use crate::image_edit::ImageEditTool;
 use crate::image_gen::GenerateImageTool;
-use crate::image_read::ImageReadTool;
 #[cfg(feature = "js")]
 use crate::js::JsTool;
 use crate::json_query::JsonQueryTool;
@@ -106,7 +100,7 @@ pub struct ToolBuilder {
     registry: ToolRegistry,
     providers: ProviderRegistry,
     /// Keeps tools that read or send a local file away from protected ones.
-    /// [`Self::core`] sets the host's own guard, for the tools added after it.
+    /// [`Self::attach`] sets the host's own guard, for the tools added after it.
     protected: Arc<ProtectedPaths>,
     offline: bool,
     #[cfg(feature = "mcp")]
@@ -170,10 +164,26 @@ impl ToolBuilder {
         self
     }
 
-    /// Register the minimal core tool set: `read_lines`, `glob`, `grep`,
-    /// `str_replace`, `str_replace_regex`, `attach`.
-    pub fn core(mut self, ocr_model: Option<Model>, protected: &Arc<ProtectedPaths>) -> Self {
+    /// Register `attach`, which gives the model a local file. `ocr_model`
+    /// describes images to a model that cannot see them.
+    ///
+    /// Tools added later that read or send local files refuse what
+    /// `protected` protects.
+    pub fn attach(mut self, ocr_model: Option<Model>, protected: &Arc<ProtectedPaths>) -> Self {
         self.protected = protected.clone();
+        self.registry.register(Arc::new(AttachTool {
+            protected: protected.clone(),
+            providers: Arc::clone(&self.providers),
+            ocr_model,
+        }));
+        self.registry.alias("image_read", "attach");
+        self
+    }
+
+    /// Register the minimal core tool set: `read_lines`, `glob`, `grep`,
+    /// `str_replace`, `str_replace_regex`, and [`attach`](Self::attach).
+    pub fn core(mut self, ocr_model: Option<Model>, protected: &Arc<ProtectedPaths>) -> Self {
+        self = self.attach(ocr_model, protected);
         self.registry.register(Arc::new(ReadLinesTool {
             protected: protected.clone(),
         }));
@@ -189,14 +199,6 @@ impl ToolBuilder {
         self.registry.register(Arc::new(StrReplaceRegexTool {
             protected: protected.clone(),
         }));
-        self.registry.register(Arc::new(AttachTool {
-            protected: protected.clone(),
-            image_reader: ImageReadTool {
-                providers: Arc::clone(&self.providers),
-                ocr_model,
-            },
-        }));
-        self.registry.alias("image_read", "attach");
         self
     }
 
@@ -365,43 +367,6 @@ impl ToolBuilder {
         self.registry.register(Arc::new(ListModelsTool {
             providers: Arc::clone(&self.providers),
         }));
-        self
-    }
-
-    /// Register skill tools: `skill_list`, `skill_load`, `skill_run`,
-    /// `skill_install`, and `skill_save`.
-    ///
-    /// `provider` is a shared [`flashmind_skills::DiskSkillProvider`] (wrapped
-    /// in a `RwLock`) that has already discovered skills from `search_dirs`.
-    /// `runner` executes commands inside a skill's directory with secret
-    /// redaction.  The read-only tools coerce to `dyn SkillProvider` internally.
-    #[cfg(feature = "skills")]
-    pub fn skills(
-        mut self,
-        provider: Arc<RwLock<flashmind_skills::DiskSkillProvider>>,
-        runner: Arc<flashmind_skills::SkillRunner>,
-    ) -> Self {
-        let dyn_provider: Arc<RwLock<dyn flashmind_skills::SkillProvider>> =
-            Arc::clone(&provider) as Arc<RwLock<dyn flashmind_skills::SkillProvider>>;
-        self.registry
-            .register(Arc::new(flashmind_skills::SkillListTool {
-                provider: Arc::clone(&dyn_provider),
-            }));
-        self.registry
-            .register(Arc::new(flashmind_skills::SkillLoadTool {
-                provider: Arc::clone(&dyn_provider),
-            }));
-        self.registry
-            .register(Arc::new(flashmind_skills::SkillRunTool {
-                provider: dyn_provider,
-                runner: Arc::clone(&runner),
-            }));
-        self.registry
-            .register(Arc::new(flashmind_skills::SkillInstallTool {
-                provider: Arc::clone(&provider),
-            }));
-        self.registry
-            .register(Arc::new(flashmind_skills::SkillSaveTool { provider }));
         self
     }
 
@@ -640,128 +605,13 @@ impl ToolBuilder {
         feature = "google-contacts"
     ))]
     fn google_register_services(mut self, config: &GoogleConfig, readonly: bool) -> Self {
-        use crate::google::client::GoogleClient;
-
-        #[cfg(feature = "gmail")]
-        {
-            use crate::google::gmail::{self, tools::*};
-            match GoogleClient::new(config.clone(), gmail::BASE_URL, gmail::scope(readonly)) {
-                Ok(c) => {
-                    let client = Arc::new(c);
-                    self.registry.register(Arc::new(GmailSearchThreadsTool {
-                        client: client.clone(),
-                    }));
-                    self.registry.register(Arc::new(GmailGetThreadTool {
-                        client: client.clone(),
-                    }));
-                    self.registry.register(Arc::new(GmailListDraftsTool {
-                        client: client.clone(),
-                    }));
-                    self.registry.register(Arc::new(GmailListLabelsTool {
-                        client: client.clone(),
-                    }));
-                    if !readonly {
-                        self.registry.register(Arc::new(GmailSendTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GmailCreateDraftTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GmailCreateLabelTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GmailLabelMessageTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GmailUnlabelMessageTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GmailLabelThreadTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GmailUnlabelThreadTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GmailBatchModifyTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GmailBatchDeleteTool {
-                            client: client.clone(),
-                        }));
-                    }
+        match crate::google::service_tools(config, readonly) {
+            Ok(tools) => {
+                for tool in tools {
+                    self.registry.register(tool);
                 }
-                Err(e) => tracing::warn!("skipping Gmail tools: {e:#}"),
             }
-        }
-
-        #[cfg(feature = "google-calendar")]
-        {
-            use crate::google::calendar::{self, tools::*};
-            match GoogleClient::new(
-                config.clone(),
-                calendar::BASE_URL,
-                calendar::scope(readonly),
-            ) {
-                Ok(c) => {
-                    let client = Arc::new(c);
-                    self.registry.register(Arc::new(GcalListCalendarsTool {
-                        client: client.clone(),
-                    }));
-                    self.registry.register(Arc::new(GcalListEventsTool {
-                        client: client.clone(),
-                    }));
-                    self.registry.register(Arc::new(GcalGetEventTool {
-                        client: client.clone(),
-                    }));
-                    if !readonly {
-                        self.registry.register(Arc::new(GcalCreateEventTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GcalUpdateEventTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GcalDeleteEventTool {
-                            client: client.clone(),
-                        }));
-                    }
-                }
-                Err(e) => tracing::warn!("skipping Google Calendar tools: {e:#}"),
-            }
-        }
-
-        #[cfg(feature = "google-contacts")]
-        {
-            use crate::google::contacts::{self, tools::*};
-            match GoogleClient::new(
-                config.clone(),
-                contacts::BASE_URL,
-                contacts::scope(readonly),
-            ) {
-                Ok(c) => {
-                    let client = Arc::new(c);
-                    self.registry.register(Arc::new(GcontactsListTool {
-                        client: client.clone(),
-                    }));
-                    self.registry.register(Arc::new(GcontactsSearchTool {
-                        client: client.clone(),
-                    }));
-                    self.registry.register(Arc::new(GcontactsGetTool {
-                        client: client.clone(),
-                    }));
-                    if !readonly {
-                        self.registry.register(Arc::new(GcontactsCreateTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GcontactsUpdateTool {
-                            client: client.clone(),
-                        }));
-                        self.registry.register(Arc::new(GcontactsDeleteTool {
-                            client: client.clone(),
-                        }));
-                    }
-                }
-                Err(e) => tracing::warn!("skipping Google Contacts tools: {e:#}"),
-            }
+            Err(e) => tracing::warn!("skipping Google tools: {e:#}"),
         }
 
         self
@@ -809,74 +659,13 @@ impl ToolBuilder {
 
     #[cfg(feature = "outlook")]
     fn outlook_register_services(mut self, config: OutlookConfig, readonly: bool) -> Self {
-        use crate::outlook::calendar::tools::*;
-        use crate::outlook::contacts::tools::*;
-        use crate::outlook::mail::tools::*;
-
-        let client =
-            match crate::outlook::OutlookClient::new(config, crate::outlook::scopes(readonly)) {
-                Ok(c) => Arc::new(c),
-                Err(e) => {
-                    tracing::warn!("skipping Outlook tools: {e:#}");
-                    return self;
+        match crate::outlook::tools::service_tools(config, readonly) {
+            Ok(tools) => {
+                for tool in tools {
+                    self.registry.register(tool);
                 }
-            };
-
-        // Mail (read)
-        self.registry.register(Arc::new(OutlookListMessagesTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(OutlookGetMessageTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(OutlookListFoldersTool {
-            client: client.clone(),
-        }));
-
-        // Calendar (read)
-        self.registry.register(Arc::new(OutlookListEventsTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(OutlookGetEventTool {
-            client: client.clone(),
-        }));
-
-        // Contacts (read)
-        self.registry.register(Arc::new(OutlookListContactsTool {
-            client: client.clone(),
-        }));
-        self.registry.register(Arc::new(OutlookGetContactTool {
-            client: client.clone(),
-        }));
-
-        if !readonly {
-            self.registry.register(Arc::new(OutlookSendMailTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(OutlookCreateDraftTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(OutlookBatchUpdateTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(OutlookBatchMoveTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(OutlookBatchDeleteTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(OutlookCreateEventTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(OutlookUpdateEventTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(OutlookDeleteEventTool {
-                client: client.clone(),
-            }));
-            self.registry.register(Arc::new(OutlookCreateContactTool {
-                client: client.clone(),
-            }));
+            }
+            Err(e) => tracing::warn!("skipping Outlook tools: {e:#}"),
         }
 
         self
@@ -1551,9 +1340,10 @@ impl ToolBuilder {
 
     /// mcp_add, mcp_remove, mcp_list, mcp_auth.
     ///
-    /// Registers MCP management tools. After calling `.build()`, the caller
-    /// should run `mcp_registry().load_saved().await` and drain pending ops
-    /// to register wrapper tools for cached MCP server tools.
+    /// Registers MCP management tools, and `mcp` and `mcp_search` to use the
+    /// servers' tools. [`build_with_sync`](Self::build_with_sync) loads the
+    /// saved servers; after [`build`](Self::build), the caller should run
+    /// `load_saved` on the registry.
     #[cfg(feature = "mcp")]
     pub fn mcp(
         self,
@@ -1622,9 +1412,8 @@ impl ToolBuilder {
     /// Consume the builder and return both the tool registry and a
     /// [`ToolSync`] handle for ongoing dynamic tool sync.
     ///
-    /// If MCP was configured via `.mcp()`, loads saved MCP
-    /// configs and registers their wrapper tools. Also drains any pending
-    /// tools from auth flows (Google, Outlook).
+    /// If MCP was configured via `.mcp()`, loads saved MCP configs. Also
+    /// drains any pending tools from auth flows (Google, Outlook).
     pub async fn build_with_sync(self) -> (ToolRegistry, ToolSync) {
         #[cfg(feature = "mcp")]
         let mcp_registry = {

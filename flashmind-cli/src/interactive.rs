@@ -57,7 +57,7 @@ use crate::terminal_title::TerminalTitle;
 use crate::tools::AlwaysOnSkills;
 use flashmind_types::SessionUsage;
 
-use crate::usage::{ModelPriceSummary, UsageSummary, context_pct};
+use crate::usage::{ModelPriceSummary, UsageSummary, context_pct, event_usage};
 
 /// Show the newest page of the saved transcript, and let the screen read
 /// older ones as it is scrolled back.
@@ -533,10 +533,10 @@ pub async fn run_oneshot(
     let mut usage = SessionUsage::default();
     let model = agent.llm().model.clone();
     let mut render = |event: AgentEvent| -> Result<()> {
-        if let Some(request_usage) = event_usage(&event) {
+        if let Some((request_model, request_usage)) = event_usage(&event, &model) {
             // Only the run's own model has a known price here. A request on
             // another model counts what its provider billed.
-            if event_model(&event, &model) == &model {
+            if request_model == &model {
                 usage.add(request_usage, pricing);
             } else {
                 usage.add(request_usage, &ModelPricing::default());
@@ -1275,13 +1275,10 @@ pub async fn run_interactive(
                 }
             }
             for event in agent.drain_background_events() {
-                if let Some(request_usage) = event_usage(&event) {
+                if let Some((model, request_usage)) = event_usage(&event, &active.model) {
                     let pricing =
                         event_pricing(&event, &active.model, &active.pricing, &model_completion);
-                    store.record_request(
-                        &session_key,
-                        RequestUsage::new(event_model(&event, &active.model), request_usage),
-                    );
+                    store.record_request(&session_key, RequestUsage::new(model, request_usage));
                     accrue_cost(repl, &mut usage, &pricing, request_usage.clone());
                 }
                 repl.emit_event(&event)?;
@@ -2374,17 +2371,16 @@ async fn stream_accounted_events(
         });
         let cancelled = repl
             .stream_events_with(cancel, part, |repl, event| {
-                if let Some(usage) = event_usage(event) {
+                if let Some((model, usage)) = event_usage(event, &accounting.active.model) {
                     let pricing = event_pricing(
                         event,
                         &accounting.active.model,
                         &accounting.active.pricing,
                         accounting.catalog,
                     );
-                    accounting.store.record_request(
-                        accounting.session_key,
-                        RequestUsage::new(event_model(event, &accounting.active.model), usage),
-                    );
+                    accounting
+                        .store
+                        .record_request(accounting.session_key, RequestUsage::new(model, usage));
                     accrue_cost(repl, accounting.total, &pricing, usage.clone());
                 }
             })
@@ -2414,26 +2410,6 @@ async fn save_accounted_usage(
         last_usage.as_ref(),
     );
     run_checkpoint(repl, cancel, persist).await
-}
-
-fn event_usage(event: &AgentEvent) -> Option<&TokenUsage> {
-    match event {
-        AgentEvent::Usage(usage) | AgentEvent::CompactionUsage { usage, .. } => Some(usage),
-        AgentEvent::SpawnedEvent { event, .. } => event_usage(event),
-        _ => None,
-    }
-}
-
-/// The model that made the request `event` reports: a delegated agent's or
-/// the compaction model when it says, otherwise `parent`.
-fn event_model<'a>(event: &'a AgentEvent, parent: &'a Model) -> &'a Model {
-    match event {
-        AgentEvent::SpawnedEvent { model, event, .. } => {
-            event_model(event, model.as_ref().unwrap_or(parent))
-        }
-        AgentEvent::CompactionUsage { model, .. } => model,
-        _ => parent,
-    }
 }
 
 fn event_pricing(
@@ -3235,9 +3211,10 @@ mod tests {
         let parent: Model = "openrouter:example/parent".parse().unwrap();
         let child: Model = "openrouter:example/child".parse().unwrap();
         let usage = TokenUsage::default();
+        let requested = |event: &AgentEvent| event_usage(event, &parent).map(|(m, _)| m.clone());
         assert_eq!(
-            event_model(&AgentEvent::Usage(usage.clone()), &parent),
-            &parent
+            requested(&AgentEvent::Usage(usage.clone())),
+            Some(parent.clone())
         );
         let spawned = AgentEvent::SpawnedEvent {
             id: "worker".into(),
@@ -3245,12 +3222,12 @@ mod tests {
             model: Some(child.clone()),
             event: Box::new(AgentEvent::Usage(usage.clone())),
         };
-        assert_eq!(event_model(&spawned, &parent), &child);
+        assert_eq!(requested(&spawned), Some(child.clone()));
         let compaction = AgentEvent::CompactionUsage {
             model: child.clone(),
             usage,
         };
-        assert_eq!(event_model(&compaction, &parent), &child);
+        assert_eq!(requested(&compaction), Some(child));
     }
 
     #[tokio::test]
@@ -3304,13 +3281,14 @@ mod tests {
             },
             AgentEvent::Done("Done.".into()),
         ];
+        let model: Model = "openrouter:example/parent".parse().unwrap();
         let mut repl = Repl::new(Default::default());
         let mut total = SessionUsage {
             total_cost: Decimal::ONE,
             ..Default::default()
         };
         for event in events {
-            if let Some(usage) = event_usage(&event) {
+            if let Some((_, usage)) = event_usage(&event, &model) {
                 accrue_cost(&mut repl, &mut total, &pricing, usage.clone());
             }
         }

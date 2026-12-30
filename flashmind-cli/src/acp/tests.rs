@@ -20,7 +20,6 @@ use flashmind_core::Agent;
 use flashmind_tools::attach::AttachTool;
 use flashmind_tools::background::BackgroundExecTool;
 use flashmind_tools::bash::BashTool;
-use flashmind_tools::image_read::ImageReadTool;
 use flashmind_tools::protected::ProtectedPaths;
 use flashmind_types::tool::{Tool, ToolContext, ToolRegistry, ToolResult};
 use flashmind_types::{
@@ -314,10 +313,8 @@ impl Opener for Scripted {
         let mut tools = ToolRegistry::default();
         tools.register(Arc::new(AttachTool {
             protected: Arc::new(ProtectedPaths::new(cwd)),
-            image_reader: ImageReadTool {
-                providers: Arc::default(),
-                ocr_model: None,
-            },
+            providers: Arc::default(),
+            ocr_model: None,
         }));
         let protected = Arc::new(ProtectedPaths::new(cwd));
         let exec = BackgroundExecTool::new(Arc::new(BashTool {

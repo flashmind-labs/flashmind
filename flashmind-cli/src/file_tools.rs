@@ -128,20 +128,6 @@ pub fn register_file_tools(
     protected: &Arc<ProtectedPaths>,
     lsp: Option<Arc<LspManager>>,
 ) {
-    for name in [
-        "file_read",
-        "file_write",
-        "read_lines",
-        "glob",
-        "grep",
-        "str_replace",
-        "str_replace_regex",
-        "str_diff",
-        "file_delete",
-        "file_list",
-    ] {
-        registry.remove(name);
-    }
     let tracker = Arc::new(FileReadTracker::default());
     registry.register(Arc::new(ReadTool {
         protected: protected.clone(),
@@ -1201,7 +1187,7 @@ mod tests {
         fn new() -> Self {
             let dir = tempdir().unwrap();
             let protected = Arc::new(ProtectedPaths::new(dir.path()));
-            let mut registry = ToolBuilder::new().file_ops(None, &protected).build();
+            let mut registry = ToolBuilder::new().attach(None, &protected).build();
             register_file_tools(&mut registry, &protected, None);
             Self { dir, registry }
         }

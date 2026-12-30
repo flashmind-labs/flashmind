@@ -25,7 +25,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 - `flashmind-cli`: the `flsh` binary
 - `flashmind`: public facade
 
-Other crates provide prompts, scheduling, skills, and local network helpers.
+Other crates provide prompts, scheduling, and skills.
 
 ## Conventions
 

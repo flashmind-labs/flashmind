@@ -7,6 +7,15 @@
 - `flsh tools` lists the tools a session gets, MCP tools included.
 - `--tools` also works after a command, such as `flsh resume --tools read,exec`.
 
+### Changed
+
+- `/model` suggestions with the same date are in the order of their names.
+
+### Fixed
+
+- `/autocompact` no longer breaks a `config.toml` that spells its setting the
+  other way (`enable` or `enabled`).
+
 ## 0.8.1 - 2026-12-29
 
 ### Changed

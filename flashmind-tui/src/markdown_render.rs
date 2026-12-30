@@ -6,7 +6,7 @@
 //! - Error/warning indicators (bright foreground colors)
 //! - Tables via comfy-table with box-drawing characters
 //! - Code blocks with simple syntax highlighting
-//! - Respects terminal width for wrapping
+//! - Prose stays on logical lines; only tables and rules use the width
 
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, ContentArrangement, Table};
@@ -20,50 +20,22 @@ use crate::markdown::{
     DocBlock, InlineToken, latex_to_unicode, maybe_latex, parse_document, tokenize_inline,
 };
 
-const DEFAULT_WIDTH: u16 = 80;
-
 const MAX_TABLE_WIDTH: u16 = 120;
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-/// Render markdown text to ANSI-formatted terminal output.
-pub fn render_terminal(text: &str) -> String {
-    let (width, _) = ratatui::crossterm::terminal::size().unwrap_or((DEFAULT_WIDTH, 0));
-    render_terminal_at_width(text, width)
-}
-
-fn render_terminal_at_width(text: &str, width: u16) -> String {
-    render_document(text, width, false)
-}
-
-fn render_document(text: &str, width: u16, reflow: bool) -> String {
+fn render_document(text: &str, width: u16) -> String {
     let blocks = parse_document(text).blocks;
 
     let mut out = String::with_capacity(text.len() * 2);
     for block in blocks.iter() {
-        render_block(&mut out, block, width, reflow);
+        render_block(&mut out, block, width);
     }
 
     out
 }
 
-/// Render markdown text directly to ratatui [`Line`]s.
-pub fn render_to_lines(text: &str) -> Vec<Line<'static>> {
-    let (width, _) = ratatui::crossterm::terminal::size().unwrap_or((DEFAULT_WIDTH, 0));
-    render_to_lines_at_width(text, width)
-}
-
-/// Render markdown for the available content column.
-pub fn render_to_lines_at_width(text: &str, width: u16) -> Vec<Line<'static>> {
-    let ansi = render_terminal_at_width(text, width.max(1));
-    ansi_to_lines(ansi)
-}
-
 /// Keep prose as logical lines so the transcript can wrap at the current width.
 pub(crate) fn render_reflowable_lines(text: &str, width: u16) -> Vec<Line<'static>> {
-    ansi_to_lines(render_document(text, width.max(1), true))
+    ansi_to_lines(render_document(text, width.max(1)))
 }
 
 fn ansi_to_lines(ansi: String) -> Vec<Line<'static>> {
@@ -111,166 +83,14 @@ fn strip_ansi(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// ANSI-aware text helpers
-// ---------------------------------------------------------------------------
-
-fn visible_width(s: &str) -> usize {
-    use unicode_width::UnicodeWidthChar;
-
-    let mut width = 0;
-    let mut in_escape = false;
-
-    for c in s.chars() {
-        if c == '\x1b' {
-            in_escape = true;
-        } else if in_escape {
-            if c == 'm' {
-                in_escape = false;
-            }
-        } else {
-            width += c.width().unwrap_or(0);
-        }
-    }
-
-    width
-}
-
-fn wrap_text(text: &str, width: usize) -> String {
-    if width == 0 {
-        return text.to_string();
-    }
-
-    let mut result = String::new();
-    let mut current_line = String::new();
-    let mut current_width = 0usize;
-
-    let mut words: Vec<String> = Vec::new();
-    let mut current_word = String::new();
-    let mut in_escape = false;
-    let mut escape_buffer = String::new();
-
-    for c in text.chars() {
-        if c == '\x1b' {
-            in_escape = true;
-            escape_buffer.push(c);
-        } else if in_escape {
-            escape_buffer.push(c);
-            if c == 'm' {
-                in_escape = false;
-                current_word.push_str(&escape_buffer);
-                escape_buffer.clear();
-            }
-        } else if c == '\n' {
-            if !current_word.is_empty() {
-                words.push(std::mem::take(&mut current_word));
-            }
-            words.push("\n".to_string());
-        } else if c.is_whitespace() {
-            if !current_word.is_empty() {
-                words.push(std::mem::take(&mut current_word));
-            }
-            words.push(c.to_string());
-        } else {
-            current_word.push(c);
-        }
-    }
-    if !current_word.is_empty() {
-        words.push(current_word);
-    }
-
-    let mut active_style = String::new();
-
-    for word in words {
-        if word == "\n" {
-            if !active_style.is_empty() {
-                current_line.push_str("\x1b[0m");
-            }
-            result.push_str(&current_line);
-            result.push('\n');
-            current_line.clear();
-            current_width = 0;
-
-            if !active_style.is_empty() {
-                current_line.push_str(&active_style);
-            }
-            continue;
-        }
-
-        let word_width = visible_width(&word);
-
-        let needs_space = current_width > 0
-            && !word.chars().all(|c| c.is_whitespace())
-            && !current_line.ends_with(char::is_whitespace);
-        let space_cost = if needs_space { 1 } else { 0 };
-
-        if current_width + space_cost + word_width > width && current_width > 0 {
-            if !active_style.is_empty() {
-                current_line.push_str("\x1b[0m");
-            }
-            result.push_str(&current_line);
-            result.push('\n');
-            current_line.clear();
-
-            if !active_style.is_empty() {
-                current_line.push_str(&active_style);
-            }
-
-            current_line.push_str(&word);
-            current_width = word_width;
-        } else {
-            if needs_space {
-                current_line.push(' ');
-                current_width += 1;
-            }
-            current_line.push_str(&word);
-            current_width += word_width;
-        }
-
-        for escape in extract_ansi_sequences(&word) {
-            if escape == "\x1b[0m" {
-                active_style.clear();
-            } else {
-                active_style = escape;
-            }
-        }
-    }
-
-    result.push_str(&current_line);
-    result
-}
-
-fn extract_ansi_sequences(s: &str) -> Vec<String> {
-    let mut sequences = Vec::new();
-    let mut in_escape = false;
-    let mut escape = String::new();
-
-    for c in s.chars() {
-        if c == '\x1b' {
-            in_escape = true;
-            escape.push(c);
-        } else if in_escape {
-            escape.push(c);
-            if c == 'm' {
-                in_escape = false;
-                sequences.push(std::mem::take(&mut escape));
-            }
-        }
-    }
-
-    sequences
-}
-
-// ---------------------------------------------------------------------------
 // Block rendering
 // ---------------------------------------------------------------------------
 
-fn render_block(out: &mut String, block: &DocBlock, width: u16, reflow: bool) {
-    let prose_width = if reflow { 0 } else { width as usize };
+fn render_block(out: &mut String, block: &DocBlock, width: u16) {
     match block {
         DocBlock::Paragraph(text) => {
             let joined = text.replace('\n', " ");
-            let wrapped = wrap_text(&render_inline(&joined), prose_width);
-            out.push_str(&wrapped);
+            out.push_str(&render_inline(&joined));
             out.push_str("\n\n");
         }
 
@@ -294,20 +114,14 @@ fn render_block(out: &mut String, block: &DocBlock, width: u16, reflow: bool) {
 
         DocBlock::BulletList(items) => {
             for item in items {
-                push_list_item(out, "- ", "  ", item, prose_width);
+                push_list_item(out, "- ", "  ", item);
             }
             out.push('\n');
         }
 
         DocBlock::OrderedList(start, items) => {
             for (i, item) in items.iter().enumerate() {
-                push_list_item(
-                    out,
-                    &format!("{:>2}. ", start + i),
-                    "    ",
-                    item,
-                    prose_width,
-                );
+                push_list_item(out, &format!("{:>2}. ", start + i), "    ", item);
             }
             out.push('\n');
         }
@@ -315,15 +129,10 @@ fn render_block(out: &mut String, block: &DocBlock, width: u16, reflow: bool) {
         DocBlock::Blockquote(text) => {
             let style = Style::new().fg(Color::Fixed(8)).italic();
             let gutter = Style::new().fg(Color::Fixed(8));
-            let available = prose_width.saturating_sub(2).max(1);
             for line in text.split('\n') {
-                let rendered = render_inline_with_style(line, style);
-                let wrapped = wrap_text(&rendered, if reflow { 0 } else { available });
-                for row in wrapped.split('\n') {
-                    out.push_str(&gutter.paint("│ ").to_string());
-                    out.push_str(row);
-                    out.push('\n');
-                }
+                out.push_str(&gutter.paint("│ ").to_string());
+                out.push_str(&render_inline_with_style(line, style));
+                out.push('\n');
             }
         }
 
@@ -336,9 +145,8 @@ fn render_block(out: &mut String, block: &DocBlock, width: u16, reflow: bool) {
     }
 }
 
-fn push_list_item(out: &mut String, marker: &str, indent: &str, item: &str, width: usize) {
-    let wrapped = wrap_text(&render_inline(item), width.saturating_sub(indent.len()));
-    for (i, line) in wrapped.split('\n').enumerate() {
+fn push_list_item(out: &mut String, marker: &str, indent: &str, item: &str) {
+    for (i, line) in render_inline(item).split('\n').enumerate() {
         out.push_str(if i == 0 { marker } else { indent });
         out.push_str(line);
         out.push('\n');
@@ -706,20 +514,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_quotes_wrap_with_a_gutter_on_every_row() {
-        let rendered = render_terminal_at_width(
-            "> A quoted paragraph with `code` and more text that wraps across rows.",
-            24,
-        );
-        let plain = strip_ansi(&rendered);
-        assert!(plain.lines().count() > 1);
-        for row in plain.lines() {
-            assert!(row.starts_with("│ "), "{row:?}");
-            assert!(visible_width(row) <= 24, "{row:?}");
-        }
-    }
-
-    #[test]
     fn streamed_quotes_keep_gutters_inside_the_reply_indent() {
         use crate::event_render::{EventRenderer, reply_lines};
         use flashmind_types::AgentEvent;
@@ -791,7 +585,7 @@ mod tests {
                 "{style:?} uses a low-contrast ANSI color"
             );
         }
-        assert!(!render_terminal("[docs](https://example.com)").contains("\x1b[34"));
+        assert!(!render_document("[docs](https://example.com)", 80).contains("\x1b[34"));
     }
 
     #[test]
@@ -804,13 +598,13 @@ mod tests {
     #[test]
     fn test_parse_document_integration() {
         let md = "**bold** and *italic*";
-        let rendered = render_terminal(md);
+        let rendered = render_document(md, 80);
         assert!(!rendered.is_empty());
     }
 
     #[test]
     fn test_link_preserves_text_and_url() {
-        let rendered = render_terminal("[file](file.pdf)");
+        let rendered = render_document("[file](file.pdf)", 80);
         let plain = strip_ansi(&rendered);
 
         assert!(
@@ -827,7 +621,7 @@ mod tests {
 
     #[test]
     fn test_link_hides_url_when_same_as_text() {
-        let rendered = render_terminal("[report.pdf](report.pdf)");
+        let rendered = render_document("[report.pdf](report.pdf)", 80);
         let plain = strip_ansi(&rendered);
 
         assert!(
@@ -895,7 +689,7 @@ mod tests {
     #[test]
     fn test_block_spacing() {
         let md = "## Heading\n\nA paragraph.\n\n- Item one\n- Item two\n\n```\ncode\n```\n\nAnother paragraph.\n";
-        let rendered = render_terminal(md);
+        let rendered = render_document(md, 80);
 
         let plain = strip_ansi(&rendered);
 
@@ -939,7 +733,7 @@ mod tests {
     #[test]
     fn test_bold_rendering() {
         let md = "**Exchanges WITH record_event:**\n\n- item one\n- item two\n";
-        let rendered = render_terminal(md);
+        let rendered = render_document(md, 80);
         assert!(
             rendered.contains("\x1b[1m"),
             "Expected bold ANSI code in: {:?}",
@@ -961,7 +755,7 @@ mod tests {
     #[test]
     fn test_bold_in_numbered_list() {
         let md = "1. **src/file.rs:14** - Unused import\n2. **src/other.rs:100** - Dead code\n";
-        let rendered = render_terminal(md);
+        let rendered = render_document(md, 80);
         assert!(
             rendered.contains("\x1b[1m"),
             "Expected bold ANSI in numbered list: {:?}",
@@ -979,7 +773,7 @@ mod tests {
             ("**styled words** and normal text", Modifier::BOLD),
             ("~~styled words~~ and normal text", Modifier::CROSSED_OUT),
         ] {
-            let lines = render_to_lines(md);
+            let lines = render_reflowable_lines(md, 80);
             let span = lines
                 .iter()
                 .flat_map(|line| &line.spans)
@@ -992,7 +786,7 @@ mod tests {
     #[test]
     fn test_render_to_lines() {
         let md = "**bold** and `code`";
-        let lines = render_to_lines(md);
+        let lines = render_reflowable_lines(md, 80);
         assert!(!lines.is_empty());
     }
 }

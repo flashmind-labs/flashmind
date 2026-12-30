@@ -242,10 +242,6 @@ impl Tool for RedisQueryTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Command cancelled"));
-        }
-
         let args: RedisQueryArgs = ctx.parse_args(self.name())?;
         let tokens = parse_command(&args.command);
 
@@ -328,10 +324,6 @@ impl Tool for RedisInfoTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Command cancelled"));
-        }
-
         let args: RedisInfoArgs = ctx.parse_args(self.name())?;
 
         let mut cmd = redis::cmd("INFO");
@@ -583,20 +575,5 @@ mod tests {
         let result = tool.execute(ctx).await.unwrap();
         assert!(!result.is_success());
         assert!(result.output().contains("Empty command"));
-    }
-
-    #[tokio::test]
-    async fn test_cancelled_returns_failure() {
-        let tool = RedisQueryTool {
-            url: "redis://localhost:6379".to_string(),
-            readonly: false,
-        };
-        let cancel = tokio_util::sync::CancellationToken::new();
-        cancel.cancel();
-        let ctx = ToolContext::new("id", json!({"command": "GET foo"}), None, &cancel);
-
-        let result = tool.execute(ctx).await.unwrap();
-        assert!(!result.is_success());
-        assert!(result.output().contains("cancelled"));
     }
 }

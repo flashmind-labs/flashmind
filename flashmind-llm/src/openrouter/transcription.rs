@@ -51,10 +51,11 @@ impl OpenRouterProvider {
         request: SttRequest,
         options: TranscriptionOptions,
     ) -> Result<TranscriptionResponse> {
-        let req = self.app.apply(
+        let req = super::attribute(
             self.client
                 .post(self.audio_url("transcriptions"))
                 .bearer_auth(&self.api_key),
+            &self.app_name,
         );
         transcribe(req, request, options).await
     }

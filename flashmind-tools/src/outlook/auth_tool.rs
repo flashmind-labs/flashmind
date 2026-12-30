@@ -122,78 +122,8 @@ impl Tool for OutlookAuthTool {
 
 impl OutlookAuthTool {
     fn register_service_tools(&self) -> Result<()> {
-        use super::OutlookClient;
-        use super::calendar::tools::*;
-        use super::contacts::tools::*;
-        use super::mail::tools::*;
-
-        let readonly = self.readonly;
-        let client = Arc::new(OutlookClient::new(
-            self.config.clone(),
-            super::scopes(readonly),
-        )?);
-
-        let mut tools: Vec<Arc<dyn Tool>> = vec![
-            Arc::new(OutlookListMessagesTool {
-                client: client.clone(),
-            }),
-            Arc::new(OutlookGetMessageTool {
-                client: client.clone(),
-            }),
-            Arc::new(OutlookListFoldersTool {
-                client: client.clone(),
-            }),
-            Arc::new(OutlookListEventsTool {
-                client: client.clone(),
-            }),
-            Arc::new(OutlookGetEventTool {
-                client: client.clone(),
-            }),
-            Arc::new(OutlookListContactsTool {
-                client: client.clone(),
-            }),
-            Arc::new(OutlookGetContactTool {
-                client: client.clone(),
-            }),
-        ];
-
-        if !readonly {
-            // Mail (write)
-            tools.push(Arc::new(OutlookSendMailTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(OutlookCreateDraftTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(OutlookBatchUpdateTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(OutlookBatchMoveTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(OutlookBatchDeleteTool {
-                client: client.clone(),
-            }));
-
-            // Calendar (write)
-            tools.push(Arc::new(OutlookCreateEventTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(OutlookUpdateEventTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(OutlookDeleteEventTool {
-                client: client.clone(),
-            }));
-
-            // Contacts (write)
-            tools.push(Arc::new(OutlookCreateContactTool {
-                client: client.clone(),
-            }));
-        }
-
-        let mut pending = self.pending_tools.lock().unwrap();
-        pending.extend(tools);
+        let tools = super::tools::service_tools(self.config.clone(), self.readonly)?;
+        self.pending_tools.lock().unwrap().extend(tools);
         Ok(())
     }
 }
@@ -202,7 +132,7 @@ impl OutlookAuthTool {
 mod tests {
     use super::*;
     use crate::ToolBuilder;
-    use crate::oauth::test_support::{auth_url_of, save_expired};
+    use crate::oauth::test_support::{MockService, NEW_TOKEN, auth_url_of, names_after_sign_in};
     use crate::tests::execute_tool;
     use std::path::Path;
 
@@ -259,27 +189,26 @@ mod tests {
         assert!(error.to_string().contains("without a code"), "{error}");
     }
 
-    #[test]
-    fn a_new_sign_in_replaces_every_tool() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config(&save_expired(dir.path(), Some("refresh")));
+    #[tokio::test]
+    async fn a_sign_in_registers_the_tools_of_a_new_start() {
         for readonly in [true, false] {
-            let builder = match readonly {
+            let dir = tempfile::tempdir().unwrap();
+            let service = MockService::start("new", [NEW_TOKEN]).await;
+            service.replace_token_url();
+            let config = config(&dir.path().join("token.json"));
+            let builder = || match readonly {
                 true => ToolBuilder::new().outlook_readonly(config.clone()),
                 false => ToolBuilder::new().outlook(config.clone()),
             };
-            let mut names = builder.tool_names();
-            let tool = auth_tool(config.clone(), readonly);
-            tool.register_service_tools().unwrap();
-            let mut replaced: Vec<String> =
-                std::mem::take(&mut *tool.pending_tools.lock().unwrap())
-                    .iter()
-                    .map(|tool| tool.name().to_string())
-                    .collect();
-            replaced.push("outlook_auth".into());
-            names.sort();
-            replaced.sort();
-            assert_eq!(names, replaced);
+            let (after, at_start) = names_after_sign_in(builder, "outlook_auth").await;
+            assert_eq!(after, at_start);
+            for name in [
+                "outlook_batch_update",
+                "outlook_batch_move",
+                "outlook_batch_delete",
+            ] {
+                assert_eq!(after.iter().any(|tool| tool == name), !readonly, "{name}");
+            }
         }
     }
 }

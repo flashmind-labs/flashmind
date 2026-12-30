@@ -24,7 +24,8 @@ pub const MAX_RETRIES: u32 = 30;
 const RETRY_INTERVAL_MS: u64 = 2000;
 const RETRY_BUDGET_SECS: u64 = 120;
 
-fn tls_config() -> rustls::ClientConfig {
+/// TLS settings with the bundled root certificates and an explicit provider.
+pub fn tls_config() -> rustls::ClientConfig {
     let root_store =
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // The aws-lc-rs default provider has cipher suites and key exchange

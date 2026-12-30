@@ -116,10 +116,6 @@ impl Tool for DockerListContainersTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
-
         let args: ListContainersArgs = parse_args(self.name(), ctx.args)?;
         let all = args.all.unwrap_or(true);
 
@@ -229,10 +225,6 @@ impl Tool for DockerInspectContainerTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
-
         let args: InspectContainerArgs = parse_args(self.name(), ctx.args)?;
 
         let info = self
@@ -366,10 +358,6 @@ impl Tool for DockerContainerLogsTool {
         let cancel = ctx.cancel_token().clone();
         let call_id = ctx.tool_call_id;
 
-        if cancel.is_cancelled() {
-            bail!("cancelled");
-        }
-
         let args: ContainerLogsArgs = parse_args(self.name(), ctx.args)?;
         let tail = args.tail.unwrap_or(100);
 
@@ -460,10 +448,6 @@ impl Tool for DockerListImagesTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
-
         let args: ListImagesArgs = parse_args(self.name(), ctx.args)?;
         let all = args.all.unwrap_or(false);
 
@@ -573,10 +557,6 @@ impl Tool for DockerContainerExecTool {
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let cancel = ctx.cancel_token().clone();
         let call_id = ctx.tool_call_id;
-
-        if cancel.is_cancelled() {
-            bail!("cancelled");
-        }
 
         let args: ContainerExecArgs = parse_args(self.name(), ctx.args)?;
         let cmd = args.command.into_vec();
@@ -712,10 +692,6 @@ impl Tool for DockerCreateContainerTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
-
         let args: CreateContainerArgs = parse_args(self.name(), ctx.args)?;
         let should_start = args.start.unwrap_or(true);
 
@@ -840,10 +816,6 @@ impl Tool for DockerStopContainerTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
-
         let args: StopContainerArgs = parse_args(self.name(), ctx.args)?;
 
         self.client
@@ -918,10 +890,6 @@ impl Tool for DockerRemoveContainerTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
-
         let args: RemoveContainerArgs = parse_args(self.name(), ctx.args)?;
 
         self.client
@@ -990,10 +958,6 @@ impl Tool for DockerPullImageTool {
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         let cancel = ctx.cancel_token().clone();
         let call_id = ctx.tool_call_id;
-
-        if cancel.is_cancelled() {
-            bail!("cancelled");
-        }
 
         let args: PullImageArgs = parse_args(self.name(), ctx.args)?;
 

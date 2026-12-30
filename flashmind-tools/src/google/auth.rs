@@ -12,7 +12,8 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Deserialize;
 use tracing::debug;
 
-use crate::oauth::{CachedToken, TokenResponse};
+use crate::oauth::CachedToken;
+use crate::oauth::client_token::request_token;
 use crate::utils::http_client;
 
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -92,21 +93,14 @@ pub async fn exchange_code(creds: &OAuthClientCredentials, code: &str) -> Result
 
     let token_uri = creds.token_uri.as_deref().unwrap_or(TOKEN_URL);
 
-    let resp: TokenResponse = http_client()
-        .post(token_uri)
-        .form(&[
-            ("code", code),
-            ("client_id", &creds.client_id),
-            ("client_secret", &creds.client_secret),
-            ("redirect_uri", redirect),
-            ("grant_type", "authorization_code"),
-        ])
-        .send()
-        .await?
-        .error_for_status()
-        .context("token exchange failed")?
-        .json()
-        .await?;
+    let request = http_client().post(token_uri).form(&[
+        ("code", code),
+        ("client_id", &creds.client_id),
+        ("client_secret", &creds.client_secret),
+        ("redirect_uri", redirect),
+        ("grant_type", "authorization_code"),
+    ]);
+    let resp = request_token(request, "token exchange failed").await?;
 
     Ok(resp.into())
 }
@@ -115,25 +109,18 @@ pub async fn exchange_code(creds: &OAuthClientCredentials, code: &str) -> Result
 pub async fn refresh_token(creds: &OAuthClientCredentials, refresh: &str) -> Result<CachedToken> {
     let token_uri = creds.token_uri.as_deref().unwrap_or(TOKEN_URL);
 
-    let resp: TokenResponse = http_client()
-        .post(token_uri)
-        .form(&[
-            ("client_id", creds.client_id.as_str()),
-            ("client_secret", creds.client_secret.as_str()),
-            ("refresh_token", refresh),
-            ("grant_type", "refresh_token"),
-        ])
-        .send()
-        .await?
-        .error_for_status()
-        .context("token refresh failed")?
-        .json()
-        .await?;
+    let request = http_client().post(token_uri).form(&[
+        ("client_id", creds.client_id.as_str()),
+        ("client_secret", creds.client_secret.as_str()),
+        ("refresh_token", refresh),
+        ("grant_type", "refresh_token"),
+    ]);
+    let resp = request_token(request, "token refresh failed").await?;
 
     let mut token: CachedToken = resp.into();
-    if token.refresh_token.is_none() {
-        token.refresh_token = Some(refresh.to_string());
-    }
+    token
+        .refresh_token
+        .get_or_insert_with(|| refresh.to_string());
     Ok(token)
 }
 
@@ -172,18 +159,11 @@ pub async fn service_account_token(
 
     let token_uri = key.token_uri.as_deref().unwrap_or(TOKEN_URL);
 
-    let resp: TokenResponse = http_client()
-        .post(token_uri)
-        .form(&[
-            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-            ("assertion", &jwt),
-        ])
-        .send()
-        .await?
-        .error_for_status()
-        .context("service account token exchange failed")?
-        .json()
-        .await?;
+    let request = http_client().post(token_uri).form(&[
+        ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+        ("assertion", &jwt),
+    ]);
+    let resp = request_token(request, "service account token exchange failed").await?;
 
     let expires_in = resp.expires_in.unwrap_or(3600);
     debug!("acquired service account token, expires in {expires_in}s");

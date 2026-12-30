@@ -54,3 +54,42 @@ pub struct MessagingConfig {
     /// SMTP configuration for email.
     pub smtp: Option<SmtpConfig>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flashmind_types::ToolCall;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn a_cancelled_call_does_not_send() {
+        let config = MessagingConfig {
+            twilio: Some(TwilioConfig {
+                account_sid: "AC_test".into(),
+                auth_token: "tok".into(),
+                from_number: "+15550001111".into(),
+            }),
+            smtp: Some(SmtpConfig {
+                host: "smtp.example.com".into(),
+                port: 587,
+                username: "user@example.com".into(),
+                password: "password".into(),
+                from_address: "user@example.com".into(),
+            }),
+        };
+        let tools = crate::ToolBuilder::new().messaging(config).build();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(tools.list().len(), 5);
+        for name in tools.list() {
+            let call = ToolCall {
+                id: "call".into(),
+                name: name.to_string(),
+                arguments: serde_json::json!({}),
+            };
+            // A call that starts fails on its missing arguments instead.
+            let result = tools.execute(&call, None, &cancelled).await;
+            assert_eq!(result.output(), format!("Tool '{name}' cancelled"));
+        }
+    }
+}

@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use anyhow::bail;
 use flashmind_types::Tool;
 use flashmind_types::tool::{ToolContext, ToolResult, parse_args};
 
@@ -66,9 +65,6 @@ impl Tool for CloudflareListZonesTool {
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
         crate::utils::validate_tool_args(&ctx.args, &self.parameters())?;
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
         let zones: Vec<Zone> = self.client.get("zones?per_page=50").await?;
 
         let mut out = String::new();
@@ -132,9 +128,6 @@ impl Tool for CloudflareListDnsRecordsTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
         let args: ListDnsRecordsArgs = parse_args(self.name(), ctx.args)?;
 
         let path = format!("zones/{}/dns_records?per_page=100", args.zone_id);
@@ -210,9 +203,6 @@ impl Tool for CloudflareGetDnsRecordTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
         let args: GetDnsRecordArgs = parse_args(self.name(), ctx.args)?;
 
         let path = format!("zones/{}/dns_records/{}", args.zone_id, args.record_id);
@@ -279,9 +269,6 @@ impl Tool for CloudflareListWorkerRoutesTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
         let args: ListWorkerRoutesArgs = parse_args(self.name(), ctx.args)?;
 
         let path = format!("zones/{}/workers/routes", args.zone_id);
@@ -375,9 +362,6 @@ impl Tool for CloudflareCreateDnsRecordTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
         let args: CreateDnsRecordArgs = parse_args(self.name(), ctx.args)?;
 
         let mut payload = json!({
@@ -483,9 +467,6 @@ impl Tool for CloudflareUpdateDnsRecordTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
         let args: UpdateDnsRecordArgs = parse_args(self.name(), ctx.args)?;
 
         let mut payload = json!({
@@ -564,9 +545,6 @@ impl Tool for CloudflareDeleteDnsRecordTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
         let args: DeleteDnsRecordArgs = parse_args(self.name(), ctx.args)?;
 
         let path = format!("zones/{}/dns_records/{}", args.zone_id, args.record_id);
@@ -649,9 +627,6 @@ impl Tool for CloudflarePurgeCacheTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            bail!("cancelled");
-        }
         let args: PurgeCacheArgs = parse_args(self.name(), ctx.args)?;
         args.validate()?;
 

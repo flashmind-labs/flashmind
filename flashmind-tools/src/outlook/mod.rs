@@ -8,18 +8,18 @@ pub mod auth_tool;
 pub mod calendar;
 pub mod contacts;
 pub mod mail;
+pub(crate) mod tools;
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::Mutex as AsyncMutex;
-use tracing::{debug, warn};
 
 use serde::Deserialize;
 
-use crate::oauth::{self, CachedToken};
+use crate::oauth::CachedToken;
+use crate::oauth::client_token::ClientToken;
 use crate::utils::http_client;
 
 // ---------------------------------------------------------------------------
@@ -101,9 +101,9 @@ pub(crate) fn scopes(readonly: bool) -> &'static [&'static str] {
 /// Handles token acquisition, caching, refresh, and automatic retry on 401.
 pub struct OutlookClient {
     http: Client,
+    base_url: &'static str,
     credentials: auth::OutlookCredentials,
-    token_path: PathBuf,
-    token: AsyncMutex<Option<CachedToken>>,
+    token: ClientToken,
 }
 
 impl OutlookClient {
@@ -112,55 +112,33 @@ impl OutlookClient {
         // Store the scopes needed for token refresh
         let credentials = config.credentials.with_default_scopes(scopes);
 
-        let cached = oauth::load_token(&config.token_path).context("loading cached token")?;
-
         Ok(Self {
             http: http_client(),
+            base_url: BASE_URL,
             credentials,
-            token_path: config.token_path,
-            token: AsyncMutex::new(cached),
+            token: ClientToken::load(Some(config.token_path)).context("loading cached token")?,
         })
     }
 
-    #[allow(
-        clippy::await_holding_invalid_type,
-        reason = "callers share one refresh"
-    )]
-    async fn access_token(&self) -> Result<String> {
-        let mut guard = self.token.lock().await;
-        if let Some(tok) = guard.as_ref()
-            && !tok.is_expired()
-        {
-            return Ok(tok.access_token.clone());
-        }
-
-        if let Some(existing) = guard.as_ref() {
-            if let Some(refresh) = &existing.refresh_token {
-                debug!("refreshing Outlook OAuth token");
-                let refreshed = auth::refresh_token(&self.credentials, refresh)
-                    .await
-                    .context(
-                        "could not renew the Outlook sign-in; if this happens again, \
-                         sign in again with the outlook_auth tool",
-                    )?;
-
-                oauth::save_token(&self.token_path, &refreshed)
-                    .unwrap_or_else(|e| warn!("failed to persist token: {e}"));
-
-                let access = refreshed.access_token.clone();
-                *guard = Some(refreshed);
-                return Ok(access);
-            }
+    async fn new_token(&self, last: Option<CachedToken>) -> Result<CachedToken> {
+        let Some(last) = last else {
+            bail!(
+                "No cached Outlook token found. Run the authorization flow first \
+                 using the outlook_auth tool."
+            );
+        };
+        let Some(refresh) = last.refresh_token else {
             bail!(
                 "OAuth token expired and no refresh token available. \
                  Sign in again with the outlook_auth tool."
             );
-        }
-
-        bail!(
-            "No cached Outlook token found. Run the authorization flow first \
-             using the outlook_auth tool."
-        );
+        };
+        auth::refresh_token(&self.credentials, &refresh)
+            .await
+            .context(
+                "could not renew the Outlook sign-in; if this happens again, \
+                 sign in again with the outlook_auth tool",
+            )
     }
 
     /// Send an authenticated GET request and deserialize the JSON response.
@@ -212,7 +190,7 @@ impl OutlookClient {
         let resp = self
             .send(
                 reqwest::Method::DELETE,
-                &format!("{BASE_URL}/{path}"),
+                &format!("{}/{path}", self.base_url),
                 None::<&()>,
             )
             .await?;
@@ -227,21 +205,16 @@ impl OutlookClient {
         url: &str,
         body: Option<&B>,
     ) -> Result<Response> {
-        let build = |token: String| {
-            let req = self.http.request(method.clone(), url).bearer_auth(token);
+        let build_request = || {
+            let req = self.http.request(method.clone(), url);
             match body {
                 Some(body) => req.json(body),
                 None => req,
             }
         };
-
-        let resp = build(self.access_token().await?).send().await?;
-        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
-            return Ok(resp);
-        }
-        debug!("got 401, forcing token refresh and retrying");
-        *self.token.lock().await = None;
-        Ok(build(self.access_token().await?).send().await?)
+        self.token
+            .send(build_request, |last| self.new_token(last))
+            .await
     }
 
     /// Return `resp` on success, or an error with its status and body.
@@ -261,7 +234,7 @@ impl OutlookClient {
         body: Option<&B>,
     ) -> Result<T> {
         let resp = self
-            .send(method, &format!("{BASE_URL}/{path}"), body)
+            .send(method, &format!("{}/{path}", self.base_url), body)
             .await?;
         let text = Self::check(resp).await?.text().await?;
         serde_json::from_str(&text).context("parsing Graph API response")
@@ -280,9 +253,65 @@ impl OutlookClient {
         };
         Self {
             http: http_client(),
+            base_url: BASE_URL,
             credentials,
-            token_path: "/dev/null".into(),
-            token: AsyncMutex::new(None),
+            token: ClientToken::load(None).unwrap(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oauth::test_support::{
+        EXCHANGE_REPLIES, MockService, check_code_exchange, check_refused_token, check_saved_token,
+    };
+    use std::path::Path;
+
+    fn credentials() -> auth::OutlookCredentials {
+        serde_json::from_value(serde_json::json!({"client_id": "id"})).unwrap()
+    }
+
+    fn connect(path: &Path, service: &MockService) -> impl AsyncFn() -> Result<()> + use<> {
+        service.replace_token_url();
+        let config = OutlookConfig {
+            credentials: credentials(),
+            token_path: path.into(),
+        };
+        let mut client = OutlookClient::new(config, scopes(false)).unwrap();
+        client.base_url = service.url.clone().leak();
+        async move || {
+            let reply: serde_json::Value = client.post("path", &"payload").await?;
+            assert_eq!(reply, serde_json::json!({}));
+            Ok(())
+        }
+    }
+
+    /// The refresh names no scope: the new token keeps those of the sign-in.
+    #[tokio::test]
+    async fn a_saved_token_is_sent_and_renewed() {
+        let refresh_body = "client_id=id&refresh_token=refresh&grant_type=refresh_token";
+        check_saved_token(connect, refresh_body).await;
+    }
+
+    #[tokio::test]
+    async fn a_code_is_exchanged_for_a_token() {
+        let service = MockService::start("new", EXCHANGE_REPLIES).await;
+        service.replace_token_url();
+        let credentials = credentials().with_default_scopes(&["offline_access"]);
+        check_code_exchange(
+            &service,
+            || auth::exchange_code(&credentials, "code", "verifier"),
+            "client_id=id&code=code&code_verifier=verifier\
+             &redirect_uri=http%3A%2F%2Flocalhost&grant_type=authorization_code\
+             &scope=offline_access",
+            "Outlook token exchange failed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_does_not_stop_the_client() {
+        check_refused_token(connect).await;
     }
 }

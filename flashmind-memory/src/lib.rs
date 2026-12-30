@@ -51,8 +51,6 @@ pub mod error;
 pub(crate) mod http;
 #[cfg(feature = "postgres")]
 mod pg;
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
-pub mod provider;
 #[cfg(feature = "sqlite")]
 pub mod schema;
 #[cfg(any(feature = "sqlite", feature = "postgres"))]

@@ -13,10 +13,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Response};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::Mutex as AsyncMutex;
-use tracing::{debug, warn};
 
-use crate::oauth::{self, CachedToken};
+use crate::oauth::CachedToken;
+use crate::oauth::client_token::ClientToken;
 use crate::utils::http_client;
 
 const BASE_URL: &str = "https://api.github.com";
@@ -46,69 +45,45 @@ pub struct GitHubConfig {
 /// Handles token acquisition, caching, and automatic retry on 401.
 pub struct GitHubClient {
     http: Client,
-    config: GitHubConfig,
-    token: AsyncMutex<Option<CachedToken>>,
+    base_url: &'static str,
+    credentials: auth::GitHubCredentials,
+    token: ClientToken,
 }
 
 impl GitHubClient {
     /// Create a new client with the given config and cached token (if any).
     pub fn new(config: GitHubConfig) -> Result<Self> {
-        let cached = oauth::load_token(&config.token_path).context("loading cached token")?;
-
         Ok(Self {
             http: http_client(),
-            config,
-            token: AsyncMutex::new(cached),
+            base_url: BASE_URL,
+            credentials: config.credentials,
+            token: ClientToken::load(Some(config.token_path)).context("loading cached token")?,
         })
     }
 
-    #[allow(
-        clippy::await_holding_invalid_type,
-        reason = "callers share one refresh"
-    )]
-    async fn access_token(&self) -> Result<String> {
-        let mut guard = self.token.lock().await;
-        if let Some(tok) = guard.as_ref()
-            && !tok.is_expired()
-        {
-            return Ok(tok.access_token.clone());
-        }
-
-        if let Some(existing) = guard.as_ref() {
-            // GitHub tokens typically don't expire; only refresh if we have a refresh_token
-            if let Some(refresh) = &existing.refresh_token {
-                debug!("refreshing GitHub OAuth token");
-                let mut refreshed = auth::refresh_token(&self.config.credentials, refresh)
-                    .await
-                    .context(
-                        "could not renew the GitHub sign-in; if this happens again, \
-                         sign in again with the github_auth tool",
-                    )?;
-                if refreshed.refresh_token.is_none() {
-                    refreshed.refresh_token = existing.refresh_token.clone();
-                }
-
-                oauth::save_token(&self.config.token_path, &refreshed)
-                    .unwrap_or_else(|e| warn!("failed to persist token: {e}"));
-
-                let access = refreshed.access_token.clone();
-                *guard = Some(refreshed);
-                return Ok(access);
-            }
-
+    async fn new_token(&self, last: Option<CachedToken>) -> Result<CachedToken> {
+        let Some(last) = last else {
+            bail!(
+                "No cached GitHub token found. Run the authorization flow first:\n\
+                 1. Visit: {}\n\
+                 2. Authorize and copy the code\n\
+                 3. Use the github_auth tool to exchange the code for a token",
+                auth::auth_url(&self.credentials)
+            );
+        };
+        // GitHub tokens typically don't expire, and then have no refresh token.
+        let Some(refresh) = last.refresh_token else {
             bail!(
                 "GitHub token expired and no refresh token available. \
                  Sign in again with the github_auth tool."
             );
-        }
-
-        bail!(
-            "No cached GitHub token found. Run the authorization flow first:\n\
-             1. Visit: {}\n\
-             2. Authorize and copy the code\n\
-             3. Use the github_auth tool to exchange the code for a token",
-            auth::auth_url(&self.config.credentials)
-        );
+        };
+        auth::refresh_token(&self.credentials, &refresh)
+            .await
+            .context(
+                "could not renew the GitHub sign-in; if this happens again, \
+                 sign in again with the github_auth tool",
+            )
     }
 
     /// Send an authenticated GET request and deserialize the JSON response.
@@ -142,26 +117,20 @@ impl GitHubClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<Response> {
-        let url = format!("{BASE_URL}/{path}");
-        let build = |token: String| {
+        let url = format!("{}/{path}", self.base_url);
+        let build_request = || {
             let req = self
                 .http
                 .request(method.clone(), &url)
-                .bearer_auth(token)
                 .header("Accept", "application/vnd.github+json");
             match body {
                 Some(body) => req.json(body),
                 None => req,
             }
         };
-
-        let resp = build(self.access_token().await?).send().await?;
-        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
-            return Ok(resp);
-        }
-        debug!("got 401, forcing token refresh and retrying");
-        *self.token.lock().await = None;
-        Ok(build(self.access_token().await?).send().await?)
+        self.token
+            .send(build_request, |last| self.new_token(last))
+            .await
     }
 
     /// Return `resp` on success, or an error with its status and body.
@@ -196,11 +165,91 @@ impl GitHubClient {
         };
         Self {
             http: http_client(),
-            config: GitHubConfig {
-                credentials,
-                token_path: "/dev/null".into(),
-            },
-            token: AsyncMutex::new(None),
+            base_url: BASE_URL,
+            credentials,
+            token: ClientToken::load(None).unwrap(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oauth::test_support::{
+        EXCHANGE_REPLIES, MockService, NEW_TOKEN, check_code_exchange, check_refused_token,
+        check_saved_token, save_test_token,
+    };
+    use std::path::Path;
+
+    fn credentials() -> auth::GitHubCredentials {
+        auth::GitHubCredentials {
+            client_id: "id".into(),
+            client_secret: "secret".into(),
+            redirect_uri: "http://localhost".into(),
+        }
+    }
+
+    fn connect(path: &Path, service: &MockService) -> impl AsyncFn() -> Result<()> + use<> {
+        service.replace_token_url();
+        let config = GitHubConfig {
+            credentials: credentials(),
+            token_path: path.into(),
+        };
+        let mut client = GitHubClient::new(config).unwrap();
+        client.base_url = service.url.clone().leak();
+        async move || {
+            let reply: serde_json::Value = client.post("path", &"payload").await?;
+            assert_eq!(reply, serde_json::json!({}));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_token_is_sent_and_renewed() {
+        let refresh_body =
+            "client_id=id&client_secret=secret&grant_type=refresh_token&refresh_token=refresh";
+        check_saved_token(connect, refresh_body).await;
+    }
+
+    #[tokio::test]
+    async fn a_code_is_exchanged_for_a_token() {
+        let service = MockService::start("new", EXCHANGE_REPLIES).await;
+        service.replace_token_url();
+        check_code_exchange(
+            &service,
+            async || auth::exchange_code(&credentials(), "code").await,
+            "client_id=id&client_secret=secret&code=code&redirect_uri=http%3A%2F%2Flocalhost",
+            "GitHub token exchange failed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_does_not_stop_the_client() {
+        check_refused_token(connect).await;
+    }
+
+    #[tokio::test]
+    async fn a_token_without_a_lifetime_is_kept_for_years() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token.json");
+        save_test_token(&path, Some("refresh"), 0);
+        let service = MockService::start("new", [NEW_TOKEN]).await;
+        connect(&path, &service)().await.unwrap();
+
+        let token = crate::oauth::load_token(&path).unwrap().unwrap();
+        let nine_years_secs = 9 * 365 * 24 * 3600;
+        assert!(token.expires_at > chrono::Utc::now().timestamp() + nine_years_secs);
+        for request in service.take_requests() {
+            let accepts_json = [
+                "accept: application/json",
+                "accept: application/vnd.github+json",
+            ];
+            let head = request.head.to_ascii_lowercase();
+            assert!(
+                accepts_json.iter().any(|header| head.contains(header)),
+                "{head}"
+            );
         }
     }
 }

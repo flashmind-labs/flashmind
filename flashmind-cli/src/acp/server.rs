@@ -29,7 +29,6 @@ use flashmind_core::{
     AgentRun, CancellationToken, Checkpoint, Conversation, ConversationEntry, INTERRUPTED_TURN,
     RunBoundary, ToolBatchEvent,
 };
-use flashmind_memory::session::SessionStore;
 use flashmind_skills::Skill;
 use flashmind_tools::ToolSync;
 use flashmind_tools::background::Jobs;
@@ -117,8 +116,6 @@ struct Handle {
     subagents: bool,
     presence: Presence,
     settings: Arc<Settings>,
-    /// Where the transcript is saved, read again to replay it.
-    store: SessionStore,
     prompts: mpsc::Sender<Prompt>,
     /// The tokens of the prompts sent and not yet answered.
     pending: Arc<Mutex<VecDeque<CancellationToken>>>,
@@ -259,10 +256,10 @@ impl Server {
                 )
                 .await
             {
-                Ok(id) => {
+                Ok((id, settings)) => {
                     responder.respond(
                         NewSessionResponse::new(id.clone())
-                            .config_options(server.config_options(&id).await?),
+                            .config_options(settings.options().await),
                     )?;
                     server.advertise(&opening, id)
                 }
@@ -290,10 +287,9 @@ impl Server {
                 )
                 .await
             {
-                Ok(id) => {
+                Ok((id, settings)) => {
                     responder.respond(
-                        ResumeSessionResponse::new()
-                            .config_options(server.config_options(&id).await?),
+                        ResumeSessionResponse::new().config_options(settings.options().await),
                     )?;
                     server.advertise(&opening, id)
                 }
@@ -312,7 +308,7 @@ impl Server {
         let opening = cx.clone();
         cx.spawn(async move {
             let loaded = async {
-                let id = server
+                let (id, settings) = server
                     .open(
                         &opening,
                         &request.cwd,
@@ -321,14 +317,8 @@ impl Server {
                         subagents(request.meta.as_ref()),
                     )
                     .await?;
-                let store = {
-                    let sessions = server.lock();
-                    let handle = sessions.get(&id).ok_or_else(|| session_not_found(&id))?;
-                    handle.store.clone()
-                };
-                super::history::replay(&opening, &id, &store).await?;
-                let options = server.config_options(&id).await?;
-                Ok::<_, Error>((id, options))
+                super::history::replay(&opening, &id, &settings.store).await?;
+                Ok::<_, Error>((id, settings.options().await))
             }
             .await;
             match loaded {
@@ -358,6 +348,7 @@ impl Server {
 
     /// Opens a session working in `cwd`, or the saved session `resume`,
     /// and starts its task. A session open already is used as it is.
+    /// Returns the session's id and settings.
     async fn open(
         &self,
         cx: &ConnectionTo<Client>,
@@ -365,7 +356,7 @@ impl Server {
         resume: Option<&str>,
         mcp_servers: &[McpServer],
         subagents: bool,
-    ) -> Result<SessionId, Error> {
+    ) -> Result<(SessionId, Arc<Settings>), Error> {
         if !cwd.is_absolute() {
             return Err(Error::invalid_params().data(format!(
                 "the session directory must be absolute: {}",
@@ -386,7 +377,7 @@ impl Server {
                     Error::invalid_params().data("cannot change subagents of an active session")
                 );
             }
-            return Ok(SessionId::new(key));
+            return Ok((SessionId::new(key), handle.settings.clone()));
         }
         let mut opened = self
             .opener
@@ -407,8 +398,9 @@ impl Server {
                 .map_err(|error| failed("could not restore the session directory", &error))?,
             None => cwd.to_path_buf(),
         };
-        let store = opened.saved.store.clone();
-        store
+        opened
+            .saved
+            .store
             .update_working_dir(&opened.key, &working_dir)
             .await
             .map_err(|error| failed("could not save the session directory", &error))?;
@@ -476,8 +468,7 @@ impl Server {
                 mcp_servers: mcp_servers.to_vec(),
                 subagents,
                 presence,
-                settings,
-                store,
+                settings: settings.clone(),
                 prompts,
                 pending,
                 tool_sync,
@@ -492,7 +483,7 @@ impl Server {
             },
         );
         tracing::info!(session = %id, cwd = %cwd.display(), "ACP session opened");
-        Ok(id)
+        Ok((id, settings))
     }
 
     fn settings(&self, id: &SessionId) -> Result<Arc<Settings>, Error> {
@@ -500,10 +491,6 @@ impl Server {
             .get(id)
             .map(|handle| handle.settings.clone())
             .ok_or_else(|| session_not_found(id))
-    }
-
-    async fn config_options(&self, id: &SessionId) -> Result<Vec<SessionConfigOption>, Error> {
-        Ok(self.settings(id)?.options().await)
     }
 
     async fn set_config(

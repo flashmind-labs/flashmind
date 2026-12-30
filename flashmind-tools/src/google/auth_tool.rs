@@ -14,7 +14,7 @@ use flashmind_types::Tool;
 use flashmind_types::tool::{ToolContext, ToolResult};
 
 use super::auth::{self, Credentials, OAuthClientCredentials};
-use super::client::{GoogleClient, GoogleConfig};
+use super::client::GoogleConfig;
 use crate::oauth::{
     self,
     code_flow::{AuthArgs, OAuthInterrupt},
@@ -116,136 +116,9 @@ impl Tool for GoogleAuthTool {
 
 impl GoogleAuthTool {
     fn register_service_tools(&self) -> Result<()> {
-        let tools = self.build_service_tools()?;
-        let mut pending = self.pending_tools.lock().unwrap();
-        pending.extend(tools);
+        let tools = super::service_tools(&self.config, self.readonly)?;
+        self.pending_tools.lock().unwrap().extend(tools);
         Ok(())
-    }
-
-    fn build_service_tools(&self) -> Result<Vec<Arc<dyn Tool>>> {
-        let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
-
-        #[cfg(feature = "gmail")]
-        {
-            use super::gmail::{self, tools::*};
-
-            let client = Arc::new(GoogleClient::new(
-                self.config.clone(),
-                gmail::BASE_URL,
-                gmail::scope(self.readonly),
-            )?);
-
-            tools.push(Arc::new(GmailSearchThreadsTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(GmailGetThreadTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(GmailListDraftsTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(GmailListLabelsTool {
-                client: client.clone(),
-            }));
-
-            if !self.readonly {
-                tools.push(Arc::new(GmailSendTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GmailCreateDraftTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GmailCreateLabelTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GmailLabelMessageTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GmailUnlabelMessageTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GmailLabelThreadTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GmailUnlabelThreadTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GmailBatchModifyTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GmailBatchDeleteTool {
-                    client: client.clone(),
-                }));
-            }
-        }
-
-        #[cfg(feature = "google-calendar")]
-        {
-            use super::calendar::{self, tools::*};
-
-            let client = Arc::new(GoogleClient::new(
-                self.config.clone(),
-                calendar::BASE_URL,
-                calendar::scope(self.readonly),
-            )?);
-
-            tools.push(Arc::new(GcalListCalendarsTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(GcalListEventsTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(GcalGetEventTool {
-                client: client.clone(),
-            }));
-
-            if !self.readonly {
-                tools.push(Arc::new(GcalCreateEventTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GcalUpdateEventTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GcalDeleteEventTool {
-                    client: client.clone(),
-                }));
-            }
-        }
-
-        #[cfg(feature = "google-contacts")]
-        {
-            use super::contacts::{self, tools::*};
-
-            let client = Arc::new(GoogleClient::new(
-                self.config.clone(),
-                contacts::BASE_URL,
-                contacts::scope(self.readonly),
-            )?);
-
-            tools.push(Arc::new(GcontactsListTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(GcontactsSearchTool {
-                client: client.clone(),
-            }));
-            tools.push(Arc::new(GcontactsGetTool {
-                client: client.clone(),
-            }));
-
-            if !self.readonly {
-                tools.push(Arc::new(GcontactsCreateTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GcontactsUpdateTool {
-                    client: client.clone(),
-                }));
-                tools.push(Arc::new(GcontactsDeleteTool {
-                    client: client.clone(),
-                }));
-            }
-        }
-
-        Ok(tools)
     }
 }
 
@@ -258,7 +131,9 @@ impl GoogleAuthTool {
 mod tests {
     use super::*;
     use crate::ToolBuilder;
-    use crate::oauth::test_support::{auth_url_of, save_expired, token_endpoint};
+    use crate::oauth::test_support::{
+        MockService, NEW_TOKEN, auth_url_of, names_after_sign_in, save_test_token,
+    };
     use std::path::Path;
 
     fn config(token_path: &Path, token_uri: Option<String>) -> GoogleConfig {
@@ -277,55 +152,32 @@ mod tests {
     #[test]
     fn a_saved_sign_in_that_can_be_renewed_keeps_its_tools() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config(&save_expired(dir.path(), None), None);
-        let names = ToolBuilder::new().google(&config).tool_names();
-        assert_eq!(names, ["google_auth"]);
-
-        save_expired(dir.path(), Some("refresh"));
-        for readonly in [true, false] {
-            let builder = match readonly {
-                true => ToolBuilder::new().google_readonly(&config),
-                false => ToolBuilder::new().google(&config),
-            };
-            let mut names = builder.tool_names();
-            // A new sign-in must replace every tool, or the old ones keep
-            // the token that failed.
-            let auth_tool = GoogleAuthTool {
-                config: config.clone(),
-                scopes: vec![],
-                readonly,
-                pending_tools: PendingTools::default(),
-            };
-            let mut replaced: Vec<String> = auth_tool
-                .build_service_tools()
-                .unwrap()
-                .iter()
-                .map(|tool| tool.name().to_string())
-                .collect();
-            replaced.push("google_auth".into());
-            names.sort();
-            replaced.sort();
-            assert_eq!(names, replaced);
+        let path = dir.path().join("token.json");
+        let config = config(&path, None);
+        for (refresh_token, expected) in [(None, 1), (Some("refresh"), 26)] {
+            save_test_token(&path, refresh_token, 0);
+            let names = ToolBuilder::new().google(&config).tool_names();
+            assert_eq!(names.len(), expected, "{names:?}");
+            assert!(names.iter().any(|name| name == "google_auth"));
         }
     }
 
     #[tokio::test]
-    async fn an_expired_token_is_renewed_on_first_use() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = save_expired(dir.path(), Some("refresh"));
-        let (url, request) = token_endpoint("200 OK").await;
-        let client = GoogleClient::new(config(&path, Some(url)), "http://unused", "scope").unwrap();
-        assert_eq!(client.access_token().await.unwrap(), "new");
-        assert!(request.await.unwrap().contains("refresh_token=refresh"));
-        let saved = oauth::load_token(&path).unwrap().unwrap();
-        assert_eq!(saved.access_token, "new");
-        assert_eq!(saved.refresh_token.as_deref(), Some("refresh"));
-
-        let path = save_expired(dir.path(), Some("refresh"));
-        let (url, _request) = token_endpoint("400 Bad Request").await;
-        let client = GoogleClient::new(config(&path, Some(url)), "http://unused", "scope").unwrap();
-        let error = client.access_token().await.unwrap_err().to_string();
-        assert!(error.contains("google_auth"), "{error}");
+    async fn a_sign_in_registers_the_tools_of_a_new_start() {
+        for readonly in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let service = MockService::start("new", [NEW_TOKEN]).await;
+            let config = config(&dir.path().join("token.json"), Some(service.token_url()));
+            let builder = || match readonly {
+                true => ToolBuilder::new().google_readonly(&config),
+                false => ToolBuilder::new().google(&config),
+            };
+            let (after, at_start) = names_after_sign_in(builder, "google_auth").await;
+            assert_eq!(after, at_start);
+            for name in ["gmail_batch_modify", "gmail_batch_delete"] {
+                assert_eq!(after.iter().any(|tool| tool == name), !readonly, "{name}");
+            }
+        }
     }
 
     #[tokio::test]

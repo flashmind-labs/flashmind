@@ -259,8 +259,8 @@ impl ChoicePicker {
             return self.handle_key_search(key);
         }
 
-        // Ctrl+D deletes the selected option, matching searchable mode and the
-        // PlanPicker.  (Esc cancels in every mode.)
+        // Ctrl+D deletes the selected option, matching searchable mode.
+        // (Esc cancels in every mode.)
         if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Some(ChoicePickerAction::Delete(self.selected));
         }

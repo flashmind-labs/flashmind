@@ -108,7 +108,7 @@ impl ProtectedPaths {
     /// `.gitignore`, or `None` when that depends on the operation. `canonical`
     /// is its canonical form.
     fn always_protected(&self, path: &Path, canonical: &Path) -> Option<bool> {
-        // .env files are secrets, loaded internally by SkillRunner.
+        // .env files are secrets.
         if self.is_private(path, canonical)
             || canonical.file_name().is_some_and(|f| f == ".env")
             || in_ignored_secret_dir(canonical)

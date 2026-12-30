@@ -117,37 +117,31 @@ impl CalDavAuthTool {
 mod tests {
     use super::*;
     use crate::ToolBuilder;
-    use crate::caldav::{CalDavAuth, CalDavClient};
-    use crate::oauth::test_support::{save_expired, token_endpoint};
+    use crate::caldav::CalDavAuth;
+    use crate::oauth::test_support::save_test_token;
 
-    #[tokio::test]
-    async fn an_expired_sign_in_is_renewed_and_can_be_replaced() {
+    #[test]
+    fn an_expired_sign_in_can_be_replaced() {
         let dir = tempfile::tempdir().unwrap();
-        for (status, renewed) in [("200 OK", true), ("400 Bad Request", false)] {
-            let (token_url, _request) = token_endpoint(status).await;
-            let config = CalDavConfig {
-                server_url: "http://unused".into(),
-                auth: CalDavAuth::OAuth {
-                    credentials: auth::CalDavOAuthCredentials {
-                        client_id: "id".into(),
-                        client_secret: None,
-                        authorize_url: "http://unused".into(),
-                        token_url,
-                        redirect_uri: "http://localhost".into(),
-                        scopes: vec![],
-                    },
+        let path = dir.path().join("token.json");
+        save_test_token(&path, Some("refresh"), 0);
+        let config = CalDavConfig {
+            server_url: "http://unused".into(),
+            auth: CalDavAuth::OAuth {
+                credentials: auth::CalDavOAuthCredentials {
+                    client_id: "id".into(),
+                    client_secret: None,
+                    authorize_url: "http://unused".into(),
+                    token_url: "http://unused".into(),
+                    redirect_uri: "http://localhost".into(),
+                    scopes: vec![],
                 },
-                token_path: Some(save_expired(dir.path(), Some("refresh"))),
-            };
-            let names = ToolBuilder::new().caldav(config.clone()).tool_names();
-            assert!(names.iter().any(|name| name == "caldav_auth"));
-            assert!(names.iter().any(|name| name == "caldav_list_events"));
-
-            let token = CalDavClient::new(&config).unwrap().access_token().await;
-            match token {
-                Ok(token) => assert!(renewed && token == "new"),
-                Err(e) => assert!(!renewed && e.to_string().contains("caldav_auth"), "{e}"),
-            }
+            },
+            token_path: Some(path),
+        };
+        let names = ToolBuilder::new().caldav(config).tool_names();
+        for expected in ["caldav_auth", "caldav_list_events"] {
+            assert!(names.iter().any(|name| name == expected), "{expected}");
         }
     }
 }

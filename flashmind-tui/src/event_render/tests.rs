@@ -169,7 +169,7 @@ fn parallel_results_can_finish_in_reverse_order() {
         .iter()
         .filter_map(|action| {
             if let RenderAction::FinishTool { output, .. } = action {
-                Some(output.collapsed[0].to_string())
+                Some(output.collapsed.to_string())
             } else {
                 None
             }
@@ -295,6 +295,7 @@ fn a_subagent_event_never_ends_the_parents_turn_or_tools() {
         AgentEvent::Compacted("Child summary".into()),
     ] {
         let mut renderer = new_renderer();
+        renderer.set_expand_tools(true);
         renderer.mark_turn_start();
         let child = |event| AgentEvent::SpawnedEvent {
             id: "child".into(),
@@ -431,12 +432,7 @@ fn cancellation_finishes_the_running_tool_and_keeps_its_progress() {
     let RenderAction::FinishTool { output, .. } = &actions[0] else {
         panic!("Cancellation should finish the running tool block");
     };
-    assert!(
-        output
-            .collapsed
-            .iter()
-            .any(|line| line.to_string().contains("Interrupted"))
-    );
+    assert!(output.collapsed.to_string().contains("Interrupted"));
     assert!(
         output
             .expanded
@@ -525,7 +521,7 @@ fn collapsed_commands_show_live_progress_and_errors() {
 }
 
 #[test]
-fn running_commands_show_three_command_lines_and_five_output_lines() {
+fn running_commands_show_one_command_line_and_five_output_lines() {
     let mut renderer = new_renderer();
     let start = renderer.render(&AgentEvent::ToolStart {
         name: "exec".into(),
@@ -534,12 +530,8 @@ fn running_commands_show_three_command_lines_and_five_output_lines() {
         arguments: Default::default(),
     });
     let text = line_text(&start);
-    assert!(text.contains("first command"));
-    assert!(text.contains("second command"));
-    assert!(text.contains("third command"));
-    assert!(text.contains("\u{25cc} first command"));
-    assert!(text.contains("... 1 more line (ctrl+o to expand)"));
-    assert!(!text.contains("fourth command"));
+    assert!(text.contains("\u{25cc} first command \u{2026}"));
+    assert!(!text.contains("second command"));
     let mut progress = Vec::new();
     for index in 0..12 {
         progress = renderer.render(&AgentEvent::ToolProgress {
@@ -551,111 +543,10 @@ fn running_commands_show_three_command_lines_and_five_output_lines() {
     assert!(text.contains("output-07"));
     assert!(text.contains("output-11"));
     assert!(!text.contains("output-06"));
-    assert!(!text.contains("fourth command"));
+    assert!(text.contains("... 7 earlier lines (ctrl+o to expand)"));
+    assert!(!text.contains("second command"));
     renderer.set_expand_tools(true);
     assert!(line_text(&renderer.tick_tool()).contains("fourth command"));
-}
-
-#[test]
-fn long_commands_wrap_before_the_three_row_limit_and_reflow_on_resize() {
-    use crate::transcript::layout_line;
-    let mut renderer = new_renderer();
-    let command = format!("first {} hidden-command-tail", "argument ".repeat(20));
-    let start = renderer.render(&AgentEvent::ToolStart {
-        name: "exec".into(),
-        id: "1".into(),
-        humanized: command.clone(),
-        arguments: Default::default(),
-    });
-    let header = start
-        .iter()
-        .find_map(|action| match action {
-            RenderAction::Append(line) if line.width() > 0 => Some(line),
-            _ => None,
-        })
-        .unwrap();
-    let rows = layout_line(header, 24);
-    assert_eq!(rows.len(), 4); // Three command rows and the expansion hint.
-    let text = rows
-        .iter()
-        .map(Line::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(text.contains("\u{25cc} first"));
-    assert!(rows[1].to_string().contains("argument"));
-    assert!(!text.contains("hidden-command-tail"));
-    assert!(header.to_string().contains(&command));
-    let wide = layout_line(header, 300);
-    assert_eq!(wide.len(), 1);
-    assert!(wide[0].to_string().contains("hidden-command-tail"));
-    renderer.set_expand_tools(true);
-    assert!(line_text(&renderer.tick_tool()).contains("hidden-command-tail"));
-}
-
-#[test]
-fn command_row_limit_counts_wrapping_before_explicit_newlines() {
-    use crate::transcript::layout_line;
-
-    for body in ["argument ".repeat(40), "界".repeat(200)] {
-        let command = format!("{body}\nhidden-second-command");
-        let mut renderer = new_renderer();
-        renderer.render(&AgentEvent::ToolStart {
-            name: "exec".into(),
-            id: "command".into(),
-            humanized: command,
-            arguments: Default::default(),
-        });
-        let actions = renderer.tick_tool();
-        let RenderAction::ReplaceTool { lines, .. } = &actions[0] else {
-            panic!("The running command has a live preview.");
-        };
-        for width in 0..80 {
-            let rows = layout_line(&lines[0], width);
-            assert!(rows.len() <= 4);
-            assert!(
-                rows.iter().all(|row| row.width() <= usize::from(width)),
-                "{width}: {rows:?}"
-            );
-            assert!(
-                !rows
-                    .iter()
-                    .any(|row| row.to_string().contains("hidden-second-command"))
-            );
-        }
-        assert_eq!(layout_line(&lines[0], 40).len(), 4);
-    }
-}
-
-#[test]
-fn finished_commands_retain_the_output_tail_and_expand_to_full_output() {
-    let mut renderer = new_renderer();
-    renderer.render(&AgentEvent::ToolStart {
-        name: "exec".into(),
-        id: "1".into(),
-        humanized: "List files".into(),
-        arguments: Default::default(),
-    });
-    let actions = renderer.render(&AgentEvent::ToolResult {
-        name: "exec".into(),
-        id: "1".into(),
-        output: "a\nb\nc".into(),
-        success: true,
-        elapsed_ms: 5,
-        sources: vec![],
-    });
-    let [RenderAction::FinishTool { output, .. }] = actions.as_slice() else {
-        panic!("a finished tool carries both forms");
-    };
-    let text = |lines: &[Line<'static>]| -> Vec<String> {
-        lines
-            .iter()
-            .map(|l| l.to_string().trim().to_owned())
-            .collect()
-    };
-    let collapsed = text(&output.collapsed);
-    assert_eq!(collapsed, ["\u{2713} List files", "a", "b", "c"]);
-    let expanded = text(&output.expanded);
-    assert_eq!(&expanded[expanded.len() - 3..], ["a", "b", "c"]);
 }
 
 #[test]
@@ -664,6 +555,27 @@ fn elapsed_uses_minutes_and_hours_for_long_runs() {
     assert_eq!(format_elapsed(59_940), "59.9 s");
     assert_eq!(format_elapsed(65_000), "1m 5s");
     assert_eq!(format_elapsed(43_173_000), "11h 59m 33s");
+}
+
+#[test]
+fn whole_seconds_leave_out_the_units_that_are_zero() {
+    for (secs, text) in [
+        (0, "0s"),
+        (1, "1s"),
+        (59, "59s"),
+        (60, "1m"),
+        (123, "2m 3s"),
+        (3_600, "1h"),
+        (3_605, "1h 5s"),
+        (7_260, "2h 1m"),
+        (86_399, "23h 59m 59s"),
+        (86_400, "1day"),
+        (90_061, "1day 1h 1m 1s"),
+        (172_800, "2days"),
+        (2_630_015, "30days 10h 33m 35s"),
+    ] {
+        assert_eq!(format_secs(secs), text);
+    }
 }
 
 #[test]
@@ -686,11 +598,11 @@ fn tool_time_uses_the_start_instant_when_the_result_has_no_duration() {
         output: String::new(),
         sources: vec![],
     });
-    let lines = match &actions[0] {
+    let header = match &actions[0] {
         RenderAction::FinishTool { output, .. } => &output.collapsed,
         _ => panic!("a completed tool replaces its live row"),
     };
-    assert_ne!(lines[0].spans.last().unwrap().content.trim(), "0 ms");
+    assert_ne!(header.spans.last().unwrap().content.trim(), "0 ms");
 }
 
 #[test]
@@ -932,6 +844,10 @@ fn multiline_descriptions_survive_ticks_progress_and_completion() {
             let lines = renderer.lines();
             assert_eq!(lines[0].to_string(), "");
             assert!(lines[1].to_string().contains("Run checks"));
+            if !expanded && !renderer.tool_running() {
+                assert_eq!(lines.len(), 2, "a finished tool folds to its header");
+                continue;
+            }
             assert_eq!(
                 lines[2].to_string(),
                 "    first command with long arguments"
@@ -987,8 +903,6 @@ fn turn_usage_parts_sum_the_requests_so_far() {
         renderer.turn_usage_parts().join(" \u{b7} "),
         "24.6k in (20.2k cached) \u{b7} 1.6k out"
     );
-    renderer.set_show_usage(false);
-    assert!(renderer.turn_usage_parts().is_empty());
 }
 
 #[test]
@@ -1019,7 +933,7 @@ fn adjacent_tools_share_one_block() {
 }
 
 #[test]
-fn edit_diffs_survive_the_completed_tool_replacement() {
+fn a_completed_edit_folds_to_its_change_count_and_keeps_its_diff() {
     use flashmind_types::tool::DiffLine;
 
     let mut renderer = new_renderer();
@@ -1052,10 +966,11 @@ fn edit_diffs_survive_the_completed_tool_replacement() {
     });
     renderer.record_actions(&result);
     let lines: Vec<String> = renderer.lines().iter().map(Line::to_string).collect();
-    assert_eq!(lines.len(), 4);
-    assert!(lines[1].contains("Changed example.rs  +1 -0"));
-    assert_eq!(lines[2], "    example.rs");
-    assert_eq!(lines[3], "    1 +new content");
+    assert_eq!(lines, ["", "  \u{2713} Changed example.rs  +1 -0"]);
+    assert_eq!(
+        line_text(&result).trim_end(),
+        "  \u{2713} Editing example.rs\n    OK\n    example.rs\n    1 +new content"
+    );
 }
 
 #[test]
@@ -1360,7 +1275,7 @@ fn orphan_results_finish_immediately_or_after_the_current_tool() {
         .collect();
     assert_eq!(finished.len(), 1);
     assert_eq!(*finished[0].0, 0);
-    assert!(finished[0].1.collapsed[0].to_string().contains("exec"));
+    assert!(finished[0].1.collapsed.to_string().contains("exec"));
     assert!(line_text(&immediate).contains("Output orphan"));
     assert!(!renderer.tool_running());
 
@@ -1376,11 +1291,12 @@ fn orphan_results_finish_immediately_or_after_the_current_tool() {
         .collect();
     assert_eq!(finished.len(), 2);
     assert!(
-        finished[0].collapsed[0]
+        finished[0]
+            .collapsed
             .to_string()
             .contains("Command current")
     );
-    assert!(finished[1].collapsed[0].to_string().contains("exec"));
+    assert!(finished[1].collapsed.to_string().contains("exec"));
     let outputs: Vec<_> = finished
         .iter()
         .map(|output| {
@@ -1440,13 +1356,7 @@ fn queued_silent_failure_keeps_its_description_and_error() {
     assert!(*finished[0].0 > 0);
     assert_eq!(*finished[1].0, 0);
     let failed = finished[1].1;
-    assert!(failed.collapsed[0].to_string().contains("Write example.rs"));
-    assert!(
-        failed
-            .collapsed
-            .iter()
-            .any(|line| line.to_string().contains("Write failed"))
-    );
+    assert!(failed.collapsed.to_string().contains("Write example.rs"));
     assert!(
         failed
             .expanded
@@ -1594,19 +1504,17 @@ fn command_output_truncates_each_row_and_restores_it_on_resize() {
         panic!("expected a live preview");
     };
     let displayed = displayed_lines(lines, 80);
-    assert_eq!(displayed.len(), 9);
-    assert_eq!(
-        displayed[3].to_string(),
-        "       ... 3 earlier lines (ctrl+o to expand)"
-    );
-    assert_eq!(displayed[4].to_string(), "       row-3");
+    assert_eq!(displayed.len(), 7);
     assert!(
         displayed[0]
             .to_string()
-            .contains("\u{25cc} python3 - <<'PY'")
+            .contains("\u{25cc} python3 - <<'PY' \u{2026}")
     );
-    assert_eq!(displayed[1].to_string(), "    print('example')");
-    assert_eq!(displayed[2].to_string(), "    PY");
+    assert_eq!(
+        displayed[1].to_string(),
+        "       ... 3 earlier lines (ctrl+o to expand)"
+    );
+    assert_eq!(displayed[2].to_string(), "       row-3");
     for width in [0, 1, 8, 24, 80, 300, 24] {
         for line in lines {
             for row in layout_line(line, width as u16) {
@@ -1621,86 +1529,6 @@ fn command_output_truncates_each_row_and_restores_it_on_resize() {
             assert!(rows[0].to_string().ends_with('\u{2026}'));
             assert!(!rows[0].to_string().contains("final-output"));
         }
-    }
-    let output = (0..8)
-        .map(|index| format!("row-{index}\n"))
-        .collect::<String>();
-    let completed = renderer.render(&AgentEvent::ToolResult {
-        name: "exec".into(),
-        id: "1".into(),
-        success: false,
-        elapsed_ms: 1,
-        output,
-        sources: Vec::new(),
-    });
-    let RenderAction::FinishTool { output, .. } = &completed[0] else {
-        panic!("expected completion");
-    };
-    let displayed = displayed_lines(&output.collapsed, 80);
-    assert_eq!(displayed.len(), 9);
-    assert!(displayed[0].to_string().contains('\u{2717}'));
-    assert_eq!(
-        displayed[3].to_string(),
-        "       ... 3 earlier lines (ctrl+o to expand)"
-    );
-    assert_eq!(displayed[4].to_string(), "       row-3");
-    assert_eq!(displayed[8].to_string(), "       row-7");
-}
-
-#[test]
-fn collapsed_commands_keep_three_lines_through_updates_and_completion() {
-    for cancelled in [false, true] {
-        let mut renderer = new_renderer();
-        let start = renderer.render(&AgentEvent::ToolStart {
-            name: "exec".into(),
-            id: "1".into(),
-            humanized: "Running `python3 - <<'PY'\n  print('first')\n  print('second')\nPY`".into(),
-            arguments: Default::default(),
-        });
-        renderer.record_actions(&start);
-        for event in [
-            None,
-            Some(AgentEvent::ToolProgress {
-                id: "1".into(),
-                line: "first\nsecond".into(),
-            }),
-            Some(if cancelled {
-                AgentEvent::Cancelled
-            } else {
-                AgentEvent::ToolResult {
-                    name: "exec".into(),
-                    id: "1".into(),
-                    success: true,
-                    elapsed_ms: 12,
-                    output: "first\nsecond".into(),
-                    sources: Vec::new(),
-                }
-            }),
-        ] {
-            let lines = displayed_lines(renderer.lines(), 80);
-            assert!(lines[1].to_string().contains("python3 - <<'PY'"));
-            assert_eq!(lines[2].to_string(), "      print('first')");
-            assert_eq!(lines[3].to_string(), "      print('second')");
-            assert_eq!(
-                lines[4].to_string(),
-                "    ... 1 more line (ctrl+o to expand)"
-            );
-            let actions = match event {
-                Some(event) => renderer.render(&event),
-                None => renderer.tick_tool(),
-            };
-            if let Some(RenderAction::FinishTool { output, .. }) = actions.first() {
-                assert_eq!(output.expanded[3].to_string(), "    PY");
-            }
-            renderer.record_actions(&actions);
-        }
-        let lines = displayed_lines(renderer.lines(), 80);
-        assert_eq!(lines[2].to_string(), "      print('first')");
-        assert_eq!(lines[3].to_string(), "      print('second')");
-        assert_eq!(
-            lines[4].to_string(),
-            "    ... 1 more line (ctrl+o to expand)"
-        );
     }
 }
 
@@ -1743,45 +1571,6 @@ fn discarded_tool_reruns_as_one_block() {
         "{text:#?}"
     );
     assert!(!renderer.tool_running());
-}
-
-#[test]
-fn collapsed_command_output_says_how_many_lines_are_hidden() {
-    let mut renderer = new_renderer();
-    renderer.render(&AgentEvent::ToolStart {
-        name: "exec".into(),
-        id: "1".into(),
-        humanized: "List files".into(),
-        arguments: Default::default(),
-    });
-    let actions = renderer.render(&AgentEvent::ToolResult {
-        name: "exec".into(),
-        id: "1".into(),
-        output: "a\nb\nc\nd\ne\nf\ng\nh".into(),
-        success: true,
-        elapsed_ms: 5,
-        sources: vec![],
-    });
-    let [RenderAction::FinishTool { output, .. }] = actions.as_slice() else {
-        panic!("a finished tool carries both forms");
-    };
-    let collapsed: Vec<String> = output
-        .collapsed
-        .iter()
-        .map(|line| line.to_string().trim().to_owned())
-        .collect();
-    assert_eq!(
-        collapsed,
-        [
-            "\u{2713} List files",
-            "... 3 earlier lines (ctrl+o to expand)",
-            "d",
-            "e",
-            "f",
-            "g",
-            "h"
-        ]
-    );
 }
 
 #[test]
@@ -1898,22 +1687,12 @@ fn successful_commands_hide_a_zero_exit_code_and_failures_keep_theirs() {
         let [RenderAction::FinishTool { output, .. }] = actions.as_slice() else {
             panic!("a finished tool carries both forms");
         };
-        for lines in [&output.collapsed, &output.expanded] {
-            let text = line_text_of_all(lines);
-            assert!(text.contains(shown), "{text}");
-            if !hidden.is_empty() {
-                assert!(!text.contains(hidden), "{text}");
-            }
+        let text = texts(&output.expanded).join("\n");
+        assert!(text.contains(shown), "{text}");
+        if !hidden.is_empty() {
+            assert!(!text.contains(hidden), "{text}");
         }
     }
-}
-
-fn line_text_of_all(lines: &[Line<'static>]) -> String {
-    lines
-        .iter()
-        .map(Line::to_string)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[test]
@@ -1980,33 +1759,19 @@ fn texts(lines: &[Line<'static>]) -> Vec<String> {
 }
 
 #[test]
-fn collapsed_read_shows_the_line_count_and_first_lines() {
-    let output = finished_read("one\ntwo\nthree\nfour\nfive\nsix\nseven");
-    assert_eq!(
-        texts(&output.collapsed),
-        [
-            "\u{2713} Reading src/lib.rs (7 lines)",
-            "one",
-            "two",
-            "three",
-            "four",
-            "five",
-            "... 2 more lines (ctrl+o to expand)",
-        ]
-    );
-    assert_eq!(
-        texts(&output.expanded)[0],
-        "\u{2713} Reading src/lib.rs (7 lines)"
-    );
-}
-
-#[test]
-fn read_preview_skips_the_truncation_notice() {
-    let output = finished_read("[File truncated to 2 lines. Use read_lines.]\n\nfirst\nsecond");
-    assert_eq!(
-        texts(&output.collapsed),
-        ["\u{2713} Reading src/lib.rs (2 lines)", "first", "second"]
-    );
+fn a_read_is_labelled_with_its_line_count() {
+    for (output, label) in [
+        ("one\ntwo\nthree", "\u{2713} Reading src/lib.rs (3 lines)"),
+        ("one", "\u{2713} Reading src/lib.rs (1 line)"),
+        (
+            "[File truncated to 2 lines. Use read_lines.]\n\nfirst\nsecond",
+            "\u{2713} Reading src/lib.rs (2 lines)",
+        ),
+    ] {
+        let output = finished_read(output);
+        assert_eq!(output.collapsed.to_string().trim(), label);
+        assert_eq!(texts(&output.expanded)[0], label);
+    }
 }
 
 #[test]
@@ -2027,28 +1792,4 @@ fn a_running_tool_keeps_only_the_tail_of_its_progress() {
     let tool = renderer.tools.front().unwrap();
     assert_eq!(tool.progress.len(), MAX_TOOL_PROGRESS_LINES);
     assert_eq!(tool.progress.last().unwrap(), "output 4999");
-}
-
-#[test]
-fn repl_shows_a_running_command_tail_live() {
-    let mut renderer = EventRenderer::for_repl();
-    renderer.set_width(80);
-    renderer.render(&AgentEvent::ToolStart {
-        name: "exec".into(),
-        id: "1".into(),
-        humanized: "Running `make build`".into(),
-        arguments: Default::default(),
-    });
-    let mut actions = Vec::new();
-    for index in 0..8 {
-        actions = renderer.render(&AgentEvent::ToolProgress {
-            id: "1".into(),
-            line: format!("step {index}"),
-        });
-    }
-    let text = line_text(&actions);
-    assert!(text.contains("make build"), "{text}");
-    assert!(text.contains("step 7"), "{text}");
-    assert!(text.contains("3 earlier lines"), "{text}");
-    assert!(!text.contains("step 2"), "{text}");
 }

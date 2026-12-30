@@ -173,7 +173,6 @@ impl Repl<'_> {
         let mut repl = Repl::new(ReplConfig {
             prompt: self.config.prompt.clone(),
             placeholder: "Message this subagent...".into(),
-            max_input_height: self.config.max_input_height,
             available_commands: vec![
                 CommandInfo::new("/model", "Switch model on the next request")
                     .with_args("provider:name"),

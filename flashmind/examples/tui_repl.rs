@@ -38,7 +38,6 @@ async fn main() -> anyhow::Result<()> {
     let mut repl = Repl::new(config);
     repl.print_greeting()?;
 
-    #[allow(deprecated)]
     while let ReplEvent::UserInput(text, _images) = repl.read_input()? {
         let cancel = CancellationToken::new();
         let stream = agent.start(
@@ -47,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
             AgentInput::user(text),
             None,
         );
-        repl.stream_response(cancel, Box::pin(stream)).await?;
+        repl.stream_events(&cancel, Box::pin(stream)).await?;
     }
 
     Ok(())

@@ -115,10 +115,6 @@ impl Tool for TwilioListMessagesTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
-        }
-
         let args: ListMessagesArgs = parse_args(self.name(), ctx.args)?;
         let limit = args.limit.unwrap_or(20).min(100);
 
@@ -222,10 +218,6 @@ impl Tool for TwilioGetMessageTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
-        }
-
         let args: GetMessageArgs = parse_args(self.name(), ctx.args)?;
         let client = http_client();
         let url = format!("{BASE_URL}/{}/Messages/{}.json", self.account_sid, args.sid);
@@ -319,10 +311,6 @@ impl Tool for TwilioSendSmsTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
-        }
-
         let args: SendSmsArgs = parse_args(self.name(), ctx.args)?;
 
         debug!("Twilio POST Messages.json (SMS to {})", args.to);
@@ -401,10 +389,6 @@ impl Tool for TwilioSendWhatsappTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
-        }
-
         let args: SendWhatsappArgs = parse_args(self.name(), ctx.args)?;
 
         let from_wa = format!("whatsapp:{}", self.from_number);

@@ -5,24 +5,15 @@
 //! Anthropic models use Chat Completions for ordinary turns, and OpenRouter's
 //! Messages endpoint for deferred tools and for native compaction and replay.
 
-use std::sync::Arc;
-
 use anyhow::Context;
 use flashmind_types::{
-    CompletionRequest, CompletionStream, LlmError, LlmProvider, Model, NativeCompaction,
-    NativeReasoningFormat, ProviderPreferences, ReasoningSummary, StreamEvent,
+    CompletionRequest, CompletionStream, Model, NativeCompaction, NativeReasoningFormat,
+    ProviderPreferences, ReasoningSummary,
 };
 use serde_json::{Value, json};
 
-use super::{
-    AppAttribution, OpenRouterProvider, generation_usage, is_mandatory_reasoning_error,
-    model_routing_preferences,
-};
-use crate::http::{
-    RequestTimer, add_extra_args, error_body, error_stream, send_stream_with_retry,
-    streaming_http_client, wait_for_rate_limit,
-};
-use crate::sse::completion_request_error;
+use super::{OpenRouterProvider, model_routing_preferences};
+use crate::http::{add_extra_args, error_stream, wait_for_rate_limit};
 use crate::{anthropic, responses};
 
 pub(super) const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -107,37 +98,11 @@ impl NativeApi {
         }
     }
 
-    fn path(self) -> &'static str {
+    pub(super) fn path(self) -> &'static str {
         match self {
             Self::Messages => "messages",
             Self::Responses => "responses",
         }
-    }
-}
-
-/// Everything needed to rebuild a native request for each retry.
-struct NativeTarget {
-    client: reqwest::Client,
-    url: String,
-    api_key: String,
-    app: AppAttribution,
-    api: NativeApi,
-}
-
-impl NativeTarget {
-    fn post(&self, body: &Value) -> reqwest::RequestBuilder {
-        let request = self
-            .client
-            .post(&self.url)
-            .bearer_auth(&self.api_key)
-            .json(body);
-        let request = match self.api {
-            NativeApi::Messages => request
-                .header("anthropic-version", anthropic::ANTHROPIC_VERSION)
-                .header("anthropic-beta", anthropic::OPENROUTER_COMPACTION_BETA),
-            NativeApi::Responses => request.header("X-OpenRouter-Metadata", "enabled"),
-        };
-        self.app.apply(request)
     }
 }
 
@@ -161,16 +126,6 @@ impl OpenRouterProvider {
             body["session_id"] = serde_json::to_value(session)?;
         }
         Ok(())
-    }
-
-    fn native_target(&self, api: NativeApi) -> NativeTarget {
-        NativeTarget {
-            client: streaming_http_client(),
-            url: format!("{}/{}", self.native_base_url, api.path()),
-            api_key: self.api_key.clone(),
-            app: self.app.clone(),
-            api,
-        }
     }
 
     /// Compact through the vendor's native endpoint. `None` selects local summarization.
@@ -210,7 +165,7 @@ impl OpenRouterProvider {
         let (compaction_timeout, _) = self.stream_timeouts(&request.model);
         wait_for_rate_limit(&self.rate_limiter).await;
         let response = self
-            .native_target(api)
+            .endpoint(Some(api), &request.model)
             .post(&body)
             .timeout(compaction_timeout)
             .send()
@@ -239,14 +194,9 @@ impl OpenRouterProvider {
         api: NativeApi,
         request: CompletionRequest,
     ) -> CompletionStream {
-        let model_name = request.model.name().to_owned();
         let disable_reasoning = api == NativeApi::Responses
             && !request.reasoning.is_on()
-            && !self
-                .mandatory_reasoning
-                .lock()
-                .map(|set| set.contains(&model_name))
-                .unwrap_or(false);
+            && !self.requires_reasoning(&request.model);
         let body = match api {
             NativeApi::Messages => anthropic::openrouter_request(&request, None),
             NativeApi::Responses => {
@@ -271,150 +221,19 @@ impl OpenRouterProvider {
             Ok(body) => body,
             Err(error) => return error_stream(error),
         };
-        let lists_loaded_tools = Arc::clone(&self.lists_loaded_tools);
         if api == NativeApi::Responses
-            && lists_loaded_tools
+            && self
+                .lists_loaded_tools
                 .lock()
-                .is_ok_and(|models| models.contains(&model_name))
+                .is_ok_and(|models| models.contains(request.model.name()))
         {
             responses::list_loaded_tools(&mut body);
         }
-        let target = self.native_target(api);
-        let (start_timeout, idle_timeout) = self.stream_timeouts(&request.model);
-        let rate_limiter = self.rate_limiter.clone();
-        let provider = self.provider().to_string();
-        let generation_url = self.generation_url();
-        let mandatory_reasoning = Arc::clone(&self.mandatory_reasoning);
-        tracing::debug!(model = %request.model, ?api, "Sending native completion through OpenRouter");
-        Box::pin(async_stream::stream! {
-            let timer = RequestTimer::start();
-            // Two refusals can be worked around, but a request is sent again only once.
-            let mut retried = false;
-            let response = loop {
-                wait_for_rate_limit(&rate_limiter).await;
-                let response = match send_stream_with_retry(|| target.post(&body)).await {
-                    Ok(response) => response,
-                    Err(error) => {
-                        timer.failed();
-                        yield Err(completion_request_error(&provider, error));
-                        return;
-                    }
-                };
-                let status = response.status();
-                if status.is_success() {
-                    break response;
-                }
-                let text = match error_body(response, idle_timeout).await {
-                    Ok(text) => text,
-                    Err(error) => {
-                        timer.failed();
-                        yield Err(error.into());
-                        return;
-                    }
-                };
-                if !retried && disable_reasoning && is_mandatory_reasoning_error(status, &text) {
-                    tracing::debug!(
-                        model = %request.model,
-                        "Endpoint requires mandatory reasoning; retrying Responses request without reasoning disable"
-                    );
-                    if let Ok(mut set) = mandatory_reasoning.lock() {
-                        set.insert(model_name.clone());
-                    }
-                    if let Some(obj) = body.as_object_mut() {
-                        obj.remove("reasoning");
-                    }
-                } else if !retried
-                    && api == NativeApi::Responses
-                    && responses::refuses_loaded_tools(status, &text)
-                    && responses::list_loaded_tools(&mut body)
-                {
-                    tracing::debug!(
-                        model = %request.model,
-                        "Endpoint takes loaded tools only in the tool list; retrying"
-                    );
-                    if let Ok(mut models) = lists_loaded_tools.lock() {
-                        models.insert(model_name.clone());
-                    }
-                } else {
-                    timer.failed();
-                    yield Err(LlmError::classify(format!("{provider} error: API error {}: {text}", status.as_u16())).into());
-                    return;
-                }
-                retried = true;
-            };
-            match api {
-                NativeApi::Messages => {
-                    let mut events = anthropic::stream_messages(response, start_timeout, idle_timeout);
-                    let mut failed = false;
-                    while let Some(event) = futures_util::StreamExt::next(&mut events).await {
-                        if event.is_err() {
-                            failed = true;
-                        }
-                        yield event;
-                    }
-                    if failed {
-                        timer.failed();
-                    } else {
-                        timer.completed();
-                    }
-                }
-                NativeApi::Responses => {
-                    let mut generation = None;
-                    let mut reported = None;
-                    let mut terminal = None;
-                    {
-                        let events = responses::tracked_response_stream(
-                            response,
-                            &mut generation,
-                            start_timeout,
-                            idle_timeout,
-                        );
-                        futures_util::pin_mut!(events);
-                        while let Some(event) = futures_util::StreamExt::next(&mut events).await {
-                            match event {
-                                Ok(StreamEvent::Usage(usage)) => reported = Some(usage),
-                                Ok(StreamEvent::Finished(_)) | Err(_) => {
-                                    terminal = Some(event);
-                                    break;
-                                }
-                                other => yield other,
-                            }
-                        }
-                    }
-                    // An interrupted stream can be billed before its final usage chunk arrives.
-                    if reported.as_ref().is_none_or(|usage| usage.billed_usd.is_none())
-                        && let Some(id) = generation.as_deref()
-                        && let Ok(mut usage) = generation_usage(
-                            target.client.get(&generation_url).bearer_auth(&target.api_key),
-                            id,
-                        )
-                        .await
-                    {
-                        if let Some(prev) = &reported {
-                            if usage.reasoning_tokens == 0 {
-                                usage.reasoning_tokens = prev.reasoning_tokens;
-                            }
-                            if usage.cache_creation_tokens == 0 {
-                                usage.cache_creation_tokens = prev.cache_creation_tokens;
-                            }
-                        }
-                        reported = Some(usage);
-                    }
-                    if let Some(usage) = reported {
-                        yield Ok(StreamEvent::Usage(usage));
-                    }
-                    if let Some(event) = terminal {
-                        if event.is_err() {
-                            timer.failed();
-                            yield event;
-                            return;
-                        }
-                        yield event;
-                    }
-                    timer.completed();
-                }
-            }
-        })
+        Box::pin(self.endpoint(Some(api), &request.model).stream(
+            request.model,
+            body,
+            disable_reasoning,
+        ))
     }
 }
 
@@ -423,7 +242,9 @@ mod tests {
     use super::*;
     use crate::test_server::{Request, serve, serve_one};
     use flashmind_types::model::ReasoningLevel;
-    use flashmind_types::{FinishReason, Message, ReasoningDetails, SessionId, StreamEvent};
+    use flashmind_types::{
+        FinishReason, LlmProvider, Message, ReasoningDetails, SessionId, StreamEvent, TokenUsage,
+    };
     use futures_util::StreamExt;
 
     fn provider(url: &str) -> OpenRouterProvider {
@@ -812,38 +633,235 @@ mod tests {
         assert_eq!(usage.reasoning_tokens, 12);
     }
 
+    const CHAT_MODEL: &str = "z-ai/glm-5";
+    const RESPONSES_MODEL: &str = "openai/gpt-6.3-astra";
+    const MANDATORY_REASONING: &str = r#"{"error":{"message":"Reasoning is mandatory for this endpoint and cannot be disabled."}}"#;
+
+    /// A stream of generation `gen-example-1` that says `ok`. It breaks off
+    /// without `usage`.
+    fn answer(model: &str, usage: Option<Value>) -> String {
+        let mut events = if model == CHAT_MODEL {
+            vec![json!({"id": "gen-example-1", "choices": [{"delta": {"content": "ok"}}]})]
+        } else {
+            vec![
+                json!({"type": "response.created", "response": {"id": "gen-example-1"}}),
+                json!({"type": "response.output_text.delta", "delta": "ok"}),
+            ]
+        };
+        let ends = usage.is_some();
+        if let Some(usage) = usage {
+            events.push(if model == CHAT_MODEL {
+                json!({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": usage})
+            } else {
+                json!({"type": "response.completed", "response": {"output": [], "usage": usage}})
+            });
+        }
+        let mut stream: String = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        if ends && model == CHAT_MODEL {
+            stream.push_str("data: [DONE]\n\n");
+        }
+        stream
+    }
+
+    fn invoice(model: &str) -> String {
+        json!({"data": {
+            "model": model,
+            "total_cost": 0.0042,
+            "native_tokens_prompt": 25,
+            "native_tokens_cached": 10,
+            "native_tokens_completion": 8,
+            "provider_name": "Example"
+        }})
+        .to_string()
+    }
+
+    /// The usage of a stream that holds text, usage and an end, in this order.
+    fn usage_of(events: &[anyhow::Result<StreamEvent>]) -> TokenUsage {
+        let [
+            Ok(StreamEvent::ContentDelta(text)),
+            Ok(StreamEvent::Usage(usage)),
+            _,
+        ] = events
+        else {
+            panic!("expected text, usage and an end, got {events:?}");
+        };
+        assert_eq!(text, "ok");
+        usage.clone()
+    }
+
     #[tokio::test]
-    async fn responses_off_retries_and_caches_mandatory_reasoning_models() {
-        let mandatory_err = r#"{"error":{"message":"Reasoning is mandatory for this endpoint and cannot be disabled."}}"#;
-        let ok_stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n\
-            data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
-        let server = serve(vec![
-            (400, "application/json", mandatory_err.into()),
-            (200, "text/event-stream", ok_stream.into()),
-            (200, "text/event-stream", ok_stream.into()),
-        ])
-        .await;
-        let provider = provider(&server.url);
+    async fn a_billed_answer_needs_no_invoice() {
+        for (model, path, usage) in [
+            (
+                CHAT_MODEL,
+                "POST /chat/completions ",
+                json!({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10, "cost": 0.5}),
+            ),
+            (
+                RESPONSES_MODEL,
+                "POST /responses ",
+                json!({"input_tokens": 7, "output_tokens": 3, "total_tokens": 10, "cost": 0.5}),
+            ),
+        ] {
+            let server = serve_one(200, "text/event-stream", answer(model, Some(usage))).await;
+            let request = request(model, vec![Message::user("hello")]);
+            let events = provider(&server.url)
+                .complete(request)
+                .collect::<Vec<_>>()
+                .await;
+            let usage = usage_of(&events);
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (7, 3));
+            assert_eq!(usage.billed_usd, Some("0.5".parse().unwrap()));
+            assert!(matches!(
+                events.last(),
+                Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
+            ));
+            let sent = server.request().await;
+            assert!(sent.line.starts_with(path), "{model}");
+            assert!(sent.headers.contains("x-openrouter-title: flash\r\n"));
+            assert!(
+                sent.headers
+                    .contains("http-referer: https://github.com/flashmind-labs/flashmind\r\n")
+            );
+        }
+    }
 
-        let first = request("openai/gpt-6.3-astra", vec![Message::user("first")]);
-        let events = provider.complete(first).collect::<Vec<_>>().await;
-        assert!(matches!(
-            events.last(),
-            Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
-        ));
+    #[tokio::test]
+    async fn reasoning_off_retries_and_caches_mandatory_reasoning_models() {
+        for model in [CHAT_MODEL, RESPONSES_MODEL] {
+            let billed = || {
+                answer(
+                    model,
+                    Some(
+                        json!({"cost": 0.5, "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2, "input_tokens": 1, "output_tokens": 1}),
+                    ),
+                )
+            };
+            let server = serve(vec![
+                (400, "application/json", MANDATORY_REASONING.into()),
+                (200, "text/event-stream", billed()),
+                (200, "text/event-stream", billed()),
+            ])
+            .await;
+            let provider = provider(&server.url);
+            for text in ["first", "second"] {
+                let request = request(model, vec![Message::user(text)]);
+                let events = provider.complete(request).collect::<Vec<_>>().await;
+                assert!(matches!(
+                    events.last(),
+                    Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
+                ));
+            }
 
-        let second = request("openai/gpt-6.3-astra", vec![Message::user("second")]);
-        let events = provider.complete(second).collect::<Vec<_>>().await;
-        assert!(matches!(
-            events.last(),
-            Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
-        ));
+            let captured = server.requests().await;
+            assert_eq!(captured.len(), 3);
+            assert_eq!(captured[0].body["reasoning"], json!({"enabled": false}));
+            let mut resent = captured[0].body.clone();
+            resent.as_object_mut().unwrap().remove("reasoning");
+            assert_eq!(captured[1].body, resent);
+            assert!(captured[2].body.get("reasoning").is_none());
+        }
+    }
 
-        let captured = server.requests().await;
-        assert_eq!(captured.len(), 3);
-        assert_eq!(captured[0].body["reasoning"], json!({"enabled": false}));
-        assert!(captured[1].body.get("reasoning").is_none());
-        assert!(captured[2].body.get("reasoning").is_none());
+    #[tokio::test]
+    async fn refusals_keep_their_text_and_a_reasoning_retry_happens_once() {
+        let claude = || crate::deferred::tests::request("openrouter:anthropic/claude-haiku-5.5");
+        let ask = |model| request(model, vec![Message::user("hello")]);
+        for (request, status, retried) in [
+            (ask(CHAT_MODEL), "400 Bad Request", true),
+            (ask(RESPONSES_MODEL), "400", true),
+            (claude(), "400", false),
+        ] {
+            let refused = (400, "application/json", MANDATORY_REASONING.to_owned());
+            let server = serve(vec![refused; if retried { 2 } else { 1 }]).await;
+            let events = provider(&server.url)
+                .complete(request)
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                crate::test_server::last_error(&events),
+                format!("openrouter error: API error {status}: {MANDATORY_REASONING}")
+            );
+            server.requests().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invoice_keeps_the_streamed_counts_it_lacks() {
+        for (model, usage) in [
+            (
+                CHAT_MODEL,
+                json!({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10,
+                    "prompt_tokens_details": {"cache_write_tokens": 4},
+                    "completion_tokens_details": {"reasoning_tokens": 2}}),
+            ),
+            (
+                RESPONSES_MODEL,
+                json!({"input_tokens": 7, "output_tokens": 3, "total_tokens": 10,
+                    "input_tokens_details": {"cache_write_tokens": 4},
+                    "output_tokens_details": {"reasoning_tokens": 2}}),
+            ),
+        ] {
+            let server = serve(vec![
+                (200, "text/event-stream", answer(model, Some(usage))),
+                (200, "application/json", invoice(model)),
+            ])
+            .await;
+            let request = request(model, vec![Message::user("hello")]);
+            let events = provider(&server.url)
+                .complete(request)
+                .collect::<Vec<_>>()
+                .await;
+            let usage = usage_of(&events);
+            assert_eq!(usage.billed_usd, Some("0.0042".parse().unwrap()));
+            assert_eq!((usage.prompt_tokens, usage.total_tokens), (25, 33));
+            assert_eq!(
+                (usage.reasoning_tokens, usage.cache_creation_tokens),
+                (2, 4),
+                "{model}"
+            );
+            assert!(events.last().unwrap().is_ok());
+            server.requests().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_messages_pass_on_their_usage_without_an_invoice() {
+        let start = "event: message_start\ndata: {\"message\":{\"id\":\"gen-example-1\",\"usage\":{\"input_tokens\":7,\"cache_creation_input_tokens\":5,\"cache_creation\":{\"ephemeral_1h_input_tokens\":5}}}}\n\n\
+            event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}\n\n\
+            event: content_block_stop\ndata: {\"index\":0}\n\n\
+            event: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n";
+        let end = "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n\
+            event: message_stop\ndata: {}\n\n";
+        for complete in [true, false] {
+            let end = if complete { end } else { "" };
+            let server = serve_one(200, "text/event-stream", format!("{start}{end}")).await;
+            let request = crate::deferred::tests::request("openrouter:anthropic/claude-haiku-5.5");
+            let events = provider(&server.url)
+                .complete(request)
+                .collect::<Vec<_>>()
+                .await;
+            assert!(server.request().await.line.starts_with("POST /messages "));
+            assert!(matches!(&events[0], Ok(StreamEvent::ContentDelta(text)) if text == "ok"));
+            assert!(
+                matches!(&events[1], Ok(StreamEvent::Usage(usage)) if usage.cache_creation_1h_tokens == 5)
+            );
+            if complete {
+                assert!(matches!(
+                    &events[2..],
+                    [
+                        Ok(StreamEvent::ReasoningDetailsDelta(_)),
+                        Ok(StreamEvent::Finished(FinishReason::Stop))
+                    ]
+                ));
+            } else {
+                assert!(matches!(&events[2..], [Err(_)]));
+            }
+        }
     }
 
     #[tokio::test]
@@ -881,44 +899,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_responses_stream_recovers_usage_from_generation_endpoint() {
-        let interrupted_stream = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"gen-example-1\"}}\n\n\
-             data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
-        let invoice = json!({"data": {
-            "model": "openai/gpt-6.3-astra",
-            "total_cost": 0.0042,
-            "native_tokens_prompt": 25,
-            "native_tokens_cached": 10,
-            "native_tokens_completion": 8,
-            "provider_name": "OpenAI"
-        }})
-        .to_string();
-        let server = serve(vec![
-            (200, "text/event-stream", interrupted_stream.into()),
-            (200, "application/json", invoice),
-        ])
-        .await;
-        let provider = provider(&server.url);
-        let req = request("openai/gpt-6.3-astra", vec![Message::user("hello")]);
-        let events = provider.complete(req).collect::<Vec<_>>().await;
-        let usage = events.iter().find_map(|event| match event {
-            Ok(StreamEvent::Usage(usage)) => Some(usage.clone()),
-            _ => None,
-        });
-        let usage = usage.expect("generation fallback usage");
-        assert_eq!(usage.billed_usd, Some("0.0042".parse().unwrap()));
-        assert_eq!(usage.provider.as_deref(), Some("OpenAI"));
-        assert_eq!(usage.prompt_tokens, 25);
-        assert_eq!(usage.cache_read_tokens, 10);
-        assert_eq!(usage.completion_tokens, 8);
-        assert!(events.last().unwrap().is_err());
+    async fn an_interrupted_stream_recovers_its_usage_from_the_generation_endpoint() {
+        for model in [CHAT_MODEL, RESPONSES_MODEL] {
+            let server = serve(vec![
+                (200, "text/event-stream", answer(model, None)),
+                (200, "application/json", invoice(model)),
+            ])
+            .await;
+            let request = request(model, vec![Message::user("hello")]);
+            let events = provider(&server.url)
+                .complete(request)
+                .collect::<Vec<_>>()
+                .await;
+            let usage = usage_of(&events);
+            assert_eq!(usage.billed_usd, Some("0.0042".parse().unwrap()));
+            assert_eq!(usage.provider.as_deref(), Some("Example"));
+            assert_eq!(usage.response_model.as_deref(), Some(model));
+            assert_eq!(usage.prompt_tokens, 25);
+            assert_eq!(usage.cache_read_tokens, 10);
+            assert_eq!(usage.completion_tokens, 8);
+            assert!(events.last().unwrap().is_err());
 
-        let captured = server.requests().await;
-        assert!(
-            captured[1]
-                .line
-                .starts_with("GET /generation?id=gen-example-1 ")
-        );
+            let captured = server.requests().await;
+            assert!(
+                captured[1]
+                    .line
+                    .starts_with("GET /generation?id=gen-example-1 ")
+            );
+            assert!(
+                captured[1]
+                    .headers
+                    .contains("authorization: bearer example-key")
+            );
+        }
     }
 
     #[tokio::test]

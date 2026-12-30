@@ -67,7 +67,7 @@ mod hyperlinks;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 #[cfg(feature = "markdown")]
-pub mod markdown_render;
+mod markdown_render;
 mod notify;
 mod present;
 mod selection;

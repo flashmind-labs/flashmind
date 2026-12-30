@@ -1,17 +1,7 @@
-//! Nom-based POSIX 5-field cron expression parser.
+//! POSIX 5-field cron expression parser.
 //!
 //! Supports wildcards (`*`), steps (`*/N`, `range/N`), ranges (`N-M`),
 //! comma-separated lists, named months (JAN-DEC), and named days (MON-SUN).
-
-use nom::IResult;
-use nom::Parser;
-use nom::branch::alt;
-use nom::bytes::complete::tag;
-use nom::character::complete::{char, digit1, multispace0, multispace1};
-use nom::combinator::{map, map_res};
-use nom::error::{Error, ErrorKind};
-use nom::multi::separated_list1;
-use nom::sequence::preceded;
 
 use crate::error::CronError;
 
@@ -30,13 +20,6 @@ impl FieldSet {
     fn new(min: u32, max: u32) -> Self {
         Self {
             bits: vec![false; (max - min + 1) as usize],
-            offset: min,
-        }
-    }
-
-    fn all(min: u32, max: u32) -> Self {
-        Self {
-            bits: vec![true; (max - min + 1) as usize],
             offset: min,
         }
     }
@@ -102,189 +85,137 @@ pub struct CronExpr {
 }
 
 // ---------------------------------------------------------------------------
-// Named value lookups
+// Parsing
 // ---------------------------------------------------------------------------
 
-const MONTHS: [&str; 12] = [
-    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-];
-const DAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-
-/// The value of `name`, when the first of `names` stands for `first`.
-fn named_value(names: &[&str], first: u32, name: &str) -> Option<u32> {
-    (first..)
-        .zip(names)
-        .find(|(_, known)| known.eq_ignore_ascii_case(name))
-        .map(|(value, _)| value)
-}
-
-fn month_name(name: &str) -> Option<u32> {
-    named_value(&MONTHS, 1, name)
-}
-
-fn day_name(name: &str) -> Option<u32> {
-    named_value(&DAYS, 0, name)
-}
-
-// ---------------------------------------------------------------------------
-// Nom parsers
-// ---------------------------------------------------------------------------
-
-fn parse_u32(input: &str) -> IResult<&str, u32> {
-    map_res(digit1, |s: &str| s.parse::<u32>()).parse(input)
-}
-
-fn parse_name_or_num<'a>(
-    name_fn: fn(&str) -> Option<u32>,
-) -> impl FnMut(&'a str) -> IResult<&'a str, u32> {
-    move |input: &'a str| {
-        alt((
-            parse_u32,
-            map_res(
-                nom::bytes::complete::take_while1(|c: char| c.is_ascii_alphabetic()),
-                move |s: &str| name_fn(s).ok_or("unknown name"),
-            ),
-        ))
-        .parse(input)
-    }
-}
-
-fn parse_error(input: &str) -> nom::Err<Error<&str>> {
-    nom::Err::Error(Error::new(input, ErrorKind::Verify))
-}
-
-fn validate_value(input: &str, value: u32, min: u32, max: u32) -> IResult<&str, u32> {
-    if (min..=max).contains(&value) {
-        Ok((input, value))
-    } else {
-        Err(parse_error(input))
-    }
-}
-
-fn validate_step(input: &str, step: u32) -> IResult<&str, u32> {
-    if step > 0 {
-        Ok((input, step))
-    } else {
-        Err(parse_error(input))
-    }
-}
-
-/// Single value, range, or range-with-step.
-fn parse_atom<'a>(
+/// What one field of an expression accepts.
+struct Field {
+    name: &'static str,
     min: u32,
     max: u32,
-    name_fn: fn(&str) -> Option<u32>,
-) -> impl FnMut(&'a str) -> IResult<&'a str, FieldSet> {
-    move |input: &'a str| {
-        alt((
-            // */step
-            {
-                move |input: &'a str| {
-                    let (input, step) = preceded(tag("*/"), parse_u32).parse(input)?;
-                    let (_, step) = validate_step(input, step)?;
-                    let mut fs = FieldSet::new(min, max);
-                    fs.set_range(min, max, step);
-                    Ok((input, fs))
-                }
-            },
-            // wildcard
-            map(char('*'), |_| FieldSet::all(min, max)),
-            // range/step or range or single
-            {
-                let mut val_parser = parse_name_or_num(name_fn);
-                move |input: &'a str| {
-                    let (input, start) = val_parser(input)?;
-                    let (_, start) = validate_value(input, start, min, max)?;
-                    if let Ok((input, end)) = preceded(char('-'), &mut val_parser).parse(input) {
-                        let (_, end) = validate_value(input, end, min, max)?;
-                        if start > end {
-                            return Err(parse_error(input));
-                        }
-                        // range with optional step
-                        let (input, step) = match preceded(char('/'), parse_u32).parse(input) {
-                            Ok((input, step)) => validate_step(input, step)?,
-                            Err(_) => (input, 1),
-                        };
-                        let mut fs = FieldSet::new(min, max);
-                        fs.set_range(start, end, step);
-                        Ok((input, fs))
-                    } else {
-                        let mut fs = FieldSet::new(min, max);
-                        fs.set(start);
-                        Ok((input, fs))
-                    }
-                }
-            },
-        ))
-        .parse(input)
-    }
+    /// Names for the values, starting at `min`.
+    value_names: &'static [&'static str],
 }
 
-/// Comma-separated list of atoms, merged into one FieldSet.
-fn parse_field<'a>(
-    min: u32,
-    max: u32,
-    name_fn: fn(&str) -> Option<u32>,
-) -> impl FnMut(&'a str) -> IResult<&'a str, FieldSet> {
-    move |input: &'a str| {
-        let (input, sets) =
-            separated_list1(char(','), parse_atom(min, max, name_fn)).parse(input)?;
-        let mut merged = FieldSet::new(min, max);
-        for s in &sets {
-            for i in 0..merged.bits.len() {
-                merged.bits[i] = merged.bits[i] || s.bits[i];
+const MINUTE: Field = Field {
+    name: "minute",
+    min: 0,
+    max: 59,
+    value_names: &[],
+};
+const HOUR: Field = Field {
+    name: "hour",
+    min: 0,
+    max: 23,
+    value_names: &[],
+};
+const DAY_OF_MONTH: Field = Field {
+    name: "day of month",
+    min: 1,
+    max: 31,
+    value_names: &[],
+};
+const MONTH: Field = Field {
+    name: "month",
+    min: 1,
+    max: 12,
+    value_names: &[
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ],
+};
+/// 7 is a second way to write Sunday.
+const DAY_OF_WEEK: Field = Field {
+    name: "day of week",
+    min: 0,
+    max: 7,
+    value_names: &["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"],
+};
+
+impl Field {
+    fn parse(&self, text: &str) -> Result<FieldSet, CronError> {
+        self.values(text).ok_or_else(|| {
+            CronError::InvalidExpression(format!(
+                "bad {} field '{text}' (values are {} to {})",
+                self.name, self.min, self.max
+            ))
+        })
+    }
+
+    /// The values of a comma-separated list of `*`, `*/step`, `value`,
+    /// `start-end` and `start-end/step`.
+    fn values(&self, text: &str) -> Option<FieldSet> {
+        let mut set = FieldSet::new(self.min, self.max);
+        for part in text.split(',') {
+            let (range, step) = match part.split_once('/') {
+                Some((range, step)) => (range, Some(number(step).filter(|&step| step > 0)?)),
+                None => (part, None),
+            };
+            if range == "*" {
+                set.set_range(self.min, self.max, step.unwrap_or(1));
+            } else if let Some((start, end)) = range.split_once('-') {
+                let (start, end) = (self.value(start)?, self.value(end)?);
+                if start > end {
+                    return None;
+                }
+                set.set_range(start, end, step.unwrap_or(1));
+            } else if step.is_none() {
+                set.set(self.value(range)?);
+            } else {
+                return None;
             }
         }
-        Ok((input, merged))
+        Some(set)
+    }
+
+    /// A number or a name in any case.
+    fn value(&self, text: &str) -> Option<u32> {
+        let named = (self.min..)
+            .zip(self.value_names)
+            .find(|(_, name)| name.eq_ignore_ascii_case(text))
+            .map(|(value, _)| value);
+        named
+            .or_else(|| number(text))
+            .filter(|value| (self.min..=self.max).contains(value))
     }
 }
 
-fn no_names(_: &str) -> Option<u32> {
-    None
-}
-
-fn parse_cron_expr(input: &str) -> IResult<&str, CronExpr> {
-    let (input, _) = multispace0(input)?;
-    let (input, minute) = parse_field(0, 59, no_names).parse(input)?;
-    let (input, _) = multispace1(input)?;
-    let (input, hour) = parse_field(0, 23, no_names).parse(input)?;
-    let (input, _) = multispace1(input)?;
-    let (input, day_of_month) = parse_field(1, 31, no_names).parse(input)?;
-    let (input, _) = multispace1(input)?;
-    let (input, month) = parse_field(1, 12, month_name).parse(input)?;
-    let (input, _) = multispace1(input)?;
-    let (input, raw_dow) = parse_field(0, 7, day_name).parse(input)?;
-    // Normalize: map Sunday=7 to 0 and shrink to 0-6 so is_all() works correctly
-    let mut dow = FieldSet::new(0, 6);
-    for v in raw_dow.iter_set() {
-        dow.set(if v == 7 { 0 } else { v });
+/// Digits only: `str::parse` alone would also take a plus sign.
+fn number(text: &str) -> Option<u32> {
+    if text.bytes().all(|byte| byte.is_ascii_digit()) {
+        text.parse().ok()
+    } else {
+        None
     }
-    let (input, _) = multispace0(input)?;
-    Ok((
-        input,
-        CronExpr {
-            minute,
-            hour,
-            day_of_month,
-            month,
-            day_of_week: dow,
-        },
-    ))
 }
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
 
 /// Parse a POSIX 5-field cron expression string.
 pub fn parse_cron(input: &str) -> Result<CronExpr, CronError> {
-    match parse_cron_expr(input) {
-        Ok(("", expr)) => Ok(expr),
-        Ok((rest, _)) => Err(CronError::InvalidExpression(format!(
-            "unexpected trailing input: '{rest}'"
-        ))),
-        Err(e) => Err(CronError::InvalidExpression(format!("{e}"))),
+    let fields: Vec<&str> = input
+        .split([' ', '\t', '\r', '\n'])
+        .filter(|field| !field.is_empty())
+        .collect();
+    let [minute, hour, day_of_month, month, day_of_week] = fields[..] else {
+        return Err(CronError::InvalidExpression(format!(
+            "expected 5 fields (minute, hour, day of month, month, day of week), got {}",
+            fields.len()
+        )));
+    };
+    Ok(CronExpr {
+        minute: MINUTE.parse(minute)?,
+        hour: HOUR.parse(hour)?,
+        day_of_month: DAY_OF_MONTH.parse(day_of_month)?,
+        month: MONTH.parse(month)?,
+        day_of_week: sunday_as_zero(&DAY_OF_WEEK.parse(day_of_week)?),
+    })
+}
+
+/// Map Sunday=7 to 0 and shrink to 0-6 so is_all() works correctly.
+fn sunday_as_zero(days: &FieldSet) -> FieldSet {
+    let mut set = FieldSet::new(0, 6);
+    for day in days.iter_set() {
+        set.set(day % 7);
     }
+    set
 }
 
 // ---------------------------------------------------------------------------
@@ -295,146 +226,202 @@ pub fn parse_cron(input: &str) -> Result<CronExpr, CronError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_every_minute() {
-        let expr = parse_cron("* * * * *").unwrap();
-        assert!(expr.minute.is_all());
-        assert!(expr.hour.is_all());
-        assert!(expr.day_of_month.is_all());
-        assert!(expr.month.is_all());
-        assert!(expr.day_of_week.is_all());
+    /// An expression with `text` in the field at `position` and `*` elsewhere.
+    fn with_field(position: usize, text: &str) -> String {
+        let mut fields = ["*"; 5];
+        fields[position] = text;
+        fields.join(" ")
+    }
+
+    fn field_sets(expr: &CronExpr) -> [&FieldSet; 5] {
+        [
+            &expr.minute,
+            &expr.hour,
+            &expr.day_of_month,
+            &expr.month,
+            &expr.day_of_week,
+        ]
+    }
+
+    fn values(expr: &CronExpr) -> [Vec<u32>; 5] {
+        field_sets(expr).map(|field| field.iter_set().collect())
     }
 
     #[test]
-    fn test_specific_values() {
-        let expr = parse_cron("5 14 1 6 3").unwrap();
-        assert!(expr.minute.contains(5));
-        assert!(!expr.minute.contains(4));
-        assert!(expr.hour.contains(14));
-        assert!(expr.day_of_month.contains(1));
-        assert!(expr.month.contains(6));
-        assert!(expr.day_of_week.contains(3));
-    }
-
-    #[test]
-    fn test_ranges() {
-        let expr = parse_cron("1-5 * * * *").unwrap();
-        for v in 1..=5 {
-            assert!(expr.minute.contains(v));
+    fn accepted_fields_have_these_values() {
+        let every: [Vec<u32>; 5] = [
+            (0..=59).collect(),
+            (0..=23).collect(),
+            (1..=31).collect(),
+            (1..=12).collect(),
+            (0..=6).collect(),
+        ];
+        let cases: &[(usize, &str, &[u32])] = &[
+            (0, "*", &every[0]),
+            (0, "5", &[5]),
+            (0, "0", &[0]),
+            (0, "59", &[59]),
+            (0, "007", &[7]),
+            (0, "00000000000000000009", &[9]),
+            (0, "0-59", &every[0]),
+            (0, "1-5", &[1, 2, 3, 4, 5]),
+            (0, "01-03", &[1, 2, 3]),
+            (0, "5-5", &[5]),
+            (0, "*/1", &every[0]),
+            (0, "*/15", &[0, 15, 30, 45]),
+            (0, "*/020", &[0, 20, 40]),
+            (0, "*/60", &[0]),
+            (0, "*/4294967295", &[0]),
+            (0, "1-10/3", &[1, 4, 7, 10]),
+            (0, "1-10/100", &[1]),
+            (0, "30,1,15,1", &[1, 15, 30]),
+            (0, "5,1-3,*/30", &[0, 1, 2, 3, 5, 30]),
+            (0, "*,5", &every[0]),
+            (1, "23", &[23]),
+            (1, "9-17", &[9, 10, 11, 12, 13, 14, 15, 16, 17]),
+            (1, "*/5", &[0, 5, 10, 15, 20]),
+            (2, "*", &every[2]),
+            (2, "31", &[31]),
+            (2, "*/10", &[1, 11, 21, 31]),
+            (2, "*/4294967295", &[1]),
+            (3, "*/5", &[1, 6, 11]),
+            (3, "JAN,mar,Dec", &[1, 3, 12]),
+            (3, "JAN-3", &[1, 2, 3]),
+            (3, "3-DEC/4", &[3, 7, 11]),
+            (4, "SUN", &[0]),
+            (4, "7", &[0]),
+            (4, "0,7", &[0]),
+            (4, "5-7", &[0, 5, 6]),
+            (4, "SAT-7", &[0, 6]),
+            (4, "0-7", &every[4]),
+            (4, "1-7", &every[4]),
+            (4, "*/7", &[0]),
+            (4, "mon-Fri/2,SAT", &[1, 3, 5, 6]),
+        ];
+        for &(position, text, wanted) in cases {
+            let expr = with_field(position, text);
+            let parsed = parse_cron(&expr).unwrap_or_else(|error| panic!("{expr}: {error}"));
+            let mut expected = every.clone();
+            expected[position] = wanted.to_vec();
+            assert_eq!(values(&parsed), expected, "{expr}");
+            for (field, (expected, every)) in field_sets(&parsed)
+                .into_iter()
+                .zip(expected.iter().zip(&every))
+            {
+                assert_eq!(field.is_all(), expected == every, "{expr}");
+            }
         }
-        assert!(!expr.minute.contains(0));
-        assert!(!expr.minute.contains(6));
-    }
-
-    #[test]
-    fn test_steps() {
-        let expr = parse_cron("*/15 * * * *").unwrap();
-        assert!(expr.minute.contains(0));
-        assert!(expr.minute.contains(15));
-        assert!(expr.minute.contains(30));
-        assert!(expr.minute.contains(45));
-        assert!(!expr.minute.contains(1));
-    }
-
-    #[test]
-    fn test_range_with_step() {
-        let expr = parse_cron("1-10/3 * * * *").unwrap();
-        assert!(expr.minute.contains(1));
-        assert!(expr.minute.contains(4));
-        assert!(expr.minute.contains(7));
-        assert!(expr.minute.contains(10));
-        assert!(!expr.minute.contains(2));
-    }
-
-    #[test]
-    fn test_list() {
-        let expr = parse_cron("1,15,30 * * * *").unwrap();
-        assert!(expr.minute.contains(1));
-        assert!(expr.minute.contains(15));
-        assert!(expr.minute.contains(30));
-        assert!(!expr.minute.contains(2));
-    }
-
-    #[test]
-    fn test_named_months() {
-        let expr = parse_cron("0 0 1 JAN,MAR,DEC *").unwrap();
-        assert!(expr.month.contains(1));
-        assert!(expr.month.contains(3));
-        assert!(expr.month.contains(12));
-        assert!(!expr.month.contains(2));
-    }
-
-    #[test]
-    fn test_named_days() {
-        let expr = parse_cron("0 0 * * MON-FRI").unwrap();
-        for d in 1..=5 {
-            assert!(expr.day_of_week.contains(d));
+        for expr in ["  1 2 3 4 5  ", "1\t2 \t 3\r\n4\n5\n"] {
+            let parsed = parse_cron(expr).unwrap();
+            assert_eq!(values(&parsed), [1, 2, 3, 4, 5].map(|value| vec![value]));
         }
-        assert!(!expr.day_of_week.contains(0));
-        assert!(!expr.day_of_week.contains(6));
     }
 
     #[test]
-    fn test_named_days_case_insensitive() {
-        let expr = parse_cron("0 0 * * mon,Wed,FRI").unwrap();
-        assert!(expr.day_of_week.contains(1));
-        assert!(expr.day_of_week.contains(3));
-        assert!(expr.day_of_week.contains(5));
-    }
-
-    #[test]
-    fn test_sunday_7_maps_to_0() {
-        let expr = parse_cron("0 0 * * 7").unwrap();
-        assert!(expr.day_of_week.contains(0));
-    }
-
-    #[test]
-    fn test_invalid_expression() {
-        assert!(parse_cron("not a cron").is_err());
-        assert!(parse_cron("* * *").is_err());
-        assert!(parse_cron("").is_err());
-    }
-
-    #[test]
-    fn test_invalid_field_values() {
+    fn rejected_expressions() {
         for expr in [
-            "99 * * * *",
-            "* 24 * * *",
-            "* * 0 * *",
-            "* * * 13 *",
-            "* * * * 8",
-            "70-80 * * * *",
-            "10-5 * * * *",
-            "*/0 * * * *",
-            "1-10/0 * * * *",
-            "* * * FOO *",
+            "",
+            "   ",
+            "*",
+            "* * * *",
+            "* * * * * *",
+            "* * * * * x",
+            "not a cron",
+            "@daily",
+            // Only ASCII spaces, tabs and line ends separate fields.
+            "*\u{a0}* * * *",
+            "*\u{c}* * * *",
+            "* * * * *\u{b}",
+            "1, 2 * * * *",
+            "1 -5 * * *",
         ] {
-            assert!(parse_cron(expr).is_err(), "{expr} should be invalid");
+            assert!(parse_cron(expr).is_err(), "{expr:?}");
         }
     }
 
     #[test]
-    fn test_huge_step_does_not_overflow() {
-        let expr = parse_cron("* * */4294967295 * *").unwrap();
-        assert!(expr.day_of_month.contains(1));
-        assert!(!expr.day_of_month.contains(2));
+    fn rejected_fields() {
+        let cases = [
+            (0, "60"),
+            (0, "70-80"),
+            (0, "50-60"),
+            (0, "10-5"),
+            (0, "*/0"),
+            (0, "1-10/0"),
+            (0, "*/4294967296"),
+            (0, "4294967296"),
+            (0, "99999999999999999999"),
+            (0, "1-5/4294967296"),
+            (0, "+5"),
+            (0, "1-+5"),
+            (0, "*/+5"),
+            (0, "-5"),
+            (0, "5-"),
+            (0, "1-2-3"),
+            (0, "-"),
+            (0, "5/2"),
+            (0, "*/"),
+            (0, "/5"),
+            (0, "1-5/"),
+            (0, "*/5/2"),
+            (0, "1-5/2/2"),
+            (0, "*/2-5"),
+            (0, "*-5"),
+            (0, "5-*"),
+            (0, "**"),
+            (0, "*5"),
+            (0, "5*"),
+            (0, ","),
+            (0, ",1"),
+            (0, "1,"),
+            (0, "1,,2"),
+            (0, "1,60"),
+            (0, "1.5"),
+            (0, "0x5"),
+            (0, "MON"),
+            (0, "\u{ff15}"),
+            (0, "?"),
+            (1, "24"),
+            (1, "JAN"),
+            (2, "0"),
+            (2, "32"),
+            (2, "L"),
+            (3, "0"),
+            (3, "13"),
+            (3, "FOO"),
+            (3, "JANUARY"),
+            (3, "JA"),
+            (3, "MON"),
+            (3, "JAN5"),
+            (3, "*/FEB"),
+            (3, "MAR-JAN"),
+            (4, "8"),
+            (4, "JAN"),
+            (4, "SAT-SUN"),
+            (4, "MON#2"),
+        ];
+        for (position, text) in cases {
+            let expr = with_field(position, text);
+            assert!(parse_cron(&expr).is_err(), "{expr:?}");
+        }
     }
 
     #[test]
-    fn test_complex_expression() {
-        let expr = parse_cron("0,30 9-17 1,15 JAN-JUN MON-FRI").unwrap();
-        assert!(expr.minute.contains(0));
-        assert!(expr.minute.contains(30));
-        assert!(!expr.minute.contains(15));
-        for h in 9..=17 {
-            assert!(expr.hour.contains(h));
+    fn errors_name_the_bad_field() {
+        for (position, field) in ["minute", "hour", "day of month", "month", "day of week"]
+            .into_iter()
+            .enumerate()
+        {
+            let error = parse_cron(&with_field(position, "99"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("bad {field} field '99'")),
+                "{error}"
+            );
         }
-        assert!(!expr.hour.contains(8));
-        assert!(expr.day_of_month.contains(1));
-        assert!(expr.day_of_month.contains(15));
-        for m in 1..=6 {
-            assert!(expr.month.contains(m));
-        }
-        assert!(!expr.month.contains(7));
+        let error = parse_cron("* * *").unwrap_err().to_string();
+        assert!(error.contains("expected 5 fields"), "{error}");
+        assert!(error.ends_with("got 3"), "{error}");
     }
 }

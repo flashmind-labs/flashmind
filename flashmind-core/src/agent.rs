@@ -44,17 +44,19 @@ use crate::streaming::stream_llm_response;
 
 mod compaction_override;
 mod run;
-mod runner;
 pub use compaction_override::{CompactionOverride, ParseCompactionOverrideError};
 pub use run::{AgentRun, Checkpoint, RunBoundary};
-pub use runner::AgentRunner;
 
 /// Default context window assumed when the provider doesn't report one.
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 128_000;
 
-/// Default tokens kept free for the model's reply when deciding to compact.
-/// Compaction triggers once prompt tokens exceed `context_window - reserve_tokens`.
+/// Tokens kept free for the model's reply when deciding to compact.
+/// Compaction triggers once prompt tokens exceed `context_window - DEFAULT_RESERVE_TOKENS`.
 pub const DEFAULT_RESERVE_TOKENS: u32 = 16_384;
+
+/// The reserve never moves the trigger below this fraction of the context
+/// window, so a small window does not compact on every turn.
+const MIN_COMPACT_FRACTION: f64 = 0.8;
 
 /// Guard that cancels a [`CancellationToken`] when dropped.
 ///
@@ -113,7 +115,7 @@ impl AgentBuilder {
 
     /// Merge background agent events into model and tool streams.
     pub fn background_events(mut self, events: UnboundedReceiver<AgentEvent>) -> Self {
-        self.agent.background_events = Some(Arc::new(AsyncMutex::new(events)));
+        self.agent.background_events = Some(AsyncMutex::new(events));
         self
     }
 
@@ -144,24 +146,6 @@ impl AgentBuilder {
     /// compact at a time of its choosing and resume with `AgentInput::Resume`.
     pub fn auto_compact(mut self, enabled: bool) -> Self {
         self.agent.auto_compact = enabled;
-        self
-    }
-
-    /// Set the compaction threshold as a fraction of the context window (0.0–1.0).
-    /// When prompt tokens exceed `context_window * threshold`, compaction triggers.
-    /// Default: `0.8` (80%).
-    pub fn compact_threshold(mut self, threshold: f64) -> Self {
-        self.agent.set_compact_threshold(threshold);
-        self
-    }
-
-    /// Tokens to keep free for the model's reply. Compaction triggers once
-    /// prompt tokens exceed `context_window - reserve_tokens`. This is the
-    /// primary control; [`compact_threshold`](Self::compact_threshold) acts as a
-    /// floor so small-context models still compact. Default:
-    /// [`DEFAULT_RESERVE_TOKENS`] (16,384).
-    pub fn reserve_tokens(mut self, tokens: u32) -> Self {
-        self.agent.reserve_tokens = tokens;
         self
     }
 
@@ -267,14 +251,12 @@ pub struct Agent {
     /// The model that reported `context_window`. `None` for the default.
     window_model: Option<Model>,
     auto_compact: bool,
-    compact_threshold: f64,
-    reserve_tokens: u32,
     compact_at_tokens: Option<u32>,
     compaction_override: Option<CompactionOverride>,
     keep_recent_tokens: u32,
     pub(crate) working_dir: Option<PathBuf>,
     pub(crate) allow_parallel_tool_calls: bool,
-    background_events: Option<Arc<AsyncMutex<UnboundedReceiver<AgentEvent>>>>,
+    background_events: Option<AsyncMutex<UnboundedReceiver<AgentEvent>>>,
     periodic_reminder: Option<String>,
     user_update_reminder: Option<String>,
     /// The model that answered last, and its context window.
@@ -282,38 +264,6 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// Configure a single run without changing this agent's defaults.
-    pub fn run<'a>(
-        &'a mut self,
-        conversation: &'a mut Conversation,
-        input: AgentInput,
-    ) -> AgentRunner<'a> {
-        AgentRunner::new(self, conversation, input)
-    }
-
-    fn for_run(&self) -> Self {
-        Self {
-            provider: self.provider.clone(),
-            tools: self.tools.clone(),
-            llm: self.llm.clone(),
-            capabilities: self.capabilities,
-            context_window: self.context_window,
-            window_model: self.window_model.clone(),
-            auto_compact: self.auto_compact,
-            compact_threshold: self.compact_threshold,
-            reserve_tokens: self.reserve_tokens,
-            compact_at_tokens: self.compact_at_tokens,
-            compaction_override: self.compaction_override,
-            keep_recent_tokens: self.keep_recent_tokens,
-            working_dir: self.working_dir.clone(),
-            allow_parallel_tool_calls: self.allow_parallel_tool_calls,
-            background_events: self.background_events.clone(),
-            periodic_reminder: self.periodic_reminder.clone(),
-            user_update_reminder: self.user_update_reminder.clone(),
-            answered: self.answered.clone(),
-        }
-    }
-
     fn record_answer(&mut self) {
         let window = self.context_window;
         self.answered = Some((self.provider.clone(), self.llm.model.clone(), window));
@@ -372,8 +322,6 @@ impl Agent {
             context_window: DEFAULT_CONTEXT_WINDOW,
             window_model: None,
             auto_compact: true,
-            compact_threshold: 0.8,
-            reserve_tokens: DEFAULT_RESERVE_TOKENS,
             compact_at_tokens: None,
             compaction_override: None,
             keep_recent_tokens: DEFAULT_KEEP_RECENT_TOKENS,
@@ -462,23 +410,6 @@ impl Agent {
         self.context_window
     }
 
-    /// Current compaction threshold (0.0–1.0), used as a floor for the
-    /// reserve-based trigger so small-context models still compact.
-    pub fn compact_threshold(&self) -> f64 {
-        self.compact_threshold
-    }
-
-    /// Tokens kept free for the model's reply; the primary compaction trigger
-    /// fires once prompt tokens exceed `context_window - reserve_tokens`.
-    pub fn reserve_tokens(&self) -> u32 {
-        self.reserve_tokens
-    }
-
-    /// Recent-history budget (in tokens) preserved verbatim through compaction.
-    pub fn keep_recent_tokens(&self) -> u32 {
-        self.keep_recent_tokens
-    }
-
     /// Workspace root supplied to tools for relative path resolution.
     pub fn working_dir(&self) -> Option<&Path> {
         self.working_dir.as_deref()
@@ -547,13 +478,13 @@ impl Agent {
 
     /// Prompt-token count above which a turn requests compaction.
     ///
-    /// Leaves `reserve_tokens` free for the reply, with `compact_threshold` of
-    /// the window as a floor so small-context models (where the reserve
-    /// saturates to 0) still compact on context pressure instead of on every
-    /// turn. A `compact_at_tokens` limit can only move the trigger earlier.
+    /// Leaves [`DEFAULT_RESERVE_TOKENS`] free for the reply, but is at least 80%
+    /// of the window, so small-context models compact on context pressure
+    /// instead of on every turn. A `compact_at_tokens` limit can only move the
+    /// trigger earlier.
     pub fn compaction_trigger_tokens(&self) -> u32 {
-        let reserve_based = self.context_window.saturating_sub(self.reserve_tokens);
-        let floor = (self.context_window as f64 * self.compact_threshold) as u32;
+        let reserve_based = self.context_window.saturating_sub(DEFAULT_RESERVE_TOKENS);
+        let floor = (self.context_window as f64 * MIN_COMPACT_FRACTION) as u32;
         let default = reserve_based.max(floor);
         let limit = match self.compaction_override {
             Some(CompactionOverride::Tokens(tokens)) => Some(tokens),
@@ -581,18 +512,6 @@ impl Agent {
         }
         let tokens = u64::from(self.context_window) * u64::from(percent) / 100;
         Some(u32::try_from(tokens).unwrap_or(u32::MAX))
-    }
-
-    /// Update the compaction threshold at runtime (0.0–1.0).
-    pub fn set_compact_threshold(&mut self, threshold: f64) {
-        if threshold.is_finite() && (0.0..=1.0).contains(&threshold) {
-            self.compact_threshold = threshold;
-        } else {
-            tracing::warn!(
-                threshold,
-                "ignored invalid compaction threshold; expected finite value from 0.0 to 1.0"
-            );
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -2572,17 +2491,12 @@ mod tests {
 
     /// Drive one turn with a mock provider reporting `prompt_tokens` and return
     /// whether the proactive (reserve-based) trigger fired `CompactionNeeded`.
-    async fn ran_compaction_at(
-        context_window: u32,
-        reserve_tokens: u32,
-        prompt_tokens: u32,
-    ) -> bool {
-        ran_compaction_with_limit(context_window, reserve_tokens, None, prompt_tokens).await
+    async fn ran_compaction_at(context_window: u32, prompt_tokens: u32) -> bool {
+        ran_compaction_with_limit(context_window, None, prompt_tokens).await
     }
 
     async fn ran_compaction_with_limit(
         context_window: u32,
-        reserve_tokens: u32,
         compact_at_tokens: Option<u32>,
         prompt_tokens: u32,
     ) -> bool {
@@ -2603,7 +2517,6 @@ mod tests {
         let mut agent = test_agent(provider);
         agent.auto_compact = false; // yield CompactionNeeded instead of compacting
         agent.context_window = context_window;
-        agent.reserve_tokens = reserve_tokens;
         agent.compact_at_tokens = compact_at_tokens;
 
         let mut conversation = Conversation::new();
@@ -2629,7 +2542,6 @@ mod tests {
     fn tool_results_count_toward_compaction_after_a_tool_round() {
         let mut agent = test_agent(Arc::new(MockProvider::new(vec![])));
         agent.context_window = 100_000;
-        agent.reserve_tokens = 20_000;
         agent.compact_at_tokens = None;
         let usage = TurnUsage {
             prompt_tokens: 70_000,
@@ -2654,7 +2566,6 @@ mod tests {
         let mut agent = test_agent(Arc::new(MockProvider::new(vec![])));
         agent.context_window = 200_000;
         agent.window_model = Some(agent.llm.model.clone());
-        agent.reserve_tokens = 10_000;
         agent.compact_at_tokens = Some(50_000);
         assert_eq!(agent.compaction_trigger_tokens(), 50_000);
 
@@ -2664,9 +2575,15 @@ mod tests {
         assert_eq!(agent.compaction_trigger_tokens(), 140_000);
         // Never later than the model's own trigger.
         agent.compaction_override = Some(CompactionOverride::Percent(100));
-        assert_eq!(agent.compaction_trigger_tokens(), 190_000);
+        assert_eq!(
+            agent.compaction_trigger_tokens(),
+            200_000 - DEFAULT_RESERVE_TOKENS
+        );
         agent.compaction_override = Some(CompactionOverride::Tokens(900_000));
-        assert_eq!(agent.compaction_trigger_tokens(), 190_000);
+        assert_eq!(
+            agent.compaction_trigger_tokens(),
+            200_000 - DEFAULT_RESERVE_TOKENS
+        );
     }
 
     #[test]
@@ -2698,26 +2615,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reserve_tokens_is_primary_trigger() {
-        // window 128k, reserve 16k → threshold = max(111_616, floor 102_400) = 111_616.
-        assert!(ran_compaction_at(128_000, 16_384, 112_000).await);
-        // Between the floor and the reserve-based threshold: no trigger.
-        assert!(!ran_compaction_at(128_000, 16_384, 111_000).await);
+    async fn iteration_limit_ends_the_run_before_the_model_is_called() {
+        use futures_util::StreamExt;
+
+        let provider = Arc::new(MockProvider::new(vec![]));
+        let mut agent = test_agent(provider.clone());
+        let mut conversation = Conversation::new();
+        let events: Vec<_> = agent
+            .start(
+                &mut conversation,
+                CancellationToken::new(),
+                AgentInput::user("hi"),
+                Some(0),
+            )
+            .collect()
+            .await;
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Error(message)) if message.contains("maximum iteration limit (0)")
+        ));
+        assert!(provider.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn compact_threshold_is_floor_for_small_windows() {
+    async fn reply_reserve_is_primary_trigger() {
+        // window 128k, reserve 16k: threshold = max(111_616, floor 102_400) = 111_616.
+        assert!(ran_compaction_at(128_000, 112_000).await);
+        // Between the floor and the reserve-based threshold: no trigger.
+        assert!(!ran_compaction_at(128_000, 111_000).await);
+    }
+
+    #[tokio::test]
+    async fn fraction_of_the_window_is_floor_for_small_windows() {
         // window 8k, reserve 16k → reserve_based saturates to 0; floor 0.8*8k=6_400 wins.
-        assert!(ran_compaction_at(8_000, 16_384, 6_500).await);
-        assert!(!ran_compaction_at(8_000, 16_384, 6_000).await);
+        assert!(ran_compaction_at(8_000, 6_500).await);
+        assert!(!ran_compaction_at(8_000, 6_000).await);
     }
 
     #[tokio::test]
     async fn token_limit_moves_the_trigger_earlier_but_never_later() {
-        assert!(ran_compaction_with_limit(128_000, 16_384, Some(50_000), 60_000).await);
-        assert!(!ran_compaction_with_limit(128_000, 16_384, Some(50_000), 40_000).await);
+        assert!(ran_compaction_with_limit(128_000, Some(50_000), 60_000).await);
+        assert!(!ran_compaction_with_limit(128_000, Some(50_000), 40_000).await);
         // A limit past the reserve-based trigger cannot overflow the window.
-        assert!(ran_compaction_with_limit(128_000, 16_384, Some(500_000), 112_000).await);
+        assert!(ran_compaction_with_limit(128_000, Some(500_000), 112_000).await);
     }
 
     #[tokio::test]

@@ -10,7 +10,6 @@
 //! |-------|---------|
 //! | [`LlmProvider`] | Streaming completions from any LLM backend |
 //! | [`Tool`] | Function-calling tools the agent can invoke |
-//! | [`MemoryProvider`] | Store/search/forget long-term memories |
 //!
 //! # Modules
 //!
@@ -18,7 +17,6 @@
 //! |--------|-------|
 //! | [`event`] | [`AgentEvent`], [`AgentInput`], [`TurnStatus`], [`TurnUsage`] — telemetry |
 //! | [`llm`] | [`LlmProvider`], [`CompletionRequest`], [`StreamEvent`], [`FinishReason`] |
-//! | [`memory`] | [`MemoryEntry`], [`MemoryMetadata`], [`MemoryProvider`] |
 //! | [`message`] | [`Message`], [`Role`], [`ToolCall`], [`ContentPart`] — LLM wire format |
 //! | [`model`] | [`Model`], [`Provider`], [`SamplingParams`], [`ReasoningLevel`] |
 //! | [`tool`] | [`Tool`], [`ToolRegistry`], [`ToolContext`], [`ToolResult`](tool::ToolResult) |
@@ -55,7 +53,6 @@ pub mod event;
 pub mod humanize;
 pub mod interaction_mode;
 pub mod llm;
-pub mod memory;
 pub mod message;
 pub mod model;
 pub mod reasoning;
@@ -77,7 +74,6 @@ pub use llm::{
     ModelInfo, ModelPricing, NativeCompaction, ProviderRegistry, StreamEvent, SttRequest,
     TokenUsage, ToolDefinition, TtsRequest, VideoGenRequest, Voice, mime_from_extension,
 };
-pub use memory::{MemoryEntry, MemoryMetadata, MemoryProvider};
 pub use message::{ContentPart, Message, Role, ToolCall, ToolResult};
 pub use model::{
     AgentLlmConfig, AliasedModel, ApiKey, Model, Provider, ProviderPreferences, ProviderSort,

@@ -65,10 +65,6 @@ impl Tool for SqliteQueryTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Query cancelled"));
-        }
-
         let args: SqliteQueryArgs = ctx.parse_args(self.name())?;
         let limit = db_common::clamp_limit(args.limit);
 
@@ -255,35 +251,23 @@ mod tests {
         assert!(error.contains("protected"), "{error}");
     }
 
+    /// Every tool relies on the registry for this.
     #[tokio::test]
-    async fn test_sqlite_returns_failure_when_pre_cancelled() {
+    async fn a_cancelled_call_does_not_start() {
         let dir = tempdir().unwrap();
-        let db = dir.path().join("test.db");
-        make_test_db(&db);
-
-        let tool = tool(dir.path());
+        let mut registry = flashmind_types::tool::ToolRegistry::new();
+        registry.register(Arc::new(tool(dir.path())));
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let ctx = ToolContext::new(
-            "id",
-            json!({"path": db.to_str().unwrap(), "query": "SELECT * FROM t"}),
-            None,
-            &cancel,
-        );
-
-        // Should return promptly with cancellation failure even though the
-        // spawn_blocking task may still be opening the connection.
-        let result = tokio::time::timeout(std::time::Duration::from_secs(2), tool.execute(ctx))
-            .await
-            .expect("sqlite_query did not return within 2s of cancellation")
-            .unwrap();
-
-        assert!(!result.is_success(), "expected failure on cancel");
-        assert!(
-            result.output().to_lowercase().contains("cancel"),
-            "expected cancellation message, got: {}",
-            result.output()
-        );
+        // A started call would say that the file does not exist.
+        let call = flashmind_types::ToolCall {
+            id: "id".into(),
+            name: "sqlite_query".into(),
+            arguments: json!({"path": "none.db", "query": "SELECT 1"}),
+        };
+        let result = registry.execute(&call, None, &cancel).await;
+        assert!(!result.is_success());
+        assert_eq!(result.output(), "Tool 'sqlite_query' cancelled");
     }
 
     #[tokio::test]

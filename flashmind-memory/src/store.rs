@@ -927,14 +927,14 @@ impl<'a> IntoFuture for ListBuilder<'a> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::embeddings::EmbeddingProvider;
     use async_trait::async_trait;
     #[cfg(feature = "sqlite")]
     use tempfile::tempdir;
 
-    pub(crate) struct ConstantEmbedder;
+    struct ConstantEmbedder;
 
     #[async_trait]
     impl EmbeddingProvider for ConstantEmbedder {
@@ -950,7 +950,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "sqlite")]
-    pub(crate) async fn sqlite_store(embedder: Arc<dyn EmbeddingProvider>) -> MemoryStore {
+    async fn sqlite_store(embedder: Arc<dyn EmbeddingProvider>) -> MemoryStore {
         let dir = tempdir().unwrap();
         let store = MemoryStore::connect(&dir.path().join("test.db"), embedder)
             .await

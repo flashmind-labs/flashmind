@@ -15,6 +15,31 @@ use super::types::{
     self, Draft, DraftListResponse, Label, LabelListResponse, Message, Thread, ThreadListResponse,
 };
 
+/// The Gmail tools: the read tools, plus the write tools unless `readonly`.
+pub(crate) fn service_tools(c: Arc<GmailClient>, readonly: bool) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(GmailSearchThreadsTool { client: c.clone() }),
+        Arc::new(GmailGetThreadTool { client: c.clone() }),
+        Arc::new(GmailListDraftsTool { client: c.clone() }),
+        Arc::new(GmailListLabelsTool { client: c.clone() }),
+    ];
+    if !readonly {
+        let write_tools: [Arc<dyn Tool>; 9] = [
+            Arc::new(GmailSendTool { client: c.clone() }),
+            Arc::new(GmailCreateDraftTool { client: c.clone() }),
+            Arc::new(GmailCreateLabelTool { client: c.clone() }),
+            Arc::new(GmailLabelMessageTool { client: c.clone() }),
+            Arc::new(GmailUnlabelMessageTool { client: c.clone() }),
+            Arc::new(GmailLabelThreadTool { client: c.clone() }),
+            Arc::new(GmailUnlabelThreadTool { client: c.clone() }),
+            Arc::new(GmailBatchModifyTool { client: c.clone() }),
+            Arc::new(GmailBatchDeleteTool { client: c.clone() }),
+        ];
+        tools.extend(write_tools);
+    }
+    tools
+}
+
 // ---------------------------------------------------------------------------
 // gmail_search_threads
 // ---------------------------------------------------------------------------

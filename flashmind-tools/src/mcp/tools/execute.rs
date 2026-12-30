@@ -3,10 +3,39 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use flashmind_types::tool::{Tool, ToolContext, ToolResult};
+use flashmind_types::tool::{InterruptPayload, Tool, ToolContext, ToolResult};
 
 use crate::mcp::registry::McpRegistry;
-use crate::mcp::tools::wrapper::McpToolApproval;
+
+/// Interrupt payload emitted when a restricted MCP tool is called without
+/// prior session approval.
+///
+/// The CLI downcasts this to show a choice picker (allow once / allow for
+/// session / deny).
+#[derive(Debug)]
+pub struct McpToolApproval {
+    /// MCP server name (e.g. `"gmail"`).
+    pub server_name: String,
+    /// Tool name as reported by the MCP server (e.g. `"send_email"`).
+    pub tool_name: String,
+    /// Fully-qualified tool name (`"{server}_{tool}"`).
+    pub full_name: String,
+    /// Arguments the agent passed to the tool call.
+    pub args: Value,
+}
+
+impl InterruptPayload for McpToolApproval {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn display_output(&self) -> String {
+        format!(
+            "MCP tool '{}/{}' requires approval. The user will be prompted.",
+            self.server_name, self.tool_name
+        )
+    }
+}
 
 /// Single proxy tool for calling any tool on any connected MCP server.
 ///
@@ -267,6 +296,14 @@ mod tests {
         registry.add(mail(&["send"])).await.unwrap();
         assert!(asks(&registry, "send").await);
         assert!(!asks(&registry, "search").await);
+        let params = json!({"to": "user@example.com"});
+        let asked = call(&registry, "send", params.clone()).await;
+        let payload = asked.payload().unwrap();
+        let approval = payload.as_any().downcast_ref::<McpToolApproval>().unwrap();
+        assert_eq!(approval.server_name, "mail");
+        assert_eq!(approval.tool_name, "send");
+        assert_eq!(approval.full_name, "mail_send");
+        assert_eq!(approval.args, params);
 
         // The same config, read from disk by a new process.
         let restarted = McpRegistry::new(provider, None);

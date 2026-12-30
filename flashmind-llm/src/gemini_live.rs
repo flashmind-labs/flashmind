@@ -15,16 +15,12 @@ use futures_util::SinkExt;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use url::Url;
-use yawc::close::CloseCode;
-use yawc::{Frame, HttpRequestBuilder, OpCode, TcpWebSocket};
+use yawc::{Frame, HttpRequestBuilder, TcpWebSocket};
 
-use crate::http::{http_client, send_websocket_messages};
-use crate::voice::{
-    COMMAND_QUEUE, EVENT_QUEUE, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig,
-};
-use crate::websocket::{self, CLOSE_TIMEOUT};
+use crate::http::http_client;
+use crate::voice::{Protocol, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig};
+use crate::websocket;
 
 /// Model used when [`VoiceSessionConfig::model`] is empty.
 pub const GEMINI_LIVE_DEFAULT_MODEL: &str = "gemini-3.1-flash-live-preview";
@@ -145,21 +141,34 @@ pub async fn gemini_live(
         .context("configuring the Gemini Live session")?;
     tracing::debug!(model = %model, "Gemini Live session open");
 
-    let state = GeminiState {
-        non_blocking: supports_non_blocking(model),
-        ..GeminiState::default()
-    };
-    let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
-    let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
-    let task = tokio::spawn(run_session(socket, commands_rx, events_tx, state));
+    Ok(start(socket, model))
+}
 
-    Ok(VoiceSession::from_parts(
+fn start(socket: TcpWebSocket, model: &str) -> VoiceSession {
+    VoiceSession::start(
+        socket,
         INPUT_RATE,
         OUTPUT_RATE,
-        commands_tx,
-        events_rx,
-        task,
-    ))
+        Protocol {
+            service: "Gemini Live",
+            send_context: "sending to Gemini Live",
+            ready_at_start: false,
+            binary_messages: true,
+            state: GeminiState {
+                non_blocking: supports_non_blocking(model),
+                ..GeminiState::default()
+            },
+            encode: command_message,
+            decode: |text, state| Ok((parse_gemini_event(text, state), None)),
+            close_error: |frame| {
+                let reason = frame.close_reason().ok().flatten().unwrap_or_default();
+                anyhow!(
+                    "Gemini closed the live session ({:?}): {reason}",
+                    frame.close_code()
+                )
+            },
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -449,83 +458,14 @@ fn command_message(command: VoiceCommand, state: &mut GeminiState) -> Vec<Value>
     }
 }
 
-// ---------------------------------------------------------------------------
-// Session
-// ---------------------------------------------------------------------------
-
-async fn run_session(
-    mut socket: TcpWebSocket,
-    mut commands: mpsc::Receiver<VoiceCommand>,
-    events: mpsc::Sender<anyhow::Result<VoiceEvent>>,
-    mut state: GeminiState,
-) {
-    let outcome: anyhow::Result<()> = loop {
-        tokio::select! {
-            () = events.closed() => break Ok(()),
-            command = commands.recv() => {
-                let Some(command) = command else { break Ok(()) };
-                if matches!(command, VoiceCommand::Close) {
-                    break Ok(());
-                }
-                if let Err(error) = send_websocket_messages(&mut socket, command_message(command, &mut state).into_iter().map(|message| message.to_string()), "sending to Gemini Live").await {
-                    break Err(error);
-                }
-            }
-            frame = socket.next_frame() => {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(error) if error.is_closed() => {
-                        break Err(anyhow!("the Gemini Live connection closed"));
-                    }
-                    Err(error) => {
-                        break Err(anyhow::Error::new(error).context("reading from Gemini Live"));
-                    }
-                };
-                // Gemini sends its JSON messages as text or binary frames.
-                let text = match frame.opcode() {
-                    OpCode::Text | OpCode::Binary => match std::str::from_utf8(frame.payload()) {
-                        Ok(text) => text,
-                        Err(_) => continue,
-                    },
-                    OpCode::Close => {
-                        if matches!(frame.close_code(), None | Some(CloseCode::Normal)) {
-                            break Ok(());
-                        }
-                        let reason = frame.close_reason().ok().flatten().unwrap_or_default();
-                        break Err(anyhow!(
-                            "Gemini closed the live session ({:?}): {reason}",
-                            frame.close_code()
-                        ));
-                    }
-                    _ => continue,
-                };
-                let mut open = true;
-                for event in parse_gemini_event(text, &mut state) {
-                    if events.send(Ok(event)).await.is_err() {
-                        open = false;
-                        break;
-                    }
-                }
-                if !open {
-                    break Ok(());
-                }
-            }
-        }
-    };
-
-    if let Err(error) = outcome {
-        tracing::debug!(error = format!("{error:#}"), "Gemini Live session failed");
-        let _ = events.send(Err(error)).await;
-    }
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
-}
-
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
     use serde_json::json;
 
     use super::*;
     use crate::voice::VoiceTool;
+    use crate::voice::tests::{check_endings, received, socket_pair};
 
     fn parse(value: Value, state: &mut GeminiState) -> Vec<VoiceEvent> {
         parse_gemini_event(&value.to_string(), state)
@@ -542,6 +482,52 @@ mod tests {
                 parameters: json!({"type": "object", "properties": {"request": {"type": "string"}}}),
             }],
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_carries_state_between_events_and_commands() {
+        let (socket, mut server) = socket_pair().await;
+        let (sink, mut events) = start(socket, "gemini-3.8-live").split();
+        let call = json!({"toolCall": {"functionCalls": [{"id": "a", "name": "f"}]}});
+        // Text and binary frames both hold messages.
+        for frame in [
+            Frame::binary(&[0xff][..]),
+            Frame::binary(r#"{"setupComplete":{}}"#),
+            Frame::ping("ping"),
+            Frame::text(call.to_string()),
+        ] {
+            server.send(frame).await.unwrap();
+        }
+        assert_eq!(events.next().await.unwrap().unwrap(), VoiceEvent::Ready);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            VoiceEvent::ToolCall {
+                call_id: "a".into(),
+                name: "f".into(),
+                arguments: json!({}),
+            }
+        );
+        sink.interrupted(5).await.unwrap();
+        sink.send_audio(Bytes::from_static(&[0, 0])).await.unwrap();
+        sink.tool_result("a".into(), "ok".into()).await.unwrap();
+        let audio = received(&mut server).await.unwrap();
+        assert_eq!(audio["realtimeInput"]["audio"]["data"], "AAA=");
+        let result = received(&mut server).await.unwrap();
+        assert_eq!(
+            result["toolResponse"]["functionResponses"][0],
+            json!({"id": "a", "name": "f", "response": {"output": "ok", "scheduling": "WHEN_IDLE"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_end_with_the_reason() {
+        check_endings(
+            |socket| start(socket, GEMINI_LIVE_DEFAULT_MODEL),
+            r#"{"setupComplete":{}}"#,
+            "Gemini Live",
+            "Gemini closed the live session (Some(Policy)): slow down",
+        )
+        .await;
     }
 
     #[test]

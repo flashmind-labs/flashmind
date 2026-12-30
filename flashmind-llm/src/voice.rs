@@ -3,20 +3,26 @@
 //! A [`VoiceSession`] is a full-duplex conversation with a speech model:
 //! the client pushes microphone audio through a [`VoiceSink`] and reads
 //! [`VoiceEvent`] values (agent audio, transcripts, tool calls) from
-//! [`VoiceEvents`]. Provider modules build sessions with
-//! `VoiceSession::from_parts`.
+//! [`VoiceEvents`]. Provider modules open the socket and describe their messages
+//! in a `Protocol`.
 
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 
-use anyhow::anyhow;
+use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{SinkExt, Stream};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use yawc::close::CloseCode;
+use yawc::{Frame, OpCode, TcpWebSocket};
 
-pub(crate) const COMMAND_QUEUE: usize = 64;
-pub(crate) const EVENT_QUEUE: usize = 256;
+use crate::http::send_websocket_messages;
+use crate::websocket::CLOSE_TIMEOUT;
+
+const COMMAND_QUEUE: usize = 64;
+const EVENT_QUEUE: usize = 256;
 
 /// A function the voice model may call.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +90,96 @@ pub(crate) enum VoiceCommand {
     Close,
 }
 
+/// The events of a provider message, and the message to answer it with.
+type Decoded = (Vec<VoiceEvent>, Option<Value>);
+
+/// What differs between providers in a running session.
+pub(crate) struct Protocol<S> {
+    /// Names the provider in errors.
+    pub(crate) service: &'static str,
+    pub(crate) send_context: &'static str,
+    /// The provider accepts audio already and will not say so.
+    pub(crate) ready_at_start: bool,
+    /// Binary frames hold JSON as text frames do. They are ignored otherwise.
+    pub(crate) binary_messages: bool,
+    /// Carried from one message to the next.
+    pub(crate) state: S,
+    pub(crate) encode: fn(VoiceCommand, &mut S) -> Vec<Value>,
+    pub(crate) decode: fn(&str, &mut S) -> anyhow::Result<Decoded>,
+    /// Describes a close frame that is not a normal end.
+    pub(crate) close_error: fn(&Frame) -> anyhow::Error,
+}
+
+/// Runs until either side closes, then reports a failure and closes the socket.
+async fn run_session<S>(
+    mut socket: TcpWebSocket,
+    mut commands: mpsc::Receiver<VoiceCommand>,
+    events: mpsc::Sender<anyhow::Result<VoiceEvent>>,
+    mut protocol: Protocol<S>,
+) {
+    if let Err(error) = converse(&mut socket, &mut commands, &events, &mut protocol).await {
+        tracing::debug!(
+            service = protocol.service,
+            error = format!("{error:#}"),
+            "Voice session failed"
+        );
+        let _ = events.send(Err(error)).await;
+    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
+}
+
+async fn converse<S>(
+    socket: &mut TcpWebSocket,
+    commands: &mut mpsc::Receiver<VoiceCommand>,
+    events: &mpsc::Sender<anyhow::Result<VoiceEvent>>,
+    protocol: &mut Protocol<S>,
+) -> anyhow::Result<()> {
+    let service = protocol.service;
+    loop {
+        tokio::select! {
+            () = events.closed() => return Ok(()),
+            command = commands.recv() => {
+                let command = match command {
+                    None | Some(VoiceCommand::Close) => return Ok(()),
+                    Some(command) => command,
+                };
+                let messages = (protocol.encode)(command, &mut protocol.state);
+                let messages = messages.iter().map(Value::to_string);
+                send_websocket_messages(socket, messages, protocol.send_context).await?;
+            }
+            frame = socket.next_frame() => {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(error) if error.is_closed() => bail!("the {service} connection closed"),
+                    Err(error) => return Err(error).with_context(|| format!("reading from {service}")),
+                };
+                match frame.opcode() {
+                    OpCode::Text => {}
+                    OpCode::Binary if protocol.binary_messages => {}
+                    OpCode::Close => {
+                        if matches!(frame.close_code(), None | Some(CloseCode::Normal)) {
+                            return Ok(());
+                        }
+                        return Err((protocol.close_error)(&frame));
+                    }
+                    _ => continue,
+                }
+                let Ok(text) = std::str::from_utf8(frame.payload()) else {
+                    continue;
+                };
+                let (decoded, reply) = (protocol.decode)(text, &mut protocol.state)?;
+                let reply = reply.iter().map(Value::to_string);
+                send_websocket_messages(socket, reply, protocol.send_context).await?;
+                for event in decoded {
+                    if events.send(Ok(event)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// An open realtime voice session.
 ///
 /// Call [`split`](Self::split) to get the [`VoiceSink`] and [`VoiceEvents`].
@@ -95,13 +191,20 @@ pub struct VoiceSession {
 }
 
 impl VoiceSession {
-    pub(crate) fn from_parts(
+    /// Run a session on a socket that the provider accepted.
+    pub(crate) fn start<S: Send + 'static>(
+        socket: TcpWebSocket,
         input_rate: u32,
         output_rate: u32,
-        commands: mpsc::Sender<VoiceCommand>,
-        events: mpsc::Receiver<anyhow::Result<VoiceEvent>>,
-        task: JoinHandle<()>,
+        protocol: Protocol<S>,
     ) -> Self {
+        let (commands, commands_rx) = mpsc::channel(COMMAND_QUEUE);
+        let (events_tx, events) = mpsc::channel(EVENT_QUEUE);
+        if protocol.ready_at_start {
+            // The new queue has room.
+            let _ = events_tx.try_send(Ok(VoiceEvent::Ready));
+        }
+        let task = tokio::spawn(run_session(socket, commands_rx, events_tx, protocol));
         Self {
             input_rate,
             output_rate,
@@ -188,5 +291,138 @@ impl Stream for VoiceEvents {
 impl Drop for VoiceEvents {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::convert::Infallible;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use hyper::Request;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use serde_json::Value;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use yawc::close::CloseCode;
+    use yawc::{Frame, HttpRequestBuilder, HttpWebSocket, OpCode, TcpWebSocket, WebSocket};
+
+    use super::*;
+    use crate::websocket;
+
+    /// A connected socket, and the provider's end of it.
+    pub(crate) async fn socket_pair() -> (TcpWebSocket, HttpWebSocket) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let (upgrade_tx, upgrade_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // service_fn takes an Fn, but only one request ever arrives.
+            let upgrade_tx = Mutex::new(Some(upgrade_tx));
+            let service = service_fn(move |mut request: Request<Incoming>| {
+                let (response, upgrade) = WebSocket::upgrade(&mut request).unwrap();
+                let sender = upgrade_tx.lock().unwrap().take().unwrap();
+                assert!(sender.send(upgrade).is_ok());
+                async move { Ok::<_, Infallible>(response) }
+            });
+            http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
+                .await
+        });
+        let upgrade = HttpRequestBuilder::new();
+        let client = websocket::connect(url.parse().unwrap(), upgrade, "the test")
+            .await
+            .unwrap();
+        (client, upgrade_rx.await.unwrap().await.unwrap())
+    }
+
+    /// The next message from the session, or `None` once it closed.
+    pub(crate) async fn received(server: &mut HttpWebSocket) -> Option<Value> {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(20), server.next_frame())
+                .await
+                .expect("the session must send or close");
+            match frame {
+                Ok(frame) if frame.opcode() == OpCode::Text => {
+                    return Some(serde_json::from_str(frame.as_str()).unwrap());
+                }
+                Ok(frame) if frame.opcode() != OpCode::Close => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// Checks each way a session can end, on a new session every time.
+    /// `message` is one the provider can send at any time.
+    pub(crate) async fn check_endings(
+        start: impl Fn(TcpWebSocket) -> VoiceSession,
+        message: &'static str,
+        service: &str,
+        refused: &str,
+    ) {
+        let events_until_end = async |events: VoiceEvents| -> Option<String> {
+            let events: Vec<_> = tokio::time::timeout(Duration::from_secs(20), events.collect())
+                .await
+                .expect("the session must end");
+            let (last, before) = events.split_last()?;
+            assert!(before.iter().all(Result::is_ok), "{before:?}");
+            last.as_ref().err().map(|error| format!("{error:#}"))
+        };
+
+        for (closing, expected) in [
+            (Frame::close(CloseCode::Normal, "done"), None),
+            (
+                Frame::close(CloseCode::Policy, "slow down"),
+                Some(refused.to_owned()),
+            ),
+        ] {
+            let (socket, mut server) = socket_pair().await;
+            let (_sink, events) = start(socket).split();
+            server.send(Frame::text(message)).await.unwrap();
+            server.send(closing).await.unwrap();
+            assert_eq!(events_until_end(events).await, expected);
+        }
+
+        let (socket, server) = socket_pair().await;
+        let (_sink, events) = start(socket).split();
+        drop(server);
+        assert_eq!(
+            events_until_end(events).await,
+            Some(format!("the {service} connection closed"))
+        );
+
+        let (socket, mut server) = socket_pair().await;
+        let (_sink, events) = start(socket).split();
+        // A continuation of no message breaks the protocol.
+        server.send(Frame::continuation("x")).await.unwrap();
+        let error = events_until_end(events).await.unwrap();
+        assert!(
+            error.starts_with(&format!("reading from {service}: ")),
+            "{error}"
+        );
+
+        for explicit in [true, false] {
+            let (socket, mut server) = socket_pair().await;
+            let (sink, events) = start(socket).split();
+            if explicit {
+                sink.close().await.unwrap();
+            } else {
+                drop(sink);
+            }
+            assert_eq!(received(&mut server).await, None);
+            assert_eq!(events_until_end(events).await, None);
+        }
+
+        let (socket, mut server) = socket_pair().await;
+        let (sink, events) = start(socket).split();
+        drop(events);
+        assert_eq!(received(&mut server).await, None);
+        assert!(sink.send_audio(Bytes::new()).await.is_err());
     }
 }

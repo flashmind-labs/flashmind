@@ -14,16 +14,11 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use url::Url;
-use yawc::close::CloseCode;
-use yawc::{Frame, HttpRequestBuilder, OpCode, TcpWebSocket};
+use yawc::{Frame, HttpRequestBuilder, TcpWebSocket};
 
-use crate::http::send_websocket_messages;
-use crate::voice::{
-    COMMAND_QUEUE, EVENT_QUEUE, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig,
-};
-use crate::websocket::{self, CLOSE_TIMEOUT};
+use crate::voice::{Protocol, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig};
+use crate::websocket;
 
 /// Model used when [`VoiceSessionConfig::model`] is empty.
 pub const OPENAI_REALTIME_DEFAULT_MODEL: &str = "gpt-realtime";
@@ -58,17 +53,30 @@ pub async fn openai_realtime(
         .context("configuring the OpenAI Realtime session")?;
     tracing::debug!(model = %model, "OpenAI Realtime session open");
 
-    let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
-    let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
-    let task = tokio::spawn(run_session(socket, commands_rx, events_tx));
+    Ok(start(socket))
+}
 
-    Ok(VoiceSession::from_parts(
+fn start(socket: TcpWebSocket) -> VoiceSession {
+    VoiceSession::start(
+        socket,
         SAMPLE_RATE,
         SAMPLE_RATE,
-        commands_tx,
-        events_rx,
-        task,
-    ))
+        Protocol {
+            service: "OpenAI realtime",
+            send_context: "sending to OpenAI realtime",
+            ready_at_start: false,
+            binary_messages: false,
+            state: OpenAiState::default(),
+            encode: command_message,
+            decode: |text, state| Ok((decode_openai_event(text, state)?, None)),
+            close_error: |frame| {
+                anyhow!(
+                    "OpenAI closed the realtime session: {:?}",
+                    frame.close_code()
+                )
+            },
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -296,87 +304,73 @@ fn command_message(command: VoiceCommand, state: &mut OpenAiState) -> Vec<Value>
     }
 }
 
-// ---------------------------------------------------------------------------
-// Session
-// ---------------------------------------------------------------------------
-
-async fn run_session(
-    mut socket: TcpWebSocket,
-    mut commands: mpsc::Receiver<VoiceCommand>,
-    events: mpsc::Sender<anyhow::Result<VoiceEvent>>,
-) {
-    let mut state = OpenAiState::default();
-
-    let outcome: anyhow::Result<()> = loop {
-        tokio::select! {
-            () = events.closed() => break Ok(()),
-            command = commands.recv() => {
-                let Some(command) = command else { break Ok(()) };
-                if matches!(command, VoiceCommand::Close) {
-                    break Ok(());
-                }
-                if let Err(error) = send_websocket_messages(&mut socket, command_message(command, &mut state).into_iter().map(|message| message.to_string()), "sending to OpenAI realtime").await {
-                    break Err(error);
-                }
-            }
-            frame = socket.next_frame() => {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(error) if error.is_closed() => {
-                        break Err(anyhow!("the OpenAI realtime connection closed"));
-                    }
-                    Err(error) => {
-                        break Err(anyhow::Error::new(error).context("reading from OpenAI realtime"));
-                    }
-                };
-                match frame.opcode() {
-                    OpCode::Text => {}
-                    OpCode::Close => {
-                        if matches!(frame.close_code(), None | Some(CloseCode::Normal)) {
-                            break Ok(());
-                        }
-                        break Err(anyhow!("OpenAI closed the realtime session: {:?}", frame.close_code()));
-                    }
-                    _ => continue,
-                }
-                match decode_openai_event(frame.as_str(), &mut state) {
-                    Ok(parsed) => {
-                        let mut open = true;
-                        for event in parsed {
-                            if events.send(Ok(event)).await.is_err() {
-                                open = false;
-                                break;
-                            }
-                        }
-                        if !open {
-                            break Ok(());
-                        }
-                    }
-                    Err(error) => break Err(error),
-                }
-            }
-        }
-    };
-
-    if let Err(error) = outcome {
-        tracing::debug!(
-            error = format!("{error:#}"),
-            "OpenAI realtime session failed"
-        );
-        let _ = events.send(Err(error)).await;
-    }
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
-}
-
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
     use serde_json::json;
 
     use super::*;
     use crate::voice::VoiceTool;
+    use crate::voice::tests::{check_endings, received, socket_pair};
 
     fn parse(value: Value, state: &mut OpenAiState) -> Vec<VoiceEvent> {
         parse_openai_event(&value.to_string(), state)
+    }
+
+    #[tokio::test]
+    async fn a_session_carries_state_between_events_and_commands() {
+        let (socket, mut server) = socket_pair().await;
+        let (sink, mut events) = start(socket).split();
+        // Only text frames hold events.
+        for frame in [
+            Frame::binary(r#"{"type":"session.updated"}"#),
+            Frame::ping("ping"),
+            Frame::text(r#"{"type":"rate_limits.updated"}"#),
+            Frame::text(audio_delta("item_1").to_string()),
+        ] {
+            server.send(frame).await.unwrap();
+        }
+        let pcm = Bytes::from_static(&[0, 0]);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            VoiceEvent::AgentAudio { pcm: pcm.clone() }
+        );
+        sink.interrupted(5).await.unwrap();
+        sink.send_audio(pcm).await.unwrap();
+        sink.tool_result("call_1".into(), "ok".into())
+            .await
+            .unwrap();
+        for kind in [
+            "response.cancel",
+            "conversation.item.truncate",
+            "input_audio_buffer.append",
+            "conversation.item.create",
+            "response.create",
+        ] {
+            assert_eq!(received(&mut server).await.unwrap()["type"], kind);
+        }
+
+        let fatal =
+            json!({"type": "error", "error": {"code": "session_expired", "message": "too long"}});
+        server.send(Frame::text(fatal.to_string())).await.unwrap();
+        let error = events.next().await.unwrap().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "OpenAI realtime error (session_expired): too long"
+        );
+        assert!(events.next().await.is_none());
+        assert!(received(&mut server).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn sessions_end_with_the_reason() {
+        check_endings(
+            start,
+            r#"{"type":"session.updated"}"#,
+            "OpenAI realtime",
+            "OpenAI closed the realtime session: Some(Policy)",
+        )
+        .await;
     }
 
     #[test]

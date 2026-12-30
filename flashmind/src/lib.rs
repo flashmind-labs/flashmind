@@ -65,17 +65,16 @@
 //! | Always available | [`types`] | Provider and tool traits, messages, models, events |
 //! | `core` (default) | `core` | Agent runtime, conversations, compaction |
 //! | `llm` (default) | `llm` | Ollama, OpenRouter, Anthropic, and OpenAI-compatible providers |
-//! | `tools` | `tools` | Built-in tools, with optional HTTP, skills, and subagents |
+//! | `tools` | `tools` | Built-in tools, with optional HTTP and subagents |
 //! | `memory` | `memory` | Vector storage and HTTP embedding providers |
 //! | `sqlite` (default) | `memory`, `tools` | SQLite support when either module is enabled |
 //! | `memory-postgres` | `memory` | PostgreSQL storage with pgvector; also enables `memory` |
 //! | `session` | `memory::session` | JSONL conversation history without HTTP embedding clients |
 //! | `session-sqlite` | `memory::session` | SQLite conversation history without vector storage or HTTP clients |
 //! | `session-sqlite-import` | `memory::session` | Import legacy SQLite conversations; also enables `session` |
-//! | `prompts` | `prompts` | System prompt fragments and project instructions |
+//! | `prompts` | `prompts` | Project instructions for a system prompt |
 //! | `cron` | `cron` | Scheduling with pluggable storage |
-//! | `skills` | `skills` | Skill discovery, installation, and execution |
-//! | `tailscale` | `tailscale` | Local API client and Funnel helpers |
+//! | `skills` | `skills` | Skill discovery and loading |
 //! | `tui` | `tui` | Terminal widgets and streaming REPL with Markdown rendering |
 //!
 //! The `sqlite` feature does not enable `memory` or `tools` by itself. For
@@ -90,7 +89,7 @@
 //!
 //! Disable default features to choose minimal components. `mistral-realtime`,
 //! `http-compression`, `http2`, `request-compression`, `markdown`, `clipboard`,
-//! `tool-http`, `tool-skills`, and `subagent` are enabled by default and can be
+//! `tool-http`, and `subagent` are enabled by default and can be
 //! selected separately. They only configure modules already enabled by another
 //! feature. `tools` alone does not enable the agent runtime.
 //!
@@ -138,9 +137,6 @@ pub use flashmind_prompts as prompts;
 #[cfg(feature = "skills")]
 #[cfg_attr(docsrs, doc(cfg(feature = "skills")))]
 pub use flashmind_skills as skills;
-#[cfg(feature = "tailscale")]
-#[cfg_attr(docsrs, doc(cfg(feature = "tailscale")))]
-pub use flashmind_tailscale as tailscale;
 #[cfg(feature = "tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tools")))]
 pub use flashmind_tools as tools;

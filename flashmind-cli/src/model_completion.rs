@@ -2,18 +2,15 @@
 //!
 //! [`ModelCompletion`] fetches the model lists of every configured provider in
 //! the background and offers the `provider:id` strings containing every word
-//! typed after `/model `, newest first, then best match. It also
-//! offers the reasoning levels after `/thinking `.
+//! typed after `/model `, newest first, then by name. It also offers the
+//! reasoning levels after `/thinking `.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use flashmind_tui::ArgumentProvider;
 use flashmind_types::{Model, ModelCategory, ModelInfo, ModelPricing, Provider, ReasoningLevel};
-#[cfg(feature = "fuzzy-completion")]
-use nucleo_matcher::Matcher;
-#[cfg(feature = "fuzzy-completion")]
-use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use strum::VariantArray;
 use tokio::task::JoinSet;
 
@@ -102,43 +99,17 @@ impl ArgumentProvider for ModelCompletion {
         let Ok(models) = self.models.lock() else {
             return Vec::new();
         };
-        #[cfg(feature = "fuzzy-completion")]
-        let pattern = Pattern::new(
-            query,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            AtomKind::Substring,
-        );
-        #[cfg(feature = "fuzzy-completion")]
-        let mut matcher = Matcher::new(nucleo_matcher::Config::DEFAULT);
-        #[cfg(feature = "fuzzy-completion")]
-        let mut matching = pattern.match_list(models.keys(), &mut matcher);
-        #[cfg(not(feature = "fuzzy-completion"))]
-        let mut matching: Vec<_> = {
-            let query = query.to_lowercase();
-            let words: Vec<_> = query.split_whitespace().collect();
-            models
-                .keys()
-                .filter_map(|name| {
-                    let normalized = name.to_lowercase();
-                    words
-                        .iter()
-                        .all(|word| normalized.contains(word))
-                        .then_some((name, 0_u32))
-                })
-                .collect()
-        };
-        matching.sort_by(|(a, score_a), (b, score_b)| {
-            models[*b]
-                .created_at
-                .cmp(&models[*a].created_at)
-                .then_with(|| score_b.cmp(score_a))
-                .then_with(|| a.cmp(b))
-        });
-        matching
-            .into_iter()
-            .map(|(model, _)| model.clone())
-            .collect()
+        let query = query.to_lowercase();
+        let mut matching: Vec<_> = models
+            .iter()
+            .filter(|(name, _)| {
+                let name = name.to_lowercase();
+                query.split_whitespace().all(|word| name.contains(word))
+            })
+            .collect();
+        // Stable, so models of one date keep the order of their names.
+        matching.sort_by_key(|(_, model)| Reverse(model.created_at));
+        matching.into_iter().map(|(name, _)| name.clone()).collect()
     }
 
     fn description(&self, command: &str, candidate: &str) -> Option<String> {
@@ -283,7 +254,56 @@ mod tests {
         assert!(completion.complete("/thinking", "z").is_empty());
     }
 
-    #[cfg(feature = "fuzzy-completion")]
+    #[test]
+    fn a_model_matches_when_it_contains_every_word_of_the_query() {
+        let completion = ModelCompletion::default();
+        completion.extend(
+            [
+                "anthropic:claude-opus-5-6",
+                "ollama:qwen3",
+                "openrouter:anthropic/claude-opus-5.5",
+                "openrouter:example/optimum-super-5.5",
+                "openrouter:z-ai/GLM-4.6",
+            ]
+            .map(|id| (id.to_string(), model(ModelPricing::default()))),
+        );
+        for (query, expected) in [
+            (
+                "OPUS",
+                vec![
+                    "anthropic:claude-opus-5-6",
+                    "openrouter:anthropic/claude-opus-5.5",
+                ],
+            ),
+            ("glm", vec!["openrouter:z-ai/GLM-4.6"]),
+            (
+                "  5.5   opus ",
+                vec!["openrouter:anthropic/claude-opus-5.5"],
+            ),
+            (
+                "opus opus",
+                vec![
+                    "anthropic:claude-opus-5-6",
+                    "openrouter:anthropic/claude-opus-5.5",
+                ],
+            ),
+            ("anthropic:", vec!["anthropic:claude-opus-5-6"]),
+            ("ollama:qwen3", vec!["ollama:qwen3"]),
+            ("openrouter:z", vec!["openrouter:z-ai/GLM-4.6"]),
+            ("z-ai/glm", vec!["openrouter:z-ai/GLM-4.6"]),
+            // Letters in order are not enough, and no character is special.
+            ("cld", vec![]),
+            ("^openrouter", vec![]),
+            ("!opus", vec![]),
+            ("opus glm", vec![]),
+            ("missing", vec![]),
+        ] {
+            let mut matching = completion.complete("/model", query);
+            matching.sort();
+            assert_eq!(matching, expected, "{query}");
+        }
+    }
+
     #[test]
     fn model_query_requires_contiguous_words() {
         let completion = ModelCompletion::default();
@@ -300,9 +320,9 @@ mod tests {
             assert_eq!(
                 completion.complete(command, "opus"),
                 [
-                    "openrouter:example/opus-5-extra-5",
                     "openrouter:anthropic/claude-opus-5.4",
                     "openrouter:anthropic/claude-opus-5.5",
+                    "openrouter:example/opus-5-extra-5",
                 ]
             );
             for query in ["opus 5.5", "OPUS 5.5", "5.5 opus", "  opus  5.5  "] {
@@ -314,28 +334,8 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "fuzzy-completion"))]
     #[test]
-    fn simple_completion_matches_all_words_case_insensitively() {
-        let completion = ModelCompletion::default();
-        completion.extend([
-            (
-                "provider:example/opus-5.5".into(),
-                model(ModelPricing::default()),
-            ),
-            (
-                "provider:example/opus-4".into(),
-                model(ModelPricing::default()),
-            ),
-        ]);
-        assert_eq!(
-            completion.complete("/model", "5.5 OPUS"),
-            ["provider:example/opus-5.5"]
-        );
-    }
-
-    #[test]
-    fn query_matches_words_across_separators_and_ranks_closest_first() {
+    fn query_matches_words_across_separators() {
         let completion = ModelCompletion::default();
         completion.extend(
             [

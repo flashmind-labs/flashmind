@@ -1,4 +1,4 @@
-//! MCP management tools, meta-tools, and tool wrapper.
+//! MCP management tools and meta-tools.
 
 mod add;
 mod auth;
@@ -6,7 +6,6 @@ mod execute;
 mod list;
 mod remove;
 mod search;
-mod wrapper;
 
 /// Text an MCP result may put in the conversation. A longer result is saved
 /// to a file whose path follows the preview, so the model reads the rest only
@@ -15,11 +14,10 @@ pub(crate) const MCP_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 pub use add::McpAddTool;
 pub use auth::{McpAuthTool, McpOAuthInterrupt};
-pub use execute::McpExecuteTool;
+pub use execute::{McpExecuteTool, McpToolApproval};
 pub use list::McpListTool;
 pub use remove::McpRemoveTool;
 pub use search::McpSearchTool;
-pub use wrapper::{McpToolApproval, McpToolWrapper, make_mcp_tool_wrappers};
 
 #[cfg(test)]
 mod tests {

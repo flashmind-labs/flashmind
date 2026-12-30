@@ -341,8 +341,7 @@ impl<'a> Repl<'a> {
     {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         drop(sender);
-        self.run_tool_ui_with_progress(cancel, String::new(), fut, receiver)
-            .await
+        self.run_task_with_output(cancel, fut, receiver).await
     }
 
     /// Run an operation that can safely be dropped on cancellation.
@@ -367,52 +366,12 @@ impl<'a> Repl<'a> {
         result
     }
 
-    /// Like `run_tool_ui` but also drains a progress channel, emitting
-    /// `ToolProgress` events so the renderer can show live output lines.
-    pub async fn run_tool_ui_with_progress<T, F>(
-        &mut self,
-        cancel: &CancellationToken,
-        tool_id: String,
-        fut: F,
-        progress_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
-    ) -> io::Result<T>
-    where
-        F: Future<Output = T>,
-    {
-        self.run_progress_ui(cancel, Some(tool_id), fut, progress_rx)
-            .await
-    }
-
     /// Run a task while preserving every output line in the transcript.
     pub async fn run_task_with_output<T, F>(
         &mut self,
         cancel: &CancellationToken,
         fut: F,
-        output: tokio::sync::mpsc::UnboundedReceiver<String>,
-    ) -> io::Result<T>
-    where
-        F: Future<Output = T>,
-    {
-        self.run_progress_ui(cancel, None, fut, output).await
-    }
-
-    /// Add a progress line without drawing; the caller redraws once per frame.
-    fn render_progress_line(&mut self, tool_id: Option<&str>, line: String) -> io::Result<()> {
-        match tool_id {
-            Some(id) => self.apply_event(&AgentEvent::ToolProgress {
-                id: id.to_string(),
-                line,
-            }),
-            None => self.commit_lines(&[Line::from(line)]),
-        }
-    }
-
-    async fn run_progress_ui<T, F>(
-        &mut self,
-        cancel: &CancellationToken,
-        tool_id: Option<String>,
-        fut: F,
-        mut progress_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+        mut output: tokio::sync::mpsc::UnboundedReceiver<String>,
     ) -> io::Result<T>
     where
         F: Future<Output = T>,
@@ -432,16 +391,16 @@ impl<'a> Repl<'a> {
                     dirty = true;
                 }
                 result = &mut fut => {
-                    progress_rx.close();
-                    while let Some(line) = progress_rx.recv().await {
-                        self.render_progress_line(tool_id.as_deref(), line)?;
+                    output.close();
+                    while let Some(line) = output.recv().await {
+                        self.commit_lines(&[Line::from(line)])?;
                     }
                     self.cancel_token = None;
                     self.draw_input()?;
                     return Ok(result);
                 }
-                Some(line) = progress_rx.recv() => {
-                    self.render_progress_line(tool_id.as_deref(), line)?;
+                Some(line) = output.recv() => {
+                    self.commit_lines(&[Line::from(line)])?;
                     dirty = true;
                 }
                 _ = frame.tick(), if dirty => {
@@ -543,22 +502,6 @@ impl<'a> Repl<'a> {
 
     fn signal_message(&self) {
         self.message_waiting.send_replace(self.has_message());
-    }
-
-    /// Stream agent response events and render them to the terminal in real time.
-    ///
-    /// This is a convenience wrapper around `stream_events` for callers using
-    /// `Agent::start` which includes `Done`/`Error` events in the stream.
-    ///
-    /// Returns `Ok(())` when the stream completes normally or is exhausted.
-    #[deprecated(note = "Use stream_events + turn loop instead")]
-    pub async fn stream_response(
-        &mut self,
-        cancel_token: CancellationToken,
-        stream: impl Stream<Item = AgentEvent> + Unpin,
-    ) -> io::Result<()> {
-        self.stream_events(&cancel_token, stream).await?;
-        Ok(())
     }
 
     pub(super) fn apply_actions(&mut self, actions: &[RenderAction]) -> io::Result<()> {
@@ -756,6 +699,199 @@ mod tests {
         assert_eq!(completed, next);
         repl.set_expand_tools(true).unwrap();
         assert!(text(&repl).contains("printf example"));
+    }
+
+    #[test]
+    fn tool_blocks_fold_to_one_line_and_expand_to_everything() {
+        use flashmind_types::tool::DiffLine;
+
+        let start = |name: &str, humanized: &str| AgentEvent::ToolStart {
+            id: "call".into(),
+            name: name.into(),
+            humanized: humanized.into(),
+            arguments: Default::default(),
+        };
+        let result = |name: &str, success: bool, output: &str| AgentEvent::ToolResult {
+            id: "call".into(),
+            name: name.into(),
+            output: output.into(),
+            success,
+            elapsed_ms: 1_200,
+            sources: Vec::new(),
+        };
+        let diff = AgentEvent::FileDiff {
+            path: "example.rs".into(),
+            diff: vec![
+                DiffLine::Removed {
+                    line: 1,
+                    content: "old".into(),
+                },
+                DiffLine::Added {
+                    line: 1,
+                    content: "new".into(),
+                },
+            ],
+        };
+        let progress = AgentEvent::ToolProgress {
+            id: "call".into(),
+            line: "step 1\nstep 2".into(),
+        };
+        let script = "Running `cat <<'EOF'\n  body\nEOF`";
+        let cases: [(Vec<AgentEvent>, &str, &[&str]); 8] = [
+            (
+                vec![
+                    start("exec", script),
+                    result("exec", true, "[exit code: 0]\na\nb\nc\nd\ne\nf\ng"),
+                ],
+                "  \u{2713} cat <<'EOF' \u{2026}  1.2 s",
+                &[
+                    "  \u{2713} cat <<'EOF'",
+                    "      body",
+                    "    EOF",
+                    "    1.2 s",
+                    "    a",
+                    "    b",
+                    "    c",
+                    "    d",
+                    "    e",
+                    "    f",
+                    "    g",
+                ],
+            ),
+            (
+                vec![
+                    start("exec", "Running `make`"),
+                    progress.clone(),
+                    result("exec", false, "[exit code: 2]\nboom"),
+                ],
+                "  \u{2717} make  1.2 s",
+                &[
+                    "  \u{2717} make",
+                    "    1.2 s",
+                    "    step 1",
+                    "    step 2",
+                    "    [exit code: 2]",
+                    "    boom",
+                ],
+            ),
+            (
+                vec![
+                    start("exec", "Running `make`"),
+                    progress.clone(),
+                    AgentEvent::Cancelled,
+                ],
+                "  - make  Interrupted",
+                &[
+                    "  - make",
+                    "    Interrupted",
+                    "    step 1",
+                    "    step 2",
+                    "Interrupted",
+                ],
+            ),
+            (
+                vec![
+                    start("str_replace", "Editing example.rs"),
+                    diff.clone(),
+                    result("str_replace", true, "OK"),
+                ],
+                "  \u{2713} Changed example.rs  +1 -1  1.2 s",
+                &[
+                    "  \u{2713} Editing example.rs  1.2 s",
+                    "    OK",
+                    "    example.rs",
+                    "    1 -old",
+                    "    1 +new",
+                ],
+            ),
+            (
+                vec![
+                    start("file_write", "Writing example.rs\nmore"),
+                    result("file_write", false, "1\n2\n3\n4\n5\n6\n7"),
+                ],
+                "  \u{2717} Writing example.rs  1.2 s",
+                &[
+                    "  \u{2717} Writing example.rs  1.2 s",
+                    "    more",
+                    "    1",
+                    "    2",
+                    "    3",
+                    "    4",
+                    "    5",
+                    "    6",
+                    "    7",
+                ],
+            ),
+            (
+                vec![result("exec", true, "")],
+                "  \u{2713} exec  1.2 s",
+                &["  \u{2713} exec", "    1.2 s"],
+            ),
+            (
+                vec![
+                    start("file_read", "Reading example.rs"),
+                    result("file_read", true, "1\n2\n3\n4\n5\n6\n7"),
+                ],
+                "> Read 1 file",
+                &[
+                    "v Read 1 file",
+                    "  \u{2713} Reading example.rs (7 lines)  1.2 s",
+                    "    1",
+                    "    2",
+                    "    3",
+                    "    4",
+                    "    5",
+                    "    6",
+                    "    7",
+                ],
+            ),
+            (
+                vec![
+                    start("fetch", "Fetch\none\ntwo\nthree"),
+                    progress,
+                    AgentEvent::Cancelled,
+                ],
+                "> Ran 1 tool",
+                &[
+                    "v Ran 1 tool",
+                    "  - Fetch  Interrupted",
+                    "    one",
+                    "    two",
+                    "    three",
+                    "    step 1",
+                    "    step 2",
+                    "Interrupted",
+                ],
+            ),
+        ];
+        for (events, folded, expanded) in cases {
+            let mut repl = Repl::new(ReplConfig::default());
+            for event in &events {
+                repl.apply_event(event).unwrap();
+            }
+            let text = |repl: &Repl<'_>| -> Vec<String> {
+                let lines = repl.tui.transcript_lines();
+                lines
+                    .iter()
+                    .flat_map(|line| crate::transcript::layout_line(line, 80))
+                    .map(|line| line.to_string().trim_end().to_owned())
+                    .filter(|line| !line.is_empty())
+                    .collect()
+            };
+            let failed =
+                matches!(events.last(), Some(AgentEvent::ToolResult { success, .. }) if !success);
+            if failed {
+                assert_eq!(text(&repl), expanded, "a failure opens by itself");
+            } else {
+                assert_eq!(text(&repl)[0], folded);
+            }
+            repl.set_expand_tools(true).unwrap();
+            assert_eq!(text(&repl), expanded);
+            repl.set_expand_tools(false).unwrap();
+            let lines = text(&repl);
+            assert_eq!(lines[0], folded);
+            assert!(lines[1..].iter().all(|line| line == "Interrupted"));
+        }
     }
 
     #[test]

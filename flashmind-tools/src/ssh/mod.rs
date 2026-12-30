@@ -13,15 +13,17 @@
 mod readonly;
 pub mod tools;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
-use dashmap::DashMap;
 use russh::client::AuthResult;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
+
+use crate::bash::lock;
 
 // ---------------------------------------------------------------------------
 // Auth / Profile / Config
@@ -78,7 +80,7 @@ pub struct SshConfig {
 /// are closed.
 #[derive(Clone, Default)]
 pub struct SshSessionManager {
-    sessions: Arc<DashMap<String, SshSession>>,
+    sessions: Arc<Mutex<HashMap<String, SshSession>>>,
 }
 
 struct SshSession {
@@ -99,7 +101,9 @@ impl SshSessionManager {
 
     /// Retrieve a session handle.
     pub fn get(&self, id: &str) -> Option<Arc<russh::client::Handle<SshHandler>>> {
-        self.sessions.get(id).map(|r| Arc::clone(&r.handle))
+        lock(&self.sessions)
+            .get(id)
+            .map(|session| Arc::clone(&session.handle))
     }
 
     pub(crate) fn insert_with_profile(
@@ -108,7 +112,7 @@ impl SshSessionManager {
         profile: Option<String>,
         handle: russh::client::Handle<SshHandler>,
     ) {
-        self.sessions.insert(
+        lock(&self.sessions).insert(
             id,
             SshSession {
                 handle: Arc::new(handle),
@@ -122,7 +126,8 @@ impl SshSessionManager {
         id: &str,
         profile: &str,
     ) -> anyhow::Result<Arc<russh::client::Handle<SshHandler>>> {
-        let session = self.sessions.get(id).ok_or_else(|| {
+        let sessions = lock(&self.sessions);
+        let session = sessions.get(id).ok_or_else(|| {
             anyhow::anyhow!("Unknown session '{id}'. Open one with ssh_open first.")
         })?;
         validate_session_profile(session.profile.as_deref(), profile)?;
@@ -131,17 +136,17 @@ impl SshSessionManager {
 
     /// Remove and close a session. Returns `true` if it existed.
     pub fn remove(&self, id: &str) -> bool {
-        self.sessions.remove(id).is_some()
+        lock(&self.sessions).remove(id).is_some()
     }
 
     /// Number of open sessions.
     pub fn len(&self) -> usize {
-        self.sessions.len()
+        lock(&self.sessions).len()
     }
 
     /// Whether any sessions are open.
     pub fn is_empty(&self) -> bool {
-        self.sessions.is_empty()
+        lock(&self.sessions).is_empty()
     }
 }
 
@@ -262,11 +267,55 @@ pub(crate) async fn connect(
 }
 
 #[cfg(test)]
-mod parameter_regression_tests {
-    #[test]
-    fn reused_sessions_require_the_requested_profile() {
-        assert!(super::validate_session_profile(Some("first"), "first").is_ok());
-        assert!(super::validate_session_profile(Some("first"), "second").is_err());
-        assert!(super::validate_session_profile(None, "first").is_err());
+mod tests {
+    use russh::keys::{PrivateKey, ssh_key::private::Ed25519Keypair};
+    use russh::{client, server};
+
+    use super::*;
+
+    struct TestServer;
+
+    impl server::Handler for TestServer {
+        type Error = anyhow::Error;
+    }
+
+    /// A connection to an SSH server in this process.
+    async fn connected() -> client::Handle<SshHandler> {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let mut config = server::Config::default();
+        config.keys = vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))];
+        let serving = tokio::spawn(server::run_stream(Arc::new(config), far, TestServer));
+        let client = client::connect_stream(Default::default(), near, SshHandler)
+            .await
+            .unwrap();
+        serving.await.unwrap().unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn reused_sessions_require_the_requested_profile() {
+        let sessions = SshSessionManager::new();
+        assert!(sessions.is_empty());
+        sessions.insert_with_profile("a".into(), Some("first".into()), connected().await);
+        sessions.insert("b".into(), connected().await);
+
+        // Clones share the sessions.
+        let shared = sessions.clone();
+        assert_eq!(shared.len(), 2);
+        let reused = shared.get_for_profile("a", "first").unwrap();
+        assert!(Arc::ptr_eq(&reused, &sessions.get("a").unwrap()));
+        for (id, profile, expected) in [
+            ("a", "second", "belongs to a different SSH profile"),
+            ("b", "first", "has no associated SSH profile"),
+            ("c", "first", "Unknown session 'c'"),
+        ] {
+            let error = shared.get_for_profile(id, profile).err().unwrap();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+
+        assert!(shared.remove("a"));
+        assert!(!sessions.remove("a"));
+        assert!(sessions.get("a").is_none());
+        assert_eq!(sessions.len(), 1);
     }
 }

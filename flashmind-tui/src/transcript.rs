@@ -1,7 +1,6 @@
 use std::ops::Range;
 
-use crate::event_render::{COLLAPSED_DESCRIPTION, expand_hint, fit_tool_line, truncate_display};
-use crate::styles::S_HINT;
+use crate::event_render::fit_tool_line;
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
@@ -31,9 +30,6 @@ pub(crate) fn text_width(width: u16) -> u16 {
 pub(crate) fn layout_line(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
     let filled = line.style.bg.is_some();
     let wrap = if filled { width } else { text_width(width) };
-    if let Some(rows) = layout_command(line, wrap) {
-        return rows;
-    }
     let line = fit_tool_line(line, wrap as usize);
     let mut hang = line
         .spans
@@ -90,75 +86,6 @@ pub(crate) fn layout_line(line: &Line<'static>, width: u16) -> Vec<Line<'static>
             }
         })
         .collect()
-}
-
-fn layout_command(line: &Line<'static>, width: u16) -> Option<Vec<Line<'static>>> {
-    let [indent, marker, space, command, elapsed] = line.spans.as_slice() else {
-        return None;
-    };
-    if indent.content != "  "
-        || space.content != " "
-        || !matches!(
-            marker.content.as_ref(),
-            "\u{25cc}" | "\u{2713}" | "\u{2717}" | "-"
-        )
-    {
-        return None;
-    }
-    let width_usize = usize::from(width);
-    let duration = truncate_display(elapsed.content.trim(), width_usize);
-    let prefix = format!("{}{}{}", indent.content, marker.content, space.content);
-    let gap = if duration.is_empty() { 0 } else { 2 };
-    let available = width_usize.saturating_sub(prefix.width() + duration.width() + gap);
-    if available == 0 {
-        return Some(vec![fit_tool_line(
-            &Line::from(vec![
-                Span::styled(prefix, marker.style),
-                command.clone(),
-                elapsed.clone(),
-            ]),
-            width_usize,
-        )]);
-    }
-    let inner =
-        u16::try_from(available).expect("The command width is bounded by the u16 viewport width.");
-    let paragraph = Paragraph::new(command.content.as_ref())
-        .style(command.style)
-        .wrap(Wrap { trim: false });
-    let total = paragraph.line_count(inner);
-    let shown = total.clamp(1, COLLAPSED_DESCRIPTION) as u16;
-    let mut buffer = Buffer::empty(Rect::new(0, 0, inner, shown));
-    paragraph.render(buffer.area, &mut buffer);
-    let mut rows = Vec::new();
-    for y in 0..shown {
-        let mut spans = if y == 0 {
-            vec![indent.clone(), marker.clone(), space.clone()]
-        } else {
-            vec![Span::raw(" ".repeat(prefix.width()))]
-        };
-        spans.extend(buffer_row(&buffer, y, false));
-        if y == 0 && gap > 0 {
-            spans.push(Span::raw(" ".repeat(gap)));
-            spans.push(Span::styled(duration.clone(), elapsed.style));
-        }
-        rows.push(Line {
-            spans,
-            ..line.clone()
-        });
-    }
-    if total > COLLAPSED_DESCRIPTION {
-        rows.push(Line::from(vec![
-            Span::raw(" ".repeat(prefix.width())),
-            Span::styled(
-                truncate_display(
-                    &expand_hint(total - COLLAPSED_DESCRIPTION),
-                    width_usize.saturating_sub(prefix.width()),
-                ),
-                S_HINT,
-            ),
-        ]));
-    }
-    Some(rows)
 }
 
 /// Read one buffer row back as styled spans. Trailing blank cells are dropped

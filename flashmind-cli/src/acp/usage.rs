@@ -6,6 +6,8 @@ use flashmind_types::{AgentEvent, Model, ModelPricing, RequestUsage, SessionUsag
 use rust_decimal::prelude::ToPrimitive;
 use std::collections::BTreeMap;
 
+use crate::usage::event_usage;
+
 /// Adds up what a session's model calls cost and remembers how much context
 /// the last one used.
 pub(crate) struct Meter {
@@ -49,27 +51,8 @@ impl Meter {
     /// delegated call without a billed charge can use the parent's prices
     /// only when it ran on the same model.
     pub(super) fn record(&mut self, event: &AgentEvent) -> bool {
-        let mut model = &self.model;
-        let mut current = event;
-        while let AgentEvent::SpawnedEvent {
-            model: child,
-            event,
-            ..
-        } = current
-        {
-            model = child.as_ref().unwrap_or(model);
-            current = event;
-        }
-        let usage = match current {
-            AgentEvent::Usage(usage) => usage,
-            AgentEvent::CompactionUsage {
-                model: compact,
-                usage,
-            } => {
-                model = compact;
-                usage
-            }
-            _ => return false,
+        let Some((model, usage)) = event_usage(event, &self.model) else {
+            return false;
         };
         if matches!(event, AgentEvent::Usage(_)) {
             self.last = Some(usage.clone());
@@ -221,6 +204,35 @@ mod tests {
                 ("openrouter:another-model", Some(Decimal::new(17, 4))),
             ]
         );
+    }
+
+    #[test]
+    fn a_compaction_counts_for_its_own_model_at_any_depth() {
+        let mut meter = Meter::new(model(), priced());
+        let AgentEvent::Usage(usage) = call(500, 50) else {
+            unreachable!("call() reports usage")
+        };
+        let compaction = |name: &str| AgentEvent::CompactionUsage {
+            model: name.parse().unwrap(),
+            usage: usage.clone(),
+        };
+        let spawned = |model: Option<Model>, event| AgentEvent::SpawnedEvent {
+            id: "worker".into(),
+            task: "work".into(),
+            model,
+            event: Box::new(event),
+        };
+        assert!(meter.record(&compaction("ollama:script")));
+        assert!(!meter.total().cost_unknown);
+        assert!(meter.record(&spawned(
+            Some("ollama:child".parse().unwrap()),
+            spawned(None, call(500, 50)),
+        )));
+        assert!(meter.record(&spawned(None, compaction("ollama:summary"))));
+        assert!(meter.last().is_none());
+        assert!(meter.total().cost_unknown);
+        let models: Vec<_> = meter.requests.iter().map(|r| r.model.as_str()).collect();
+        assert_eq!(models, ["ollama:script", "ollama:child", "ollama:summary"]);
     }
 
     #[test]

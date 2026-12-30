@@ -54,12 +54,11 @@ pub trait ChildTranscripts: Send + Sync {
 /// with a model.
 type ProjectInstructions = dyn Fn(&Path, &Model) -> String + Send + Sync;
 
-/// Orchestrates spawned agents with concurrency and depth limits.
+/// Orchestrates spawned agents with a concurrency limit.
 pub struct AgentManager {
     handles: Mutex<Vec<Arc<AgentHandle>>>,
     max_concurrent: usize,
     max_depth: usize,
-    current_depth: usize,
     event_sender: Option<mpsc::UnboundedSender<AgentEvent>>,
     gate: Option<Arc<dyn ToolGate>>,
     compaction_override: Option<CompactionOverride>,
@@ -71,12 +70,13 @@ pub struct AgentManager {
 }
 
 impl AgentManager {
+    /// Up to `max_concurrent` agents run at once. A `max_depth` of 0 refuses
+    /// every spawn; any other value allows it.
     pub fn new(max_concurrent: usize, max_depth: usize) -> Self {
         Self {
             handles: Mutex::new(Vec::new()),
             max_concurrent,
             max_depth,
-            current_depth: 0,
             event_sender: None,
             gate: None,
             compaction_override: None,
@@ -140,11 +140,6 @@ impl AgentManager {
         self
     }
 
-    pub fn with_depth(mut self, depth: usize) -> Self {
-        self.current_depth = depth;
-        self
-    }
-
     /// All conversations in spawn order, including completed agents.
     pub fn conversations(&self) -> Vec<Arc<AgentHandle>> {
         lock(&self.handles).clone()
@@ -158,12 +153,8 @@ impl AgentManager {
     }
 
     pub async fn spawn(&self, builder: SpawnBuilder) -> anyhow::Result<Uuid> {
-        if self.current_depth >= self.max_depth {
-            anyhow::bail!(
-                "maximum agent depth reached ({}/{})",
-                self.current_depth,
-                self.max_depth
-            );
+        if self.max_depth == 0 {
+            anyhow::bail!("maximum agent depth reached (0/0)");
         }
 
         let mut tools = builder.tools.unwrap_or_default();

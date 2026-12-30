@@ -8,7 +8,6 @@ This is the foundation crate  -  all other flashmind crates depend on it.
 
 - **`LlmProvider`**  -  streaming completions interface (only `complete()` is required)
 - **`Tool`**  -  tool definition + execution for agents
-- **`MemoryProvider`**  -  vector memory store/search/forget
 
 ## Key Types
 

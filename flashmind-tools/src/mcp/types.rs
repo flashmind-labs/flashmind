@@ -1,6 +1,4 @@
-use std::collections::HashSet;
 use std::fmt;
-use std::sync::{Arc, RwLock};
 
 use flashmind_types::ContentPart;
 use flashmind_types::tool::ToolResult;
@@ -174,27 +172,6 @@ impl McpBlob {
             )),
         }
     }
-}
-
-/// Queued operation for the caller to apply to its `ToolRegistry`.
-///
-/// The MCP registry queues these operations when servers connect or disconnect.
-/// The caller (agent loop) should drain them each turn via
-/// [`McpRegistry::drain_pending_ops`](super::McpRegistry::drain_pending_ops)
-/// and register/unregister wrapper tools.
-pub enum McpToolOp {
-    /// A server connected and its tools should be registered.
-    Register {
-        server_name: String,
-        tool_defs: Vec<McpToolDef>,
-        /// Tool names that require approval before execution.
-        restricted: Arc<HashSet<String>>,
-        /// Tools approved for the current session (shared across all wrappers
-        /// for this server).
-        session_approved: Arc<RwLock<HashSet<String>>>,
-    },
-    /// A server was removed and its tools should be unregistered.
-    Unregister { server_name: String },
 }
 
 #[derive(Debug)]

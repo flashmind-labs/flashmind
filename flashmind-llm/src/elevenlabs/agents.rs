@@ -20,23 +20,21 @@ use reqwest::Client;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use url::Url;
-use yawc::close::CloseCode;
 use yawc::{Frame, HttpRequestBuilder, OpCode, TcpWebSocket};
 
 use super::provider::DEFAULT_BASE_URL;
 use crate::http::{http_client_builder, send_websocket_messages};
 use crate::voice::{
-    COMMAND_QUEUE, EVENT_QUEUE, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig,
-    VoiceTool,
+    Protocol, VoiceCommand, VoiceEvent, VoiceSession, VoiceSessionConfig, VoiceTool,
 };
-use crate::websocket::{self, CLOSE_TIMEOUT, HANDSHAKE_TIMEOUT};
+use crate::websocket::{self, HANDSHAKE_TIMEOUT};
 
 /// Name of the agent made by [`create_voice_agent`].
 const AGENT_NAME: &str = "Beep voice";
 /// Input rate used when the metadata names none.
 const DEFAULT_RATE: u32 = 16_000;
+const SEND_CONTEXT: &str = "sending to ElevenLabs Agents";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 const VOICE_PAGE_SIZE: u32 = 100;
 const MAX_VOICE_PAGES: usize = 10;
@@ -82,17 +80,28 @@ pub async fn elevenlabs_agent(
         "ElevenLabs Agents session open"
     );
 
-    let (commands_tx, commands_rx) = mpsc::channel(COMMAND_QUEUE);
-    let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
-    let task = tokio::spawn(run_session(socket, commands_rx, events_tx));
+    Ok(start(socket, rates))
+}
 
-    Ok(VoiceSession::from_parts(
+fn start(socket: TcpWebSocket, rates: Rates) -> VoiceSession {
+    VoiceSession::start(
+        socket,
         rates.input,
         rates.output,
-        commands_tx,
-        events_rx,
-        task,
-    ))
+        Protocol {
+            service: "ElevenLabs Agents",
+            send_context: SEND_CONTEXT,
+            ready_at_start: true,
+            binary_messages: false,
+            state: (),
+            encode: |command, ()| command_message(command),
+            decode: |text, ()| {
+                let decoded = decode_agent_event(text);
+                Ok((decoded.events, decoded.reply))
+            },
+            close_error,
+        },
+    )
 }
 
 /// Create the agent that [`elevenlabs_agent`] talks to and return its id.
@@ -608,7 +617,7 @@ fn command_message(command: VoiceCommand) -> Vec<Value> {
 }
 
 // ---------------------------------------------------------------------------
-// Session
+// Handshake
 // ---------------------------------------------------------------------------
 
 /// Read until `conversation_initiation_metadata`, answering pings.
@@ -626,8 +635,7 @@ async fn await_metadata(socket: &mut TcpWebSocket) -> anyhow::Result<Rates> {
 
         let decoded = decode_agent_event(frame.as_str());
         if let Some(reply) = decoded.reply {
-            send_websocket_messages(socket, [reply.to_string()], "sending to ElevenLabs Agents")
-                .await?;
+            send_websocket_messages(socket, [reply.to_string()], SEND_CONTEXT).await?;
         }
         if let Some(rates) = decoded.rates {
             return rates.map_err(|error| anyhow!(error));
@@ -643,79 +651,12 @@ fn close_error(frame: &Frame) -> anyhow::Error {
     )
 }
 
-async fn run_session(
-    mut socket: TcpWebSocket,
-    mut commands: mpsc::Receiver<VoiceCommand>,
-    events: mpsc::Sender<anyhow::Result<VoiceEvent>>,
-) {
-    let outcome: anyhow::Result<()> = 'session: {
-        if events.send(Ok(VoiceEvent::Ready)).await.is_err() {
-            break 'session Ok(());
-        }
-        loop {
-            tokio::select! {
-                () = events.closed() => break 'session Ok(()),
-                command = commands.recv() => {
-                    let Some(command) = command else { break 'session Ok(()) };
-                    if matches!(command, VoiceCommand::Close) {
-                        break 'session Ok(());
-                    }
-                    if let Err(error) = send_websocket_messages(&mut socket, command_message(command).into_iter().map(|message| message.to_string()), "sending to ElevenLabs Agents").await {
-                        break 'session Err(error);
-                    }
-                }
-                frame = socket.next_frame() => {
-                    let frame = match frame {
-                        Ok(frame) => frame,
-                        Err(error) if error.is_closed() => {
-                            break 'session Err(anyhow!("the ElevenLabs Agents connection closed"));
-                        }
-                        Err(error) => {
-                            break 'session Err(
-                                anyhow::Error::new(error).context("reading from ElevenLabs Agents"),
-                            );
-                        }
-                    };
-                    match frame.opcode() {
-                        OpCode::Text => {}
-                        OpCode::Close => {
-                            if matches!(frame.close_code(), None | Some(CloseCode::Normal)) {
-                                break 'session Ok(());
-                            }
-                            break 'session Err(close_error(&frame));
-                        }
-                        _ => continue,
-                    }
-
-                    let decoded = decode_agent_event(frame.as_str());
-                    if let Some(reply) = decoded.reply
-                        && let Err(error) = send_websocket_messages(&mut socket, [reply.to_string()], "sending to ElevenLabs Agents").await
-                    {
-                        break 'session Err(error);
-                    }
-                    for event in decoded.events {
-                        if events.send(Ok(event)).await.is_err() {
-                            break 'session Ok(());
-                        }
-                    }
-                }
-            }
-        }
-    };
-
-    if let Err(error) = outcome {
-        tracing::debug!(
-            error = format!("{error:#}"),
-            "ElevenLabs Agents session failed"
-        );
-        let _ = events.send(Err(error)).await;
-    }
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
-}
-
 #[cfg(test)]
 mod tests {
+    use futures_util::StreamExt;
+
     use super::*;
+    use crate::voice::tests::{check_endings, received, socket_pair};
 
     fn config() -> VoiceSessionConfig {
         VoiceSessionConfig {
@@ -732,6 +673,52 @@ mod tests {
 
     fn decode(value: Value) -> Decoded {
         decode_agent_event(&value.to_string())
+    }
+
+    const RATES: Rates = Rates {
+        input: 16_000,
+        output: 16_000,
+    };
+
+    #[tokio::test]
+    async fn a_session_is_ready_at_once_and_answers_pings() {
+        let (socket, mut server) = socket_pair().await;
+        let (sink, mut events) = start(socket, RATES).split();
+        assert_eq!(events.next().await.unwrap().unwrap(), VoiceEvent::Ready);
+        // Only text frames hold events.
+        for frame in [
+            Frame::binary(r#"{"type":"interruption"}"#),
+            Frame::text(r#"{"type":"ping","ping_event":{"event_id":7}}"#),
+        ] {
+            server.send(frame).await.unwrap();
+        }
+        assert_eq!(
+            received(&mut server).await.unwrap(),
+            json!({"type": "pong", "event_id": 7})
+        );
+        sink.interrupted(5).await.unwrap();
+        sink.send_audio(Bytes::from_static(&[1, 2])).await.unwrap();
+        assert_eq!(
+            received(&mut server).await.unwrap(),
+            json!({"user_audio_chunk": "AQI="})
+        );
+        let error = Frame::text(r#"{"type":"error","code":1008,"message":"slow down"}"#);
+        server.send(error).await.unwrap();
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            VoiceEvent::Warning("1008: slow down".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_end_with_the_reason() {
+        check_endings(
+            |socket| start(socket, RATES),
+            r#"{"type":"vad_score"}"#,
+            "ElevenLabs Agents",
+            "ElevenLabs closed the agent session (Some(Policy)): slow down",
+        )
+        .await;
     }
 
     #[test]

@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["elevenlabs-realtime", "elevenlabs-agents", "mistral-realtime", "openai-realtime", "gemini-live", "http-compression", "http2", "request-compression"]
-full = ["elevenlabs-realtime", "elevenlabs-agents", "mistral-realtime", "openai-realtime", "gemini-live", "http-compression", "http2", "request-compression"]
+full = ["default"]
 elevenlabs-realtime = ["dep:tokio-rustls", "dep:yawc"]
 elevenlabs-agents = ["dep:tokio-rustls", "dep:yawc"]
 mistral-realtime = ["dep:tokio-rustls", "dep:yawc"]

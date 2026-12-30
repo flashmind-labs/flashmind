@@ -25,7 +25,6 @@ flashmind = "0.7"
 | `flashmind::prompts` | `prompts` |
 | `flashmind::cron` | `cron` |
 | `flashmind::skills` | `skills` |
-| `flashmind::tailscale` | `tailscale` |
 | `flashmind::tui` | `tui` |
 
 The default `sqlite` feature adds SQLite support when `memory`, `session`, or
@@ -45,7 +44,7 @@ provides JSONL history without SQLite or HTTP embedding clients.
 `session-sqlite` alone provides `memory::SqliteSessionStore` without vector
 storage, HTTP embedding clients, or JSONL hashing.
 `mistral-realtime`, `http-compression`, `http2`, `request-compression`, `markdown`,
-`clipboard`, `tool-http`, `tool-skills`, and `subagent` are separate default
+`clipboard`, `tool-http`, and `subagent` are separate default
 features. They configure enabled modules without adding those modules themselves.
 `tools` alone provides file and system tools without the agent runtime.
 

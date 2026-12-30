@@ -3,14 +3,15 @@
 //! Supports the Authorization Code flow with PKCE for user authentication
 //! via Microsoft Graph API.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::oauth::{CachedToken, TokenResponse};
+use crate::oauth::CachedToken;
+use crate::oauth::client_token::request_token;
 use crate::utils::http_client;
 
 // ---------------------------------------------------------------------------
@@ -79,6 +80,10 @@ fn scope_param(creds: &OutlookCredentials) -> String {
 
 /// Token endpoint for the configured tenant.
 fn token_url(creds: &OutlookCredentials) -> String {
+    #[cfg(test)]
+    if let Some(url) = crate::oauth::test_support::token_url() {
+        return url;
+    }
     format!(
         "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
         creds.tenant
@@ -138,15 +143,8 @@ pub async fn exchange_code(
         form.push(("client_secret", secret));
     }
 
-    let resp: TokenResponse = http_client()
-        .post(&token_url)
-        .form(&form)
-        .send()
-        .await?
-        .error_for_status()
-        .context("Outlook token exchange failed")?
-        .json()
-        .await?;
+    let request = http_client().post(&token_url).form(&form);
+    let resp = request_token(request, "Outlook token exchange failed").await?;
 
     Ok(resp.into())
 }
@@ -166,20 +164,13 @@ pub async fn refresh_token(creds: &OutlookCredentials, refresh: &str) -> Result<
         form.push(("client_secret", secret));
     }
 
-    let resp: TokenResponse = http_client()
-        .post(&token_url)
-        .form(&form)
-        .send()
-        .await?
-        .error_for_status()
-        .context("Outlook token refresh failed")?
-        .json()
-        .await?;
+    let request = http_client().post(&token_url).form(&form);
+    let resp = request_token(request, "Outlook token refresh failed").await?;
 
     let mut token: CachedToken = resp.into();
-    if token.refresh_token.is_none() {
-        token.refresh_token = Some(refresh.to_string());
-    }
+    token
+        .refresh_token
+        .get_or_insert_with(|| refresh.to_string());
     Ok(token)
 }
 

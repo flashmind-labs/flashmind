@@ -11,6 +11,24 @@ use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 use super::CalendarClient;
 use super::types::{CalendarListResponse, Event, EventListResponse};
 
+/// The Google Calendar tools: the read tools, plus the write tools unless `readonly`.
+pub(crate) fn service_tools(c: Arc<CalendarClient>, readonly: bool) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(GcalListCalendarsTool { client: c.clone() }),
+        Arc::new(GcalListEventsTool { client: c.clone() }),
+        Arc::new(GcalGetEventTool { client: c.clone() }),
+    ];
+    if !readonly {
+        let write_tools: [Arc<dyn Tool>; 3] = [
+            Arc::new(GcalCreateEventTool { client: c.clone() }),
+            Arc::new(GcalUpdateEventTool { client: c.clone() }),
+            Arc::new(GcalDeleteEventTool { client: c.clone() }),
+        ];
+        tools.extend(write_tools);
+    }
+    tools
+}
+
 // ---------------------------------------------------------------------------
 // gcal_list_calendars
 // ---------------------------------------------------------------------------

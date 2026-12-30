@@ -9,7 +9,7 @@ Append-mode rendering (preserves scrollback) using ratatui for styling and cross
 - **`Repl`**  -  state-machine REPL: read input, stream agent response
 - **`EventRenderer`**  -  renders `AgentEvent` stream into styled terminal lines
 - **`TextArea`**  -  multi-line input with Emacs keybindings and word navigation
-- **Widgets**  -  `PlanPicker`, `ChoicePicker`, `Dropdown`, `Tree`, `StatusBar`, `Spinner`
+- **Widgets**  -  `ChoicePicker`, `Dropdown`, `Spinner`
 
 ## Usage
 
@@ -22,7 +22,7 @@ let mut repl = Repl::new(ReplConfig::default(), tui);
 loop {
     let input = repl.read_input().await?;
     // ... start agent stream ...
-    repl.stream_response(stream).await?;
+    repl.stream_events(&cancel, stream).await?;
 }
 ```
 

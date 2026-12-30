@@ -4,10 +4,11 @@
 //! (e.g. Google CalDAV, Fastmail with OAuth). Endpoints are fully configurable
 //! since CalDAV is provider-agnostic.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::oauth::{CachedToken, TokenResponse};
+use crate::oauth::CachedToken;
+use crate::oauth::client_token::request_token;
 use crate::utils::http_client;
 
 // ---------------------------------------------------------------------------
@@ -68,15 +69,8 @@ pub async fn exchange_code(creds: &CalDavOAuthCredentials, code: &str) -> Result
         form.push(("client_secret", secret));
     }
 
-    let resp: TokenResponse = http_client()
-        .post(&creds.token_url)
-        .form(&form)
-        .send()
-        .await?
-        .error_for_status()
-        .context("CalDAV token exchange failed")?
-        .json()
-        .await?;
+    let request = http_client().post(&creds.token_url).form(&form);
+    let resp = request_token(request, "CalDAV token exchange failed").await?;
 
     Ok(resp.into())
 }
@@ -98,19 +92,12 @@ pub async fn refresh_token(creds: &CalDavOAuthCredentials, refresh: &str) -> Res
         form.push(("client_secret", secret));
     }
 
-    let resp: TokenResponse = http_client()
-        .post(&creds.token_url)
-        .form(&form)
-        .send()
-        .await?
-        .error_for_status()
-        .context("CalDAV token refresh failed")?
-        .json()
-        .await?;
+    let request = http_client().post(&creds.token_url).form(&form);
+    let resp = request_token(request, "CalDAV token refresh failed").await?;
 
     let mut token: CachedToken = resp.into();
-    if token.refresh_token.is_none() {
-        token.refresh_token = Some(refresh.to_string());
-    }
+    token
+        .refresh_token
+        .get_or_insert_with(|| refresh.to_string());
     Ok(token)
 }

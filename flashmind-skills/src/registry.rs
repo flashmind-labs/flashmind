@@ -61,11 +61,6 @@ impl DiskSkillProvider {
         tracing::info!(count = self.skills.len(), "skill discovery complete");
         Ok(())
     }
-
-    /// The directories this provider scans.
-    pub fn search_dirs(&self) -> &[PathBuf] {
-        &self.search_dirs
-    }
 }
 
 impl SkillProvider for DiskSkillProvider {

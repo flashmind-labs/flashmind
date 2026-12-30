@@ -18,20 +18,19 @@ targets = []
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["subagent", "sqlite", "skills", "http", "http-compression", "http2"]
+default = ["subagent", "sqlite", "http", "http-compression", "http2"]
 full = [
     "mcp", "gmail", "google-calendar", "google-contacts", "outlook",
     "subagent", "caldav", "github", "slack",
     "redis", "postgres", "mysql", "clickhouse", "docker",
     "cloudflare", "messaging", "ssh", "kubernetes",
-    "composio", "plot", "sqlite", "lsp", "skills", "js", "http", "http-compression", "http2",
+    "composio", "plot", "sqlite", "lsp", "js", "http", "http-compression", "http2",
 ]
-http = ["dep:flashmind-llm", "dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:url", "dep:ratelimit"]
+http = ["dep:flashmind-llm", "dep:reqwest", "dep:rustls", "dep:url"]
 http-compression = ["reqwest?/deflate", "reqwest?/gzip"]
 http2 = ["reqwest?/http2"]
 composio = ["http"]
 lsp = ["dep:url", "dep:strum"]
-skills = ["dep:flashmind-skills"]
 mcp = ["http", "dep:rmcp"]
 gmail = ["http", "dep:jsonwebtoken", "dep:urlencoding", "reqwest/form"]
 google-calendar = ["http", "dep:jsonwebtoken", "dep:urlencoding", "reqwest/form"]
@@ -49,7 +48,7 @@ clickhouse = ["http"]
 docker = ["dep:bollard"]
 cloudflare = ["http", "dep:urlencoding"]
 messaging = ["http", "dep:lettre", "reqwest/form"]
-ssh = ["dep:russh", "dep:dashmap"]
+ssh = ["dep:russh"]
 kubernetes = ["dep:kube", "dep:k8s-openapi", "dep:serde_yaml", "dep:futures-executor"]
 plot = ["dep:plotters"]
 js = ["dep:boa_engine"]
@@ -58,7 +57,6 @@ js = ["dep:boa_engine"]
 flashmind-types = { workspace = true }
 flashmind-llm = { workspace = true, optional = true }
 flashmind-core = { workspace = true, optional = true }
-flashmind-skills = { workspace = true, optional = true }
 
 tokio = { workspace = true, features = ["sync", "time", "process", "fs", "io-util", "rt", "macros", "net"] }
 tokio-util = { workspace = true }
@@ -79,7 +77,6 @@ uuid = { workspace = true, features = ["serde"] }
 base64 = { workspace = true }
 glob = { workspace = true }
 similar = "3"
-dashmap = { version = "6", optional = true }
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
@@ -98,11 +95,10 @@ mysql_async = { version = "0.37", optional = true, default-features = false, fea
 bollard = { version = "0.22", optional = true }
 lettre = { version = "0.11", optional = true, default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 russh = { version = "0.67", optional = true }
-kube = { version = "5.0", optional = true, default-features = false, features = ["client", "rustls-tls", "runtime", "ws"] }
+kube = { version = "5.0", optional = true, default-features = false, features = ["client", "rustls-tls", "ws"] }
 k8s-openapi = { version = "0.29", optional = true, features = ["latest"] }
 serde_yaml = { workspace = true, optional = true }
 plotters = { version = "0.3", optional = true, default-features = false, features = ["svg_backend", "bitmap_backend", "bitmap_encoder", "line_series", "area_series", "ttf"] }
-ratelimit = { workspace = true, optional = true }
 rust_decimal = { workspace = true }
 sha2 = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }

@@ -18,7 +18,7 @@ targets = []
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["core", "llm", "sqlite", "elevenlabs-realtime", "mistral-realtime", "http-compression", "http2", "request-compression", "markdown", "clipboard", "tool-http", "tool-skills", "subagent"]
+default = ["core", "llm", "sqlite", "elevenlabs-realtime", "mistral-realtime", "http-compression", "http2", "request-compression", "markdown", "clipboard", "tool-http", "subagent"]
 full = [
     "core",
     "llm",
@@ -29,7 +29,6 @@ full = [
     "prompts",
     "cron",
     "skills",
-    "tailscale",
     "tui",
     "session-sqlite",
     "session-sqlite-import",
@@ -51,7 +50,6 @@ full = [
     "flashmind-memory/full",
     "flashmind-cron/full",
     "flashmind-skills/full",
-    "flashmind-tailscale/full",
     "flashmind-tui/full",
     "flashmind-prompts/full",
 ]
@@ -66,7 +64,6 @@ memory-postgres = ["memory", "flashmind-memory/postgres"]
 prompts = ["dep:flashmind-prompts"]
 cron = ["dep:flashmind-cron"]
 skills = ["dep:flashmind-skills"]
-tailscale = ["dep:flashmind-tailscale"]
 tui = ["dep:flashmind-tui"]
 session = ["dep:flashmind-memory", "flashmind-memory/session"]
 session-sqlite = ["dep:flashmind-memory", "flashmind-memory/session-sqlite"]
@@ -79,7 +76,6 @@ request-compression = ["flashmind-llm?/request-compression"]
 markdown = ["flashmind-tui?/markdown"]
 clipboard = ["flashmind-tui?/clipboard"]
 tool-http = ["flashmind-tools?/http"]
-tool-skills = ["flashmind-tools?/skills"]
 mcp = ["tools", "flashmind-tools/mcp"]
 gmail = ["tools", "flashmind-tools/gmail"]
 google-calendar = ["tools", "flashmind-tools/google-calendar"]
@@ -101,7 +97,6 @@ flashmind-memory = { workspace = true, optional = true }
 flashmind-prompts = { workspace = true, optional = true }
 flashmind-cron = { workspace = true, optional = true }
 flashmind-skills = { workspace = true, optional = true }
-flashmind-tailscale = { workspace = true, optional = true }
 flashmind-tui = { workspace = true, optional = true }
 
 [[example]]

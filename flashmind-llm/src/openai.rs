@@ -84,8 +84,6 @@ pub struct OpenAiProvider {
     provider_id: Provider,
     profile: Option<OpenAiCompatProfile>,
     cache_routing: Option<bool>,
-    /// Extra JSON merged into every chat completion request body.
-    extra_body: Option<Value>,
     extra_args: serde_json::Map<String, Value>,
     /// Optional callback for dynamic request body mutation.
     transform_body: Option<TransformBodyFn>,
@@ -139,7 +137,6 @@ impl OpenAiProvider {
             provider_id: Provider::OpenAi,
             profile: None,
             cache_routing: None,
-            extra_body: None,
             extra_args: serde_json::Map::new(),
             transform_body: None,
         })
@@ -151,7 +148,6 @@ impl OpenAiProvider {
     /// let provider = OpenAiProvider::builder("http://localhost:8000/")
     ///     .name("vllm")
     ///     .api_key("sk-...")
-    ///     .extra_body(serde_json::json!({"guided_json": {"type": "object"}}))
     ///     .build();
     /// ```
     pub fn builder(base_url: impl Into<String>) -> OpenAiProviderBuilder {
@@ -338,7 +334,6 @@ impl LlmProvider for OpenAiProvider {
         let provider_str = self.provider().to_string();
         #[cfg(feature = "request-compression")]
         let compression = self.compression;
-        let extra_body = self.extra_body.clone();
         let extra_args = self.extra_args.clone();
         let transform_body = self.transform_body.clone();
         let profile = self.profile_for(&url);
@@ -369,9 +364,6 @@ impl LlmProvider for OpenAiProvider {
 
             let json_bytes = serde_json::to_value(&base).map_err(anyhow::Error::from).and_then(|mut body| {
                 profile.prepare_body(&mut body, &request, cache_routing, &reasoning_efforts);
-                if let Some(ref extra) = extra_body {
-                    deep_merge(&mut body, extra);
-                }
                 body = add_extra_args(body, &extra_args)?;
                 if let Some(ref transform) = transform_body {
                     transform(&mut body, &request);
@@ -793,27 +785,6 @@ impl LlmProvider for OpenAiProvider {
 }
 
 // ---------------------------------------------------------------------------
-// Deep merge
-// ---------------------------------------------------------------------------
-
-/// Recursively merge `source` into `target`. For overlapping object keys the
-/// values are merged recursively; all other types (arrays, scalars, nulls) in
-/// `source` overwrite the corresponding entry in `target`.
-fn deep_merge(target: &mut Value, source: &Value) {
-    match (target, source) {
-        (Value::Object(t), Value::Object(s)) => {
-            for (key, src_val) in s {
-                let entry = t.entry(key.clone()).or_insert(Value::Null);
-                deep_merge(entry, src_val);
-            }
-        }
-        (target, source) => {
-            *target = source.clone();
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Builder
 // ---------------------------------------------------------------------------
 
@@ -823,7 +794,6 @@ fn deep_merge(target: &mut Value, source: &Value) {
 /// let provider = OpenAiProvider::builder("http://localhost:8000/")
 ///     .name("vllm")
 ///     .api_key("sk-...")
-///     .extra_body(serde_json::json!({"guided_json": {"type": "object"}}))
 ///     .build();
 /// ```
 pub struct OpenAiProviderBuilder {
@@ -836,7 +806,6 @@ pub struct OpenAiProviderBuilder {
     provider_id: Provider,
     profile: Option<OpenAiCompatProfile>,
     cache_routing: Option<bool>,
-    extra_body: Option<Value>,
     extra_args: serde_json::Map<String, Value>,
     transform_body: Option<TransformBodyFn>,
 }
@@ -853,7 +822,6 @@ impl OpenAiProviderBuilder {
             provider_id: Provider::OpenAi,
             profile: None,
             cache_routing: None,
-            extra_body: None,
             extra_args: serde_json::Map::new(),
             transform_body: None,
         }
@@ -907,23 +875,13 @@ impl OpenAiProviderBuilder {
         self
     }
 
-    /// Set extra JSON that is deep-merged into every chat completion request.
-    ///
-    /// Object keys are merged recursively; scalars and arrays overwrite.
-    pub fn extra_body(mut self, body: Value) -> Self {
-        self.extra_body = Some(body);
-        self
-    }
-
-    /// Set a callback for dynamic request body mutation.
-    ///
     /// Add extra request fields without overriding generated fields.
     pub fn extra_args(mut self, extra: serde_json::Map<String, Value>) -> Self {
         self.extra_args = extra;
         self
     }
 
-    /// Called after `extra_body` is merged, before the request is sent.
+    /// Set a callback that can change each request body before it is sent.
     pub fn transform_body(
         mut self,
         f: impl Fn(&mut Value, &CompletionRequest) + Send + Sync + 'static,
@@ -945,7 +903,6 @@ impl OpenAiProviderBuilder {
         provider.provider_id = self.provider_id;
         provider.profile = self.profile;
         provider.cache_routing = self.cache_routing;
-        provider.extra_body = self.extra_body;
         provider.extra_args = self.extra_args;
         provider.transform_body = self.transform_body;
         Ok(provider)
@@ -1418,15 +1375,6 @@ mod tests {
     }
 
     #[test]
-    fn builder_sets_extra_body() {
-        let provider = OpenAiProvider::builder("http://localhost:8000/")
-            .extra_body(serde_json::json!({"guided_json": true}))
-            .build()
-            .unwrap();
-        assert!(provider.extra_body.is_some());
-    }
-
-    #[test]
     fn builder_sets_transform_body() {
         let provider = OpenAiProvider::builder("http://localhost:8000/")
             .transform_body(|body, _req| {
@@ -1435,41 +1383,6 @@ mod tests {
             .build()
             .unwrap();
         assert!(provider.transform_body.is_some());
-    }
-
-    #[test]
-    fn deep_merge_objects() {
-        let mut target = serde_json::json!({"a": 1, "b": {"c": 2, "d": 3}});
-        let source = serde_json::json!({"b": {"c": 99, "e": 4}, "f": 5});
-        deep_merge(&mut target, &source);
-        assert_eq!(
-            target,
-            serde_json::json!({"a": 1, "b": {"c": 99, "d": 3, "e": 4}, "f": 5})
-        );
-    }
-
-    #[test]
-    fn deep_merge_overwrites_scalar() {
-        let mut target = serde_json::json!({"a": 1});
-        let source = serde_json::json!({"a": "replaced"});
-        deep_merge(&mut target, &source);
-        assert_eq!(target, serde_json::json!({"a": "replaced"}));
-    }
-
-    #[test]
-    fn deep_merge_overwrites_array() {
-        let mut target = serde_json::json!({"a": [1, 2]});
-        let source = serde_json::json!({"a": [3, 4, 5]});
-        deep_merge(&mut target, &source);
-        assert_eq!(target, serde_json::json!({"a": [3, 4, 5]}));
-    }
-
-    #[test]
-    fn deep_merge_adds_new_keys() {
-        let mut target = serde_json::json!({"a": 1});
-        let source = serde_json::json!({"b": 2});
-        deep_merge(&mut target, &source);
-        assert_eq!(target, serde_json::json!({"a": 1, "b": 2}));
     }
 
     #[tokio::test]

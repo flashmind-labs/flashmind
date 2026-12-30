@@ -29,7 +29,7 @@ pub type PendingTools = Arc<Mutex<Vec<Arc<dyn Tool>>>>;
 ///
 /// Created by [`ToolBuilder::build_with_sync()`](crate::builder::ToolBuilder::build_with_sync).
 /// Call [`sync()`](Self::sync) after each agent turn to apply any pending
-/// tool registrations or removals (from MCP servers, OAuth flows, etc.).
+/// tool registrations from OAuth flows.
 ///
 /// # Example
 ///
@@ -44,7 +44,7 @@ pub type PendingTools = Arc<Mutex<Vec<Arc<dyn Tool>>>>;
 ///
 /// loop {
 ///     let stream = agent.start(&mut conv, input, None);
-///     repl.stream_response(stream).await?;
+///     repl.stream_events(&cancel, stream).await?;
 ///     sync.sync(agent.tools_mut());
 /// }
 ///
@@ -82,16 +82,8 @@ impl ToolSync {
         }
     }
 
-    /// Apply pending tool registrations and removals (MCP + OAuth).
+    /// Apply pending tool registrations from OAuth flows.
     pub async fn sync(&self, tools: &mut ToolRegistry) {
-        // Drain MCP ops — the proxy `mcp` tool reads from
-        // `McpRegistry::current_mcp_tools()` dynamically, so we just
-        // drain the queue to keep it from growing unbounded.
-        #[cfg(feature = "mcp")]
-        if let Some(registry) = &self.mcp_registry {
-            let _ = registry.drain_pending_ops();
-        }
-
         // Drain OAuth / auth tool registrations
         let pending: Vec<Arc<dyn Tool>> = std::mem::take(&mut *self.pending_tools.lock().unwrap());
         for tool in pending {

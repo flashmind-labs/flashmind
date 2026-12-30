@@ -22,6 +22,8 @@ use crate::event_render::{REPLY_INDENT, format_secs, reply_lines, truncate_displ
 use crate::styles;
 
 const MAX_TOOL_PADDING: usize = 5;
+/// Rows of text the input shows before it scrolls.
+const MAX_INPUT_ROWS: u16 = 10;
 
 impl<'a> Repl<'a> {
     fn input_title_spans(&mut self) -> Vec<Span<'static>> {
@@ -154,8 +156,7 @@ impl<'a> Repl<'a> {
         // The pet companion is 3 rows tall; when enabled, reserve at least
         // 3 rows + the rules so it isn't clipped vertically.
         let min = if pet_enabled { 5 } else { 3 };
-        let max = self.config.max_input_height.saturating_add(2).max(1);
-        content.clamp(min.min(max), max)
+        content.clamp(min, MAX_INPUT_ROWS + 2)
     }
 
     pub(super) fn echo_input(&mut self, text: &str) -> io::Result<()> {
@@ -1007,10 +1008,9 @@ mod tests {
             sources: vec![],
         });
         let history = match &actions[0] {
-            RenderAction::FinishTool { output, .. } => output.collapsed.clone(),
+            RenderAction::FinishTool { output, .. } => vec![output.collapsed.clone()],
             _ => panic!("a completed tool replaces its live row"),
         };
-        assert_eq!(history.len(), 1);
         assert!(history[0].to_string().contains(label));
         let mut terminal = Terminal::new(TestBackend::new(200, 24)).unwrap();
         for width in [200, 40, 100, 20, 200] {

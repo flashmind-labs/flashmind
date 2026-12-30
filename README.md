@@ -261,7 +261,7 @@ flashmind = { version = "0.7", features = ["tools", "memory", "mcp"] }
 | `gmail`, `google-calendar`, `google-contacts`, `outlook`, `caldav` | Mail, calendars and contacts |
 | `github`, `slack`, `composio` | Other services |
 | `lsp`, `js` | Language servers and a JavaScript tool |
-| `prompts`, `skills`, `cron`, `tui`, `tailscale` | The crate of the same name |
+| `prompts`, `skills`, `cron`, `tui` | The crate of the same name |
 | `full` | All of the above except `memory-postgres` |
 
 Database, Docker, Kubernetes, SSH, Cloudflare and messaging tools come with `full`. To select them
@@ -305,8 +305,8 @@ flowchart TD
 ```
 
 The runtime depends on traits, not on a provider. Smaller crates cover
-[prompts](flashmind-prompts), [skills](flashmind-skills), [scheduling](flashmind-cron),
-[terminal UI](flashmind-tui) and [Tailscale](flashmind-tailscale).
+[prompts](flashmind-prompts), [skills](flashmind-skills), [scheduling](flashmind-cron)
+and the [terminal UI](flashmind-tui).
 Use the `flashmind` facade, or depend on one crate directly.
 
 ## Development

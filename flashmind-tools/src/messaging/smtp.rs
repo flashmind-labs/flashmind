@@ -94,10 +94,6 @@ impl Tool for SmtpSendEmailTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
-        }
-
         let args: SendEmailArgs = parse_args(self.name(), ctx.args)?;
         let recipients = args.to.into_vec();
         let is_html = args.html.unwrap_or(false);

@@ -63,7 +63,7 @@ mod tool_execution;
 mod tool_pairs;
 
 pub use agent::{
-    Agent, AgentBuilder, AgentRun, AgentRunner, Checkpoint, CompactionOverride, MAX_CONTINUATIONS,
+    Agent, AgentBuilder, AgentRun, Checkpoint, CompactionOverride, MAX_CONTINUATIONS,
     ParseCompactionOverrideError, RunBoundary, check_iteration_limits, handle_llm_error,
 };
 pub use conversation::{

@@ -7,6 +7,7 @@
 //! See <https://openrouter.ai/docs/api-reference> for the API reference.
 
 mod cache;
+mod completion;
 mod credits;
 mod native;
 mod transcription;
@@ -29,15 +30,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
-use uuid::Uuid;
 
 use crate::http::{
-    RequestTimer, add_extra_args, error_body, error_stream, fetch_voices, http_client_builder,
-    image_stream, send_stream_with_retry, send_with_retry, streaming_http_client, stt_stream,
-    tts_stream, wait_for_rate_limit,
+    add_extra_args, error_stream, fetch_voices, http_client_builder, image_stream, send_with_retry,
+    stt_stream, tts_stream, wait_for_rate_limit,
 };
 use crate::request_builder::{OpenAiCompatRequest, RequestConfig, build_openai_compat_request};
-use crate::sse::{completion_request_error, stream_timeouts_for_model, tracked_sse_stream};
+use crate::sse::stream_timeouts_for_model;
 use crate::wire_types::{ApiCacheControl, ApiImageUrl};
 use crate::{ContextWindowCache, oss_capabilities};
 use cache::CacheScheme;
@@ -47,18 +46,20 @@ use flashmind_types::{
     CompletionRequest, CompletionStream, CreditBalance, ImageEditRequest, ImageGenRequest,
     ImageOutputFormat, LlmError, LlmErrorKind, LlmProvider, Model, ModelCapabilities,
     ModelCategory, ModelInfo, ModelPricing, ProviderPreferences, ProviderSort, Quantization,
-    SessionId, StreamEvent,
+    SessionId, TokenUsage,
 };
 use ratelimit::Ratelimiter;
 
 // Leave room inside the shared catalog deadline to return successful categories.
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Recovers the invoice when the stream did not carry a charge.
+/// Recovers the invoice when the stream did not carry a charge. `streamed`
+/// gives the counts that an invoice lacks.
 async fn generation_usage(
     request: RequestBuilder,
     id: &str,
-) -> anyhow::Result<flashmind_types::TokenUsage> {
+    streamed: TokenUsage,
+) -> anyhow::Result<TokenUsage> {
     #[derive(Deserialize)]
     struct Generation {
         model: String,
@@ -77,7 +78,7 @@ async fn generation_usage(
         .json::<Envelope<Generation>>()
         .await?
         .data;
-    Ok(flashmind_types::TokenUsage {
+    Ok(TokenUsage {
         prompt_tokens: generation.native_tokens_prompt,
         completion_tokens: generation.native_tokens_completion,
         total_tokens: generation
@@ -88,7 +89,7 @@ async fn generation_usage(
         billed_usd: Some(generation.total_cost),
         response_model: Some(generation.model),
         provider: generation.provider_name,
-        ..Default::default()
+        ..streamed
     })
 }
 
@@ -208,8 +209,8 @@ pub struct OpenRouterProvider {
     lists_loaded_tools: Arc<Mutex<HashSet<String>>>,
     /// Request rate limiter.
     rate_limiter: Arc<Ratelimiter>,
-    /// App attribution headers for OpenRouter rankings.
-    app: AppAttribution,
+    /// App name shown in OpenRouter's rankings.
+    app_name: String,
     /// Endpoints used by [`OpenRouterProvider::decide`], derived from the base
     /// URL when unset.
     system_one_url: Option<String>,
@@ -224,7 +225,7 @@ pub struct OpenRouterProvider {
     native_base_url: String,
 }
 
-const DEFAULT_APP_URL: &str = "https://github.com/flashmind-labs/flashmind";
+const APP_URL: &str = "https://github.com/flashmind-labs/flashmind";
 const DEFAULT_APP_NAME: &str = "Flash";
 
 /// Per-model routing fields. Omitted fields inherit the provider defaults;
@@ -285,33 +286,11 @@ impl RoutingOverride {
     }
 }
 
-/// App attribution sent with OpenRouter requests for its rankings.
-#[derive(Clone, Default)]
-struct AppAttribution {
-    /// Sent via the `X-OpenRouter-Title` header.
-    name: Option<String>,
-    /// Sent via the `HTTP-Referer` header.
-    url: Option<String>,
-    /// Comma-separated categories sent via the `X-OpenRouter-Categories` header.
-    categories: Option<String>,
-}
-
-impl AppAttribution {
-    fn apply(&self, req: RequestBuilder) -> RequestBuilder {
-        let req = req
-            .header(
-                "HTTP-Referer",
-                self.url.as_deref().unwrap_or(DEFAULT_APP_URL),
-            )
-            .header(
-                "X-OpenRouter-Title",
-                self.name.as_deref().unwrap_or(DEFAULT_APP_NAME),
-            );
-        match &self.categories {
-            Some(categories) => req.header("X-OpenRouter-Categories", categories.as_str()),
-            None => req,
-        }
-    }
+/// Names the app on a request, for OpenRouter's rankings.
+fn attribute(request: RequestBuilder, app_name: &str) -> RequestBuilder {
+    request
+        .header("HTTP-Referer", APP_URL)
+        .header("X-OpenRouter-Title", app_name)
 }
 
 /// A typed question for Jev's System One API.
@@ -396,7 +375,7 @@ impl OpenRouterProvider {
             mandatory_reasoning: Arc::new(Mutex::new(HashSet::new())),
             lists_loaded_tools: Arc::new(Mutex::new(HashSet::new())),
             rate_limiter: crate::http::create_rate_limiter(rpm),
-            app: AppAttribution::default(),
+            app_name: DEFAULT_APP_NAME.into(),
             system_one_url: None,
             decisions_url: None,
             provider_preferences: None,
@@ -415,9 +394,9 @@ impl OpenRouterProvider {
         self
     }
 
-    /// Set the app name sent via the `X-Title` header for OpenRouter rankings.
+    /// Set the app name sent via the `X-OpenRouter-Title` header for OpenRouter rankings.
     pub fn with_app_name(mut self, name: String) -> Self {
-        self.app.name = Some(name);
+        self.app_name = name;
         self
     }
 
@@ -459,18 +438,6 @@ impl OpenRouterProvider {
         stream_timeouts_for_model(model, self.stream_start_timeout, self.stream_idle_timeout)
     }
 
-    /// Set the app URL sent via the `HTTP-Referer` header for OpenRouter rankings.
-    pub fn with_app_url(mut self, url: String) -> Self {
-        self.app.url = Some(url);
-        self
-    }
-
-    /// Set comma-separated categories sent via the `X-OpenRouter-Categories` header.
-    pub fn with_app_categories(mut self, categories: String) -> Self {
-        self.app.categories = Some(categories);
-        self
-    }
-
     /// Override the OpenRouter `/api/v1` base URL used for every request.
     ///
     /// [`with_system_one_url`](Self::with_system_one_url) and
@@ -480,8 +447,11 @@ impl OpenRouterProvider {
         self
     }
 
-    fn api_url(&self) -> String {
-        format!("{}/chat/completions", self.native_base_url)
+    /// Whether the model's endpoint refused to turn reasoning off.
+    fn requires_reasoning(&self, model: &Model) -> bool {
+        self.mandatory_reasoning
+            .lock()
+            .is_ok_and(|models| models.contains(model.name()))
     }
 
     fn models_url(&self) -> String {
@@ -494,10 +464,6 @@ impl OpenRouterProvider {
 
     fn videos_url(&self) -> String {
         format!("{}/videos", self.native_base_url)
-    }
-
-    fn generation_url(&self) -> String {
-        format!("{}/generation", self.native_base_url)
     }
 
     fn audio_url(&self, operation: &str) -> String {
@@ -552,11 +518,12 @@ impl OpenRouterProvider {
             self.decisions_url()
         };
         let response = send_with_retry(|| {
-            self.app.apply(
+            attribute(
                 self.client
                     .post(&endpoint)
                     .header("Authorization", format!("Bearer {}", self.api_key))
                     .json(&request),
+                &self.app_name,
             )
         })
         .await?;
@@ -1247,18 +1214,15 @@ impl LlmProvider for OpenRouterProvider {
             Ok(None) => {}
             Err(error) => return error_stream(error),
         }
-        let provider_preferences = self.routing(&request);
-        let client = streaming_http_client();
-        let (stream_start_timeout, stream_idle_timeout) = self.stream_timeouts(&request.model);
-        let api_key = self.api_key.clone();
-        let rate_limiter = self.rate_limiter.clone();
-        let provider_str = self.provider().to_string();
-        let app = self.app.clone();
+        let routing = self.routing(&request);
         let extra_args = self.extra_args.clone();
-        let api_url = self.api_url();
-        let generation_url = self.generation_url();
-        let mandatory_reasoning = Arc::clone(&self.mandatory_reasoning);
         let capabilities = self.capability_lookup();
+        let endpoint = self.endpoint(None, &request.model);
+        let disable_reasoning = !request.reasoning.is_on()
+            && !request
+                .modalities
+                .contains(&flashmind_types::Modality::Image)
+            && !self.requires_reasoning(&request.model);
 
         Box::pin(stream! {
             // OpenRouter refuses the whole request when the model takes no audio.
@@ -1268,139 +1232,20 @@ impl LlmProvider for OpenRouterProvider {
             {
                 request.leave_out_audio();
             }
-
-            let timer = RequestTimer::start();
-            let request_id = format!("{:08x}", Uuid::new_v4().as_fields().0);
-            tracing::debug!(
-                model = %request.model,
-                messages = request.messages.len(),
-                tools = request.tools.len(),
-                request_id = %request_id,
-                "Sending completion request"
-            );
-
-            let model_name = request.model.name().to_owned();
-            let disable_reasoning = !mandatory_reasoning
-                .lock()
-                .map(|set| set.contains(&model_name))
-                .unwrap_or(false);
-            let mut sent_reasoning_disabled = !request.reasoning.is_on()
-                && !request.modalities.contains(&flashmind_types::Modality::Image)
-                && disable_reasoning;
-
-            let mut api_request = match serde_json::to_value(build_api_request_with_reasoning_off(
+            let body = serde_json::to_value(build_api_request_with_reasoning_off(
                 &request,
-                provider_preferences.as_ref(),
+                routing.as_ref(),
                 disable_reasoning,
             ))
-                .map_err(anyhow::Error::from)
-                .and_then(|body| add_extra_args(body, &extra_args)) {
+            .map_err(anyhow::Error::from)
+            .and_then(|body| add_extra_args(body, &extra_args));
+            let body = match body {
                 Ok(body) => body,
                 Err(error) => { yield Err(error); return; }
             };
-
-            // Send once more without `reasoning: { enabled: false }` when an
-            // endpoint enforces mandatory reasoning.
-            let response = loop {
-                wait_for_rate_limit(&rate_limiter).await;
-
-                // Use shared retry logic for 429 handling
-                let response = match send_stream_with_retry(|| {
-                    app.apply(
-                        client
-                            .post(&api_url)
-                            .header("Authorization", format!("Bearer {}", api_key))
-                            .json(&api_request),
-                    )
-                })
-                .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        timer.failed();
-                        yield Err(completion_request_error(&provider_str, e));
-                        return;
-                    }
-                };
-                let status = response.status();
-                if status.is_success() {
-                    break response;
-                }
-
-                let text = match error_body(response, stream_idle_timeout).await {
-                    Ok(text) => text,
-                    Err(error) => { yield Err(error.into()); return; }
-                };
-                if sent_reasoning_disabled && is_mandatory_reasoning_error(status, &text) {
-                    tracing::debug!(
-                        model = %request.model,
-                        request_id = %request_id,
-                        "Endpoint requires mandatory reasoning; retrying without reasoning disable"
-                    );
-                    if let Ok(mut set) = mandatory_reasoning.lock() {
-                        set.insert(model_name.clone());
-                    }
-                    if let Some(obj) = api_request.as_object_mut() {
-                        obj.remove("reasoning");
-                    }
-                    sent_reasoning_disabled = false;
-                    continue;
-                }
-
-                tracing::debug!(
-                    status = status.as_u16(),
-                    request_id = %request_id,
-                    response_bytes = text.len(),
-                    messages = request.messages.len(),
-                    tools = request.tools.len(),
-                    "Completion request failed"
-                );
-                let reason = status.canonical_reason().unwrap_or("Unknown");
-                let msg = format!(
-                    "{} error: API error {} {}: {}",
-                    provider_str,
-                    status.as_u16(),
-                    reason,
-                    text,
-                );
-                yield Err(LlmError::classify(msg).into());
-                timer.failed();
-                return;
-            };
-
-            let mut generation = None;
-            let mut reported = None;
-            let mut terminal = None;
-            for await event in tracked_sse_stream(response, &mut generation, stream_start_timeout, stream_idle_timeout) {
-                match event {
-                    Ok(StreamEvent::Usage(usage)) => reported = Some(usage),
-                    Ok(StreamEvent::Finished(_)) | Err(_) => {
-                        terminal = Some(event);
-                        break;
-                    }
-                    other => yield other,
-                }
-            }
-            // An interrupted stream can be billed before its final usage chunk arrives.
-            if reported.as_ref().is_none_or(|usage| usage.billed_usd.is_none())
-                && let Some(id) = generation.as_deref()
-                && let Ok(usage) =
-                    generation_usage(client.get(&generation_url).bearer_auth(&api_key), id).await
-            {
-                reported = Some(usage);
-            }
-            if let Some(usage) = reported {
-                yield Ok(StreamEvent::Usage(usage));
-            }
-            if let Some(event) = terminal {
-                if event.is_err() {
-                    timer.failed();
-                    yield event;
-                    return;
-                }
+            for await event in endpoint.stream(request.model, body, disable_reasoning) {
                 yield event;
             }
-            timer.completed();
         })
     }
 
@@ -1493,10 +1338,11 @@ impl LlmProvider for OpenRouterProvider {
             Ok(body) => body,
             Err(error) => return error_stream(error),
         };
-        let req = self
-            .app
-            .apply(self.client.post(self.images_url()).json(&body))
-            .bearer_auth(&self.api_key);
+        let req = attribute(
+            self.client.post(self.images_url()).json(&body),
+            &self.app_name,
+        )
+        .bearer_auth(&self.api_key);
         Box::pin(image_stream(
             req,
             Some(self.rate_limiter.clone()),
@@ -1653,7 +1499,7 @@ pub struct AudioModelInfo {
 mod tests {
     use super::*;
     use crate::test_server::{Server, serve, serve_one};
-    use flashmind_types::FinishReason;
+    use flashmind_types::{FinishReason, StreamEvent};
 
     /// A provider whose endpoint gives each of `answers` once.
     async fn answering(answers: Vec<(u16, serde_json::Value)>) -> (OpenRouterProvider, Server) {
@@ -1726,13 +1572,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_interrupted_generation_keeps_its_invoiced_model_cost_and_cache_reads() {
+    async fn an_invoice_replaces_only_the_streamed_counts_it_has() {
         let body = serde_json::json!({"data":{
             "model":"served-model","total_cost":0.012345,"native_tokens_prompt":50,
             "native_tokens_cached":40,"native_tokens_completion":3
         }});
         let url = crate::sse::tests::response_url(body.to_string(), false).await;
-        let usage = generation_usage(Client::new().get(url), "example-id")
+        let streamed = TokenUsage {
+            prompt_tokens: 7,
+            cache_creation_tokens: 4,
+            cache_creation_1h_tokens: 3,
+            reasoning_tokens: 2,
+            ..Default::default()
+        };
+        let usage = generation_usage(Client::new().get(url), "example-id", streamed)
             .await
             .unwrap();
         assert_eq!(usage.response_model.as_deref(), Some("served-model"));
@@ -1744,6 +1597,14 @@ mod tests {
                 usage.completion_tokens
             ),
             (50, 40, 3)
+        );
+        assert_eq!(
+            (
+                usage.cache_creation_tokens,
+                usage.cache_creation_1h_tokens,
+                usage.reasoning_tokens
+            ),
+            (4, 3, 2)
         );
     }
 
@@ -1818,8 +1679,8 @@ mod tests {
         assert_eq!(caps.parameters["output_format"]["values"][1], "webp");
     }
     use crate::sse::{
-        DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_STREAM_START_TIMEOUT, process_sse_events,
-        process_sse_stream,
+        DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_STREAM_START_TIMEOUT, completion_request_error,
+        process_sse_events, process_sse_stream,
     };
     use crate::wire_types::{ApiContent, ApiMessage};
     use eventsource_stream::Eventsource;

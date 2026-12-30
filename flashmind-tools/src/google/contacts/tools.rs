@@ -11,6 +11,24 @@ use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 use super::ContactsClient;
 use super::types::{ConnectionsListResponse, Person, SearchResponse};
 
+/// The Google Contacts tools: the read tools, plus the write tools unless `readonly`.
+pub(crate) fn service_tools(c: Arc<ContactsClient>, readonly: bool) -> Vec<Arc<dyn Tool>> {
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(GcontactsListTool { client: c.clone() }),
+        Arc::new(GcontactsSearchTool { client: c.clone() }),
+        Arc::new(GcontactsGetTool { client: c.clone() }),
+    ];
+    if !readonly {
+        let write_tools: [Arc<dyn Tool>; 3] = [
+            Arc::new(GcontactsCreateTool { client: c.clone() }),
+            Arc::new(GcontactsUpdateTool { client: c.clone() }),
+            Arc::new(GcontactsDeleteTool { client: c.clone() }),
+        ];
+        tools.extend(write_tools);
+    }
+    tools
+}
+
 const PERSON_FIELDS: &str = "names,emailAddresses,phoneNumbers,addresses,organizations,biographies";
 
 fn format_person(p: &Person) -> String {

@@ -140,12 +140,6 @@ pub struct ReplConfig {
     /// Placeholder text shown in the input widget when empty.
     /// Default: `"Type a message..."`.
     pub placeholder: String,
-    /// Maximum height (in rows) the input widget can grow to.
-    /// Default: `10`.
-    pub max_input_height: u16,
-    /// Whether to show tokens and cost on the line that closes each turn.
-    /// Default: `true`.
-    pub show_usage: bool,
     /// Target streamed text and reasoning characters displayed per second.
     /// Skipped on backlog or stream completion. `0` disables pacing. Default: `400`.
     pub stream_chars_per_second: u32,
@@ -178,8 +172,6 @@ impl Default for ReplConfig {
             prompt: "▸".to_string(),
             greeting: None,
             placeholder: "Type a message...".to_string(),
-            max_input_height: 10,
-            show_usage: true,
             stream_chars_per_second: 400,
             tool_display_interval: Duration::from_millis(500),
             history_file: None,
@@ -390,13 +382,13 @@ struct ForegroundCommand {
 /// 2. Optionally call [`Repl::print_greeting`] to show a welcome banner.
 /// 3. Loop:
 ///    - Call [`Repl::read_input`] to get user text (blocks until Enter or Ctrl+D).
-///    - Pass the text to your agent, then call [`Repl::stream_response`] with the
+///    - Pass the text to your agent, then call [`Repl::stream_events`] with the
 ///      resulting event stream.
 /// 4. Break the loop on [`ReplEvent::Quit`].
 ///
 /// # Cancellation
 ///
-/// The [`CancellationToken`] passed to [`Repl::stream_response`] is stored so
+/// The [`CancellationToken`] passed to [`Repl::stream_events`] is stored so
 /// callers can wire external cancellation into the in-flight agent turn.
 /// Pressing Ctrl+C while typing simply clears the current input.
 ///
@@ -414,7 +406,7 @@ struct ForegroundCommand {
 ///         ReplEvent::UserInput(text, _images) => {
 ///             let cancel = CancellationToken::new();
 ///             let stream = agent.start(&mut conversation, cancel.clone(), AgentInput::user(&text), None);
-///             repl.stream_response(cancel, stream).await?;
+///             repl.stream_events(&cancel, stream).await?;
 ///         }
 ///         ReplEvent::Quit => break,
 ///     }
@@ -533,13 +525,11 @@ impl<'a> Repl<'a> {
             .as_deref()
             .map(load_history)
             .unwrap_or_default();
-        let mut renderer = EventRenderer::for_repl();
-        renderer.set_show_usage(config.show_usage);
         Self {
             config,
             mode: InteractionMode::default(),
             textarea: TextArea::default(),
-            renderer,
+            renderer: EventRenderer::new(),
             spinner: Spinner::new(),
             cancel_token: None,
             tui: term::Tui::new(),

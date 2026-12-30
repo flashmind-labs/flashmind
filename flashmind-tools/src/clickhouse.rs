@@ -100,10 +100,6 @@ impl Tool for ClickHouseQueryTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Query cancelled"));
-        }
-
         let args: db_common::QueryArgs = ctx.parse_args(self.name())?;
         let query = args.query.trim().to_string();
         let limit = db_common::clamp_limit(args.limit);
@@ -365,27 +361,6 @@ mod tests {
         assert!(table.contains("alice"));
         assert!(table.contains("bob"));
         assert!(table.contains("(2 rows)"));
-    }
-
-    #[tokio::test]
-    async fn test_cancelled_returns_early() {
-        let tool = ClickHouseQueryTool {
-            config: ClickHouseConfig {
-                url: "http://localhost:8123".to_string(),
-                user: None,
-                password: None,
-                database: None,
-            },
-            readonly: false,
-        };
-
-        let cancel = tokio_util::sync::CancellationToken::new();
-        cancel.cancel();
-        let ctx = ToolContext::new("test-id", json!({"query": "SELECT 1"}), None, &cancel);
-
-        let result = tool.execute(ctx).await.unwrap();
-        assert!(!result.is_success());
-        assert!(result.output().contains("cancelled"));
     }
 
     #[test]

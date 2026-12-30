@@ -11,18 +11,17 @@ pub struct SkillMeta {
     /// One-line human-readable summary shown in the system prompt.
     #[serde(default)]
     pub description: Option<String>,
-    /// Example invocation string (e.g. `skill_run deploy "make deploy"`).
+    /// Example invocation string (e.g. `make deploy`).
     #[serde(default)]
     pub usage: Option<String>,
 }
 
-/// A discovered skill — a self-contained directory with a `SKILL.md` definition
-/// file and optional `.env` for secrets.
+/// A discovered skill: a self-contained directory with a `SKILL.md` definition
+/// file.
 ///
 /// The [`meta`](Self::meta) fields come from the YAML frontmatter while
 /// [`body`](Self::body) holds the markdown content after the frontmatter.
-/// [`dir`](Self::dir) is the filesystem directory the skill was loaded from;
-/// commands executed via the skill runner run inside this directory.
+/// [`dir`](Self::dir) is the filesystem directory the skill was loaded from.
 #[derive(Debug, Clone)]
 pub struct Skill {
     /// Parsed frontmatter metadata.

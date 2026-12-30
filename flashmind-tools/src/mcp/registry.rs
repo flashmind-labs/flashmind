@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -15,9 +14,7 @@ use super::config::{McpConfigProvider, McpServerConfig};
 use super::redact::without_url_details;
 use super::session::CALL_TIMEOUT;
 use super::transport::{self, McpService};
-use super::types::{
-    McpToolCallResult, McpToolDef, McpToolOp, call_result_from_rmcp, tool_def_from_rmcp,
-};
+use super::types::{McpToolCallResult, McpToolDef, call_result_from_rmcp, tool_def_from_rmcp};
 
 struct McpConnection {
     service: McpService,
@@ -30,21 +27,18 @@ struct McpConnection {
 /// Registry managing MCP server connections and their tool definitions.
 ///
 /// Servers are added/removed at runtime via `mcp_add`/`mcp_remove` tools.
-/// Each server's tools are wrapped in
-/// [`McpToolWrapper`](super::tools::McpToolWrapper) and registered in the
-/// agent's tool registry.
+/// The agent calls their tools through
+/// [`McpExecuteTool`](super::tools::McpExecuteTool).
 #[derive(Clone)]
 pub struct McpRegistry {
-    skip_permissions: Arc<AtomicBool>,
     provider: Arc<dyn McpConfigProvider>,
     auth_handler: Option<Arc<dyn McpAuthHandler>>,
     configs: Arc<AsyncMutex<HashMap<Host, McpServerConfig>>>,
     connections: Arc<AsyncMutex<HashMap<Host, McpConnection>>>,
-    pending_ops: Arc<Mutex<Vec<McpToolOp>>>,
     current_tools: Arc<Mutex<HashMap<Host, Vec<McpToolDef>>>>,
     pending_auth: Arc<AsyncMutex<HashMap<Host, OAuthState>>>,
     /// Per-server restriction sets (tool names requiring approval).
-    restrictions: Arc<Mutex<HashMap<Host, Arc<HashSet<String>>>>>,
+    restrictions: Arc<Mutex<HashMap<Host, HashSet<String>>>>,
     /// Per-server session-approved sets (populated at runtime by user approval).
     #[allow(clippy::type_complexity)]
     session_sets: Arc<Mutex<HashMap<Host, Arc<RwLock<HashSet<String>>>>>>,
@@ -73,12 +67,10 @@ impl McpRegistry {
         auth_handler: Option<Arc<dyn McpAuthHandler>>,
     ) -> Self {
         Self {
-            skip_permissions: Arc::new(AtomicBool::new(false)),
             provider,
             auth_handler,
             configs: Arc::new(AsyncMutex::new(HashMap::new())),
             connections: Arc::new(AsyncMutex::new(HashMap::new())),
-            pending_ops: Arc::new(Mutex::new(Vec::new())),
             current_tools: Arc::new(Mutex::new(HashMap::new())),
             pending_auth: Arc::new(AsyncMutex::new(HashMap::new())),
             restrictions: Arc::new(Mutex::new(HashMap::new())),
@@ -120,12 +112,6 @@ impl McpRegistry {
                     .lock()
                     .unwrap()
                     .insert(cfg.name.clone(), cfg.cached_tools.clone());
-                self.pending_ops.lock().unwrap().push(McpToolOp::Register {
-                    server_name: cfg.name.clone(),
-                    tool_defs: cfg.cached_tools.clone(),
-                    restricted: self.restrictions_for(&cfg.name),
-                    session_approved: self.session_approved_for(&cfg.name),
-                });
             }
         }
 
@@ -175,8 +161,7 @@ impl McpRegistry {
         Ok(())
     }
 
-    /// Remove a server: disconnect, delete config from disk, and queue an
-    /// [`McpToolOp::Unregister`] so the agent drops its tool wrappers.
+    /// Remove a server and its tools: disconnect and delete config from disk.
     ///
     /// Session approvals end with it. Restrictions stay in this registry, so
     /// adding the server again does not lift them, but the saved list is gone.
@@ -186,12 +171,6 @@ impl McpRegistry {
         self.configs.lock().await.remove(name);
         self.provider.delete_config(name).await?;
 
-        self.pending_ops
-            .lock()
-            .unwrap()
-            .push(McpToolOp::Unregister {
-                server_name: name.to_string(),
-            });
         self.current_tools.lock().unwrap().remove(name);
         self.session_sets.lock().unwrap().remove(name);
 
@@ -201,19 +180,9 @@ impl McpRegistry {
 
     // -- Restriction & session-approval accessors -----------------------------
 
-    /// Bypass tool approval prompts for this registry and its clones.
-    pub fn set_skip_permissions(&self, skip: bool) {
-        self.skip_permissions.store(skip, Ordering::Relaxed);
-    }
-
-    pub fn skips_permissions(&self) -> bool {
-        self.skip_permissions.load(Ordering::Relaxed)
-    }
-
     /// Get or create the session-approved set for a server.
     ///
-    /// Returns the same `Arc` on repeated calls for the same server, so all
-    /// tool wrappers for that server share one set.
+    /// Returns the same `Arc` on repeated calls for the same server.
     pub fn session_approved_for(&self, server_name: &str) -> Arc<RwLock<HashSet<String>>> {
         self.session_sets
             .lock()
@@ -228,17 +197,7 @@ impl McpRegistry {
         self.restrictions
             .lock()
             .unwrap()
-            .insert(server_name.to_string(), Arc::new(restricted));
-    }
-
-    /// Get the restriction set for a server (empty set if none configured).
-    pub fn restrictions_for(&self, server_name: &str) -> Arc<HashSet<String>> {
-        self.restrictions
-            .lock()
-            .unwrap()
-            .get(server_name)
-            .cloned()
-            .unwrap_or_default()
+            .insert(server_name.to_string(), restricted);
     }
 
     /// Check whether a specific tool on a server requires approval.
@@ -251,14 +210,6 @@ impl McpRegistry {
     }
 
     // -- Accessors ------------------------------------------------------------
-
-    /// Take all pending tool registration/unregistration ops.
-    ///
-    /// Called by [`ToolSync`](crate::tool_sync::ToolSync) each agent turn to
-    /// apply MCP tool changes to the agent's [`ToolRegistry`](flashmind_types::tool::ToolRegistry).
-    pub fn drain_pending_ops(&self) -> Vec<McpToolOp> {
-        std::mem::take(&mut *self.pending_ops.lock().unwrap())
-    }
 
     /// Snapshot of all currently known tools, keyed by server name.
     ///
@@ -291,9 +242,8 @@ impl McpRegistry {
     /// with an authenticated client. For stdio servers, the command is spawned
     /// as a child process.
     ///
-    /// On success, queues an [`McpToolOp::Register`] and caches the tool
-    /// definitions and the server's instructions to disk so they're available
-    /// on next startup.
+    /// On success, caches the tool definitions and the server's instructions
+    /// to disk so they're available on next startup.
     pub async fn connect(&self, mut config: McpServerConfig) -> Result<Vec<McpToolDef>> {
         let service = self.open_transport(&config).await?;
         config.instructions = service
@@ -424,7 +374,6 @@ impl McpRegistry {
         self.shutdown_all().await;
         self.connections.lock().await.clear();
         self.current_tools.lock().unwrap().clear();
-        self.pending_ops.lock().unwrap().clear();
 
         let configs: Vec<McpServerConfig> = self.configs.lock().await.values().cloned().collect();
 
@@ -711,13 +660,6 @@ impl McpRegistry {
             .lock()
             .unwrap()
             .insert(config.name.clone(), tool_defs.to_vec());
-
-        self.pending_ops.lock().unwrap().push(McpToolOp::Register {
-            server_name: config.name.clone(),
-            tool_defs: tool_defs.to_vec(),
-            restricted: self.restrictions_for(&config.name),
-            session_approved: self.session_approved_for(&config.name),
-        });
     }
 
     fn connect_lock(&self, server_name: &str) -> Arc<AsyncMutex<()>> {
@@ -1012,14 +954,6 @@ mod tests {
         assert!(registry.is_tool_restricted("gmail", "send_email"));
         assert!(!registry.is_tool_restricted("gmail", "search_emails"));
         assert!(!registry.is_tool_restricted("github", "send_email"));
-    }
-
-    #[test]
-    fn test_restrictions_for_returns_empty_set_when_unset() {
-        let registry = make_registry();
-
-        let set = registry.restrictions_for("nonexistent");
-        assert!(set.is_empty());
     }
 
     /// Provider that counts how many connects are reading credentials at once.

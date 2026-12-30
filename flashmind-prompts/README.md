@@ -1,25 +1,18 @@
 # flashmind-prompts
 
-Reusable system prompt fragments for [Flashmind](https://github.com/flashmind-labs/flashmind) agents.
+Prompt helpers for [Flashmind](https://github.com/flashmind-labs/flashmind) agents.
 
-## Contents
-
-- `CODING_AGENT`  -  system prompt for code-generation agents
-- `CONVERSATIONAL`  -  general-purpose assistant prompt
-- `TOOL_USE_INSTRUCTIONS`  -  instructions for tool-calling behavior
-- `SAFETY_GUARDRAILS`  -  safety and content policy rules
-- `MEMORY_INSTRUCTIONS`  -  how to use long-term memory
-- `CODE_REVIEW`  -  code review persona
-- `SUMMARIZER`  -  conversation summarization prompt
-
-Plus `build_project_instructions()` for workspace-aware context injection.
+`build_project_instructions()` tells an agent which `CLAUDE.md` and `AGENTS.md`
+files its workspace has, so it can read them.
 
 ## Usage
 
 ```rust
-use flashmind_prompts::{CODING_AGENT, TOOL_USE_INSTRUCTIONS};
+use std::path::Path;
 
-let system = format!("{CODING_AGENT}\n\n{TOOL_USE_INSTRUCTIONS}");
+use flashmind_prompts::build_project_instructions;
+
+let system = format!("Answer briefly.\n\n{}", build_project_instructions(Path::new(".")));
 ```
 
 Zero dependencies.

@@ -77,9 +77,6 @@ impl Tool for K8sListPodsTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: ListPodsArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(namespace = ns, "k8s_list_pods");
@@ -164,9 +161,6 @@ impl Tool for K8sGetPodTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: GetPodArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(pod = %args.name, namespace = ns, "k8s_get_pod");
@@ -310,9 +304,6 @@ impl Tool for K8sPodLogsTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: PodLogsArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(pod = %args.name, namespace = ns, "k8s_pod_logs");
@@ -394,9 +385,6 @@ impl Tool for K8sListDeploymentsTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: ListDeploymentsArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(namespace = ns, "k8s_list_deployments");
@@ -486,9 +474,6 @@ impl Tool for K8sGetDeploymentTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: GetDeploymentArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(deployment = %args.name, namespace = ns, "k8s_get_deployment");
@@ -628,9 +613,6 @@ impl Tool for K8sListServicesTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: ListServicesArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(namespace = ns, "k8s_list_services");
@@ -754,9 +736,6 @@ impl Tool for K8sListEventsTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: ListEventsArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(namespace = ns, "k8s_list_events");
@@ -872,9 +851,6 @@ impl Tool for K8sApplyManifestTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: ApplyManifestArgs = parse_args(self.name(), ctx.args)?;
         debug!("k8s_apply_manifest");
 
@@ -1011,9 +987,6 @@ impl Tool for K8sDeleteResourceTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: DeleteResourceArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(kind = %args.kind, name = %args.name, namespace = ns, "k8s_delete_resource");
@@ -1090,9 +1063,6 @@ impl Tool for K8sScaleDeploymentTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: ScaleDeploymentArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(
@@ -1196,9 +1166,6 @@ impl Tool for K8sExecInPodTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::success(ctx.tool_call_id, "Cancelled."));
-        }
         let args: ExecInPodArgs = parse_args(self.name(), ctx.args)?;
         let ns = args.namespace.as_deref().unwrap_or(&self.default_namespace);
         debug!(

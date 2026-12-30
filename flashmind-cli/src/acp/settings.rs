@@ -50,7 +50,8 @@ pub(super) struct Settings {
     auto_compact: Mutex<Option<AutoCompactSettings>>,
     applied_version: AtomicU64,
     selected: AsyncMutex<Selection>,
-    store: SessionStore,
+    /// Where the session is saved.
+    pub(super) store: SessionStore,
     key: String,
     opener: Arc<dyn Opener>,
 }

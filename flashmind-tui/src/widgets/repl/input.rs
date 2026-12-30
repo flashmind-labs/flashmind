@@ -13,7 +13,7 @@ use crate::widgets::textarea::AtomicToken;
 impl<'a> Repl<'a> {
     /// Process a key event and return the resulting action. Handles all common
     /// key bindings (history, autocomplete, editing) so both `read_input` and
-    /// `stream_response` share identical behaviour.
+    /// `stream_events` share identical behaviour.
     pub(super) fn process_key(&mut self, key: event::KeyEvent) -> KeyAction {
         if key.code == KeyCode::F(1) {
             if key.kind == KeyEventKind::Press {

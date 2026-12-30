@@ -83,10 +83,6 @@ impl Tool for PostgresQueryTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Query cancelled"));
-        }
-
         let args: db_common::QueryArgs = ctx.parse_args(self.name())?;
         let limit = db_common::clamp_limit(args.limit);
         let query = args.query.trim().to_string();
@@ -269,22 +265,6 @@ mod tests {
             "SELECT should not be blocked: {}",
             result.output(),
         );
-    }
-
-    #[tokio::test]
-    async fn cancelled_before_execute() {
-        let tool = PostgresQueryTool {
-            connection_string: "postgresql://localhost/test".to_string(),
-            readonly: false,
-        };
-
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let ctx = ToolContext::new("id", json!({"query": "SELECT 1"}), None, &cancel);
-
-        let result = tool.execute(ctx).await.unwrap();
-        assert!(!result.is_success());
-        assert!(result.output().to_lowercase().contains("cancel"));
     }
 
     #[test]

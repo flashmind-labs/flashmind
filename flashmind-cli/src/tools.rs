@@ -171,7 +171,7 @@ async fn build_coding_tools(
         builder = builder.with_providers(Arc::new(providers));
     }
     builder = builder
-        .file_ops(vision_model.clone(), &protected)
+        .attach(vision_model.clone(), &protected)
         .worktrees(None)
         .subagents_with_instructions(manager.clone(), provider, Some(llm.clone()), instructions)
         .js()
@@ -555,6 +555,7 @@ mod tests {
         let config: Config = toml::from_str(
             r#"
             openrouter_api_key = "example-openrouter-key"
+            firecrawl_api_key = "example-firecrawl-key"
             [providers.venice]
             api_key = "example-venice-key"
             [[mcp_servers]]
@@ -602,6 +603,10 @@ mod tests {
             // Never print the output: it could be a real file.
             assert!(read.output().contains("protected"));
         }
+        // A missing file, so that a broken guard would send nothing.
+        let path = data_dir().unwrap().join("mcp/no-such-example.json");
+        let sent = run("firecrawl_parse", json!({"file_path": path})).await;
+        assert!(sent.output().contains("protected"), "{}", sent.output());
     }
 
     #[tokio::test]

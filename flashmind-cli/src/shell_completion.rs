@@ -13,6 +13,21 @@ use flashmind_types::{AudioFormat, Provider, ReasoningLevel};
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
+/// OpenAI-compatible providers that need only a key, as (label, name) in the
+/// order of the model picker.
+pub(crate) const COMPATIBLE_PROVIDERS: [(&str, &str); 10] = [
+    ("Moonshot", "moonshot"),
+    ("Kimi Code", "kimi-code"),
+    ("Z.ai", "zai"),
+    ("Boundless", "boundless"),
+    ("SubQ", "subq"),
+    ("Venice", "venice"),
+    ("Groq", "groq"),
+    ("Together", "together"),
+    ("Fireworks", "fireworks"),
+    ("DeepSeek", "deepseek"),
+];
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub(crate) enum CompletionTarget {
     Install,
@@ -136,12 +151,12 @@ async fn install_into(shell: InstallShell, path: &Path) -> Result<bool> {
 
 #[derive(Clone)]
 pub(crate) struct Suggestions<T> {
-    values: &'static [&'static str],
+    values: Vec<&'static str>,
     marker: PhantomData<T>,
 }
 
 impl<T> Suggestions<T> {
-    const fn new(values: &'static [&'static str]) -> Self {
+    fn new(values: Vec<&'static str>) -> Self {
         Self {
             values,
             marker: PhantomData,
@@ -172,27 +187,23 @@ where
     }
 }
 
-const PROVIDERS: &[&str] = &[
-    "ollama",
-    "openrouter",
-    "anthropic",
-    "openai",
-    "mistral",
-    "elevenlabs",
-    "venice",
-    "groq",
-    "together",
-    "fireworks",
-    "deepseek",
-    "moonshot",
-    "kimi-code",
-    "zai",
-    "boundless",
-    "subq",
-];
+/// The names offered for a provider: the built-in ones, then the compatible ones.
+fn provider_names() -> Vec<&'static str> {
+    [
+        "ollama",
+        "openrouter",
+        "anthropic",
+        "openai",
+        "mistral",
+        "elevenlabs",
+    ]
+    .into_iter()
+    .chain(COMPATIBLE_PROVIDERS.map(|(_, name)| name))
+    .collect()
+}
 
 pub(crate) fn providers() -> Suggestions<Provider> {
-    Suggestions::new(PROVIDERS)
+    Suggestions::new(provider_names())
 }
 
 pub(crate) fn generate(shell: Shell, mut output: impl Write) -> io::Result<()> {
@@ -201,18 +212,20 @@ pub(crate) fn generate(shell: Shell, mut output: impl Write) -> io::Result<()> {
         writeln!(
             output,
             "complete -c flsh -n '__fish_flsh_using_subcommand models voices' -f -a '{}'",
-            PROVIDERS.join(" ")
+            provider_names().join(" ")
         )?;
     }
     Ok(())
 }
 
 pub(crate) fn audio_formats() -> Suggestions<AudioFormat> {
-    Suggestions::new(&["mp3", "wav", "opus", "aac", "flac"])
+    Suggestions::new(vec!["mp3", "wav", "opus", "aac", "flac"])
 }
 
 pub(crate) fn reasoning_levels() -> Suggestions<ReasoningLevel> {
-    Suggestions::new(&["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+    Suggestions::new(vec![
+        "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ])
 }
 
 #[cfg(test)]
@@ -274,6 +287,28 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn provider_names_are_offered_in_a_fixed_order() {
+        let mut script = Vec::new();
+        generate(Shell::Fish, &mut script).unwrap();
+        let script = String::from_utf8(script).unwrap();
+        assert!(
+            script.contains(
+                "'ollama openrouter anthropic openai mistral elevenlabs moonshot kimi-code zai \
+                 boundless subq venice groq together fireworks deepseek'"
+            ),
+            "{script}"
+        );
+        let values: Vec<_> = providers()
+            .possible_values()
+            .unwrap()
+            .map(|value| value.get_name().to_owned())
+            .collect();
+        assert_eq!(values.len(), 16);
+        assert_eq!(values[6], "moonshot");
+        assert_eq!(values[15], "deepseek");
     }
 
     #[test]

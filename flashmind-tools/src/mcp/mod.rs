@@ -38,9 +38,9 @@ pub use auth::{AuthOutcome, McpAuthHandler};
 pub use config::{McpConfigProvider, McpDiskConfig, McpServerConfig};
 pub use redact::{secrets_in_args, without_url_details};
 pub use registry::McpRegistry;
-pub use tools::{McpToolApproval, McpToolWrapper, make_mcp_tool_wrappers};
+pub use tools::McpToolApproval;
 pub use transport::McpTransport;
 pub use types::{
     MAX_BLOB_BYTES, McpAuthRequired, McpBlob, McpContent, McpToolAnnotations, McpToolCallResult,
-    McpToolDef, McpToolOp,
+    McpToolDef,
 };

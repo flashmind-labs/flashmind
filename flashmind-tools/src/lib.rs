@@ -50,8 +50,8 @@
 //! # Features
 //!
 //! The defaults enable `subagent` (agent delegation and Markdown personas),
-//! `sqlite`, `skills`, and `http`. Disable defaults for file and system tools
-//! without HTTP clients or skill loading. Enable `full` for all built-in
+//! `sqlite`, and `http`. Disable defaults for file and system tools without
+//! HTTP clients. Enable `full` for all built-in
 //! integrations, or select individual features such as `mcp`, `lsp`, `github`,
 //! `gmail`, `postgres`, `docker`, or `kubernetes`. [`ToolBuilder`] registers
 //! tools in a [`ToolRegistry`]; enabling a feature only makes its API available.
@@ -218,9 +218,6 @@ pub mod composio;
     feature = "ssh"
 ))]
 pub mod oauth;
-
-// MCP server presets (known trusted servers)
-pub mod mcp_presets;
 
 // Dynamic tool sync
 pub mod tool_sync;

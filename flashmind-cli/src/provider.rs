@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 
 use crate::Cli;
 use crate::config::Config;
+use crate::shell_completion::COMPATIBLE_PROVIDERS;
 
 pub fn resolve_model(cli: &Cli, config: &Config) -> Result<Model> {
     let raw = cli
@@ -194,20 +195,7 @@ pub fn build_provider(provider: &Provider, config: &Config) -> Result<Arc<dyn Ll
             let default_endpoint = crate::config::OpenAiCompatConfig::default();
             let endpoint = match config.compatible_provider(name) {
                 Some(endpoint) => endpoint,
-                None if matches!(
-                    name.as_str(),
-                    "moonshot"
-                        | "zai"
-                        | "kimi-code"
-                        | "boundless"
-                        | "subq"
-                        | "venice"
-                        | "groq"
-                        | "together"
-                        | "fireworks"
-                        | "deepseek"
-                ) =>
-                {
+                None if COMPATIBLE_PROVIDERS.iter().any(|(_, known)| known == name) => {
                     &default_endpoint
                 }
                 None => bail!("provider '{name}' is not configured; add [providers.{name}]"),
@@ -306,18 +294,7 @@ pub(crate) fn configured_providers(config: &Config) -> Vec<(&str, Provider)> {
     {
         providers.push(("ElevenLabs", elevenlabs));
     }
-    for (label, name) in [
-        ("Moonshot", "moonshot"),
-        ("Kimi Code", "kimi-code"),
-        ("Z.ai", "zai"),
-        ("Boundless", "boundless"),
-        ("SubQ", "subq"),
-        ("Venice", "venice"),
-        ("Groq", "groq"),
-        ("Together", "together"),
-        ("Fireworks", "fireworks"),
-        ("DeepSeek", "deepseek"),
-    ] {
+    for (label, name) in COMPATIBLE_PROVIDERS {
         let provider = Provider::Custom(name.into());
         if config.api_key_for(&provider).is_some() && config.compatible_provider(name).is_none() {
             providers.push((label, provider));
@@ -403,6 +380,7 @@ pub(crate) async fn complete_text(
 mod tests {
     use super::*;
     use clap::Parser;
+    use clap::builder::TypedValueParser;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -505,6 +483,61 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn the_model_picker_lists_known_providers_first_then_the_sections_of_the_file() {
+        let labels = |config: &Config| -> Vec<String> {
+            configured_providers(config)
+                .iter()
+                .map(|(label, _)| (*label).to_owned())
+                .filter(|label| label != "Ollama")
+                .collect()
+        };
+        let mut config = Config::default();
+        for name in crate::shell_completion::providers()
+            .possible_values()
+            .unwrap()
+        {
+            let name = name.get_name().to_owned();
+            config
+                .env_keys
+                .insert(name, crate::ApiKey("example-key".into()));
+        }
+        assert_eq!(
+            labels(&config),
+            [
+                "OpenRouter",
+                "Anthropic",
+                "OpenAI",
+                "Mistral",
+                "ElevenLabs",
+                "Moonshot",
+                "Kimi Code",
+                "Z.ai",
+                "Boundless",
+                "SubQ",
+                "Venice",
+                "Groq",
+                "Together",
+                "Fireworks",
+                "DeepSeek",
+            ]
+        );
+
+        // Old spellings: a top-level key is no section, `openai_compat` is one.
+        let config: Config = toml::from_str(
+            r#"
+            moonshot_api_key = "a"
+            zai_api_key = "b"
+            google_api_key = "c"
+            [openrouter.openai_compat.first]
+            [openrouter.openai_compat.zai]
+            [providers.venice]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(labels(&config), ["Moonshot", "venice", "first", "zai"]);
     }
 
     #[test]

@@ -3,10 +3,11 @@
 //! Supports the Authorization Code flow for user authentication
 //! via GitHub's OAuth Apps.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+use crate::oauth::client_token::request_token;
 use crate::oauth::{CachedToken, TokenResponse};
 use crate::utils::http_client;
 
@@ -47,26 +48,30 @@ pub fn auth_url(creds: &GitHubCredentials) -> String {
     )
 }
 
+/// Endpoint that gives and renews tokens.
+fn token_url() -> String {
+    #[cfg(test)]
+    if let Some(url) = crate::oauth::test_support::token_url() {
+        return url;
+    }
+    "https://github.com/login/oauth/access_token".into()
+}
+
 /// Exchange an authorization code for an access token.
 ///
 /// GitHub classic OAuth tokens typically do not expire, so we set a
 /// far-future expiry (10 years) when no `expires_in` is returned.
 pub async fn exchange_code(creds: &GitHubCredentials, code: &str) -> Result<CachedToken> {
-    let resp: TokenResponse = http_client()
-        .post("https://github.com/login/oauth/access_token")
+    let request = http_client()
+        .post(token_url())
         .header("Accept", "application/json")
         .form(&[
             ("client_id", creds.client_id.as_str()),
             ("client_secret", creds.client_secret.as_str()),
             ("code", code),
             ("redirect_uri", creds.redirect_uri.as_str()),
-        ])
-        .send()
-        .await?
-        .error_for_status()
-        .context("GitHub token exchange failed")?
-        .json()
-        .await?;
+        ]);
+    let resp = request_token(request, "GitHub token exchange failed").await?;
 
     Ok(to_cached(resp))
 }
@@ -76,23 +81,22 @@ pub async fn exchange_code(creds: &GitHubCredentials, code: &str) -> Result<Cach
 /// Only applicable to GitHub Apps (not classic OAuth Apps). Classic tokens
 /// do not expire and have no refresh flow.
 pub async fn refresh_token(creds: &GitHubCredentials, refresh: &str) -> Result<CachedToken> {
-    let resp: TokenResponse = http_client()
-        .post("https://github.com/login/oauth/access_token")
+    let request = http_client()
+        .post(token_url())
         .header("Accept", "application/json")
         .form(&[
             ("client_id", creds.client_id.as_str()),
             ("client_secret", creds.client_secret.as_str()),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh),
-        ])
-        .send()
-        .await?
-        .error_for_status()
-        .context("GitHub token refresh failed")?
-        .json()
-        .await?;
+        ]);
+    let resp = request_token(request, "GitHub token refresh failed").await?;
 
-    Ok(to_cached(resp))
+    let mut token = to_cached(resp);
+    token
+        .refresh_token
+        .get_or_insert_with(|| refresh.to_string());
+    Ok(token)
 }
 
 /// Convert a token response, using a far-future expiry (~10 years) when

@@ -22,16 +22,14 @@ default = ["sqlite", "http-embeddings", "http-compression", "http2"]
 full = ["sqlite", "session-sqlite", "session-sqlite-import", "http-embeddings", "http-compression", "http2"]
 sqlite = [
     "dep:rusqlite", "dep:sqlite-vec", "dep:tokio-rusqlite", "dep:metrics",
-    "dep:futures-util", "dep:flashmind-types", "dep:tokio", "dep:chrono",
-    "dep:tracing", "dep:uuid", "dep:anyhow",
+    "dep:futures-util", "dep:tokio", "dep:chrono", "dep:tracing", "dep:uuid",
 ]
 session = ["dep:sha2", "dep:flashmind-types", "dep:tokio", "dep:chrono", "dep:serde_json", "dep:anyhow", "dep:uuid", "uuid/serde"]
 session-sqlite = ["dep:flashmind-types", "dep:tokio", "tokio/fs", "dep:chrono", "dep:serde_json", "dep:anyhow", "dep:rusqlite", "dep:tokio-rusqlite"]
 session-sqlite-import = ["session", "dep:rusqlite", "rusqlite/backup", "dep:tokio-rusqlite"]
 postgres = [
     "dep:sqlx", "dep:pgvector", "dep:metrics", "dep:futures-util",
-    "dep:flashmind-types", "dep:tokio", "dep:chrono", "dep:tracing",
-    "dep:uuid", "dep:anyhow",
+    "dep:tokio", "dep:chrono", "dep:tracing", "dep:uuid",
 ]
 http-embeddings = ["dep:reqwest", "dep:rustls", "dep:webpki-roots", "dep:url", "dep:tokio", "dep:serde_json", "dep:tracing", "dep:anyhow"]
 http-compression = ["reqwest?/gzip"]

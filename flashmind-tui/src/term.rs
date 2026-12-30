@@ -88,7 +88,7 @@ impl ToolBatch {
         }
         self.failed += usize::from(output.failed);
         let summary = self.summary();
-        self.output.collapsed = vec![Line::from(Span::styled(format!("> {summary}"), S_DIM))];
+        self.output.collapsed = Line::from(Span::styled(format!("> {summary}"), S_DIM));
         let header = Line::from(Span::styled(format!("v {summary}"), S_DIM));
         if self.output.expanded.is_empty() {
             self.output.expanded.push(header);
@@ -343,14 +343,12 @@ impl Tui {
                 ToolActivity::Command | ToolActivity::Changed(_)
             )
         {
-            let mut call = output.clone();
-            call.collapsed.truncate(1);
             let expanded = output.failed || state.tools_expanded;
             let start = state.lines.len();
-            state.lines.extend_from_slice(call.lines(expanded));
+            state.lines.extend_from_slice(output.lines(expanded));
             state.folds.push(Fold {
                 start,
-                output: FoldOutput::Call(call),
+                output: FoldOutput::Call(output.clone()),
                 expanded,
             });
             state.tool_batch = None;
@@ -374,8 +372,8 @@ impl Tui {
                         layout,
                     );
                 } else {
-                    let lines = batch.output.collapsed.clone();
-                    state.replace_lines(start..start + old_len, &lines, index, layout);
+                    let line = batch.output.collapsed.clone();
+                    state.replace_lines(start..start + 1, &[line], index, layout);
                 }
             }
             return Ok(());
@@ -666,7 +664,7 @@ mod tests {
 
     fn fold(name: &str) -> ToolOutput {
         ToolOutput {
-            collapsed: vec![Line::from(name.to_owned()), Line::from("hint")],
+            collapsed: Line::from(name.to_owned()),
             expanded: vec![
                 Line::from(name.to_owned()),
                 Line::from("a"),

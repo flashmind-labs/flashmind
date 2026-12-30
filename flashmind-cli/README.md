@@ -8,14 +8,14 @@ flsh
 ```
 
 A smaller build can omit ACP, ChatGPT plan login, native clipboard access,
-Mistral realtime transcription, Markdown rendering, fuzzy completion,
-HTTP compression, HTTP/2, and self-update:
+Mistral realtime transcription, Markdown rendering, HTTP compression, HTTP/2,
+and self-update:
 
 ```sh
 cargo install --path flashmind-cli --no-default-features
 ```
 
-Enable individual features with `--features acp,openai-login,clipboard,mistral-realtime,markdown,fuzzy-completion,http-compression,http2,request-compression,self-update`.
+Enable individual features with `--features acp,openai-login,clipboard,mistral-realtime,markdown,http-compression,http2,request-compression,self-update`.
 `--features full` enables every optional component.
 
 Session storage uses JSONL. The CLI has no SQLite backend or importer.

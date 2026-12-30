@@ -1,7 +1,7 @@
 use std::fmt;
 
 use flashmind_types::humanize::format_number;
-use flashmind_types::{ModelPricing, SessionUsage};
+use flashmind_types::{AgentEvent, Model, ModelPricing, SessionUsage, TokenUsage};
 use rust_decimal::Decimal;
 
 pub(crate) struct ModelPriceSummary<'a>(pub &'a ModelPricing);
@@ -74,6 +74,22 @@ impl fmt::Display for UsageSummary<'_> {
         } else {
             write!(f, "Cost: ${}", self.0.total_cost.normalize())
         }
+    }
+}
+
+/// The usage `event` reports, with the model that made the request: a
+/// delegated agent's or the compaction model when it says, otherwise `parent`.
+pub(crate) fn event_usage<'a>(
+    event: &'a AgentEvent,
+    parent: &'a Model,
+) -> Option<(&'a Model, &'a TokenUsage)> {
+    match event {
+        AgentEvent::Usage(usage) => Some((parent, usage)),
+        AgentEvent::CompactionUsage { model, usage } => Some((model, usage)),
+        AgentEvent::SpawnedEvent { model, event, .. } => {
+            event_usage(event, model.as_ref().unwrap_or(parent))
+        }
+        _ => None,
     }
 }
 

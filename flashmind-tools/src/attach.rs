@@ -6,12 +6,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flashmind_types::ContentPart;
+use flashmind_types::llm::ProviderRegistry;
+use flashmind_types::model::Model;
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::file_ops::{expand_tilde, resolve_path};
-use crate::image_read::{ImageReadTool, image_media_type};
+use crate::image_read::{image_media_type, read_image};
 use crate::protected::ProtectedPaths;
 
 #[derive(Deserialize)]
@@ -25,8 +27,10 @@ struct AttachArgs {
 /// Attach a local file as multimodal input to the active model.
 pub struct AttachTool {
     pub protected: Arc<ProtectedPaths>,
-    /// Vision provider used when the active model cannot accept images.
-    pub image_reader: ImageReadTool,
+    /// Where to find a vision model when the active model cannot accept images.
+    pub providers: ProviderRegistry,
+    /// The vision model to use. Without one, the first that `providers` lists.
+    pub ocr_model: Option<Model>,
 }
 
 fn media_type(path: &Path) -> Option<&'static str> {
@@ -104,7 +108,15 @@ impl Tool for AttachTool {
             caps.documents
         };
         if mime.starts_with("image/") && (!supported || args.model.is_some()) {
-            return self.image_reader.execute(ctx).await;
+            return read_image(
+                ctx,
+                path,
+                mime,
+                args.model.as_deref(),
+                self.ocr_model.as_ref(),
+                &self.providers,
+            )
+            .await;
         }
         if !supported {
             return Ok(ToolResult::failure(
@@ -194,10 +206,8 @@ mod tests {
         );
         let tool = AttachTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            image_reader: ImageReadTool {
-                providers: Arc::new(providers),
-                ocr_model: None,
-            },
+            providers: Arc::new(providers),
+            ocr_model: None,
         };
         let cwd = dir.path().to_path_buf();
         let token = CancellationToken::new();
@@ -237,7 +247,7 @@ mod tests {
 
     use super::*;
     use flashmind_types::{
-        AgentLlmConfig, CompletionRequest, CompletionStream, LlmProvider, Model, ModelCapabilities,
+        AgentLlmConfig, CompletionRequest, CompletionStream, LlmProvider, ModelCapabilities,
         Provider,
     };
     use tokio_util::sync::CancellationToken;
@@ -301,10 +311,8 @@ mod tests {
         );
         let tool = AttachTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            image_reader: ImageReadTool {
-                providers: Arc::new(providers),
-                ocr_model: Some("ollama:vision".parse().unwrap()),
-            },
+            providers: Arc::new(providers),
+            ocr_model: Some("ollama:vision".parse().unwrap()),
         };
         let cwd = dir.path().to_path_buf();
         let token = CancellationToken::new();
@@ -328,6 +336,93 @@ mod tests {
         );
     }
 
+    /// Calls `attach` as a host registers it, from a model that `caps` describes.
+    async fn attach(
+        dir: &Path,
+        args: Value,
+        caps: ModelCapabilities,
+        ocr_model: Option<&str>,
+    ) -> anyhow::Result<ToolResult> {
+        let provider = Arc::new(VisionProvider) as Arc<dyn LlmProvider>;
+        let providers = match ocr_model {
+            Some(_) => Arc::new([(Provider::Ollama, provider)].into()),
+            None => Arc::default(),
+        };
+        let registry = crate::ToolBuilder::new()
+            .with_providers(providers)
+            .core(
+                ocr_model.map(|model| model.parse().unwrap()),
+                &Arc::new(ProtectedPaths::new(dir)),
+            )
+            .build();
+        let cwd = dir.to_path_buf();
+        let token = CancellationToken::new();
+        let llm = AgentLlmConfig::new("ollama:parent".parse().unwrap());
+        let context = ToolContext::new("call", args, Some(&cwd), &token)
+            .with_llm(&llm)
+            .with_provider(Arc::new(TestProvider(caps)));
+        registry.get("image_read").unwrap().execute(context).await
+    }
+
+    #[tokio::test]
+    async fn a_vision_model_gets_the_image_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sample.png"), crate::image_read::tests::PNG).unwrap();
+        let caps = ModelCapabilities {
+            images: true,
+            ..Default::default()
+        };
+        let args = json!({"path": "sample.png"});
+        let result = attach(dir.path(), args, caps, None).await.unwrap();
+        assert_eq!(result.output(), "Attached file: sample.png");
+        assert!(result.content().iter().any(|part| matches!(
+            part,
+            ContentPart::Image { media_type, data }
+                if media_type == "image/png" && data == "iVBORw0KGgo="
+        )));
+
+        std::fs::write(dir.path().join("page.png"), "<html>").unwrap();
+        let args = json!({"path": "page.png"});
+        let refused = attach(dir.path(), args, caps, None).await.unwrap();
+        assert!(!refused.is_success());
+        assert!(refused.output().starts_with("This file is not a PNG"));
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cannot_be_described_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("page.png"), "<html>").unwrap();
+        std::fs::write(dir.path().join("sample.png"), crate::image_read::tests::PNG).unwrap();
+        let vision = Some("ollama:vision");
+        for (args, ocr_model, expected) in [
+            (json!({"path": "none.png"}), vision, "Error reading image: "),
+            (
+                json!({"path": "page.png"}),
+                vision,
+                "This file is not a PNG, JPEG, GIF or WebP image",
+            ),
+            (
+                json!({"path": "sample.png"}),
+                None,
+                "No vision-capable model found.",
+            ),
+            (
+                json!({"path": "sample.png", "model": "ollama:vision"}),
+                None,
+                "No provider available for model: ollama:vision",
+            ),
+        ] {
+            let output = match attach(dir.path(), args, Default::default(), ocr_model).await {
+                Ok(result) => {
+                    assert!(!result.is_success(), "{}", result.output());
+                    result.output().to_owned()
+                }
+                Err(error) => error.to_string(),
+            };
+            assert!(output.starts_with(expected), "{output}");
+        }
+    }
+
     #[tokio::test]
     async fn attaches_supported_files_and_rejects_unsupported_media() {
         let dir = tempfile::tempdir().unwrap();
@@ -340,10 +435,8 @@ mod tests {
             .unwrap();
         let tool = AttachTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            image_reader: ImageReadTool {
-                providers: Arc::new(Default::default()),
-                ocr_model: None,
-            },
+            providers: Arc::default(),
+            ocr_model: None,
         };
         let cwd = dir.path().to_path_buf();
         let token = CancellationToken::new();
@@ -381,10 +474,8 @@ mod tests {
             .unwrap();
         let tool = AttachTool {
             protected: Arc::new(ProtectedPaths::new(dir.path())),
-            image_reader: ImageReadTool {
-                providers: Arc::new(Default::default()),
-                ocr_model: None,
-            },
+            providers: Arc::default(),
+            ocr_model: None,
         };
         let cwd = dir.path().to_path_buf();
         let token = CancellationToken::new();

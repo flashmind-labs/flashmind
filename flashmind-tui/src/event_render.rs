@@ -56,18 +56,14 @@ use crate::transcript::text_width;
 
 const SILENT_TOOLS: &[&str] = &["str_replace", "file_write"];
 
-/// Lines of a failed tool's output shown while tool output is collapsed.
-const FAILURE_PREVIEW: usize = 5;
-/// Description lines a collapsed tool shows, header included.
-pub(crate) const COLLAPSED_DESCRIPTION: usize = 3;
+/// Description lines a running tool shows while collapsed, header included.
+const COLLAPSED_DESCRIPTION: usize = 3;
 const COMMAND_PREFIX: &str = "    ";
 const COMMAND_OUTPUT_PREFIX: &str = "       ";
-/// Command output lines shown while tool output is collapsed.
+/// Latest output lines of a running command shown while collapsed.
 const COMMAND_TAIL: usize = 5;
-/// Tools that read a file, previewed by their first lines and a line count.
+/// Tools that read a file, labelled with their line count.
 const READ_TOOLS: &[&str] = &["file_read", "read_lines"];
-/// Leading file lines shown while a read is collapsed.
-const READ_HEAD: usize = 5;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -123,8 +119,8 @@ pub struct ToolOutput {
     pub activity: ToolActivity,
     /// Whether the call failed.
     pub failed: bool,
-    /// Header, description, diffs and a hint in place of the output.
-    pub collapsed: Vec<Line<'static>>,
+    /// One header line.
+    pub collapsed: Line<'static>,
     /// Header, description, diffs and every output line.
     pub expanded: Vec<Line<'static>>,
 }
@@ -146,7 +142,7 @@ impl ToolOutput {
         if expanded {
             &self.expanded
         } else {
-            &self.collapsed
+            std::slice::from_ref(&self.collapsed)
         }
     }
 }
@@ -335,7 +331,6 @@ pub struct EventRenderer {
     lines: Vec<Line<'static>>,
     /// Whether tool output is shown (true) or collapsed to a hint (false).
     expand_tools: bool,
-    compact_commands: bool,
     /// When true, `SpawnedEvent` rendering is suppressed (handled by the
     /// `SubagentProgress` widget instead).
     suppress_spawned: bool,
@@ -347,8 +342,6 @@ pub struct EventRenderer {
     trailing_blank: bool,
     /// Tokens and cost of every request in the current turn.
     turn_usage: TurnTotals,
-    /// Whether the turn footer shows tokens and cost.
-    show_usage: bool,
 }
 
 /// Token counts and cost summed over the requests of one turn.
@@ -394,14 +387,6 @@ impl TurnTotals {
 }
 
 impl EventRenderer {
-    /// The interactive transcript keeps command output behind its fold.
-    pub(crate) fn for_repl() -> Self {
-        Self {
-            compact_commands: true,
-            ..Self::new()
-        }
-    }
-
     /// Create a new, empty renderer.
     pub fn new() -> Self {
         Self {
@@ -417,13 +402,11 @@ impl EventRenderer {
             #[cfg(test)]
             lines: Vec::new(),
             expand_tools: false,
-            compact_commands: false,
             suppress_spawned: false,
             reply_open: false,
             in_tool_run: false,
             trailing_blank: false,
             turn_usage: TurnTotals::default(),
-            show_usage: true,
         }
     }
 
@@ -434,9 +417,7 @@ impl EventRenderer {
         copy.width = self.width;
         copy.expand_tools = self.expand_tools;
         copy.expand_reasoning = self.expand_reasoning;
-        copy.compact_commands = self.compact_commands;
         copy.suppress_spawned = self.suppress_spawned;
-        copy.show_usage = self.show_usage;
         copy
     }
 
@@ -460,16 +441,7 @@ impl EventRenderer {
 
     /// Tokens and cost of the turn so far, for the live activity line.
     pub fn turn_usage_parts(&self) -> Vec<String> {
-        if self.show_usage {
-            usage_parts(&self.turn_usage)
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Set whether the turn footer shows tokens and cost.
-    pub fn set_show_usage(&mut self, show: bool) {
-        self.show_usage = show;
+        usage_parts(&self.turn_usage)
     }
 
     /// Time since the current turn started.
@@ -509,7 +481,6 @@ impl EventRenderer {
             &Span::raw(""),
             S_TOOL_RUN,
             self.expand_tools,
-            self.compact_commands,
         );
         tool.line_count = lines.len();
         let mut actions = self.start_tool_run();
@@ -595,7 +566,7 @@ impl EventRenderer {
             }
             actions.push(RenderAction::FinishTool {
                 erase_count: tool.line_count,
-                output: finished_tool_output(tool, completion, self.compact_commands),
+                output: finished_tool_output(tool, completion),
             });
             actions.extend(self.show_running_tool());
             if self
@@ -631,14 +602,7 @@ impl EventRenderer {
             tool.started
                 .map_or(0, |start| start.elapsed().as_millis() as u64),
         );
-        let mut lines = tool_block(
-            tool,
-            "\u{25cc}",
-            &elapsed,
-            S_TOOL_RUN,
-            expand_tools,
-            self.compact_commands,
-        );
+        let mut lines = tool_block(tool, "\u{25cc}", &elapsed, S_TOOL_RUN, expand_tools);
 
         if expand_tools {
             let skip = tool.progress.len().saturating_sub(10);
@@ -852,36 +816,21 @@ impl EventRenderer {
             if let Some(completion) = tool.completion.take() {
                 actions.push(RenderAction::FinishTool {
                     erase_count: tool.line_count,
-                    output: finished_tool_output(tool, completion, self.compact_commands),
+                    output: finished_tool_output(tool, completion),
                 });
                 continue;
             }
             let activity = tool.activity(false);
             let interrupted = Span::styled("Interrupted", S_DIM);
-            let mut collapsed = tool_block(
-                &tool,
-                "-",
-                &interrupted,
-                S_DIM,
-                false,
-                self.compact_commands,
-            );
-            let mut expanded =
-                tool_block(&tool, "-", &interrupted, S_DIM, true, self.compact_commands);
+            let collapsed = collapsed_header(&tool, "-", &interrupted, S_DIM);
+            let mut expanded = tool_block(&tool, "-", &interrupted, S_DIM, true);
             expanded.extend(
                 tool.progress
                     .iter()
                     .flat_map(|line| line.lines())
                     .map(|line| tool_body(line, S_DIM)),
             );
-            expanded.extend(tool.diffs.iter().cloned());
-            if tool.name == "exec" {
-                collapsed.extend(command_tail(
-                    tool.progress.iter().flat_map(|line| line.lines()),
-                    S_DIM,
-                ));
-            }
-            collapsed.extend(tool.diffs);
+            expanded.extend(tool.diffs);
             actions.push(RenderAction::FinishTool {
                 erase_count: tool.line_count,
                 output: ToolOutput {
@@ -899,15 +848,9 @@ impl EventRenderer {
             if !(self.reply_open && self.trailing_blank) {
                 actions.push(RenderAction::Append(Line::default()));
             }
-            let empty = TurnTotals::default();
-            let totals = if self.show_usage {
-                &self.turn_usage
-            } else {
-                &empty
-            };
             actions.push(RenderAction::Append(turn_footer(
                 start.elapsed().as_millis() as u64,
-                totals,
+                &self.turn_usage,
                 cancelled,
             )));
         } else if cancelled {
@@ -1125,16 +1068,10 @@ pub(crate) fn apply_to_lines(
     }
 }
 
-fn finished_tool_output(
-    mut tool: RunningTool,
-    result: ToolCompletion,
-    compact_commands: bool,
-) -> ToolOutput {
+fn finished_tool_output(mut tool: RunningTool, result: ToolCompletion) -> ToolOutput {
     let activity = tool.activity(result.success);
-    let read = (result.success && READ_TOOLS.contains(&tool.name.as_str()))
-        .then(|| read_content(&result.output));
-    if let Some(content) = &read {
-        let count = content.lines().count();
+    if result.success && READ_TOOLS.contains(&tool.name.as_str()) {
+        let count = read_content(&result.output).lines().count();
         let noun = if count == 1 { "line" } else { "lines" };
         let (label, rest) = tool
             .description
@@ -1161,8 +1098,7 @@ fn finished_tool_output(
     } else {
         ("\u{2717}", S_TOOL_FAIL)
     };
-    let mut collapsed = tool_block(&tool, icon, &elapsed, style, false, compact_commands);
-    if let ToolActivity::Changed(paths) = &activity {
+    let collapsed = if let ToolActivity::Changed(paths) = &activity {
         let label = match paths.first() {
             Some(path) if paths.len() == 1 => format!("Changed {}", path.display()),
             _ => format!("Changed {} files", paths.len()),
@@ -1172,9 +1108,11 @@ fn finished_tool_output(
         } else {
             format!("{label}  +{} -{}", tool.changes.added, tool.changes.removed)
         };
-        collapsed[0] = tool_header(icon, &label, &elapsed, style);
-    }
-    let mut expanded = tool_block(&tool, icon, &elapsed, style, true, compact_commands);
+        tool_header(icon, &label, &elapsed, style)
+    } else {
+        collapsed_header(&tool, icon, &elapsed, style)
+    };
+    let mut expanded = tool_block(&tool, icon, &elapsed, style, true);
     // The model needs the exit code; on screen the check mark already says 0.
     let output = result
         .output
@@ -1187,28 +1125,9 @@ fn finished_tool_output(
     if !progress.is_empty() && !output.contains(progress.trim_end()) {
         expanded.extend(progress.lines().map(|line| tool_body(line, S_DIM)));
     }
-    if !output.is_empty() {
-        let style = if result.success { S_DIM } else { S_TOOL_FAIL };
-        let all: Vec<_> = output.lines().collect();
-        expanded.extend(all.iter().map(|line| tool_body(line, style)));
-        if tool.name == "exec" {
-            collapsed.extend(command_tail(output.lines(), style));
-        } else if let Some(content) = read {
-            collapsed.extend(read_head(content, style));
-        } else if !result.success {
-            collapsed.extend(
-                all.iter()
-                    .take(FAILURE_PREVIEW)
-                    .map(|line| tool_body(line, style)),
-            );
-            let hidden = all.len().saturating_sub(FAILURE_PREVIEW);
-            if hidden > 0 {
-                collapsed.push(tool_body(&expand_hint(hidden), S_TOOL_FAIL));
-            }
-        }
-    }
-    expanded.extend(tool.diffs.iter().cloned());
-    collapsed.extend(tool.diffs);
+    let style = if result.success { S_DIM } else { S_TOOL_FAIL };
+    expanded.extend(output.lines().map(|line| tool_body(line, style)));
+    expanded.extend(tool.diffs);
     ToolOutput {
         activity,
         failed: !result.success,
@@ -1282,70 +1201,30 @@ fn dim_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 
 // Tool headers keep three spans: marker, full label, and duration.
 // Padding and truncation belong to the viewport so completed rows can resize.
-// The header is the first description line, or the tool name when there is
-// no description. Commands retain their full source until viewport layout,
-// where the collapsed view is limited to COLLAPSED_DESCRIPTION wrapped rows.
 fn tool_block(
     tool: &RunningTool,
     icon: &str,
     elapsed: &Span<'static>,
     style: Style,
     expanded: bool,
-    compact_commands: bool,
 ) -> Vec<Line<'static>> {
+    let mut lines = vec![collapsed_header(tool, icon, elapsed, style)];
     if tool.name == "exec" {
-        let command = tool
-            .description
-            .strip_prefix("Running `")
-            .and_then(|text| text.strip_suffix('`'))
-            .unwrap_or(&tool.description);
-        let mut description = command.lines();
-        let first = description
-            .next()
-            .filter(|line| !line.is_empty())
-            .unwrap_or(&tool.name);
-        if compact_commands && !expanded {
-            let label = if description.next().is_some() {
-                format!("{first} …")
-            } else {
-                first.to_owned()
-            };
-            return vec![tool_header(icon, &label, elapsed, style)];
-        }
         if !expanded {
-            return vec![Line::from(vec![
-                Span::raw("  "),
-                Span::styled(icon.to_owned(), style),
-                Span::raw(" "),
-                Span::styled(
-                    if command.is_empty() {
-                        tool.name.clone()
-                    } else {
-                        command.to_owned()
-                    },
-                    S_COMMAND,
-                ),
-                header_elapsed(elapsed),
-            ])];
+            return lines;
         }
-        let mut lines = vec![Line::from(vec![
+        let (first, rest) = command_lines(tool);
+        lines[0] = Line::from(vec![
             Span::styled(format!("  {icon} "), style),
             Span::styled(first.to_owned(), S_COMMAND),
-        ])];
-        lines.extend(description.map(|line| tool_body(line, S_COMMAND)));
+        ]);
+        lines.extend(rest.map(|line| tool_body(line, S_COMMAND)));
         if !elapsed.content.is_empty() {
             lines.push(tool_body(&elapsed.content, elapsed.style));
         }
         return lines;
     }
-    let mut description = tool.description.lines();
-    let label = description
-        .next()
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-        .unwrap_or(&tool.name);
-    let mut lines = vec![tool_header(icon, label, elapsed, style)];
-    let rest: Vec<&str> = description.collect();
+    let rest: Vec<&str> = tool.description.lines().skip(1).collect();
     let shown = if expanded {
         rest.len()
     } else {
@@ -1361,6 +1240,47 @@ fn tool_block(
         lines.push(tool_body(&expand_hint(hidden), S_HINT));
     }
     lines
+}
+
+/// The one line of a collapsed tool: its first description line, or its name
+/// when there is none. `…` marks a command with more lines.
+fn collapsed_header(
+    tool: &RunningTool,
+    icon: &str,
+    elapsed: &Span<'static>,
+    style: Style,
+) -> Line<'static> {
+    if tool.name == "exec" {
+        let (first, mut rest) = command_lines(tool);
+        return if rest.next().is_some() {
+            tool_header(icon, &format!("{first} \u{2026}"), elapsed, style)
+        } else {
+            tool_header(icon, first, elapsed, style)
+        };
+    }
+    let label = tool
+        .description
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or(&tool.name);
+    tool_header(icon, label, elapsed, style)
+}
+
+/// A command's first line, or the tool name when it is empty, and the rest.
+fn command_lines(tool: &RunningTool) -> (&str, std::str::Lines<'_>) {
+    let mut lines = tool
+        .description
+        .strip_prefix("Running `")
+        .and_then(|text| text.strip_suffix('`'))
+        .unwrap_or(&tool.description)
+        .lines();
+    let first = lines
+        .next()
+        .filter(|line| !line.is_empty())
+        .unwrap_or(&tool.name);
+    (first, lines)
 }
 
 /// Columns taken by the `●` marker and the indent under it.
@@ -1456,8 +1376,8 @@ pub(crate) fn format_cost(cost: Decimal) -> String {
     format!("${rounded:.0$}", places as usize)
 }
 
-/// Placeholder for output hidden while tool output is collapsed.
-pub(crate) fn expand_hint(hidden: usize) -> String {
+/// Placeholder for description lines hidden while tool output is collapsed.
+fn expand_hint(hidden: usize) -> String {
     let noun = if hidden == 1 { "line" } else { "lines" };
     format!("... {hidden} more {noun} (ctrl+o to expand)")
 }
@@ -1490,19 +1410,6 @@ fn read_content(output: &str) -> &str {
         Some((notice, rest)) if notice.starts_with("[File truncated") => rest,
         _ => output,
     }
-}
-
-fn read_head(content: &str, style: Style) -> Vec<Line<'static>> {
-    let mut head: Vec<Line<'static>> = content
-        .lines()
-        .take(READ_HEAD)
-        .map(|line| output_row(line, style))
-        .collect();
-    let hidden = content.lines().count().saturating_sub(READ_HEAD);
-    if hidden > 0 {
-        head.push(output_row(expand_hint(hidden), S_HINT));
-    }
-    head
 }
 
 fn tool_body(text: &str, style: Style) -> Line<'static> {
@@ -1608,7 +1515,24 @@ fn format_elapsed(ms: u64) -> String {
 
 /// Whole seconds as `12s`, `3m 15s` or `11h 59m 33s`.
 pub(crate) fn format_secs(secs: u64) -> String {
-    humantime::format_duration(Duration::from_secs(secs)).to_string()
+    let days = secs / 86_400;
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}day{}", if days == 1 { "" } else { "s" }));
+    }
+    for (value, unit) in [
+        (secs / 3_600 % 24, "h"),
+        (secs / 60 % 60, "m"),
+        (secs % 60, "s"),
+    ] {
+        if value > 0 {
+            parts.push(format!("{value}{unit}"));
+        }
+    }
+    if parts.is_empty() {
+        return "0s".to_owned();
+    }
+    parts.join(" ")
 }
 
 /// Truncate a display string to fit within `max_width`, appending `…` if needed.

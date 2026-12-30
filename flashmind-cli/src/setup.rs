@@ -1324,6 +1324,34 @@ routing = { zdr = true, order = ["example"] }  # privacy
     }
 
     #[test]
+    fn setup_leaves_one_spelling_of_each_setting_in_an_old_file() {
+        for (index, (_, provider)) in PROVIDERS.iter().enumerate().skip(1) {
+            let text = format!(
+                "# Mine.\n{provider}_api_key = \"old\"  # secret\nauto_compact_tokens = 80000\n\
+                 fal_api_key = \"fal\"\n"
+            );
+            let config: Config = toml::from_str(&text).unwrap();
+            assert_eq!(config.api_key_for(provider), Some("old"));
+
+            // No new key: the file keeps its spelling, and nothing is doubled.
+            let output = saved(&mut Wizard::new(&config), index, &text);
+            assert_eq!(output.matches("\"old\"").count(), 1, "{output}");
+            assert!(output.starts_with("# Mine.\n"), "{output}");
+            let reloaded: Config = toml::from_str(&output).unwrap();
+            assert_eq!(reloaded.api_key_for(provider), Some("old"));
+
+            let mut wizard = Wizard::new(&config);
+            wizard.entered_key = Some("new".into());
+            let output = saved(&mut wizard, index, &text);
+            assert!(!output.contains("\"old\""), "{output}");
+            let reloaded: Config = toml::from_str(&output).unwrap();
+            assert_eq!(reloaded.api_key_for(provider), Some("new"));
+            assert_eq!(reloaded.api_key_for(&"fal".parse().unwrap()), Some("fal"));
+            assert_eq!(reloaded.global_auto_compact().tokens, Some(80000));
+        }
+    }
+
+    #[test]
     fn a_first_setup_keeps_the_examples_in_their_sections() {
         let text = "# model = \"ollama:example\"\n\n# [autocompact]\n# enable = true\n";
         let config = Config::default();

@@ -113,10 +113,6 @@ impl Tool for SshOpenTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
-        }
-
         let args: OpenArgs = ctx.parse_args(self.name())?;
         let profile = find_profile(&self.profiles, &args.profile)?;
 
@@ -274,10 +270,6 @@ impl Tool for SshExecTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
-        }
-
         let args: ExecArgs = ctx.parse_args(self.name())?;
         let profile = find_profile(&self.profiles, &args.profile)?;
 
@@ -416,10 +408,6 @@ impl Tool for SshUploadTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
-        }
-
         let args: UploadArgs = ctx.parse_args(self.name())?;
         let local_path = resolve_shareable(&self.protected, &args.local_path, ctx.working_dir)?;
         let profile = find_profile(&self.profiles, &args.profile)?;
@@ -551,10 +539,6 @@ impl Tool for SshDownloadTool {
     }
 
     async fn execute(&self, ctx: ToolContext<'_>) -> anyhow::Result<ToolResult> {
-        if ctx.cancel_token().is_cancelled() {
-            return Ok(ToolResult::failure(ctx.tool_call_id, "Cancelled"));
-        }
-
         const MAX_DOWNLOAD_SIZE: usize = 100 * 1024 * 1024; // 100 MB
 
         let args: DownloadArgs = ctx.parse_args(self.name())?;

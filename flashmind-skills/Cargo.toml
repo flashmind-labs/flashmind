@@ -3,7 +3,7 @@ name = "flashmind-skills"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Skill discovery, loading, and execution for Flashmind"
+description = "Skill discovery and loading for Flashmind"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -23,7 +23,7 @@ full = []
 
 [dependencies]
 flashmind-types = { workspace = true }
-tokio = { workspace = true, features = ["process", "fs", "time", "sync", "macros"] }
+tokio = { workspace = true, features = ["fs", "sync", "macros"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

@@ -1046,6 +1046,85 @@ mod tests {
     }
 
     #[test]
+    fn old_spellings_load_without_a_warning_and_rank_below_the_current_ones() {
+        let old = r#"
+            openrouter_api_key = "old-openrouter"
+            anthropic_api_key = "old-anthropic"
+            openai_api_key = "old-openai"
+            mistral_api_key = "old-mistral"
+            elevenlabs_api_key = "old-elevenlabs"
+            meshy_api_key = "old-meshy"
+            tripo_api_key = "old-tripo"
+            google_api_key = "old-google"
+            fal_api_key = "old-fal"
+            moonshot_api_key = "old-moonshot"
+            kimi_code_api_key = "old-kimi-code"
+            zai_api_key = "old-zai"
+            boundless_api_key = "old-boundless"
+            subq_api_key = "old-subq"
+            auto_compact = false
+            auto_compact_tokens = 80000
+            [openrouter.openai_compat.example]
+            api_key = "old-example"
+            [openrouter.openai_compat.zai]
+            api_key = "old-compat-zai"
+        "#;
+        let load = |text: &str| parse_config_bytes(text.as_bytes(), Path::new("config.toml"));
+        let config = load(old).unwrap();
+        assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
+        let key = |config: &Config, name: &str| {
+            let provider: Provider = name.parse().unwrap();
+            config.api_key_for(&provider).map(str::to_owned)
+        };
+        for name in [
+            "openrouter",
+            "anthropic",
+            "openai",
+            "mistral",
+            "elevenlabs",
+            "meshy",
+            "tripo",
+            "google",
+            "fal",
+            "moonshot",
+            "kimi-code",
+            "boundless",
+            "subq",
+            "example",
+        ] {
+            assert_eq!(key(&config, name), Some(format!("old-{name}")), "{name}");
+        }
+        assert_eq!(key(&config, "zai").as_deref(), Some("old-compat-zai"));
+        assert_eq!(
+            config.global_auto_compact(),
+            AutoCompactSettings {
+                enabled: false,
+                tokens: Some(80000)
+            }
+        );
+
+        // A section without a key leaves the top-level key in use, but it
+        // replaces the whole section of the same name in the old place.
+        let config = load(&format!(
+            "{old}
+            [providers.openai.chat_auth]
+            file = '/path/to/auth.json'
+            [providers.mistral]
+            api_key = 'new-mistral'
+            [providers.example]
+            url = 'https://provider.example/v1'
+            [autocompact]
+            enabled = true"
+        ))
+        .unwrap();
+        assert!(config.unknown_keys.is_empty(), "{:?}", config.unknown_keys);
+        assert_eq!(key(&config, "openai").as_deref(), Some("old-openai"));
+        assert_eq!(key(&config, "mistral").as_deref(), Some("new-mistral"));
+        assert_eq!(key(&config, "example"), None);
+        assert_eq!(config.global_auto_compact(), AutoCompactSettings::default());
+    }
+
+    #[test]
     fn live_config_reloads_atomic_renames_preserves_cli_overrides_and_keeps_last_good() {
         use clap::Parser;
 

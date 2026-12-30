@@ -35,7 +35,6 @@ tokio = { workspace = true, features = ["sync", "time", "macros"] }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
 base64 = { workspace = true }
-humantime = "2.4"
 
 # Native clipboard access is unavailable on Android.
 [target.'cfg(not(target_os = "android"))'.dependencies]

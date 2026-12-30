@@ -1,9 +1,8 @@
 //! Create a custom OpenAI-compatible provider for vLLM or similar backends.
 //!
-//! Shows three ways to customise `OpenAiProvider` via the builder API:
-//! 1. Simple — just a name and URL
-//! 2. Extra body — static JSON merged into every request
-//! 3. Transform — dynamic request mutation based on request context
+//! Shows two ways to customise `OpenAiProvider` via the builder API:
+//! 1. Simple: just a name and URL
+//! 2. Transform: dynamic request mutation based on request context
 //!
 //! ```sh
 //! # Start a vLLM server, then:
@@ -26,22 +25,14 @@ async fn main() -> anyhow::Result<()> {
     let base_url = std::env::var("BASE_URL").unwrap_or_else(|_| "http://localhost:8000/".into());
     let api_key = std::env::var("API_KEY").ok();
 
-    // -- Pick one of these three styles: --
+    // -- Pick one of these two styles: --
 
     // 1) Simple: just a name and URL
     // let provider = OpenAiProvider::builder(&base_url)
     //     .name("vllm")
     //     .build();
 
-    // 2) Extra body: static JSON deep-merged into every request
-    // let provider = OpenAiProvider::builder(&base_url)
-    //     .name("vllm")
-    //     .extra_body(serde_json::json!({
-    //         "guided_json": {"type": "object"},
-    //     }))
-    //     .build();
-
-    // 3) Transform: dynamic mutation based on request context
+    // 2) Transform: dynamic mutation based on request context
     let mut builder = OpenAiProvider::builder(&base_url).name("vllm");
     if let Some(key) = api_key {
         builder = builder.api_key(key);
