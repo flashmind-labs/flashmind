@@ -200,7 +200,7 @@ pub mod kubernetes;
 #[cfg(feature = "lsp")]
 pub mod lsp;
 
-// Sandboxed JavaScript execution via Boa
+// Sandboxed JavaScript execution via QuickJS
 #[cfg(feature = "js")]
 pub mod js;
 

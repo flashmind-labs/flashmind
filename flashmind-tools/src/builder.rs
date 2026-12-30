@@ -510,7 +510,7 @@ impl ToolBuilder {
         self
     }
 
-    /// Register sandboxed JavaScript execution (`js`) backed by Boa.
+    /// Register sandboxed JavaScript execution (`js`) backed by QuickJS.
     ///
     /// Scripts can chain calls to other registered tools (excluding recursive
     /// `js` calls) while passing through the registry's `ToolGate`, timeouts,
@@ -1509,6 +1509,7 @@ impl ToolBuilder {
             && let Ok(mut guard) = js_tools.try_write()
         {
             *guard = self.registry.clone();
+            guard.remove("js");
         }
         self.registry
     }
@@ -1581,6 +1582,31 @@ mod js_tests {
         assert!(res.is_success(), "unexpected failure: {}", res.output());
         assert!(res.output().contains("\"ok\": true"));
         assert!(res.output().contains("\"hasTime\": true"));
+    }
+
+    #[tokio::test]
+    async fn new_sessions_clear_bindings_and_storage_without_changing_parent() {
+        let (registry, sync) = ToolBuilder::new().js().build_with_sync().await;
+        let cancel = CancellationToken::new();
+        let call = |code: &str| ToolCall {
+            id: "js-session".into(),
+            name: "js".into(),
+            arguments: serde_json::json!({ "code": code }),
+        };
+        let init = call("const x = 1; store('key', 2)");
+        assert!(registry.execute(&init, None, &cancel).await.is_success());
+        let mut child = registry.clone();
+        child.start_session();
+        sync.sync(&mut child).await;
+        let read = call("return typeof x + typeof load('key')");
+        assert_eq!(
+            child.execute(&read, None, &cancel).await.output(),
+            "undefinedundefined"
+        );
+        assert_eq!(
+            registry.execute(&read, None, &cancel).await.output(),
+            "numbernumber"
+        );
     }
 
     #[tokio::test]

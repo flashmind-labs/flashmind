@@ -1,8 +1,8 @@
-//! Sandboxed JavaScript execution tool powered by Boa.
+//! Sandboxed JavaScript execution tool powered by QuickJS.
 //!
 //! Lets the model chain multiple dependent tool calls, filter large outputs,
 //! and run small data transformations in a single turn. Scripts execute inside
-//! an isolated Boa runtime with no filesystem, network, process, or timer
+//! an isolated QuickJS runtime with no filesystem, network, process, or timer
 //! globals: every side effect passes through the live [`ToolRegistry`] (and its
 //! [`ToolGate`](flashmind_types::tool::ToolGate), timeouts, and cancellation).
 
@@ -15,19 +15,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use boa_engine::{
-    Context, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Script,
-    Source as JsSource,
-    builtins::promise::PromiseState,
-    context::HostHooks,
-    job::{JobExecutor, SimpleJobExecutor},
-    object::builtins::JsPromise,
-};
+use boa_ast::operations::{lexically_declared_names, var_declared_names};
+use boa_interner::Interner;
+use boa_parser::{Parser, Source as JsSource};
 use flashmind_types::event::Source;
 use flashmind_types::tool::{FileDiff, Tool, ToolContext, ToolRegistry, ToolResult};
 use flashmind_types::{AgentLlmConfig, ContentPart, LlmProvider, ToolCall};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Exception, Function, Persistent, Promise,
+    function::Async,
+};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
+use std::sync::mpsc::{SyncSender, TrySendError};
+use tokio::sync::oneshot;
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -35,11 +36,8 @@ use crate::utils::truncate_utf8;
 
 /// Default JavaScript CPU budget per call, excluding time spent awaiting tools.
 pub const DEFAULT_JS_BUDGET: Duration = Duration::from_secs(30);
-/// Boa limits individual buffers, not total heap usage.
-const MAX_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
-/// Bound synchronous promise callbacks that cannot yield to Tokio.
-/// Boa exposes the instruction counter through its fuzz feature.
-const MAX_INSTRUCTIONS: usize = 5_000_000;
+const MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Maximum nested tool calls permitted in a single script.
 const MAX_TOOL_CALLS: usize = 64;
 /// Maximum accumulated text output characters from `text()`, `console.*`, and `return`.
@@ -83,7 +81,7 @@ const READONLY_TOOLS: &[&str] = &[
     "skill_load",
 ];
 
-/// Bootstrap evaluated once per fresh Boa context.
+/// Refresh helpers and tool names before each call.
 ///
 /// Wires `tools` (as a `Proxy` over callable tool names), `text`, `console`,
 /// `store`, `load`, `listTools`, and `exit`, and returns the async runner
@@ -195,15 +193,25 @@ const BOOTSTRAP_JS: &str = r#"
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 
   return async function __run(code) {
-    const fn = new AsyncFunction(code);
+    const bindings = Object.create(null);
+    const fn = new AsyncFunction("__capture", code);
     try {
-      const value = await fn();
+      const value = await fn((name, get, set) => {
+        bindings[name] = { get, set, configurable: true };
+      });
       if (value !== undefined) {
         __emit(__format(value));
       }
     } catch (err) {
-      if (err === __EXIT__) return;
-      throw String(err instanceof Error ? err.message : err);
+      if (err !== __EXIT__) {
+        const message = String(err instanceof Error ? err.message : err);
+        if (message.startsWith("could not load module")) return "module resolution is disabled";
+        return message;
+      }
+    }
+    for (const [name, descriptor] of Object.entries(bindings)) {
+      try { descriptor.get(); } catch { continue; }
+      Object.defineProperty(globalThis, name, descriptor);
     }
   };
 })()
@@ -259,11 +267,13 @@ impl JsStore {
     }
 }
 
-/// Sandboxed Boa tool that chains calls to registered agent tools.
+/// Sandboxed QuickJS tool that chains calls to registered agent tools.
 pub struct JsTool {
     tools: Arc<RwLock<ToolRegistry>>,
     access: JsAccess,
     budget: Duration,
+    idle_timeout: Duration,
+    worker: Arc<Mutex<Option<SyncSender<Request>>>>,
     store: Arc<Mutex<JsStore>>,
 }
 
@@ -278,6 +288,8 @@ impl JsTool {
             tools,
             access,
             budget: DEFAULT_JS_BUDGET,
+            idle_timeout: IDLE_TIMEOUT,
+            worker: Arc::default(),
             store: Arc::new(Mutex::new(JsStore::default())),
         }
     }
@@ -315,6 +327,16 @@ struct JsArgs {
 
 #[async_trait]
 impl Tool for JsTool {
+    fn for_new_session(&self, child_tools: Option<&ToolRegistry>) -> Option<Arc<dyn Tool>> {
+        let tools = match child_tools {
+            Some(registry) => Arc::new(RwLock::new(registry.clone())),
+            None => self.tools.clone(),
+        };
+        Some(Arc::new(
+            Self::with_access(tools, self.access.clone()).with_budget(self.budget),
+        ))
+    }
+
     fn name(&self) -> &str {
         "js"
     }
@@ -322,7 +344,7 @@ impl Tool for JsTool {
     fn description(&self) -> &str {
         match &self.access {
             JsAccess::Full => {
-                "Run a sandboxed JavaScript async script (Boa, top-level await works) that \
+                "Run a sandboxed JavaScript async script (QuickJS, top-level await works) that \
                  calls your other registered tools in order or with Promise.all, so multi-step \
                  workflows (edit files, build, test, filter output) take one model turn instead \
                  of many.\n\
@@ -333,18 +355,21 @@ impl Tool for JsTool {
                  output back to you. Print only what you need for the next step.\n\
                  - `store(key, value)` / `load(key)` persist JSON values across `js` calls in \
                  this session. `listTools()` lists callable tools. `exit()` stops early.\n\
+                 - Top-level bindings persist within a chat. reset() clears them after the call. \
+                 They also expire after 30 min idle, heap exhaustion (64 MiB), cancellation or timeout. store() survives.\n\
                  - Sandboxed: no fs, network, process, timers, or require; all host access goes \
                  through `tools`."
             }
             JsAccess::Allowlist(_) => {
-                "Run a sandboxed read-only JavaScript async script (Boa, top-level await \
+                "Run a sandboxed read-only JavaScript async script (QuickJS, top-level await \
                  works) that chains read-only tools and filters their results in one turn.\n\
                  - `await tools.<name>(args)` returns `{ ok, output }` for permitted read-only \
                  tools.\n\
                  - `text(...values)`, `console.log(...)`, or a top-level `return value` send \
                  output back to you.\n\
                  - `store(key, value)` / `load(key)` persist JSON values across `js` calls. \
-                 `listTools()` lists permitted tools. `exit()` stops early."
+                 `listTools()` lists permitted tools. Top-level bindings persist within a chat. reset() clears them after the call. \
+                 They also expire after 30 min idle, heap exhaustion (64 MiB), cancellation or timeout. store() survives. `exit()` stops early."
             }
         }
     }
@@ -394,20 +419,19 @@ impl Tool for JsTool {
 
         // Dropping the outer tool future must also stop the blocking worker.
         let _cancel_on_drop = script_cancel.drop_guard();
-        let handle = tokio::runtime::Handle::current();
-        let code = args.code;
-        let run = tokio::task::spawn_blocking(move || handle.block_on(run_script(env, code))).await;
-
-        let outcome = match run {
-            Ok(outcome) => outcome,
-            Err(join_err) => {
-                return Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    format!("JS execution task failed: {join_err}"),
-                ));
-            }
+        let (reply, result) = oneshot::channel();
+        let request = Request {
+            env,
+            code: args.code,
+            handle: tokio::runtime::Handle::current(),
+            reply,
         };
-
+        if let Err(error) = self.submit(request) {
+            return Ok(ToolResult::failure(ctx.tool_call_id, error));
+        }
+        let Ok(outcome) = result.await else {
+            return Ok(ToolResult::failure(ctx.tool_call_id, "JS worker stopped"));
+        };
         Ok(outcome.into_tool_result(ctx.tool_call_id))
     }
 
@@ -430,56 +454,16 @@ impl Tool for JsTool {
     }
 }
 
-/// Tracks active JS CPU time while pausing the clock during awaited Rust tool calls.
+// Charge time spent polling the runtime. Pending tool I/O does not count,
+// but JS running alongside another pending tool still has a deadline.
 struct CpuBudget {
-    limit: Duration,
-    accumulated: Cell<Duration>,
-    /// `None` while tools run.
-    running_since: Cell<Option<Instant>>,
-    active_tools: Cell<usize>,
+    remaining: Cell<Duration>,
+    started: Cell<Instant>,
 }
 
 impl CpuBudget {
-    fn new(limit: Duration) -> Self {
-        Self {
-            limit,
-            accumulated: Cell::new(Duration::ZERO),
-            running_since: Cell::new(Some(Instant::now())),
-            active_tools: Cell::new(0),
-        }
-    }
-
     fn is_expired(&self) -> bool {
-        let running = self
-            .running_since
-            .get()
-            .map_or(Duration::ZERO, |t| t.elapsed());
-        self.accumulated.get() + running >= self.limit
-    }
-}
-
-/// Pauses the clock of a [`CpuBudget`] while at least one guard is alive.
-struct ToolClockGuard<'a>(&'a CpuBudget);
-
-impl<'a> ToolClockGuard<'a> {
-    fn new(budget: &'a CpuBudget) -> Self {
-        if let Some(since) = budget.running_since.take() {
-            budget
-                .accumulated
-                .set(budget.accumulated.get() + since.elapsed());
-        }
-        budget.active_tools.set(budget.active_tools.get() + 1);
-        Self(budget)
-    }
-}
-
-impl Drop for ToolClockGuard<'_> {
-    fn drop(&mut self) {
-        let active = self.0.active_tools.get() - 1;
-        self.0.active_tools.set(active);
-        if active == 0 {
-            self.0.running_since.set(Some(Instant::now()));
-        }
+        self.started.get().elapsed() >= self.remaining.get()
     }
 }
 
@@ -625,190 +609,325 @@ impl ScriptOutcome {
     }
 }
 
-struct Hooks;
-impl HostHooks for Hooks {
-    fn max_buffer_size(&self, _: &mut Context) -> u64 {
-        MAX_BUFFER_BYTES
+struct Request {
+    env: ScriptEnv,
+    code: String,
+    handle: tokio::runtime::Handle,
+    reply: oneshot::Sender<ScriptOutcome>,
+}
+
+impl JsTool {
+    fn submit(&self, mut request: Request) -> Result<(), String> {
+        let mut worker = self.worker.lock().map_err(|e| e.to_string())?;
+        if let Some(sender) = worker.as_ref() {
+            match sender.try_send(request) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(_)) => return Err("JS session queue full".into()),
+                Err(TrySendError::Disconnected(pending)) => request = pending,
+            }
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+        let idle_timeout = self.idle_timeout;
+        let owner = Arc::downgrade(&self.worker);
+        std::thread::Builder::new()
+            .name("js-session".into())
+            .spawn(move || {
+                let mut session = None;
+                loop {
+                    let Request {
+                        env,
+                        code,
+                        handle,
+                        reply,
+                    } = request;
+                    if !reply.is_closed() {
+                        let outcome = handle.block_on(run_script(env, code, &mut session));
+                        let _ = reply.send(outcome);
+                    }
+                    request = match receiver.recv_timeout(idle_timeout) {
+                        Ok(next) => next,
+                        Err(_) => {
+                            // A submit can race the idle deadline. Close the queue
+                            // under the same lock only if it is still empty.
+                            session = None;
+                            let Some(owner) = owner.upgrade() else { break };
+                            let Ok(mut worker) = owner.lock() else { break };
+                            let Ok(next) = receiver.try_recv() else {
+                                *worker = None;
+                                break;
+                            };
+                            next
+                        }
+                    };
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        *worker = Some(sender);
+        Ok(())
     }
 }
 
 struct Host {
+    reset: Cell<bool>,
     env: ScriptEnv,
     output: RefCell<ScriptOutput>,
     budget: CpuBudget,
     counter: Cell<usize>,
 }
 
-fn host(ctx: &Context) -> JsResult<Rc<Host>> {
-    ctx.get_data::<Rc<Host>>().cloned().ok_or_else(|| {
-        JsNativeError::error()
-            .with_message("Missing script host")
-            .into()
-    })
+// Capture live lexical bindings, including declarations before an early return.
+// The parser excludes nested scopes and handles destructuring and comments.
+fn instrument(code: String) -> Result<String, String> {
+    let mut interner = Interner::default();
+    let body = Parser::new(JsSource::from_bytes(&code))
+        .parse_function_body(&mut interner, false, true)
+        .map_err(|e| e.to_string())?;
+    let mut names = lexically_declared_names(&body);
+    names.extend(var_declared_names(&body));
+    names.sort_unstable_by_key(|name| name.get());
+    names.dedup();
+    let mut source = String::new();
+    if body.strict() {
+        source.push_str("'use strict';");
+    }
+    for symbol in names {
+        let name = interner.resolve_expect(symbol).to_string();
+        let arg = if name == "v" { "value" } else { "v" };
+        source.push_str(&format!(
+            "__capture('{name}',()=>{name},{arg}=>{name}={arg});"
+        ));
+    }
+    source.push_str(&code);
+    Ok(source)
 }
 
-fn arg(args: &[JsValue], index: usize) -> JsResult<String> {
-    args.get(index)
-        .and_then(JsValue::as_string)
-        .map(|s| s.to_std_string_escaped())
-        .ok_or_else(|| {
-            JsNativeError::typ()
-                .with_message("Expected a string")
-                .into()
+struct Session {
+    context: AsyncContext,
+    runtime: AsyncRuntime,
+    current: Rc<RefCell<std::rc::Weak<Host>>>,
+}
+
+impl Session {
+    async fn new() -> rquickjs::Result<Self> {
+        let runtime = AsyncRuntime::new()?;
+        runtime.set_memory_limit(MAX_HEAP_BYTES).await;
+        let current = Rc::new(RefCell::new(std::rc::Weak::<Host>::new()));
+        let active = current.clone();
+        runtime
+            .set_interrupt_handler(Some(Box::new(move || {
+                active
+                    .borrow()
+                    .upgrade()
+                    .is_none_or(|h| h.env.cancel.is_cancelled() || h.budget.is_expired())
+            })))
+            .await;
+        let context = AsyncContext::full(&runtime).await?;
+        context
+            .with(|ctx| install_host_functions(ctx, current.clone()))
+            .await?;
+
+        Ok(Self {
+            runtime,
+            context,
+            current,
         })
+    }
+
+    async fn evaluate(&self, h: &Rc<Host>, code: String) -> Result<Option<String>, String> {
+        *self.current.borrow_mut() = Rc::downgrade(h);
+        let source = format!("{BOOTSTRAP_JS}({})", JsonValue::String(code));
+        let promise = self
+            .context
+            .with(|ctx| {
+                ctx.eval::<Promise, _>(source)
+                    .catch(&ctx)
+                    .map(|p| Persistent::save(&ctx, p))
+                    .map_err(|e| e.to_string())
+            })
+            .await?;
+        self.runtime.idle().await.map_err(|e| e.to_string())?;
+        self.context
+            .with(|ctx| {
+                let p = promise.restore(&ctx).map_err(|e| e.to_string())?;
+                p.result::<Option<String>>()
+                    .ok_or("Unresolved promise with no remaining jobs")?
+                    .catch(&ctx)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+    }
 }
 
-fn install_host_functions(ctx: &mut Context) -> JsResult<()> {
-    for (name, arity, function) in [
-        (
-            "__emit",
-            1,
-            NativeFunction::from_fn_ptr(|_, args, ctx| {
-                let line = arg(args, 0)?;
-                host(ctx)?.output.borrow_mut().push_line(line);
-                Ok(JsValue::undefined())
-            }),
-        ),
-        (
-            "__store_set",
-            2,
-            NativeFunction::from_fn_ptr(|_, args, ctx| {
-                let value = if args.get(1).is_some_and(JsValue::is_null) {
-                    None
-                } else {
-                    Some(arg(args, 1)?)
-                };
-                host(ctx)?
+// Saved tool functions must always resolve the current call's registry and gate.
+fn install_host_functions(
+    ctx: Ctx<'_>,
+    current: Rc<RefCell<std::rc::Weak<Host>>>,
+) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
+    let host = move || current.borrow().upgrade().ok_or(rquickjs::Error::Unknown);
+    globals.set(
+        "__emit",
+        Function::new(ctx.clone(), {
+            let host = host.clone();
+            move |line: String| {
+                host()?.output.borrow_mut().push_line(line);
+                Ok::<_, rquickjs::Error>(())
+            }
+        })?,
+    )?;
+    globals.set(
+        "reset",
+        Function::new(ctx.clone(), {
+            let host = host.clone();
+            move || {
+                host()?.reset.set(true);
+                Ok::<_, rquickjs::Error>(())
+            }
+        })?,
+    )?;
+    globals.set(
+        "__store_set",
+        Function::new(ctx.clone(), {
+            let host = host.clone();
+            move |ctx: Ctx<'_>, key: String, value: Option<String>| {
+                host()?
                     .env
                     .store
                     .lock()
-                    .map_err(|_| JsNativeError::error().with_message("Store lock poisoned"))?
-                    .set(arg(args, 0)?, value)
-                    .map_err(|msg| JsNativeError::typ().with_message(msg))?;
-                Ok(JsValue::undefined())
-            }),
-        ),
-        (
-            "__store_get",
-            1,
-            NativeFunction::from_fn_ptr(|_, args, ctx| {
-                let key = arg(args, 0)?;
-                Ok(host(ctx)?
-                    .env
-                    .store
-                    .lock()
-                    .ok()
-                    .and_then(|store| store.get(&key))
-                    .map_or_else(JsValue::null, |v| JsString::from(v).into()))
-            }),
-        ),
-        (
-            "__tool_names_json",
-            0,
-            NativeFunction::from_fn_ptr(|_, _, ctx| {
+                    .map_err(|_| Exception::throw_message(&ctx, "Store lock poisoned"))?
+                    .set(key, value)
+                    .map_err(|e| Exception::throw_message(&ctx, &e))
+            }
+        })?,
+    )?;
+    globals.set(
+        "__store_get",
+        Function::new(ctx.clone(), {
+            let host = host.clone();
+            move |ctx: Ctx<'_>, key: String| {
+                Ok::<_, rquickjs::Error>(
+                    host()?
+                        .env
+                        .store
+                        .lock()
+                        .map_err(|_| Exception::throw_message(&ctx, "Store lock poisoned"))?
+                        .get(&key),
+                )
+            }
+        })?,
+    )?;
+    globals.set(
+        "__tool_names_json",
+        Function::new(ctx.clone(), {
+            let host = host.clone();
+            move || {
                 let mut names = BTreeSet::new();
-                for (name, _) in host(ctx)?.env.callable_tools() {
+                for (name, _) in host()?.env.callable_tools() {
                     names.insert(sanitize_identifier(&name));
                     names.insert(name);
                 }
-                Ok(JsString::from(json!(names).to_string()).into())
-            }),
-        ),
-        (
-            "__list_tools_json",
-            0,
-            NativeFunction::from_fn_ptr(|_, _, ctx| {
-                let items: Vec<_> = host(ctx)?
+                Ok::<_, rquickjs::Error>(json!(names).to_string())
+            }
+        })?,
+    )?;
+    globals.set(
+        "__list_tools_json",
+        Function::new(ctx.clone(), {
+            let host = host.clone();
+            move || {
+                let items: Vec<_> = host()?
                     .env
                     .callable_tools()
                     .into_iter()
                     .map(|(name, description)| json!({"name":name,"description":description}))
                     .collect();
-                Ok(JsString::from(JsonValue::Array(items).to_string()).into())
-            }),
-        ),
-        (
-            "__call_tool",
-            3,
-            NativeFunction::from_async_fn(async |_, args, ctx| {
-                let h = host(&ctx.borrow())?;
-                let (ok, output) =
-                    execute_nested_tool(&h, &arg(args, 0)?, &arg(args, 1)?, &arg(args, 2)?)
+                Ok::<_, rquickjs::Error>(JsonValue::Array(items).to_string())
+            }
+        })?,
+    )?;
+    globals.set(
+        "__call_tool",
+        Function::new(
+            ctx.clone(),
+            Async(move |name: String, kind: String, payload: String| {
+                let h = host();
+                async move {
+                    let h = h?;
+                    let (ok, output) = execute_nested_tool(&h, &name, &kind, &payload)
                         .await
-                        .unwrap_or_else(|error| (false, error));
-                Ok(JsString::from(json!({ "ok": ok, "output": output }).to_string()).into())
+                        .unwrap_or_else(|e| (false, e));
+                    Ok::<_, rquickjs::Error>(json!({"ok":ok,"output":output}).to_string())
+                }
             }),
-        ),
-    ] {
-        ctx.register_global_builtin_callable(JsString::from(name), arity, function)?;
-    }
-    Ok(())
+        )?,
+    )
 }
 
-async fn evaluate(h: Rc<Host>, code: String) -> Result<(), String> {
-    let jobs = Rc::new(SimpleJobExecutor::new());
-    let mut ctx = Context::builder()
-        .host_hooks(Rc::new(Hooks))
-        .module_loader(Rc::new(boa_engine::module::IdleModuleLoader))
-        .can_block(false)
-        .job_executor(jobs.clone())
-        .instructions_remaining(MAX_INSTRUCTIONS)
-        .build()
-        .map_err(|e| e.to_string())?;
-    ctx.insert_data(h.clone());
-    install_host_functions(&mut ctx).map_err(|e| e.to_string())?;
-    let source = format!("{BOOTSTRAP_JS}({})", JsonValue::String(code));
-    let script =
-        Script::parse(JsSource::from_bytes(&source), None, &mut ctx).map_err(|e| e.to_string())?;
-    let value = script
-        .evaluate_async_with_budget(&mut ctx, 4096)
-        .await
-        .map_err(|e| e.to_string())?;
-    let promise = JsPromise::from_object(value.as_object().ok_or("Expected script promise")?)
-        .map_err(|e| e.to_string())?;
-    jobs.run_jobs_async(&RefCell::new(&mut ctx))
-        .await
-        .map_err(|e| e.to_string())?;
-    match promise.state() {
-        PromiseState::Fulfilled(_) => Ok(()),
-        PromiseState::Rejected(reason) => Err(reason.as_string().map_or_else(
-            || reason.display().to_string(),
-            |s| s.to_std_string_escaped(),
-        )),
-        PromiseState::Pending => Err("Unresolved promise with no remaining jobs".into()),
-    }
-}
-
-async fn run_script(env: ScriptEnv, code: String) -> ScriptOutcome {
+async fn run_script(env: ScriptEnv, code: String, session: &mut Option<Session>) -> ScriptOutcome {
     let h = Rc::new(Host {
-        budget: CpuBudget::new(env.budget),
+        budget: CpuBudget {
+            remaining: Cell::new(env.budget),
+            started: Cell::new(Instant::now()),
+        },
         env,
+        reset: Cell::new(false),
         output: RefCell::default(),
         counter: Cell::new(0),
     });
-    let error = {
-        let eval = evaluate(h.clone(), code);
-        tokio::pin!(eval);
-        loop {
-            tokio::select! {
-                biased;
-                _ = h.env.cancel.cancelled() => break Some("Script cancelled".into()),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-                result = &mut eval => {
-                    // A synchronous promise callback can finish after the deadline.
-                    if h.env.cancel.is_cancelled() {
-                        break Some("Script cancelled".into());
-                    }
-                    if !h.budget.is_expired() {
-                        break result.err();
-                    }
-                },
-            }
-            if h.budget.is_expired() {
-                break Some("Script timed out".into());
-            }
+    let code = match instrument(code) {
+        Ok(code) => code,
+        Err(error) => {
+            return ScriptOutcome {
+                output: ScriptOutput::default(),
+                error: Some(error),
+            };
         }
     };
+    let result = {
+        let eval = async {
+            if session.is_none() {
+                *session = Some(Session::new().await.map_err(|e| e.to_string())?);
+            }
+            session
+                .as_ref()
+                .ok_or("Missing session")?
+                .evaluate(&h, code)
+                .await
+        };
+        let mut eval = std::pin::pin!(eval);
+        let timed = std::future::poll_fn(|cx| {
+            let budget = &h.budget;
+            budget.started.set(Instant::now());
+            let result = eval.as_mut().poll(cx);
+            if result.is_pending() {
+                budget.remaining.set(
+                    budget
+                        .remaining
+                        .get()
+                        .saturating_sub(budget.started.get().elapsed()),
+                );
+            }
+            result
+        });
+        tokio::select! {
+            _ = h.env.cancel.cancelled() => Err("Script cancelled".to_owned()),
+            result = timed => result,
+        }
+    };
+    let mut error = result.unwrap_or_else(|e| {
+        h.reset.set(true);
+        Some(e)
+    });
+    if h.env.cancel.is_cancelled() {
+        h.reset.set(true);
+        error = Some("Script cancelled".into());
+    } else if h.budget.is_expired() {
+        h.reset.set(true);
+        error = Some("Script timed out".into());
+    }
+    if h.reset.get() || error.as_deref() == Some("out of memory") {
+        *session = None;
+    }
     ScriptOutcome {
         output: h.output.take(),
         error,
@@ -877,8 +996,6 @@ async fn execute_nested_tool(
         nested_ctx = nested_ctx.with_progress(tx.clone());
     }
 
-    // Pause JS CPU time accounting while awaiting the nested Rust tool.
-    let _clock = ToolClockGuard::new(&host.budget);
     let result = env.registry.execute_in_context(&sub_call, nested_ctx).await;
 
     let (ok, mut text) = if result.is_interrupt() {
@@ -1147,6 +1264,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bindings_survive_calls_and_reset_preserves_store() {
+        let tool = JsTool::new(make_registry());
+        let init = run_js(
+            &tool,
+            r#"
+          const {output} = await tools.echo({msg:"saved"});
+          let n = 0;
+          function next() { return ++n; }
+          const data = new Map([[output, 40]]);
+          store("backup", 17);
+          return next();
+        "#,
+        )
+        .await;
+        assert!(init.is_success(), "{}", init.output());
+        let read = run_js(&tool, "return data.get(output) + next();").await;
+        assert_eq!(read.output(), "42");
+        assert!(!run_js(&tool, "throw new Error('test');").await.is_success());
+        assert_eq!(run_js(&tool, "return n;").await.output(), "2");
+        assert!(run_js(&tool, "reset()").await.is_success());
+        assert_eq!(
+            run_js(&tool, "return typeof data + load('backup')")
+                .await
+                .output(),
+            "undefined17"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_worker_exits_and_next_call_restores_only_store() {
+        let mut tool = JsTool::new(make_registry());
+        tool.idle_timeout = Duration::ZERO;
+        assert!(
+            run_js(&tool, "const value = 7; store('saved', value)")
+                .await
+                .is_success()
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tool.worker.lock().expect("worker lock").is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle worker must exit");
+        let read = run_js(&tool, "return typeof value + load('saved')").await;
+        assert_eq!(read.output(), "undefined7");
+    }
+
+    #[tokio::test]
     async fn supports_return_console_exit_and_store_across_calls() {
         let tool = JsTool::new(make_registry());
         let res1 = run_js(
@@ -1182,15 +1348,20 @@ mod tests {
             seen: AtomicUsize::new(0),
         });
         let reg = make_registry();
+        let tool = JsTool::new(reg.clone());
+        assert!(
+            run_js(&tool, "const saved = tools.echo;")
+                .await
+                .is_success()
+        );
         reg.write()
             .await
             .set_gate(Arc::clone(&gate) as Arc<dyn ToolGate>);
-        let tool = JsTool::new(reg);
 
         let res = run_js(
             &tool,
             r#"
-            const denied = await tools.echo({ msg: "nope" });
+            const denied = await saved({ msg: "nope" });
             const edited = await tools.edit({});
             text(JSON.stringify({ deniedOk: denied.ok, deniedOut: denied.output, editedOk: edited.ok }));
             "#,
@@ -1329,12 +1500,25 @@ mod tests {
             "{}",
             import.output()
         );
+        assert!(
+            run_js(&tool, "const marker = 1; store('test', 2)")
+                .await
+                .is_success()
+        );
         let buffer = run_js(
             &tool,
             "return new ArrayBuffer(64 * 1024 * 1024 + 1).byteLength;",
         )
         .await;
         assert!(!buffer.is_success());
+        assert_eq!(
+            run_js(&tool, "return typeof marker + load('test')")
+                .await
+                .output(),
+            "undefined2",
+            "{}",
+            buffer.output()
+        );
     }
 
     #[tokio::test]

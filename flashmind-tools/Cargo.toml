@@ -52,7 +52,7 @@ messaging = ["http", "dep:lettre", "reqwest/form"]
 ssh = ["dep:russh"]
 kubernetes = ["dep:kube", "dep:k8s-openapi", "dep:serde_yaml", "dep:futures-executor"]
 plot = ["dep:plotters"]
-js = ["dep:boa_engine"]
+js = ["dep:rquickjs", "dep:boa_parser", "dep:boa_ast", "dep:boa_interner"]
 
 [dependencies]
 flashmind-types = { workspace = true }
@@ -106,7 +106,10 @@ rusqlite = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
 # No Temporal (time zone data), Float16Array or Math.sumPrecise: scripts
 # compute plainly and Date stays.
-boa_engine = { version = "0.22", default-features = false, features = ["fuzz"], optional = true }
+rquickjs = { version = "0.15", features = ["futures"], optional = true }
+boa_parser = { version = "0.22", optional = true }
+boa_ast = { version = "0.22", optional = true }
+boa_interner = { version = "0.22", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

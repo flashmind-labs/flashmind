@@ -699,6 +699,12 @@ impl ToolConcurrency {
 /// - [`max_output_lines`](Self::max_output_lines) — output line count limit (default: 10,000)
 #[async_trait]
 pub trait Tool: Send + Sync {
+    /// Return a fresh instance if the tool holds conversation state.
+    /// A child agent supplies its restricted registry for nested calls.
+    fn for_new_session(&self, _child_tools: Option<&ToolRegistry>) -> Option<Arc<dyn Tool>> {
+        None
+    }
+
     /// Unique tool name (used for invocation). Must match the name the LLM sees in its function definitions.
     fn name(&self) -> &str;
     /// Human-readable description for the LLM. Used to help the model decide when to invoke this tool.
@@ -1020,6 +1026,15 @@ impl ToolRegistry {
     /// keep it. Default: `None`.
     pub fn set_max_output_bytes(&mut self, limit: Option<usize>) {
         self.max_output_bytes = limit;
+    }
+
+    /// Start a new conversation without inheriting tool state.
+    pub fn start_session(&mut self) {
+        for tool in self.tools.values_mut() {
+            if let Some(fresh) = tool.for_new_session(None) {
+                *tool = fresh;
+            }
+        }
     }
 
     /// Register a tool (replaces existing tool with same name).

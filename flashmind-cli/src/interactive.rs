@@ -1484,6 +1484,7 @@ pub async fn run_interactive(
                     presence.switch(&session_key, agent.working_dir().unwrap_or(Path::new(".")));
                     use_transcript(&mut repl, store, &session_key, None);
                     *conversation = crate::session::new_conversation(&system_prompt);
+                    agent.tools_mut().start_session();
                     conversation.set_interaction_mode(repl.mode());
                     title.switch(None);
                     terminal_title.set(&mut repl, "");
@@ -1507,6 +1508,7 @@ pub async fn run_interactive(
                     append_unsaved(store, &session_key, conversation).await?;
                     use_transcript(&mut repl, store, &session_key, None);
                     *conversation = crate::session::new_conversation(&system_prompt);
+                    agent.tools_mut().start_session();
                     conversation.set_interaction_mode(repl.mode());
                     terminal_title.set(&mut repl, title.current().unwrap_or(""));
                     turn_count = 0;
@@ -1660,6 +1662,7 @@ pub async fn run_interactive(
                             }
                             *conversation =
                                 load_conversation_from(store, &session_key, &system_prompt).await?;
+                            agent.tools_mut().start_session();
                             presence.switch(
                                 &session_key,
                                 agent.working_dir().unwrap_or(Path::new(".")),

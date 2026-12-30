@@ -94,7 +94,16 @@ impl ToolSync {
         #[cfg(feature = "subagent")]
         if let Some(ref delegate_tools) = self.delegate_tools {
             let count = tools.list().len();
-            *delegate_tools.write().await = tools.clone();
+            let mut snapshot = tools.clone();
+            crate::subagent::remove_subagent_tools(&mut snapshot);
+            // Nested JS calls must use the child's tools. Keeping the parent
+            // registry here would also retain the delegate itself.
+            if let Some(js) = snapshot.get("js").cloned() {
+                snapshot.remove("js");
+                let child = js.for_new_session(Some(&snapshot)).unwrap_or(js);
+                snapshot.register(child);
+            }
+            *delegate_tools.write().await = snapshot;
             tracing::debug!(tool_count = count, "snapshotted tools for delegate");
         }
 
@@ -102,7 +111,9 @@ impl ToolSync {
         #[cfg(feature = "js")]
         if let Some(ref js_tools) = self.js_tools {
             let count = tools.list().len();
-            *js_tools.write().await = tools.clone();
+            let mut snapshot = tools.clone();
+            snapshot.remove("js");
+            *js_tools.write().await = snapshot;
             tracing::debug!(tool_count = count, "snapshotted tools for js");
         }
     }

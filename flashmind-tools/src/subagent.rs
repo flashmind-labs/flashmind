@@ -193,6 +193,7 @@ impl Tool for DelegateTool {
             let mut tools = parent_tools.read().await.clone();
             let total = tools.list().len();
             remove_subagent_tools(&mut tools);
+            tools.start_session();
             tracing::info!(
                 tool_count = tools.list().len(),
                 total_before_strip = total,
