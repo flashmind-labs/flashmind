@@ -89,7 +89,7 @@
 //!
 //! Disable default features to choose minimal components. `mistral-realtime`,
 //! `http-compression`, `http2`, `request-compression`, `markdown`, `clipboard`,
-//! `tool-http`, and `subagent` are enabled by default and can be
+//! `tool-http`, `subagent`, and `image-edit` are enabled by default and can be
 //! selected separately. They only configure modules already enabled by another
 //! feature. `tools` alone does not enable the agent runtime.
 //!

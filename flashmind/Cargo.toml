@@ -18,7 +18,7 @@ targets = []
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["core", "llm", "sqlite", "elevenlabs-realtime", "mistral-realtime", "http-compression", "http2", "request-compression", "markdown", "clipboard", "tool-http", "subagent"]
+default = ["core", "llm", "sqlite", "elevenlabs-realtime", "mistral-realtime", "http-compression", "http2", "request-compression", "markdown", "clipboard", "tool-http", "subagent", "image-edit"]
 full = [
     "core",
     "llm",
@@ -43,6 +43,7 @@ full = [
     "composio",
     "lsp",
     "js",
+    "image-edit",
     "flashmind-types/full",
     "flashmind-llm/full",
     "flashmind-core/full",
@@ -76,6 +77,7 @@ request-compression = ["flashmind-llm?/request-compression"]
 markdown = ["flashmind-tui?/markdown"]
 clipboard = ["flashmind-tui?/clipboard"]
 tool-http = ["flashmind-tools?/http"]
+image-edit = ["flashmind-types/image-edit", "flashmind-llm?/image-edit", "flashmind-tools?/image-edit"]
 mcp = ["tools", "flashmind-tools/mcp"]
 gmail = ["tools", "flashmind-tools/gmail"]
 google-calendar = ["tools", "flashmind-tools/google-calendar"]

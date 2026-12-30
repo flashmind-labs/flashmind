@@ -18,8 +18,9 @@ targets = []
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["elevenlabs-realtime", "elevenlabs-agents", "mistral-realtime", "openai-realtime", "gemini-live", "http-compression", "http2", "request-compression"]
+default = ["elevenlabs-realtime", "elevenlabs-agents", "mistral-realtime", "openai-realtime", "gemini-live", "http-compression", "http2", "request-compression", "image-edit"]
 full = ["default"]
+image-edit = ["flashmind-types/image-edit"]
 elevenlabs-realtime = ["dep:tokio-rustls", "dep:yawc"]
 elevenlabs-agents = ["dep:tokio-rustls", "dep:yawc"]
 mistral-realtime = ["dep:tokio-rustls", "dep:yawc"]
@@ -77,6 +78,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ctor = "1.0"

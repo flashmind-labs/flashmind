@@ -19,7 +19,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
-full = []
+full = ["image-edit"]
+image-edit = ["dep:image"]
 
 [dependencies]
 serde = { workspace = true }
@@ -36,6 +37,7 @@ tokio-util = { workspace = true }
 regex = { workspace = true }
 tracing = { workspace = true }
 base64 = { workspace = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }

@@ -1,10 +1,8 @@
 //! Image edit tool: edits or transforms images via native image-edit APIs or multimodal chat models.
 
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Context;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
@@ -15,127 +13,16 @@ use crate::protected::ProtectedPaths;
 use crate::utils::truncate_utf8;
 use flashmind_types::llm::{
     EDIT_BOX_SCALE, EditBox, ImageGenConfig, ImageOutputFormat, MAX_EDIT_BOXES, Modality,
+    validate_edit_boxes,
 };
 use flashmind_types::model::Model;
+#[cfg(feature = "image-edit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image-edit")))]
+pub use flashmind_types::stitch_edit_boxes;
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 use flashmind_types::{CompletionRequest, ImageEditRequest, Provider, StreamEvent};
 
 pub use flashmind_types::llm::ProviderRegistry;
-
-/// Composites `edited_bytes` onto `base_bytes` inside `boxes` (normalized `0..=1000`) with
-/// padding and smoothstep feathering, keeping untouched pixels outside `boxes` identical
-/// to `base_bytes`.
-pub fn stitch_edit_boxes(
-    base_bytes: &[u8],
-    edited_bytes: &[u8],
-    boxes: &[EditBox],
-    output_format: Option<ImageOutputFormat>,
-) -> anyhow::Result<(Vec<u8>, &'static str)> {
-    use image::{DynamicImage, ImageFormat, imageops::FilterType};
-
-    for (index, region) in boxes.iter().enumerate() {
-        region.validate(index).map_err(anyhow::Error::msg)?;
-    }
-
-    let base = image::load_from_memory(base_bytes)
-        .context("could not decode base image for edit_boxes")?
-        .to_rgba8();
-    let (width, height) = base.dimensions();
-    let edited_raw = image::load_from_memory(edited_bytes)
-        .context("could not decode edited image for edit_boxes")?
-        .to_rgba8();
-    let edited = if edited_raw.dimensions() == (width, height) {
-        edited_raw
-    } else {
-        image::imageops::resize(&edited_raw, width, height, FilterType::Lanczos3)
-    };
-
-    let max_dim = width.max(height) as f32;
-    let pad = (max_dim * 0.025).max(8.0);
-    let feather = (max_dim * 0.035).max(12.0);
-    let scale = f32::from(EDIT_BOX_SCALE);
-
-    struct PixelBounds {
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-    }
-
-    let pixel_boxes: Vec<PixelBounds> = boxes
-        .iter()
-        .map(|b| PixelBounds {
-            x0: (f32::from(b.xmin) / scale) * (width as f32) - pad,
-            y0: (f32::from(b.ymin) / scale) * (height as f32) - pad,
-            x1: (f32::from(b.xmax) / scale) * (width as f32) + pad,
-            y1: (f32::from(b.ymax) / scale) * (height as f32) + pad,
-        })
-        .collect();
-
-    let mut out = base;
-
-    for (x, y, base_px) in out.enumerate_pixels_mut() {
-        let fx = x as f32 + 0.5;
-        let fy = y as f32 + 0.5;
-        let mut alpha = 0.0_f32;
-
-        for region in &pixel_boxes {
-            let dx = (region.x0 - fx).max(0.0).max(fx - region.x1);
-            let dy = (region.y0 - fy).max(0.0).max(fy - region.y1);
-            let dist = dx.hypot(dy);
-
-            if dist <= 0.0 {
-                alpha = 1.0;
-                break;
-            }
-
-            if dist < feather {
-                let t = dist / feather;
-                let smooth = 1.0 - t * t * (3.0 - 2.0 * t);
-                alpha = alpha.max(smooth);
-            }
-        }
-
-        if alpha <= 0.0 {
-            continue;
-        }
-
-        let ed_px = edited.get_pixel(x, y);
-
-        if alpha >= 1.0 {
-            *base_px = *ed_px;
-            continue;
-        }
-
-        for ch in 0..4 {
-            let b = f32::from(base_px.0[ch]);
-            let e = f32::from(ed_px.0[ch]);
-            base_px.0[ch] = (b + (e - b) * alpha).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-
-    let chosen = output_format.unwrap_or(ImageOutputFormat::Png);
-    let mut encoded = Vec::new();
-    match chosen {
-        ImageOutputFormat::Png => {
-            out.write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
-                .context("could not encode stitched PNG")?;
-            Ok((encoded, "image/png"))
-        }
-        ImageOutputFormat::Jpeg => {
-            DynamicImage::ImageRgba8(out)
-                .to_rgb8()
-                .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Jpeg)
-                .context("could not encode stitched JPEG")?;
-            Ok((encoded, "image/jpeg"))
-        }
-        ImageOutputFormat::Webp => {
-            out.write_to(&mut Cursor::new(&mut encoded), ImageFormat::WebP)
-                .context("could not encode stitched WebP")?;
-            Ok((encoded, "image/webp"))
-        }
-    }
-}
 
 fn uses_native_edit(provider: &Provider) -> bool {
     matches!(provider, Provider::OpenAi | Provider::OpenRouter)
@@ -280,17 +167,8 @@ impl Tool for ImageEditTool {
                 ));
             }
 
-            if args.edit_boxes.len() > MAX_EDIT_BOXES {
-                return Ok(ToolResult::failure(
-                    ctx.tool_call_id,
-                    format!("At most {MAX_EDIT_BOXES} edit_boxes are allowed."),
-                ));
-            }
-
-            for (index, region) in args.edit_boxes.iter().enumerate() {
-                if let Err(reason) = region.validate(index) {
-                    return Ok(ToolResult::failure(ctx.tool_call_id, reason));
-                }
+            if let Err(reason) = validate_edit_boxes(&args.edit_boxes) {
+                return Ok(ToolResult::failure(ctx.tool_call_id, reason));
             }
         }
 
@@ -309,12 +187,21 @@ impl Tool for ImageEditTool {
             ));
         };
 
-        let need_base_bytes = !args.edit_boxes.is_empty();
-        let (images, base_bytes) = match resolve_image_list(
+        let native_edit = uses_native_edit(&model.provider);
+        #[cfg(not(feature = "image-edit"))]
+        if !native_edit && !args.edit_boxes.is_empty() {
+            return Ok(ToolResult::failure(
+                ctx.tool_call_id,
+                "edit_boxes pixel locking requires the `image-edit` cargo feature.",
+            ));
+        }
+
+        let need_fallback_bytes = !native_edit && !args.edit_boxes.is_empty();
+        let (images, fallback_base_bytes) = match resolve_image_list(
             &args.reference_images,
             ctx.working_dir.map(PathBuf::as_path),
             Some(&self.protected),
-            need_base_bytes,
+            need_fallback_bytes,
         )
         .await
         {
@@ -323,27 +210,26 @@ impl Tool for ImageEditTool {
         };
 
         let mask = match &args.mask {
-            Some(raw) => {
-                match resolve_image_input(
-                    raw,
-                    ctx.working_dir.map(PathBuf::as_path),
-                    Some(&self.protected),
-                    false,
-                    true,
-                )
-                .await
-                {
-                    Ok(resolved) => Some(resolved.url),
-                    Err(reason) => return Ok(ToolResult::failure(ctx.tool_call_id, reason)),
-                }
-            }
+            Some(raw) => match resolve_image_input(
+                raw,
+                ctx.working_dir.map(PathBuf::as_path),
+                Some(&self.protected),
+                false,
+                true,
+            )
+            .await
+            {
+                Ok(resolved) => Some(resolved.url),
+                Err(reason) => return Ok(ToolResult::failure(ctx.tool_call_id, reason)),
+            },
             None => None,
         };
 
         let edit_boxes = args.edit_boxes;
+        let locked_count = edit_boxes.len();
         let requested_format = args.output_format;
 
-        let mut stream = if uses_native_edit(&model.provider) {
+        let mut stream = if native_edit {
             provider.edit_image(ImageEditRequest {
                 model: model.capability_name().to_owned(),
                 prompt: args.prompt,
@@ -353,6 +239,7 @@ impl Tool for ImageEditTool {
                 quality: args.quality,
                 mask,
                 output_format: requested_format,
+                edit_boxes: edit_boxes.clone(),
             })
         } else {
             let image_config = ImageGenConfig {
@@ -400,7 +287,9 @@ impl Tool for ImageEditTool {
                     mut media_type,
                     mut data,
                 }) => {
-                    if let Some(base) = &base_bytes {
+                    #[cfg(feature = "image-edit")]
+                    if let Some(base) = &fallback_base_bytes {
+                        use anyhow::Context;
                         let base_copy = base.clone();
                         let boxes_copy = edit_boxes.clone();
                         let stitched = tokio::task::spawn_blocking(move || {
@@ -421,6 +310,14 @@ impl Tool for ImageEditTool {
                             }
                         }
                     }
+                    #[cfg(not(feature = "image-edit"))]
+                    let _ = (
+                        &fallback_base_bytes,
+                        &edit_boxes,
+                        requested_format,
+                        &mut media_type,
+                        &mut data,
+                    );
 
                     let ext = match media_type.as_str() {
                         "image/jpeg" => "jpg",
@@ -434,7 +331,7 @@ impl Tool for ImageEditTool {
                         size_kb,
                         media_type = %media_type,
                         orig_filename = %filename,
-                        locked_boxes = edit_boxes.len(),
+                        locked_boxes = locked_count,
                         "Image saved"
                     );
                     saved_files.push((output_path, size_kb));
@@ -469,8 +366,10 @@ impl Tool for ImageEditTool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "image-edit"))]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
     use image::{ImageBuffer, ImageFormat, Rgba};
 
@@ -501,56 +400,58 @@ mod tests {
         assert_eq!(decoded.get_pixel(100, 100).0, [240, 180, 60, 255]);
     }
 
-    struct FixedEditProvider {
-        output_png: Vec<u8>,
-    }
-
-    #[async_trait]
-    impl flashmind_types::LlmProvider for FixedEditProvider {
-        fn name(&self) -> &str {
-            "fixed"
-        }
-
-        fn provider(&self) -> Provider {
-            Provider::Custom("fal".into())
-        }
-
-        fn complete(&self, _req: CompletionRequest) -> flashmind_types::CompletionStream {
-            unreachable!("fal uses native edit_image")
-        }
-
-        fn edit_image(&self, req: ImageEditRequest) -> flashmind_types::CompletionStream {
-            assert_eq!(req.images.len(), 1);
-            assert!(req.images[0].starts_with("data:image/png;base64,"));
-            let data = self.output_png.clone();
-            Box::pin(futures_util::stream::iter([
-                Ok(StreamEvent::FileAttachment {
-                    filename: "edited.png".into(),
-                    media_type: "image/png".into(),
-                    data,
-                }),
-                Ok(StreamEvent::Finished(flashmind_types::FinishReason::Stop)),
-            ]))
-        }
-    }
-
+    #[cfg(feature = "http")]
     #[tokio::test]
-    async fn image_edit_executes_with_local_file_and_edit_boxes_and_blocks_protected_files() {
+    async fn image_edit_executes_natively_and_blocks_protected_files() {
+        use std::net::Ipv4Addr;
+
+        use base64::Engine;
+        use flashmind_llm::image_edit::{ImageEditBackend, ImageEditProvider};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let base_png = solid_png(200, 200, [15, 25, 35, 255]);
+        let edited_png = solid_png(200, 200, [220, 90, 40, 255]);
+
         let dir = tempfile::tempdir().unwrap();
         let base_path = dir.path().join("base.png");
         let secret_path = dir.path().join("private.png");
-        let base_png = solid_png(200, 200, [15, 25, 35, 255]);
-        let edited_png = solid_png(200, 200, [220, 90, 40, 255]);
         std::fs::write(&base_path, &base_png).unwrap();
         std::fs::write(&secret_path, &base_png).unwrap();
 
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let base_url =
+            url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&edited_png)
+        );
+        let serve = async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await.unwrap());
+            }
+            let reply = json!({"images": [{"url": data_uri}]}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        };
+
         let guard = Arc::new(ProtectedPaths::new(dir.path()).with_private([secret_path.clone()]));
+        let fal_provider = ImageEditProvider::new(
+            ImageEditBackend::Fal,
+            "example-key",
+            Some(base_url),
+            serde_json::Map::new(),
+        )
+        .unwrap();
         let providers: ProviderRegistry = Arc::new(
             [(
                 Provider::Custom("fal".into()),
-                Arc::new(FixedEditProvider {
-                    output_png: edited_png,
-                }) as Arc<dyn flashmind_types::LlmProvider>,
+                Arc::new(fal_provider) as Arc<dyn flashmind_types::LlmProvider>,
             )]
             .into(),
         );
@@ -562,17 +463,19 @@ mod tests {
         )
         .with_protected(guard.clone());
 
-        let result = crate::tests::execute_tool(
-            &tool,
-            "edit-1",
-            json!({
-                "prompt": "Paint the center square orange. Keep everything outside identical to image 1.",
-                "reference_images": [base_path],
-                "edit_boxes": [{"ymin": 400, "xmin": 400, "ymax": 600, "xmax": 600}],
-            }),
-        )
-        .await
-        .unwrap();
+        let (result, ()) = tokio::join!(
+            crate::tests::execute_tool(
+                &tool,
+                "edit-1",
+                json!({
+                    "prompt": "Paint center orange. Keep everything outside identical to image 1.",
+                    "reference_images": [base_path],
+                    "edit_boxes": [{"ymin": 400, "xmin": 400, "ymax": 600, "xmax": 600}],
+                }),
+            ),
+            serve
+        );
+        let result = result.unwrap();
         assert!(result.is_success(), "{}", result.output());
         assert_eq!(result.files().len(), 1);
         let saved = image::open(&result.files()[0]).unwrap().to_rgba8();

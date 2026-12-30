@@ -77,7 +77,7 @@ impl LlmProvider for CaptureProvider {
                 "model": request.model, "prompt": request.prompt, "size": request.resolution,
                 "aspect_ratio": request.aspect_ratio, "quality": request.quality,
                 "mask": request.mask, "output_format": request.output_format,
-                "reference_images": request.images,
+                "reference_images": request.images, "edit_boxes": request.edit_boxes,
             }),
         )
     }
@@ -221,19 +221,25 @@ async fn image_edit_forwards_every_declared_parameter_on_native_and_chat_paths()
         dir.path().into(),
         providers(&requests),
     );
+    let sample_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEEAQBf580OAAAAAElFTkSuQmCC";
     for provider in ["openai", "google", "fal", "openrouter", "venice", "ollama"] {
+        let boxes = if provider == "ollama" {
+            json!([])
+        } else {
+            json!([{"ymin": 100, "xmin": 200, "ymax": 700, "xmax": 800}])
+        };
         let args = json!({
             "model": format!("{provider}:selected"), "prompt": "Paint it blue",
             "size": "2K", "aspect_ratio": "16:9", "quality": "high",
             "mask": "https://example.com/mask.png", "output_format": "png",
-            "reference_images": ["https://example.com/reference.png"],
-            "edit_boxes": [],
+            "reference_images": [sample_uri],
+            "edit_boxes": boxes,
         });
         let expected_body = if provider == "ollama" {
             json!({
                 "model": "selected",
                 "prompt": "Paint it blue",
-                "reference_images": [{"type": "image_url", "url": "https://example.com/reference.png"}],
+                "reference_images": [{"type": "image_url", "url": sample_uri}],
                 "aspect_ratio": "16:9",
                 "size": "2K",
             })
@@ -246,7 +252,8 @@ async fn image_edit_forwards_every_declared_parameter_on_native_and_chat_paths()
                 "quality": "high",
                 "mask": "https://example.com/mask.png",
                 "output_format": "png",
-                "reference_images": ["https://example.com/reference.png"],
+                "reference_images": [sample_uri],
+                "edit_boxes": boxes,
             })
         };
         assert_contract(

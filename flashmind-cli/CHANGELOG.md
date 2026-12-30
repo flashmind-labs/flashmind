@@ -6,6 +6,9 @@
 
 - `flsh tools` lists the tools a session gets, MCP tools included.
 - `--tools` also works after a command, such as `flsh resume --tools read,exec`.
+- `flsh image edit --edit-box` locks untouched pixels outside `0..1000`
+  `ymin,xmin,ymax,xmax` regions on the first input image, and `image_edit` and
+  `generate_image` accept the full image options and local file paths.
 
 ### Changed
 

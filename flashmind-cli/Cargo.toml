@@ -17,8 +17,9 @@ name = "flsh"
 path = "src/main.rs"
 
 [features]
-default = ["acp", "openai-login", "clipboard", "mistral-realtime", "markdown", "http-compression", "http2", "request-compression", "self-update"]
+default = ["acp", "openai-login", "clipboard", "mistral-realtime", "markdown", "http-compression", "http2", "request-compression", "self-update", "image-edit"]
 full = ["default"]
+image-edit = ["flashmind-types/image-edit", "flashmind-llm/image-edit", "flashmind-tools/image-edit"]
 acp = ["dep:agent-client-protocol"]
 openai-login = ["dep:jsonwebtoken", "reqwest/form"]
 self-update = ["dep:self-replace"]

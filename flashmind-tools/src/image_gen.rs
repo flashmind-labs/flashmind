@@ -74,14 +74,20 @@ fn is_remote_or_data(value: &str) -> bool {
 }
 
 fn guess_image_mime(path: Option<&Path>, bytes: &[u8]) -> Result<&'static str, String> {
-    if let Ok(format) = image::guess_format(bytes) {
-        return match format {
-            image::ImageFormat::Png => Ok("image/png"),
-            image::ImageFormat::Jpeg => Ok("image/jpeg"),
-            image::ImageFormat::Gif => Ok("image/gif"),
-            image::ImageFormat::WebP => Ok("image/webp"),
-            _ => Err("Unsupported image format: expected PNG, JPEG, WebP or GIF.".to_owned()),
-        };
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok("image/png");
+    }
+
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return Ok("image/jpeg");
+    }
+
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Ok("image/gif");
+    }
+
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok("image/webp");
     }
 
     if let Some(path) = path {

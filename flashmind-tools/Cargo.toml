@@ -18,14 +18,15 @@ targets = []
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["subagent", "sqlite", "http", "http-compression", "http2"]
+default = ["subagent", "sqlite", "http", "http-compression", "http2", "image-edit"]
 full = [
     "mcp", "gmail", "google-calendar", "google-contacts", "outlook",
     "subagent", "caldav", "github", "slack",
     "redis", "postgres", "mysql", "clickhouse", "docker",
     "cloudflare", "messaging", "ssh", "kubernetes",
-    "composio", "plot", "sqlite", "lsp", "js", "http", "http-compression", "http2",
+    "composio", "plot", "sqlite", "lsp", "js", "http", "http-compression", "http2", "image-edit",
 ]
+image-edit = ["flashmind-types/image-edit", "flashmind-llm?/image-edit"]
 http = ["dep:flashmind-llm", "dep:reqwest", "dep:rustls", "dep:url"]
 http-compression = ["reqwest?/deflate", "reqwest?/gzip"]
 http2 = ["reqwest?/http2"]
@@ -75,7 +76,6 @@ regex = { workspace = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde"] }
 base64 = { workspace = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 glob = { workspace = true }
 similar = "3"
 grep-regex = "0.1"
@@ -110,6 +110,7 @@ boa_engine = { version = "0.22", default-features = false, features = ["fuzz"], 
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 rsa = "0.10"
 rust_decimal_macros = { workspace = true }
 tempfile = { workspace = true }

@@ -1274,13 +1274,16 @@ impl LlmProvider for OpenRouterProvider {
         stt_stream(req, request)
     }
 
-    fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
+    fn edit_image(&self, mut request: ImageEditRequest) -> CompletionStream {
         if request.mask.is_some() {
             return error_stream(anyhow::anyhow!(
                 "OpenRouter image editing does not support --mask"
             ));
         }
-        self.generate_image(ImageGenRequest {
+        let edit_boxes = std::mem::take(&mut request.edit_boxes);
+        let base_image = request.images.first().cloned();
+        let output_format = request.output_format;
+        let inner = self.generate_image(ImageGenRequest {
             model: request.model,
             prompt: request.prompt,
             size: request.resolution,
@@ -1289,8 +1292,15 @@ impl LlmProvider for OpenRouterProvider {
             style: None,
             n: None,
             input_references: request.images,
-            output_format: request.output_format,
-        })
+            output_format,
+        });
+        crate::image_edit::with_edit_boxes(
+            self.client.clone(),
+            base_image,
+            edit_boxes,
+            output_format,
+            inner,
+        )
     }
 
     fn generate_image(&self, request: flashmind_types::ImageGenRequest) -> CompletionStream {

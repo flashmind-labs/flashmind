@@ -531,29 +531,39 @@ impl LlmProvider for OpenAiProvider {
         stt_stream(self.authed_request(reqwest::Method::POST, url), request)
     }
 
-    fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
+    fn edit_image(&self, mut request: ImageEditRequest) -> CompletionStream {
         let profile = self.profile_for(&self.base_url);
-        if profile == OpenAiCompatProfile::OpenAi {
-            return crate::openai_compat::openai_edit::edit(
+        let edit_boxes = std::mem::take(&mut request.edit_boxes);
+        let base_image = request.images.first().cloned();
+        let output_format = request.output_format;
+        let inner = if profile == OpenAiCompatProfile::OpenAi {
+            crate::openai_compat::openai_edit::edit(
                 self.authed_request(reqwest::Method::POST, self.url("v1/images/edits")),
                 request,
                 self.extra_args.clone(),
-            );
-        }
-        if profile != OpenAiCompatProfile::Venice {
+            )
+        } else if profile != OpenAiCompatProfile::Venice {
             return error_stream(anyhow::anyhow!(
                 "This provider does not support image editing"
             ));
-        }
-        let path = if request.images.len() == 1 {
-            "v1/image/edit"
         } else {
-            "v1/image/multi-edit"
+            let path = if request.images.len() == 1 {
+                "v1/image/edit"
+            } else {
+                "v1/image/multi-edit"
+            };
+            crate::openai_compat::venice_edit::edit(
+                self.authed_request(reqwest::Method::POST, self.url(path)),
+                request,
+                self.extra_args.clone(),
+            )
         };
-        crate::openai_compat::venice_edit::edit(
-            self.authed_request(reqwest::Method::POST, self.url(path)),
-            request,
-            self.extra_args.clone(),
+        crate::image_edit::with_edit_boxes(
+            self.client.clone(),
+            base_image,
+            edit_boxes,
+            output_format,
+            inner,
         )
     }
 
@@ -1112,6 +1122,7 @@ mod tests {
             resolution: Some("1024x1024".into()),
             aspect_ratio: None,
             quality: Some("high".into()),
+            edit_boxes: Vec::new(),
         };
         let events: Vec<_> = provider.edit_image(request).collect().await;
         let sent = server.request().await;
@@ -1150,6 +1161,7 @@ mod tests {
                 resolution: Some("2K".into()),
                 aspect_ratio: Some("3:4".into()),
                 quality: None,
+                edit_boxes: Vec::new(),
             };
             let events: Vec<_> = provider.edit_image(request).collect().await;
             let sent = server.request().await;

@@ -851,7 +851,7 @@ impl ImageOutputFormat {
 }
 
 /// Parameters for generating an image via a generative model.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ImageGenRequest {
     /// Image generation model identifier.
     pub model: String,
@@ -949,8 +949,139 @@ impl std::str::FromStr for EditBox {
     }
 }
 
+/// Validates a slice of [`EditBox`] regions against [`MAX_EDIT_BOXES`] and `0..=1000` bounds.
+pub fn validate_edit_boxes(boxes: &[EditBox]) -> Result<(), String> {
+    if boxes.len() > MAX_EDIT_BOXES {
+        return Err(format!("At most {MAX_EDIT_BOXES} edit_boxes are allowed."));
+    }
+
+    for (index, region) in boxes.iter().enumerate() {
+        region.validate(index)?;
+    }
+
+    Ok(())
+}
+
+/// Composites `edited_bytes` onto `base_bytes` inside `boxes` (normalized `0..=1000`) with
+/// padding and smoothstep feathering, keeping untouched pixels outside `boxes` identical
+/// to `base_bytes`.
+#[cfg(feature = "image-edit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image-edit")))]
+pub fn stitch_edit_boxes(
+    base_bytes: &[u8],
+    edited_bytes: &[u8],
+    boxes: &[EditBox],
+    output_format: Option<ImageOutputFormat>,
+) -> anyhow::Result<(Vec<u8>, &'static str)> {
+    use std::io::Cursor;
+
+    use anyhow::Context;
+    use image::{DynamicImage, ImageFormat, imageops::FilterType};
+
+    validate_edit_boxes(boxes).map_err(anyhow::Error::msg)?;
+
+    let base = image::load_from_memory(base_bytes)
+        .context("could not decode base image for edit_boxes")?
+        .to_rgba8();
+    let (width, height) = base.dimensions();
+    let edited_raw = image::load_from_memory(edited_bytes)
+        .context("could not decode edited image for edit_boxes")?
+        .to_rgba8();
+    let edited = if edited_raw.dimensions() == (width, height) {
+        edited_raw
+    } else {
+        image::imageops::resize(&edited_raw, width, height, FilterType::Lanczos3)
+    };
+
+    let max_dim = width.max(height) as f32;
+    let pad = (max_dim * 0.025).max(8.0);
+    let feather = (max_dim * 0.035).max(12.0);
+    let scale = f32::from(EDIT_BOX_SCALE);
+
+    struct PixelBounds {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    }
+
+    let pixel_boxes: Vec<PixelBounds> = boxes
+        .iter()
+        .map(|b| PixelBounds {
+            x0: (f32::from(b.xmin) / scale) * (width as f32) - pad,
+            y0: (f32::from(b.ymin) / scale) * (height as f32) - pad,
+            x1: (f32::from(b.xmax) / scale) * (width as f32) + pad,
+            y1: (f32::from(b.ymax) / scale) * (height as f32) + pad,
+        })
+        .collect();
+
+    let mut out = base;
+
+    for (x, y, base_px) in out.enumerate_pixels_mut() {
+        let fx = x as f32 + 0.5;
+        let fy = y as f32 + 0.5;
+        let mut alpha = 0.0_f32;
+
+        for region in &pixel_boxes {
+            let dx = (region.x0 - fx).max(0.0).max(fx - region.x1);
+            let dy = (region.y0 - fy).max(0.0).max(fy - region.y1);
+            let dist = dx.hypot(dy);
+
+            if dist <= 0.0 {
+                alpha = 1.0;
+                break;
+            }
+
+            if dist < feather {
+                let t = dist / feather;
+                let smooth = 1.0 - t * t * (3.0 - 2.0 * t);
+                alpha = alpha.max(smooth);
+            }
+        }
+
+        if alpha <= 0.0 {
+            continue;
+        }
+
+        let ed_px = edited.get_pixel(x, y);
+
+        if alpha >= 1.0 {
+            *base_px = *ed_px;
+            continue;
+        }
+
+        for ch in 0..4 {
+            let b = f32::from(base_px.0[ch]);
+            let e = f32::from(ed_px.0[ch]);
+            base_px.0[ch] = (b + (e - b) * alpha).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    let chosen = output_format.unwrap_or(ImageOutputFormat::Png);
+    let mut encoded = Vec::new();
+    match chosen {
+        ImageOutputFormat::Png => {
+            out.write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
+                .context("could not encode stitched PNG")?;
+            Ok((encoded, "image/png"))
+        }
+        ImageOutputFormat::Jpeg => {
+            DynamicImage::ImageRgba8(out)
+                .to_rgb8()
+                .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Jpeg)
+                .context("could not encode stitched JPEG")?;
+            Ok((encoded, "image/jpeg"))
+        }
+        ImageOutputFormat::Webp => {
+            out.write_to(&mut Cursor::new(&mut encoded), ImageFormat::WebP)
+                .context("could not encode stitched WebP")?;
+            Ok((encoded, "image/webp"))
+        }
+    }
+}
+
 /// Parameters for editing one or more images.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ImageEditRequest {
     /// Provider model identifier.
     pub model: String,
@@ -968,6 +1099,9 @@ pub struct ImageEditRequest {
     pub mask: Option<String>,
     /// Requested output format, if supported by the provider.
     pub output_format: Option<ImageOutputFormat>,
+    /// Optional normalized `0..=1000` rectangles on `images[0]` whose interiors may change while
+    /// untouched pixels outside feathered bounds stay locked to `images[0]`.
+    pub edit_boxes: Vec<EditBox>,
 }
 
 /// Parameters for generating a video from text prompts or image frames.
@@ -1470,5 +1604,34 @@ mod tests {
             serde_json::from_str::<ImageOutputFormat>(r#""webp""#).unwrap(),
             ImageOutputFormat::Webp
         );
+    }
+
+    #[cfg(feature = "image-edit")]
+    #[test]
+    fn stitch_edit_boxes_locks_outside_pixels_and_applies_inside_pixels() {
+        use std::io::Cursor;
+
+        let make_png = |rgba: [u8; 4]| {
+            let img = image::ImageBuffer::from_pixel(200, 200, image::Rgba(rgba));
+            let mut out = Vec::new();
+            img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
+        let base = make_png([10, 20, 30, 255]);
+        let edited = make_png([240, 180, 60, 255]);
+        let boxes = [EditBox {
+            ymin: 400,
+            xmin: 400,
+            ymax: 600,
+            xmax: 600,
+        }];
+        let (stitched, mime) =
+            stitch_edit_boxes(&base, &edited, &boxes, Some(ImageOutputFormat::Png)).unwrap();
+        assert_eq!(mime, "image/png");
+        let decoded = image::load_from_memory(&stitched).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(5, 5).0, [10, 20, 30, 255]);
+        assert_eq!(decoded.get_pixel(195, 195).0, [10, 20, 30, 255]);
+        assert_eq!(decoded.get_pixel(100, 100).0, [240, 180, 60, 255]);
     }
 }

@@ -5,9 +5,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
+#[cfg(feature = "image-edit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image-edit")))]
+pub use flashmind_types::stitch_edit_boxes;
 use flashmind_types::{
-    CompletionRequest, CompletionStream, FinishReason, ImageEditRequest, ImageGenRequest,
-    LlmProvider, ModelCategory, ModelInfo, Provider, StreamEvent, VideoGenRequest,
+    CompletionRequest, CompletionStream, EditBox, FinishReason, ImageEditRequest, ImageGenRequest,
+    ImageOutputFormat, LlmProvider, ModelCategory, ModelInfo, Provider, StreamEvent,
+    VideoGenRequest, validate_edit_boxes,
 };
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -131,6 +135,67 @@ fn failed(error: anyhow::Error) -> CompletionStream {
     Box::pin(futures_util::stream::once(async { Err(error) }))
 }
 
+/// Validates `edit_boxes` before polling `inner`, and when `edit_boxes` is non-empty,
+/// loads `base_image` and composites every yielded image onto `base_image`.
+pub(crate) fn with_edit_boxes(
+    client: Client,
+    base_image: Option<String>,
+    edit_boxes: Vec<EditBox>,
+    output_format: Option<ImageOutputFormat>,
+    inner: CompletionStream,
+) -> CompletionStream {
+    if edit_boxes.is_empty() {
+        return inner;
+    }
+
+    if let Err(reason) = validate_edit_boxes(&edit_boxes) {
+        return failed(anyhow::Error::msg(reason));
+    }
+
+    let Some(base_url) = base_image else {
+        return failed(anyhow::anyhow!(
+            "edit_boxes requires at least one input image"
+        ));
+    };
+
+    #[cfg(not(feature = "image-edit"))]
+    {
+        let _ = (client, base_url, output_format, inner);
+        failed(anyhow::anyhow!(
+            "edit_boxes pixel locking requires the `image-edit` cargo feature"
+        ))
+    }
+
+    #[cfg(feature = "image-edit")]
+    {
+        Box::pin(async_stream::try_stream! {
+            let base = crate::media_download::fetch(&client, &base_url)
+                .await
+                .context("cannot load base image for edit_boxes")?;
+            let mut inner = inner;
+            while let Some(event) = inner.next().await {
+                match event? {
+                    StreamEvent::FileAttachment { filename, data, .. } => {
+                        let base_copy = base.data.clone();
+                        let boxes_copy = edit_boxes.clone();
+                        let (stitched, mime) = tokio::task::spawn_blocking(move || {
+                            stitch_edit_boxes(&base_copy, &data, &boxes_copy, output_format)
+                        })
+                        .await
+                        .context("edit_boxes stitch task failed")??;
+                        yield StreamEvent::FileAttachment {
+                            filename,
+                            media_type: mime.to_owned(),
+                            data: stitched,
+                        };
+                    }
+                    other => yield other,
+                }
+            }
+        })
+    }
+}
+
 #[async_trait]
 impl LlmProvider for ImageEditProvider {
     fn name(&self) -> &str {
@@ -189,13 +254,17 @@ impl LlmProvider for ImageEditProvider {
             },
         }
     }
-    fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
+    fn edit_image(&self, mut request: ImageEditRequest) -> CompletionStream {
+        let edit_boxes = std::mem::take(&mut request.edit_boxes);
+        let base_image = request.images.first().cloned();
+        let output_format = request.output_format;
         let backend = self.backend;
         let key = self.key.clone();
         let base_url = self.base_url.clone();
         let client = self.client.clone();
+        let stitch_client = client.clone();
         let extra = self.extra.clone();
-        Box::pin(async_stream::try_stream! {
+        let inner: CompletionStream = Box::pin(async_stream::try_stream! {
             ensure_images(&request)?;
             let image = match backend {
                 ImageEditBackend::Google => google(&client, &base_url, &key, request, extra).await?,
@@ -203,7 +272,8 @@ impl LlmProvider for ImageEditProvider {
             };
             yield StreamEvent::FileAttachment { filename: String::new(), media_type: image.media_type, data: image.data };
             yield StreamEvent::Finished(FinishReason::Stop);
-        })
+        });
+        with_edit_boxes(stitch_client, base_image, edit_boxes, output_format, inner)
     }
 }
 
@@ -262,6 +332,7 @@ fn google_generation(request: ImageGenRequest) -> Result<ImageEditRequest> {
         quality: request.quality,
         mask: None,
         output_format: request.output_format,
+        edit_boxes: Vec::new(),
     })
 }
 
@@ -369,11 +440,11 @@ async fn fal(
     )?;
     ensure!(
         request.mask.is_none(),
-        "fal FLUX.2 image editing does not support --mask"
+        "fal image editing does not support --mask"
     );
     ensure!(
         request.images.len() <= 4,
-        "fal FLUX.2 edit supports at most 4 images"
+        "fal image editing supports at most 4 images"
     );
     ensure!(
         request.aspect_ratio.is_none() && request.quality.is_none() && request.resolution.is_none(),
@@ -429,6 +500,7 @@ mod tests {
                 resolution: matches!(backend, ImageEditBackend::Google).then(|| "2K".into()),
                 aspect_ratio: matches!(backend, ImageEditBackend::Google).then(|| "16:9".into()),
                 quality: None,
+                edit_boxes: Vec::new(),
             };
             let serve = async {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -591,5 +663,62 @@ mod tests {
                 .headers
                 .starts_with("get /v1beta/models?pagesize=1000 ")
         );
+    }
+
+    #[cfg(feature = "image-edit")]
+    #[tokio::test]
+    async fn native_edit_image_locks_pixels_outside_edit_boxes() {
+        use std::io::Cursor;
+
+        let make_png = |rgba: [u8; 4]| {
+            let buf = image::ImageBuffer::from_pixel(160, 160, image::Rgba(rgba));
+            let mut bytes = Vec::new();
+            buf.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .unwrap();
+            format!("data:image/png;base64,{}", STANDARD.encode(bytes))
+        };
+
+        let base_uri = make_png([12, 24, 36, 255]);
+        let edited_uri = make_png([230, 120, 40, 255]);
+        let reply = json!({"images": [{"url": edited_uri}]});
+
+        let (events, requests) = crate::test_server::run(
+            move |base_url| {
+                let provider = ImageEditProvider::new(
+                    ImageEditBackend::Fal,
+                    "example-key",
+                    Some(base_url),
+                    Map::new(),
+                )
+                .unwrap();
+                provider.edit_image(ImageEditRequest {
+                    model: "alibaba/qwen-image-3.5/edit".into(),
+                    prompt: "Change center square".into(),
+                    images: vec![base_uri.clone()],
+                    edit_boxes: vec![EditBox {
+                        ymin: 400,
+                        xmin: 400,
+                        ymax: 600,
+                        xmax: 600,
+                    }],
+                    ..Default::default()
+                })
+            },
+            vec![(200, reply.to_string())],
+        )
+        .await;
+
+        assert!(
+            requests[0]
+                .headers
+                .starts_with("post /alibaba/qwen-image-3.5/edit ")
+        );
+        let files = crate::test_server::files(&events);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "image/png");
+        let stitched = image::load_from_memory(files[0].1).unwrap().to_rgba8();
+        assert_eq!(stitched.get_pixel(4, 4).0, [12, 24, 36, 255]);
+        assert_eq!(stitched.get_pixel(155, 155).0, [12, 24, 36, 255]);
+        assert_eq!(stitched.get_pixel(80, 80).0, [230, 120, 40, 255]);
     }
 }

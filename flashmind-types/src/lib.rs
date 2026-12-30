@@ -47,6 +47,8 @@
 //! }
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 pub mod credits;
 pub mod error;
 pub mod event;
@@ -67,13 +69,16 @@ pub use event::{
     AgentEvent, AgentInput, CompactionReason, Source, TurnResult, TurnStatus, TurnUsage,
 };
 pub use interaction_mode::InteractionMode;
+#[cfg(feature = "image-edit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image-edit")))]
+pub use llm::stitch_edit_boxes;
 pub use llm::{
     AudioFormat, AudioInputFormat, AudioOutputConfig, CompletionRequest, CompletionResponse,
     CompletionStream, EDIT_BOX_SCALE, EditBox, FinishReason, FrameImage, ImageEditRequest,
     ImageGenConfig, ImageGenRequest, ImageOutputFormat, LlmProvider, LongPromptPricing,
     MAX_EDIT_BOXES, Modality, ModelCapabilities, ModelCategory, ModelInfo, ModelPricing,
     NativeCompaction, ProviderRegistry, StreamEvent, SttRequest, TokenUsage, ToolDefinition,
-    TtsRequest, VideoGenRequest, Voice, mime_from_extension,
+    TtsRequest, VideoGenRequest, Voice, mime_from_extension, validate_edit_boxes,
 };
 pub use message::{ContentPart, Message, Role, ToolCall, ToolResult};
 pub use model::{

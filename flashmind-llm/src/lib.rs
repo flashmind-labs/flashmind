@@ -45,6 +45,8 @@
 //! - [`oss_capabilities`]: capability detection for open-source models
 //! - [`http`]: retries, rate limiting, and HTTP client configuration
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 pub mod anthropic;
 pub mod decisions;
 mod deferred;
@@ -99,6 +101,9 @@ pub use flashmind_types::llm::{
 
 pub use anthropic::AnthropicProvider;
 pub use elevenlabs::ElevenLabsProvider;
+#[cfg(feature = "image-edit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "image-edit")))]
+pub use flashmind_types::stitch_edit_boxes;
 pub use mistral::MistralProvider;
 pub use ollama::OllamaProvider;
 pub use openai::{OpenAiProvider, OpenAiProviderBuilder, RoutingTable};
