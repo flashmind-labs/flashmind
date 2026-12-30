@@ -1608,7 +1608,7 @@ fn parse_resolution_tier(raw: &str) -> Option<u32> {
         if factor <= Decimal::ZERO {
             return None;
         }
-        let pixels = (factor * Decimal::from(1024_u32)).round();
+        let pixels = factor.checked_mul(Decimal::from(1024_u32))?.round();
         return u32::try_from(pixels).ok().filter(|&side| side > 0);
     }
     let digits = trimmed
@@ -1650,108 +1650,101 @@ fn reported_context_tile_tiers(params: &BTreeMap<String, serde_json::Value>) -> 
 }
 
 fn fallback_context_tile_tiers(provider: &Provider, model: &str) -> &'static [u32] {
-    let model = model.trim().to_ascii_lowercase();
-    let slug = match provider {
-        Provider::OpenRouter => "openrouter",
-        Provider::OpenAi => "openai",
-        Provider::Ollama => "ollama",
-        Provider::Anthropic => "anthropic",
-        Provider::Mistral => "mistral",
-        Provider::Connect => "connect",
-        Provider::Custom(custom) => custom.trim(),
-    };
+    const GENERIC: &[u32] = &[512, 1024, 2048, 4096];
+    let model = model.trim();
 
-    if slug.eq_ignore_ascii_case("kling")
-        || model.starts_with("kling-")
-        || model.starts_with("kling_")
-        || model.contains("/kling-")
-    {
-        return &[2048, 4096, 8192];
+    match provider {
+        Provider::OpenRouter => match model {
+            "qwen/qwen-image-3"
+            | "qwen/qwen-image-3-pro"
+            | "qwen/qwen-image-2.1-pro"
+            | "qwen/qwen-image-2.1-turbo"
+            | "x-ai/grok-imagine-image-2.0" => &[1024, 2048],
+            "google/gemini-nano-banana-3"
+            | "google/gemini-nano-banana-2.1"
+            | "google/gemini-3-pro-image"
+            | "minimax/minimax-h3-image"
+            | "minimax/minimax-h3-image-highspeed" => &[1024, 2048, 4096],
+            "google/gemini-3.1-flash-image" => &[512, 1024, 2048, 4096],
+            "google/gemini-3.1-flash-lite-image"
+            | "google/gemini-2.5-flash-image"
+            | "openai/gpt-5.4-image-2" => &[1024],
+            "black-forest-labs/flux-3-1-image" => &[1024, 1536, 2048, 2560, 3584, 4096],
+            "black-forest-labs/flux-3-image" | "black-forest-labs/flux-3-image-klein" => {
+                &[768, 1024, 1536, 2048, 4096]
+            }
+            "black-forest-labs/flux.2-pro"
+            | "black-forest-labs/flux.2-max"
+            | "black-forest-labs/flux.2-flex"
+            | "black-forest-labs/flux.2-klein-4b" => &[1024, 2048],
+            _ if model.starts_with("openai/gpt-image-") => &[1024],
+            _ => GENERIC,
+        },
+        Provider::OpenAi => match model {
+            "gpt-5.4-image-2" => &[1024],
+            _ if model.starts_with("gpt-image-") => &[1024],
+            _ => GENERIC,
+        },
+        Provider::Custom(slug) => match slug.as_str() {
+            "openrouter" => fallback_context_tile_tiers(&Provider::OpenRouter, model),
+            "openai" => fallback_context_tile_tiers(&Provider::OpenAi, model),
+            "google" => match model {
+                "gemini-nano-banana-3" | "gemini-nano-banana-2.1" | "gemini-3-pro-image" => {
+                    &[1024, 2048, 4096]
+                }
+                "gemini-3.1-flash-image" => &[512, 1024, 2048, 4096],
+                "gemini-3.1-flash-lite-image" | "gemini-2.5-flash-image" => &[1024],
+                _ => GENERIC,
+            },
+            "kling" => match model {
+                "kling-4.0" => &[2048, 4096, 8192],
+                _ => GENERIC,
+            },
+            "alibaba" => match model {
+                "qwen-image-3.5"
+                | "qwen-image-3.0"
+                | "qwen-image-3.0-pro"
+                | "qwen-image-2.1-pro"
+                | "qwen-image-2.1-turbo"
+                | "qwen-image-2.0-pro"
+                | "wan2.7-image" => &[1024, 2048],
+                "wan2.7-image-pro" => &[1024, 2048, 4096],
+                _ => GENERIC,
+            },
+            "xai" => match model {
+                "grok-imagine-image" | "grok-imagine-image-2.0" => &[1024, 1536, 2048],
+                _ => GENERIC,
+            },
+            "bfl" => match model {
+                "flux-3.1-image" => &[1024, 2048, 4096],
+                "flux-3-image" | "flux-3-image-klein" => &[768, 1024, 1536, 2048, 4096],
+                "flux-2-pro" | "flux-2-max" | "flux-2-flex" | "flux-2-klein-4b"
+                | "flux-2-klein-9b" | "flux-kontext-pro" | "flux-kontext-max" => &[1024, 2048],
+                _ => GENERIC,
+            },
+            "fal" => match model {
+                "alibaba/qwen-image-3.5/edit" | "fal-ai/flux-2" | "fal-ai/flux-2/edit" => {
+                    &[1024, 2048]
+                }
+                _ => GENERIC,
+            },
+            "venice" => match model {
+                "qwen-image-3-5-edit" => &[1024, 2048],
+                "flux-3-1-image-fast" | "flux-3-1-image-fast-edit" => &[1024, 2048, 4096],
+                _ => GENERIC,
+            },
+            "minimax" | "minimax-token-plan" => match model {
+                "MiniMax-H3-Image" | "MiniMax-H3-Image-Highspeed" => &[1024, 2048, 4096],
+                _ => GENERIC,
+            },
+            "runway" => match model {
+                "gen4_image" | "gen4_image_turbo" => &[1024, 2048, 4096],
+                _ => GENERIC,
+            },
+            _ => GENERIC,
+        },
+        _ => GENERIC,
     }
-
-    if slug.eq_ignore_ascii_case("xai") {
-        return &[1024, 1536, 2048];
-    }
-
-    if model.contains("dall-e-2") {
-        return &[256, 512, 1024];
-    }
-    if slug.eq_ignore_ascii_case("openai")
-        || model.contains("gpt-image")
-        || model.contains("gpt_image")
-        || model.contains("gpt-5.4-image")
-        || model.contains("dall-e-3")
-    {
-        return &[1024];
-    }
-
-    if model.contains("qwen-image") {
-        return &[1024, 2048];
-    }
-    if model.contains("wan2.7-image-pro") {
-        return &[1024, 2048, 4096];
-    }
-    if slug.eq_ignore_ascii_case("alibaba") || model.contains("wan2.7-image") {
-        return &[1024, 2048];
-    }
-
-    if model.contains("gemini-3.1-flash-lite")
-        || model.contains("gemini_image3.1_flash_lite")
-        || model.contains("gemini-2.5-flash")
-        || model.contains("gemini_2.5_flash")
-    {
-        return &[1024];
-    }
-    if model.contains("gemini-3.1-flash") || model.contains("gemini_image3.1_flash") {
-        return &[512, 1024, 2048, 4096];
-    }
-    if slug.eq_ignore_ascii_case("google")
-        || slug.eq_ignore_ascii_case("gemini")
-        || model.contains("nano-banana")
-        || model.contains("nano_banana")
-        || model.contains("gemini-")
-        || model.contains("gemini_")
-    {
-        return &[1024, 2048, 4096];
-    }
-
-    if model.contains("flux-3.1-image") || model.contains("flux-3-1-image") {
-        return &[1024, 2048, 4096];
-    }
-    if model.contains("flux-3-image") {
-        return &[768, 1024, 1536, 2048, 4096];
-    }
-    if slug.eq_ignore_ascii_case("bfl") || model.contains("flux") {
-        return &[1024, 2048];
-    }
-
-    if model.contains("grok-imagine") || model.contains("grok_imagine") {
-        return &[1024, 2048];
-    }
-
-    if slug.eq_ignore_ascii_case("minimax")
-        || slug.eq_ignore_ascii_case("minimax-token-plan")
-        || model.contains("minimax-h3-image")
-        || model.contains("minimax_h3_image")
-    {
-        return &[1024, 2048, 4096];
-    }
-
-    if model.contains("seedream-5-0-lite") || model.contains("seedream5_lite") {
-        return &[2048, 4096];
-    }
-    if model.contains("seedream-4") {
-        return &[1024, 2048, 4096];
-    }
-    if model.contains("seedream") {
-        return &[1024, 1536, 2048];
-    }
-
-    if slug.eq_ignore_ascii_case("runway") || model.starts_with("gen4_image") {
-        return &[1024, 2048, 4096];
-    }
-
-    &[512, 1024, 2048, 4096]
 }
 
 #[cfg(test)]
@@ -2116,7 +2109,19 @@ mod tests {
         let all_tiers = param_map(serde_json::json!({
             "resolution": {
                 "type": "enum",
-                "values": ["512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"]
+                "values": [
+                    "512",
+                    "768",
+                    "1K",
+                    "1.5K",
+                    "2K",
+                    "2.5K",
+                    "3.5K",
+                    "4K",
+                    "8K",
+                    "9999999999K",
+                    "79228162514264337593543950335K"
+                ]
             },
             "size": { "type": "boolean" }
         }));
