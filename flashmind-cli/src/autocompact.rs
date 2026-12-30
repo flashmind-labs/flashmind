@@ -114,12 +114,7 @@ impl AutoCompactCommand {
                 let settings = config.global_auto_compact();
                 doc.remove("auto_compact");
                 doc.remove("auto_compact_tokens");
-                doc["autocompact"]["enable"] = value(settings.enabled);
-                if let Some(tokens) = settings.tokens {
-                    doc["autocompact"]["tokens"] = value(i64::from(tokens));
-                } else if let Some(table) = doc["autocompact"].as_table_like_mut() {
-                    table.remove("tokens");
-                }
+                write_rule(&mut doc["autocompact"], "enable", settings);
                 if let Some((key, item)) = doc.as_table_mut().get_key_value_mut("autocompact") {
                     expand_tables(key, item);
                 }
@@ -128,12 +123,7 @@ impl AutoCompactCommand {
                 let key = model.to_string();
                 if let Some(settings) = config.auto_compact_models.get(model) {
                     let rule = &mut doc["auto_compact_models"][&key];
-                    rule["enabled"] = value(settings.enabled);
-                    if let Some(tokens) = settings.tokens {
-                        rule["tokens"] = value(i64::from(tokens));
-                    } else if let Some(table) = rule.as_table_like_mut() {
-                        table.remove("tokens");
-                    }
+                    write_rule(rule, "enabled", *settings);
                 } else if let Some(table) = doc
                     .get_mut("auto_compact_models")
                     .and_then(Item::as_table_like_mut)
@@ -179,6 +169,21 @@ impl AutoCompactCommand {
             "model default".to_string()
         };
         format!("  Auto-compact ({scope}): {rule}")
+    }
+}
+
+/// Put `settings` in `rule`. The file may spell the switch `enable` or
+/// `enabled`, and one table with both does not load: `switch` is for a new one.
+fn write_rule(rule: &mut Item, switch: &str, settings: AutoCompactSettings) {
+    let switch = ["enable", "enabled"]
+        .into_iter()
+        .find(|name| rule.get(name).is_some())
+        .unwrap_or(switch);
+    rule[switch] = value(settings.enabled);
+    if let Some(tokens) = settings.tokens {
+        rule["tokens"] = value(i64::from(tokens));
+    } else if let Some(table) = rule.as_table_like_mut() {
+        table.remove("tokens");
     }
 }
 
@@ -293,6 +298,24 @@ mod tests {
         assert!(doc.get("auto_compact_tokens").is_none());
         assert_eq!(doc["autocompact"]["enable"].as_bool(), Some(true));
         assert_eq!(doc["autocompact"]["tokens"].as_integer(), Some(300000));
+    }
+
+    #[test]
+    fn a_change_keeps_the_spelling_of_the_file() {
+        let model = "ollama:example".parse().unwrap();
+        for spelling in ["enable", "enabled"] {
+            let mut doc: DocumentMut = format!(
+                "[autocompact]\n{spelling} = true\n\n\
+                 [auto_compact_models.\"ollama:example\"]\n{spelling} = true\n"
+            )
+            .parse()
+            .unwrap();
+            let mut config: Config = toml::from_str(&doc.to_string()).unwrap();
+            change(&mut config, &mut doc, &model, "global 80k");
+            change(&mut config, &mut doc, &model, "model off");
+            assert_eq!(config.global_auto_compact().tokens, Some(80_000));
+            assert!(!config.auto_compact_for(&model).enabled);
+        }
     }
 
     #[test]
