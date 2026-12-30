@@ -14,15 +14,13 @@ Append-mode rendering (preserves scrollback) using ratatui for styling and cross
 ## Usage
 
 ```rust
-use flashmind_tui::{Repl, ReplConfig, Tui};
+use flashmind_tui::{Repl, ReplConfig, ReplEvent};
 
-let tui = Tui::new()?;
-let mut repl = Repl::new(ReplConfig::default(), tui);
+let mut repl = Repl::new(ReplConfig::default());
 
-loop {
-    let input = repl.read_input().await?;
+while let ReplEvent::UserInput(text, _images) = repl.read_input()? {
     // ... start agent stream ...
-    repl.stream_events(&cancel, stream).await?;
+    repl.stream_events(&cancel, Box::pin(stream)).await?;
 }
 ```
 
