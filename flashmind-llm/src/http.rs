@@ -38,7 +38,11 @@ pub fn tls_config() -> rustls::ClientConfig {
     .with_root_certificates(root_store)
     .with_no_client_auth();
     config.enable_early_data = true;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![
+        #[cfg(feature = "http2")]
+        b"h2".to_vec(),
+        b"http/1.1".to_vec(),
+    ];
     config
 }
 
@@ -623,6 +627,16 @@ mod tests {
     use url::Url;
 
     use super::*;
+
+    #[test]
+    fn tls_only_offers_protocols_the_client_can_use() {
+        let protocols = tls_config().alpn_protocols;
+        assert!(protocols.iter().any(|p| p == b"http/1.1"));
+        assert_eq!(
+            protocols.iter().any(|p| p == b"h2"),
+            cfg!(feature = "http2")
+        );
+    }
 
     #[test]
     fn extra_arguments_preserve_types_and_reject_conflicts() {

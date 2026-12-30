@@ -1797,9 +1797,14 @@ mod cli_tests {
         .unwrap();
         assert!(session_title::TitleWriter::new(&title_cli, &config).is_err());
 
-        let ok = start_session(&oneshot, &config, &standard_model, dir.path(), true)
+        let vision_config = Config {
+            vision_model: Some(coding_model.to_string()),
+            ..config
+        };
+        let error = start_session(&oneshot, &vision_config, &standard_model, dir.path(), true)
             .await
-            .unwrap();
-        ok.tool_sync.shutdown().await;
+            .err()
+            .expect("one-shot vision requests must reject the coding plan");
+        assert!(error.to_string().contains("interactive coding"));
     }
 }
