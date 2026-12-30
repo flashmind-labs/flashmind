@@ -170,7 +170,6 @@ impl ModelEntry {
                         .max_input_images
                         .or(spec.capabilities.max_input_images),
                     parameters: spec.constraints.parameters.clone(),
-                    ..Default::default()
                 })
                 .unwrap_or_default(),
             id: self.id,

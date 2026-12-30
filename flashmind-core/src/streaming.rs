@@ -155,7 +155,6 @@ pub fn stream_llm_response<'a>(
                 Some(Ok(StreamEvent::FileAttachment { filename, media_type, data })) => {
                     yield Outcome::Item(AgentEvent::Attachment { filename, media_type, data });
                 }
-                Some(Ok(StreamEvent::ImageEditDetails(_))) => {}
                 Some(Ok(StreamEvent::Usage(usage))) => {
                     prompt_tokens = usage.prompt_tokens;
                     completion_tokens = usage.completion_tokens;

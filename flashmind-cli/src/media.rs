@@ -552,7 +552,6 @@ pub(crate) async fn image_edit(
         mask: args.mask.as_deref().map(image_url).transpose()?,
         output_format: args.format,
         edit_boxes: args.edit_boxes,
-        ..Default::default()
     };
     let mut saver = Saver::new(args.output, "image");
     drain(provider.edit_image(request), &mut saver, false).await?;

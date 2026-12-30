@@ -690,7 +690,6 @@ mod tests {
                 quality: None,
                 mask: None,
                 output_format: None,
-                ..Default::default()
             }),
             provider.generate_video(VideoGenRequest {
                 model: video_model.into(),
@@ -1047,7 +1046,6 @@ mod tests {
                 quality: None,
                 mask: None,
                 output_format: None,
-                ..Default::default()
             })
             .collect()
             .await;
@@ -1067,7 +1065,6 @@ mod tests {
                 quality: None,
                 mask: None,
                 output_format: None,
-                ..Default::default()
             })
             .collect()
             .await;
@@ -1107,7 +1104,6 @@ mod tests {
                 quality: None,
                 mask: Some("https://example.com/mask.png".into()),
                 output_format: None,
-                ..Default::default()
             })
             .collect()
             .await;

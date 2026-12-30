@@ -13,8 +13,6 @@ pub(crate) fn edit(
     Box::pin(async_stream::try_stream! {
         if request.images.is_empty() { Err(anyhow::anyhow!("at least one input image is required"))?; }
         if request.mask.is_some() { Err(anyhow::anyhow!("Venice image editing does not support masks"))?; }
-        if request.markup.is_some() { Err(anyhow::anyhow!("Venice image editing does not support markup overlays"))?; }
-        if !request.image_edit_details.is_empty() { Err(anyhow::anyhow!("Venice image editing does not support image_edit_details"))?; }
         for key in ["model", "modelId", "prompt", "image", "images", "resolution", "aspect_ratio", "quality", "output_format"] {
             if extra.contains_key(key) { Err(anyhow::anyhow!("{key} is controlled by the image edit command"))?; }
         }

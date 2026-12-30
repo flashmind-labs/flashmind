@@ -924,6 +924,7 @@ impl LlmProvider for OpenAiProvider {
             self.rate_limiter.clone(),
             request.output_format,
             false,
+            None,
         ))
     }
 
@@ -1376,7 +1377,6 @@ mod tests {
             aspect_ratio: None,
             quality: Some("high".into()),
             edit_boxes: Vec::new(),
-            ..Default::default()
         };
         let events: Vec<_> = provider.edit_image(request).collect().await;
         let sent = server.request().await;
@@ -1416,7 +1416,6 @@ mod tests {
                 aspect_ratio: Some("3:4".into()),
                 quality: None,
                 edit_boxes: Vec::new(),
-                ..Default::default()
             };
             let events: Vec<_> = provider.edit_image(request).collect().await;
             let sent = server.request().await;

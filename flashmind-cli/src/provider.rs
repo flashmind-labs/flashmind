@@ -779,7 +779,6 @@ mod tests {
             quality: Some("fast".into()),
             mask: None,
             output_format: None,
-            ..Default::default()
         };
         let client_work = async {
             let gen_events: Vec<_> = provider.generate_image(generation).collect().await;

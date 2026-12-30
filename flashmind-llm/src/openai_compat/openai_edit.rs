@@ -23,8 +23,6 @@ pub(crate) fn edit(
 ) -> CompletionStream {
     Box::pin(async_stream::try_stream! {
         if request.images.is_empty() || request.images.len() > 16 { Err(anyhow::anyhow!("OpenAI image edits require 1 to 16 images"))?; }
-        if request.markup.is_some() { Err(anyhow::anyhow!("OpenAI direct image edits use transparent PNG `mask` rather than `markup`"))?; }
-        if !request.image_edit_details.is_empty() { Err(anyhow::anyhow!("OpenAI direct image edits do not accept `image_edit_details`"))?; }
         if request.aspect_ratio.is_some() { Err(anyhow::anyhow!("OpenAI image edits use --size WIDTHxHEIGHT instead of --aspect-ratio"))?; }
         for key in ["model", "prompt", "images", "image", "mask", "size", "quality", "output_format", "stream"] {
             if extra.contains_key(key) { Err(anyhow::anyhow!("{key} is controlled by the image edit command"))?; }

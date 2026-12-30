@@ -485,6 +485,7 @@ pub(crate) fn image_stream(
     limiter: Option<Arc<Ratelimiter>>,
     format: Option<ImageOutputFormat>,
     reported_type: bool,
+    on_details: Option<flashmind_types::ImageEditReceiver>,
 ) -> impl Stream<Item = anyhow::Result<StreamEvent>> {
     #[derive(Deserialize)]
     struct ImageResponse {
@@ -553,8 +554,8 @@ pub(crate) fn image_stream(
             if let Some(prompt) = &img.revised_prompt {
                 yield StreamEvent::ContentDelta(format!("Revised prompt: {prompt}\n"));
             }
-            if !img.image_edit_details.is_empty() {
-                yield StreamEvent::ImageEditDetails(img.image_edit_details);
+            if let Some(receive) = &on_details && !img.image_edit_details.is_empty() {
+                receive(img.image_edit_details);
             }
             let data = base64::engine::general_purpose::STANDARD
                 .decode(&img.b64_json)

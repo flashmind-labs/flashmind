@@ -333,16 +333,6 @@ impl LlmProvider for RunwayProvider {
     }
 
     fn edit_image(&self, mut request: ImageEditRequest) -> CompletionStream {
-        if request.markup.is_some() {
-            return crate::http::error_stream(anyhow::anyhow!(
-                "Runway image editing does not support markup overlays"
-            ));
-        }
-        if !request.image_edit_details.is_empty() {
-            return crate::http::error_stream(anyhow::anyhow!(
-                "Runway image editing does not support image_edit_details"
-            ));
-        }
         let edit_boxes = std::mem::take(&mut request.edit_boxes);
         let base_image = request.images.first().cloned();
         let output_format = request.output_format;
@@ -1292,7 +1282,6 @@ mod tests {
             quality: None,
             mask: None,
             output_format: None,
-            ..Default::default()
         }
     }
 

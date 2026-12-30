@@ -379,12 +379,6 @@ pub struct ImageModelCapabilities {
     pub style_references: Option<bool>,
     /// Maximum number of images for an edit, if reported.
     pub max_edit_images: Option<u32>,
-    /// Supports transparent PNG `markup` annotation overlays.
-    pub markup: bool,
-    /// Supports `mask` image editing (natively or via provider passthrough).
-    pub mask: bool,
-    /// Supports multi-turn `image_edit_details` edit continuity.
-    pub edit_continuity: bool,
     /// Provider-reported image options and their allowed values or ranges.
     pub parameters: BTreeMap<String, serde_json::Value>,
 }
@@ -752,9 +746,6 @@ pub enum StreamEvent {
         media_type: String,
         data: Vec<u8>,
     },
-    /// Encrypted provider edit state returned alongside a generated image for
-    /// multi-turn edit continuity.
-    ImageEditDetails(Vec<ImageEditDetail>),
     /// Stream has ended; payload is the final finish reason.
     Finished(FinishReason),
 }
@@ -1291,6 +1282,23 @@ pub struct ImageEditDetail {
     pub id: Option<String>,
 }
 
+/// Receives opaque continuity data immediately before the corresponding image.
+pub type ImageEditReceiver = Arc<dyn Fn(Vec<ImageEditDetail>) + Send + Sync>;
+
+/// Optional native provider controls for editing an image.
+#[derive(Clone, Default)]
+pub struct ImageEditOptions {
+    /// Transparent PNG annotation overlay (same dimensions as `images[0]`) as a
+    /// URL or data URI, guiding where an edit applies on models that support
+    /// markup-guided editing (such as OpenRouter `openai/gpt-image-2.6*`).
+    pub markup: Option<String>,
+    /// Previous turn edit continuity state passed back unchanged alongside the
+    /// edited image.
+    pub image_edit_details: Vec<ImageEditDetail>,
+    /// Receives provider state for the next edit, when available.
+    pub on_details: Option<ImageEditReceiver>,
+}
+
 /// Parameters for editing one or more images.
 #[derive(Debug, Clone, Default)]
 pub struct ImageEditRequest {
@@ -1308,13 +1316,6 @@ pub struct ImageEditRequest {
     pub quality: Option<String>,
     /// Mask as a URL or data URI. Transparent pixels indicate editable areas.
     pub mask: Option<String>,
-    /// Transparent PNG annotation overlay (same dimensions as `images[0]`) as a
-    /// URL or data URI, guiding where an edit applies on models that support
-    /// markup-guided editing (such as OpenRouter `openai/gpt-image-2.6*`).
-    pub markup: Option<String>,
-    /// Previous turn edit continuity state passed back unchanged alongside the
-    /// edited image.
-    pub image_edit_details: Vec<ImageEditDetail>,
     /// Requested output format, if supported by the provider.
     pub output_format: Option<ImageOutputFormat>,
     /// Optional normalized `0..=1000` rectangles on `images[0]` whose interiors may change while
@@ -1468,6 +1469,22 @@ pub trait LlmProvider: Send + Sync {
         Box::pin(futures_util::stream::once(async move {
             Err(anyhow::anyhow!("Provider does not support image editing"))
         }))
+    }
+
+    /// Edit with provider-specific controls, rejecting unsupported inputs before billing.
+    fn edit_image_with_options(
+        &self,
+        request: ImageEditRequest,
+        options: ImageEditOptions,
+    ) -> CompletionStream {
+        if options.markup.is_some() || !options.image_edit_details.is_empty() {
+            return Box::pin(futures_util::stream::once(async {
+                Err(anyhow::anyhow!(
+                    "Provider does not support markup or image_edit_details"
+                ))
+            }));
+        }
+        self.edit_image(request)
     }
 
     /// Generate a video. Returns a stream that yields progress updates as

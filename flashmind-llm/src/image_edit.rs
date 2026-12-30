@@ -331,8 +331,6 @@ fn google_generation(request: ImageGenRequest) -> Result<ImageEditRequest> {
         aspect_ratio: request.aspect_ratio,
         quality: request.quality,
         mask: None,
-        markup: None,
-        image_edit_details: Vec::new(),
         output_format: request.output_format,
         edit_boxes: Vec::new(),
     })
@@ -359,14 +357,6 @@ async fn google(
     ensure!(
         request.mask.is_none(),
         "Google images do not support --mask"
-    );
-    ensure!(
-        request.markup.is_none(),
-        "Google images do not support markup overlays"
-    );
-    ensure!(
-        request.image_edit_details.is_empty(),
-        "Google direct images do not support OpenRouter image_edit_details"
     );
     ensure!(
         request.output_format.is_none(),
@@ -453,14 +443,6 @@ async fn fal(
         "fal image editing does not support --mask"
     );
     ensure!(
-        request.markup.is_none(),
-        "fal image editing does not support markup overlays"
-    );
-    ensure!(
-        request.image_edit_details.is_empty(),
-        "fal image editing does not support image_edit_details"
-    );
-    ensure!(
         request.images.len() <= 4,
         "fal image editing supports at most 4 images"
     );
@@ -519,7 +501,6 @@ mod tests {
                 aspect_ratio: matches!(backend, ImageEditBackend::Google).then(|| "16:9".into()),
                 quality: None,
                 edit_boxes: Vec::new(),
-                ..Default::default()
             };
             let serve = async {
                 let (mut socket, _) = listener.accept().await.unwrap();
