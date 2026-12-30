@@ -1035,6 +1035,14 @@ impl LlmProvider for OpenAiProvider {
                                 .image
                                 .max_edit_images
                                 .or(existing.image.max_edit_images);
+                            if existing.pricing.image.is_none()
+                                && let Some(image) = model.pricing.image
+                            {
+                                existing.pricing.image = Some(image);
+                                existing.pricing.image_unit = model.pricing.image_unit;
+                            }
+                            existing.pricing.video_second =
+                                existing.pricing.video_second.or(model.pricing.video_second);
                         } else {
                             models.push(model);
                         }
@@ -1668,6 +1676,109 @@ mod tests {
         assert_eq!(provider.context_window(&alias).await, Some(4_000_000));
         let caps = provider.capabilities(&alias).await;
         assert!(caps.tool_calling && caps.images && caps.documents && caps.reasoning);
+    }
+
+    #[tokio::test]
+    async fn venice_list_models_merges_image_inpaint_and_video_pricing() {
+        let server = crate::test_server::serve_routes(4, |req| {
+            let path = req.line.split_whitespace().nth(1).unwrap();
+            let body = match path {
+                "/v1/models" => serde_json::json!({
+                    "data": [{
+                        "id": "example-chat",
+                        "type": "text",
+                        "model_spec": {
+                            "availableContextTokens": 128000,
+                            "pricing": {"input": {"usd": 1.0}, "output": {"usd": 4.0}}
+                        }
+                    }]
+                }),
+                "/v1/models?type=image" => serde_json::json!({
+                    "data": [{
+                        "id": "example-shared-image",
+                        "type": "image",
+                        "model_spec": {
+                            "constraints": {"defaultResolution": "1K"},
+                            "pricing": {
+                                "resolutions": {
+                                    "1K": {"usd": 0.03, "diem": 0.03},
+                                    "2K": {"usd": 0.06, "diem": 0.06}
+                                }
+                            }
+                        }
+                    }]
+                }),
+                "/v1/models?type=inpaint" => serde_json::json!({
+                    "data": [
+                        {
+                            "id": "example-shared-image",
+                            "type": "inpaint",
+                            "model_spec": {
+                                "pricing": {"inpaint": {"usd": 0.05, "diem": 0.05}}
+                            }
+                        },
+                        {
+                            "id": "example-edit-only",
+                            "type": "inpaint",
+                            "model_spec": {
+                                "pricing": {"inpaint": {"usd": 0.04, "diem": 0.04}}
+                            }
+                        }
+                    ]
+                }),
+                "/v1/models?type=video" => serde_json::json!({
+                    "data": [
+                        {
+                            "id": "example-video-priced",
+                            "type": "video",
+                            "model_spec": {
+                                "pricing": {"per_second": {"usd": 0.12, "diem": 0.12}}
+                            }
+                        },
+                        {
+                            "id": "example-video-quoted",
+                            "type": "video",
+                            "model_spec": {
+                                "constraints": {"resolutions": ["720p", "1080p"]}
+                            }
+                        }
+                    ]
+                }),
+                other => panic!("unexpected Venice catalog request: {other}"),
+            };
+            (200, body.to_string())
+        })
+        .await;
+
+        let provider = OpenAiProvider::builder(format!("{}/v1", server.url))
+            .name("venice")
+            .provider(Provider::Custom("venice".into()))
+            .profile(OpenAiCompatProfile::Venice)
+            .api_key("example-key")
+            .build()
+            .unwrap();
+        let models = provider.list_models().await.unwrap();
+        server.requests().await;
+
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(
+            by_id("example-chat").pricing.prompt,
+            Some("0.000001".parse().unwrap())
+        );
+
+        let shared = by_id("example-shared-image");
+        assert!(shared.capabilities.image_generation && shared.image.editing);
+        assert_eq!(shared.pricing.image, Some("0.03".parse().unwrap()));
+
+        let edit_only = by_id("example-edit-only");
+        assert!(edit_only.image.editing);
+        assert_eq!(edit_only.pricing.image, Some("0.04".parse().unwrap()));
+
+        let video = by_id("example-video-priced");
+        assert!(video.capabilities.video_generation);
+        assert_eq!(video.pricing.video_second, Some("0.12".parse().unwrap()));
+
+        assert_eq!(by_id("example-video-quoted").pricing.video_second, None);
     }
 
     #[tokio::test(start_paused = true)]

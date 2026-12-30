@@ -119,6 +119,59 @@ pub(crate) async fn serve<R: Into<Reply>>(replies: Vec<R>) -> Server {
     Server { url, task }
 }
 
+/// Answers `expected` concurrent HTTP requests by matching each [`Request`] through `handler`.
+pub(crate) async fn serve_routes(
+    expected: usize,
+    handler: impl Fn(&Request) -> (u16, String) + Send + Sync + 'static,
+) -> Server {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
+    let handler = Arc::new(handler);
+    let task = tokio::spawn(async move {
+        let mut handles = Vec::with_capacity(expected);
+        for _ in 0..expected {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let handler = handler.clone();
+            let base = base.clone();
+            handles.push(tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let headers = head.to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .map_or(0, |length| length.parse().unwrap());
+                let mut sent = vec![0; length];
+                socket.read_exact(&mut sent).await.unwrap();
+                let request = Request {
+                    line: head.lines().next().unwrap().to_owned(),
+                    headers,
+                    body: serde_json::from_slice(&sent).unwrap_or_default(),
+                    raw_body: sent,
+                };
+                let (status, body) = handler(&request);
+                let body = body.replace("{base}", &base);
+                let answer = format!(
+                    "HTTP/1.1 {status} Example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                request
+            }));
+        }
+        let mut requests = Vec::with_capacity(expected);
+        for handle in handles {
+            requests.push(handle.await.unwrap());
+        }
+        requests
+    });
+    Server { url, task }
+}
+
 /// Answers one request.
 pub(crate) async fn serve_one(status: u16, content_type: &'static str, body: String) -> Server {
     serve(vec![(status, content_type, body)]).await

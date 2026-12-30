@@ -44,11 +44,12 @@ use flashmind_types::llm::ImageModelCapabilities;
 use flashmind_types::model::Provider;
 use flashmind_types::{
     CompletionRequest, CompletionStream, CreditBalance, ImageEditDetail, ImageEditOptions,
-    ImageEditProfile, ImageEditRequest, ImageOutputFormat, LlmError, LlmErrorKind, LlmProvider,
-    Model, ModelCapabilities, ModelCategory, ModelInfo, ModelPricing, ProviderPreferences,
-    ProviderSort, Quantization, SessionId, TokenUsage,
+    ImageEditProfile, ImageEditRequest, ImageOutputFormat, ImagePriceUnit, LlmError, LlmErrorKind,
+    LlmProvider, Model, ModelCapabilities, ModelCategory, ModelInfo, ModelPricing,
+    ProviderPreferences, ProviderSort, Quantization, SessionId, TokenUsage,
 };
 use ratelimit::Ratelimiter;
+use rust_decimal::Decimal;
 
 // Leave room inside the shared catalog deadline to return successful categories.
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -588,8 +589,6 @@ struct ModelPricingEntry {
     #[serde(default)]
     completion: Option<String>,
     #[serde(default)]
-    image: Option<String>,
-    #[serde(default)]
     input_cache_read: Option<String>,
     #[serde(default)]
     input_cache_write: Option<String>,
@@ -654,6 +653,120 @@ pub struct ModelEndpoint {
 struct ModelEndpointsData {
     #[serde(default)]
     endpoints: Vec<ModelEndpoint>,
+}
+
+/// One billable pricing line returned for an OpenRouter image endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageEndpointPricing {
+    /// Billable dimension (for example `"output_image"` or `"input_image"`).
+    pub billable: String,
+    /// Billing unit (for example `"image"`, `"megapixel"`, `"token"`, or `"request"`).
+    pub unit: String,
+    /// Cost in USD per unit.
+    pub cost_usd: Decimal,
+    /// Optional resolution, quality, or surcharge variant (for example `"2k"` or `"low_1k"`).
+    #[serde(default)]
+    pub variant: Option<String>,
+}
+
+/// One upstream provider endpoint serving an OpenRouter image model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageModelEndpoint {
+    /// Human-readable provider name.
+    #[serde(default)]
+    pub provider_name: String,
+    /// Provider slug used under `provider.options`.
+    #[serde(default)]
+    pub provider_slug: String,
+    /// Provider tag accepted by routing filters, when present.
+    #[serde(default)]
+    pub provider_tag: Option<String>,
+    /// How `input_references` are used (`"edit"` or `"reference"`), when reported.
+    #[serde(default)]
+    pub input_image_role: Option<String>,
+    /// Image parameters accepted by this endpoint.
+    #[serde(default)]
+    pub supported_parameters: BTreeMap<String, Value>,
+    /// Whether the endpoint supports native SSE streaming.
+    #[serde(default)]
+    pub supports_streaming: bool,
+    /// Billable pricing lines for this endpoint.
+    #[serde(default)]
+    pub pricing: Vec<ImageEndpointPricing>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ImageModelEndpointsEnvelope {
+    Direct(ImageModelEndpointsData),
+    Wrapped(Envelope<ImageModelEndpointsData>),
+}
+
+#[derive(Deserialize)]
+struct ImageModelEndpointsData {
+    endpoints: Vec<ImageModelEndpoint>,
+}
+
+/// Derives default per-image or per-megapixel USD pricing from an image model's
+/// primary routed endpoint. Returns empty pricing when the endpoint bills by
+/// token, combines multiple output units, or lists differing variant rates
+/// without an unmarked base entry.
+pub fn image_endpoint_pricing(endpoints: &[ImageModelEndpoint]) -> ModelPricing {
+    let Some(endpoint) = endpoints.first() else {
+        return ModelPricing::default();
+    };
+    let mut unit = None;
+    let mut base = None;
+    let mut variant_rate = None;
+    let mut saw_output = false;
+
+    for entry in &endpoint.pricing {
+        if entry.billable != "output_image" {
+            continue;
+        }
+        if entry.unit == "request" && entry.variant.is_some() {
+            continue;
+        }
+        if entry.cost_usd.is_sign_negative() {
+            return ModelPricing::default();
+        }
+        let entry_unit = match entry.unit.as_str() {
+            "image" => ImagePriceUnit::Image,
+            "megapixel" => ImagePriceUnit::Megapixel,
+            _ => return ModelPricing::default(),
+        };
+        if unit
+            .replace(entry_unit)
+            .is_some_and(|prev| prev != entry_unit)
+        {
+            return ModelPricing::default();
+        }
+        let rate = entry.cost_usd.normalize();
+        saw_output = true;
+        if entry.variant.is_none() {
+            if base.replace(rate).is_some_and(|prev| prev != rate) {
+                return ModelPricing::default();
+            }
+        } else if let Some(prev) = variant_rate {
+            if prev != Some(rate) {
+                variant_rate = Some(None);
+            }
+        } else {
+            variant_rate = Some(Some(rate));
+        }
+    }
+
+    if !saw_output {
+        return ModelPricing::default();
+    }
+    let Some(image) = base.or_else(|| variant_rate.flatten()) else {
+        return ModelPricing::default();
+    };
+    ModelPricing {
+        image: Some(image),
+        image_unit: unit.unwrap_or_default(),
+        ..ModelPricing::default()
+    }
 }
 
 /// Splits an OpenRouter model identifier into `(author, slug)` for the
@@ -735,6 +848,49 @@ async fn fetch_model_endpoints_from(
     Ok(parsed.data.endpoints)
 }
 
+/// Fetches the upstream provider endpoints serving an OpenRouter image model.
+///
+/// `model` may be spelled as `openrouter:author/slug` or `author/slug`.
+pub async fn fetch_image_model_endpoints(model: &str) -> anyhow::Result<Vec<ImageModelEndpoint>> {
+    let client = http_client_builder().build()?;
+    fetch_image_model_endpoints_from(&client, native::OPENROUTER_BASE_URL, None, model).await
+}
+
+async fn fetch_image_model_endpoints_from(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+) -> anyhow::Result<Vec<ImageModelEndpoint>> {
+    let (author, slug) = parse_openrouter_model_slug(model)?;
+    let url = format!(
+        "{}/images/models/{author}/{slug}/endpoints",
+        base_url.trim_end_matches('/')
+    );
+    let mut req = client.get(&url).timeout(CATALOG_REQUEST_TIMEOUT);
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.with_context(|| {
+        format!("failed to fetch OpenRouter image endpoints for {author}/{slug}")
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "OpenRouter image endpoints API returned {status} for {author}/{slug}: {}",
+            flashmind_types::utils::truncate_utf8(&body, 300)
+        );
+    }
+    let parsed: ImageModelEndpointsEnvelope = resp.json().await.with_context(|| {
+        format!("failed to parse OpenRouter image endpoints response for {author}/{slug}")
+    })?;
+    Ok(match parsed {
+        ImageModelEndpointsEnvelope::Direct(data)
+        | ImageModelEndpointsEnvelope::Wrapped(Envelope { data }) => data.endpoints,
+    })
+}
+
 impl OpenRouterProvider {
     /// Fetch upstream provider endpoints serving `model`.
     pub async fn model_endpoints(&self, model: &str) -> anyhow::Result<Vec<ModelEndpoint>> {
@@ -745,6 +901,26 @@ impl OpenRouterProvider {
             model,
         )
         .await
+    }
+
+    /// Fetch upstream provider endpoints serving image `model`.
+    pub async fn image_model_endpoints(
+        &self,
+        model: &str,
+    ) -> anyhow::Result<Vec<ImageModelEndpoint>> {
+        fetch_image_model_endpoints_from(
+            &self.client,
+            &self.native_base_url,
+            Some(&self.api_key),
+            model,
+        )
+        .await
+    }
+
+    /// Fetch per-image or per-megapixel USD pricing for one OpenRouter image `model`.
+    pub async fn image_model_pricing(&self, model: &str) -> anyhow::Result<ModelPricing> {
+        let endpoints = self.image_model_endpoints(model).await?;
+        Ok(image_endpoint_pricing(&endpoints))
     }
 
     /// Fetch all model entries from the OpenRouter models API.
@@ -1121,13 +1297,15 @@ impl LlmProvider for OpenRouterProvider {
             .map(|entry| {
                 let capabilities = Self::entry_capabilities(entry);
                 let categories = Self::entry_categories(entry, &capabilities);
+                // `/api/v1/models` reports `pricing.image` for vision input images and
+                // `pricing.image_output` per token; output per-image/megapixel rates live
+                // on `/api/v1/images/models/{author}/{slug}/endpoints` per model.
                 let pricing = entry
                     .pricing
                     .as_ref()
                     .map(|p| ModelPricing {
                         prompt: price(&p.prompt),
                         completion: price(&p.completion),
-                        image: price(&p.image),
                         cache_read: price(&p.input_cache_read),
                         cache_write: price(&p.input_cache_write),
                         reference: None,
@@ -1168,6 +1346,7 @@ impl LlmProvider for OpenRouterProvider {
         }
 
         for m in video_models.unwrap_or_default() {
+            let video_second = m.rate_per_second(&VideoPriceQuery::default());
             let categories: &[_] = if m.supports_image_to_video() {
                 &[ModelCategory::VideoGeneration, ModelCategory::ImageToVideo]
             } else {
@@ -1175,6 +1354,7 @@ impl LlmProvider for OpenRouterProvider {
             };
             let model = entry_for(&mut models, m.id, m.name, m.created, categories);
             model.capabilities.video_generation = true;
+            model.pricing.video_second = video_second.or(model.pricing.video_second);
         }
 
         for (entries, category) in [
@@ -3539,5 +3719,183 @@ mod tests {
         assert_eq!(llm_error.kind, LlmErrorKind::RateLimited);
         assert!(llm_error.message.contains("429 Too Many Requests"));
         assert!(!format!("{error:?}").contains("test-key"));
+    }
+
+    #[tokio::test]
+    async fn list_models_populates_video_second_and_ignores_input_image_rates() {
+        let server = crate::test_server::serve_routes(5, |req| {
+            let path = req.line.split_whitespace().nth(1).unwrap_or_default();
+            let body = match path {
+                "/models" => serde_json::json!({
+                    "data": [{
+                        "id": "example/vision-chat",
+                        "name": "Example Vision Chat",
+                        "context_length": 128000,
+                        "architecture": {
+                            "input_modalities": ["text", "image"],
+                            "output_modalities": ["text"]
+                        },
+                        "pricing": {
+                            "prompt": "0.000001",
+                            "completion": "0.000004",
+                            "image": "0.000002",
+                            "image_output": "0.00003"
+                        }
+                    }]
+                }),
+                "/images/models" => serde_json::json!({
+                    "data": [{
+                        "id": "example/image-gen",
+                        "name": "Example Image",
+                        "created": 1700000000,
+                        "supported_parameters": {
+                            "input_references": {"type": "range", "min": 0, "max": 4}
+                        }
+                    }]
+                }),
+                "/videos/models" => serde_json::json!({
+                    "data": [
+                        {
+                            "id": "example/video-defaulted",
+                            "name": "Example Video Defaulted",
+                            "supported_resolutions": ["720p", "4K"],
+                            "default_resolution": "720p",
+                            "generate_audio": true,
+                            "pricing_skus": {
+                                "duration_seconds_with_audio": "0.40",
+                                "duration_seconds_with_audio_4k": "0.60",
+                                "duration_seconds_without_audio": "0.20",
+                                "duration_seconds_without_audio_4k": "0.40"
+                            }
+                        },
+                        {
+                            "id": "example/video-flat",
+                            "name": "Example Video Flat",
+                            "supported_resolutions": null,
+                            "generate_audio": false,
+                            "pricing_skus": {
+                                "cents_per_second_output": "28",
+                                "minimum_cents_per_generation": "56"
+                            }
+                        },
+                        {
+                            "id": "example/video-tokens",
+                            "name": "Example Video Tokens",
+                            "supported_resolutions": ["720p", "1080p"],
+                            "generate_audio": true,
+                            "pricing_skus": {
+                                "video_tokens": "0.000007"
+                            }
+                        }
+                    ]
+                }),
+                "/models?output_modalities=speech" | "/models?output_modalities=transcription" => {
+                    serde_json::json!({"data": []})
+                }
+                other => panic!("unexpected OpenRouter catalog request: {other}"),
+            };
+            (200, body.to_string())
+        })
+        .await;
+
+        let provider = OpenRouterProvider::new("example-key".into())
+            .with_base_url(server.url.parse().unwrap());
+        let models = provider.list_models().await.unwrap();
+        let requests = server.requests().await;
+        assert_eq!(requests.len(), 5, "no per-model N+1 endpoint calls");
+
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+        let chat = by_id("example/vision-chat");
+        assert_eq!(chat.pricing.prompt, Some("0.000001".parse().unwrap()));
+        assert_eq!(chat.pricing.image, None);
+
+        let image = by_id("example/image-gen");
+        assert!(image.capabilities.image_generation && image.image.editing);
+        assert_eq!(image.pricing.image, None);
+
+        assert_eq!(
+            by_id("example/video-defaulted").pricing.video_second,
+            Some("0.4".parse().unwrap())
+        );
+        assert_eq!(
+            by_id("example/video-flat").pricing.video_second,
+            Some("0.28".parse().unwrap())
+        );
+        assert_eq!(by_id("example/video-tokens").pricing.video_second, None);
+    }
+
+    #[tokio::test]
+    async fn image_model_pricing_fetches_per_model_endpoints_and_maps_units() {
+        let body = serde_json::json!({
+            "id": "example/image-pro",
+            "endpoints": [{
+                "provider_name": "Example",
+                "provider_slug": "example",
+                "provider_tag": "example",
+                "input_image_role": "edit",
+                "supported_parameters": {},
+                "supports_streaming": false,
+                "pricing": [
+                    {"billable": "input_image", "unit": "image", "cost_usd": 0.008},
+                    {"billable": "output_image", "unit": "image", "cost_usd": 0.13},
+                    {"billable": "output_image", "unit": "image", "cost_usd": 0.15, "variant": "2k"},
+                    {"billable": "output_image", "unit": "request", "cost_usd": 0.02, "variant": "thinking_surcharge"}
+                ]
+            }]
+        })
+        .to_string();
+        let server = serve_one(200, "application/json", body).await;
+        let provider = OpenRouterProvider::new("example-key".into())
+            .with_base_url(server.url.parse().unwrap());
+
+        let pricing = provider
+            .image_model_pricing("openrouter:example/image-pro")
+            .await
+            .unwrap();
+        let req = server.request().await;
+        assert!(
+            req.line
+                .starts_with("GET /images/models/example/image-pro/endpoints HTTP/1.1"),
+            "{}",
+            req.line
+        );
+        assert!(req.headers.contains("authorization: bearer example-key"));
+        assert_eq!(pricing.image, Some("0.13".parse().unwrap()));
+        assert_eq!(pricing.image_unit, ImagePriceUnit::Image);
+
+        let parse = |lines: Value| -> ModelPricing {
+            let endpoints: Vec<ImageModelEndpoint> = serde_json::from_value(serde_json::json!([{
+                "pricing": lines
+            }]))
+            .unwrap();
+            image_endpoint_pricing(&endpoints)
+        };
+
+        let mp = parse(serde_json::json!([
+            {"billable": "output_image", "unit": "megapixel", "cost_usd": 0.03}
+        ]));
+        assert_eq!(mp.image, Some("0.03".parse().unwrap()));
+        assert_eq!(mp.image_unit, ImagePriceUnit::Megapixel);
+
+        let uniform_variants = parse(serde_json::json!([
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.0184, "variant": "1k"},
+            {"billable": "output_image", "unit": "image", "cost_usd": 0.0184, "variant": "2k"}
+        ]));
+        assert_eq!(uniform_variants.image, Some("0.0184".parse().unwrap()));
+        assert_eq!(uniform_variants.image_unit, ImagePriceUnit::Image);
+
+        for unknown in [
+            serde_json::json!([{"billable": "output_image", "unit": "token", "cost_usd": 0.00003}]),
+            serde_json::json!([
+                {"billable": "output_image", "unit": "image", "cost_usd": 0.014},
+                {"billable": "output_image", "unit": "megapixel", "cost_usd": 0.001}
+            ]),
+            serde_json::json!([
+                {"billable": "output_image", "unit": "image", "cost_usd": 0.01125, "variant": "low_1k"},
+                {"billable": "output_image", "unit": "image", "cost_usd": 0.0225, "variant": "high_1k"}
+            ]),
+        ] {
+            assert_eq!(parse(unknown).image, None);
+        }
     }
 }

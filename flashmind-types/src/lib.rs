@@ -76,10 +76,11 @@ pub use llm::{
     AudioFormat, AudioInputFormat, AudioOutputConfig, CompletionRequest, CompletionResponse,
     CompletionStream, EDIT_BOX_SCALE, EditBox, FinishReason, FrameImage, ImageEditDetail,
     ImageEditOptions, ImageEditProfile, ImageEditReceiver, ImageEditRequest, ImageGenConfig,
-    ImageGenRequest, ImageLocalEditMode, ImageOutputFormat, LlmProvider, LongPromptPricing,
-    MAX_EDIT_BOXES, Modality, ModelCapabilities, ModelCategory, ModelInfo, ModelPricing,
-    NativeCompaction, ProviderRegistry, StreamEvent, SttRequest, TokenUsage, ToolDefinition,
-    ToolNamespace, TtsRequest, VideoGenRequest, Voice, mime_from_extension, validate_edit_boxes,
+    ImageGenRequest, ImageLocalEditMode, ImageOutputFormat, ImagePriceUnit, LlmProvider,
+    LongPromptPricing, MAX_EDIT_BOXES, Modality, ModelCapabilities, ModelCategory, ModelInfo,
+    ModelPricing, NativeCompaction, ProviderRegistry, StreamEvent, SttRequest, TokenUsage,
+    ToolDefinition, ToolNamespace, TtsRequest, VideoGenRequest, Voice, mime_from_extension,
+    validate_edit_boxes,
 };
 pub use message::{ContentPart, Message, Role, ToolCall, ToolResult};
 pub use model::{

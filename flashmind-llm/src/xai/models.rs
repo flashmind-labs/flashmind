@@ -469,10 +469,8 @@ fn build_model_info(
             completion,
             image: image_price,
             cache_read,
-            cache_write: None,
-            cache_write_1h: None,
             long_prompt,
-            reference: None,
+            ..ModelPricing::default()
         },
         image: if is_image {
             image_capabilities()

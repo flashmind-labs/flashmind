@@ -4,17 +4,19 @@
 //! fitted to the input schema that fal publishes for the model. An option that
 //! the model does not have is an error before the job is paid for.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use async_stream::try_stream;
 use flashmind_types::{
-    CompletionStream, FinishReason, ImageGenRequest, ModelCapabilities, ModelCategory, ModelInfo,
-    StreamEvent, VideoGenRequest,
+    CompletionStream, FinishReason, ImageGenRequest, ImagePriceUnit, ModelCapabilities,
+    ModelCategory, ModelInfo, StreamEvent, VideoGenRequest,
 };
+use futures_util::StreamExt;
 use futures_util::future::join_all;
 use reqwest::{Client, RequestBuilder};
+use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -30,6 +32,9 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the catalog, which has several pages of 100 models per category.
 const CATALOG_PAGES: usize = 5;
+/// fal `/v1/models/pricing` accepts 1 to 50 `endpoint_id` parameters per request.
+const PRICING_BATCH_SIZE: usize = 50;
+const PRICING_CONCURRENCY: usize = 8;
 
 #[derive(Clone)]
 pub(crate) struct FalQueue {
@@ -516,6 +521,54 @@ impl FalQueue {
         Ok(models)
     }
 
+    fn pricing_url(&self) -> Result<Url> {
+        let mut url = self.catalog_url.clone();
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("invalid fal catalog URL"))?
+            .pop_if_empty()
+            .push("pricing");
+        Ok(url)
+    }
+
+    async fn pricing_batch(
+        &self,
+        url: Url,
+        endpoint_ids: Vec<String>,
+    ) -> Result<Vec<EndpointPrice>> {
+        let mut prices = Vec::new();
+        let mut cursor: Option<String> = None;
+        let query: Vec<(&str, &str)> = endpoint_ids
+            .iter()
+            .map(|id| ("endpoint_id", id.as_str()))
+            .collect();
+        for _ in 0..CATALOG_PAGES {
+            let mut request = self.client.get(url.clone()).query(&query);
+            if let Some(ref cursor) = cursor {
+                request = request.query(&[("cursor", cursor.as_str())]);
+            }
+            let request = self.authorized(request).timeout(CATALOG_TIMEOUT);
+            let page: PricingPage =
+                match json_reply(request, "model pricing")
+                    .await
+                    .and_then(|value| {
+                        serde_json::from_value(value).context("invalid fal model pricing response")
+                    }) {
+                    Ok(page) => page,
+                    Err(error) if prices.is_empty() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not read every page of fal model pricing");
+                        break;
+                    }
+                };
+            prices.extend(page.prices);
+            cursor = page.next_cursor.filter(|next| !next.is_empty());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(prices)
+    }
+
     pub(crate) async fn list_models(&self) -> Option<Vec<ModelInfo>> {
         let categories = [
             ("text-to-image", ModelCategory::ImageGeneration),
@@ -537,7 +590,82 @@ impl FalQueue {
                 Err(error) => tracing::warn!(%category, %error, "Could not list fal models"),
             }
         }
-        result
+        let mut models = result?;
+        if !models.is_empty() {
+            match self.pricing_url() {
+                Ok(url) => {
+                    let batches: Vec<Vec<String>> = models
+                        .chunks(PRICING_BATCH_SIZE)
+                        .map(|chunk| chunk.iter().map(|model| model.id.clone()).collect())
+                        .collect();
+                    let mut stream = futures_util::stream::iter(
+                        batches
+                            .into_iter()
+                            .map(|batch| self.pricing_batch(url.clone(), batch)),
+                    )
+                    .buffer_unordered(PRICING_CONCURRENCY);
+                    let mut by_id = HashMap::new();
+                    while let Some(batch) = stream.next().await {
+                        match batch {
+                            Ok(prices) => {
+                                for price in prices {
+                                    by_id.insert(price.endpoint_id.clone(), price);
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "Could not fetch fal model pricing");
+                            }
+                        }
+                    }
+                    for model in &mut models {
+                        if let Some(price) = by_id.get(&model.id) {
+                            apply_fal_price(model, price);
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "Could not build fal model pricing URL"),
+            }
+        }
+        Some(models)
+    }
+}
+
+#[derive(Deserialize)]
+struct PricingPage {
+    #[serde(default)]
+    prices: Vec<EndpointPrice>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EndpointPrice {
+    endpoint_id: String,
+    unit_price: Decimal,
+    unit: String,
+    currency: String,
+}
+
+fn apply_fal_price(model: &mut ModelInfo, price: &EndpointPrice) {
+    if !price.currency.eq_ignore_ascii_case("USD") || price.unit_price.is_sign_negative() {
+        return;
+    }
+    let usd = price.unit_price.normalize();
+    match price.unit.trim().to_ascii_lowercase().as_str() {
+        "image" | "images" => {
+            model.pricing.image = Some(usd);
+            model.pricing.image_unit = ImagePriceUnit::Image;
+        }
+        "megapixel" | "megapixels" => {
+            model.pricing.image = Some(usd);
+            model.pricing.image_unit = ImagePriceUnit::Megapixel;
+        }
+        "second" | "seconds" | "video_second" | "video_seconds"
+            if model.capabilities.video_generation =>
+        {
+            model.pricing.video_second = Some(usd);
+        }
+        _ => {}
     }
 }
 
@@ -918,5 +1046,168 @@ mod tests {
             assert!(model_segments(model).is_err(), "{model}");
         }
         assert!(model_segments("example/v1.2/model").is_ok());
+    }
+
+    #[tokio::test]
+    async fn list_models_batches_and_paginates_fal_pricing_units() {
+        let mut text_to_image = Vec::new();
+        for index in 0..51 {
+            text_to_image.push(json!({
+                "endpoint_id": format!("example/image-{index}"),
+                "metadata": {"display_name": format!("Image {index}")}
+            }));
+        }
+        // 4 category requests + 2 batches (50 + 3 models), where the small batch paginates once.
+        let server = crate::test_server::serve_routes(7, move |req| {
+            assert!(req.headers.contains("authorization: key example-key"));
+            let target = req.line.split_whitespace().nth(1).unwrap();
+            let url = Url::parse(&format!("http://localhost{target}")).unwrap();
+            let params: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+            match url.path() {
+                "/models" => {
+                    let cat = params
+                        .iter()
+                        .find(|(k, _)| k == "category")
+                        .map(|(_, v)| v.as_str())
+                        .unwrap();
+                    let models = match cat {
+                        "text-to-image" => text_to_image.clone(),
+                        "image-to-image" => vec![json!({
+                            "endpoint_id": "example/edit-mp",
+                            "metadata": {"display_name": "Edit MP"}
+                        })],
+                        "text-to-video" => vec![json!({
+                            "endpoint_id": "example/video-sec",
+                            "metadata": {"display_name": "Video Sec"}
+                        })],
+                        "image-to-video" => vec![json!({
+                            "endpoint_id": "example/video-clip",
+                            "metadata": {"display_name": "Video Clip"}
+                        })],
+                        other => panic!("unexpected category {other}"),
+                    };
+                    (200, json!({"models": models, "next_cursor": null}).to_string())
+                }
+                "/models/pricing" => {
+                    let ids: Vec<&str> = params
+                        .iter()
+                        .filter(|(k, _)| k == "endpoint_id")
+                        .map(|(_, v)| v.as_str())
+                        .collect();
+                    let cursor = params
+                        .iter()
+                        .find(|(k, _)| k == "cursor")
+                        .map(|(_, v)| v.as_str());
+                    assert!(!ids.is_empty() && ids.len() <= 50, "batch size {}", ids.len());
+                    if ids.len() == 50 {
+                        (
+                            200,
+                            json!({
+                                "prices": [
+                                    {"endpoint_id": "example/image-0", "unit_price": 0.025, "unit": "image", "currency": "USD"},
+                                    {"endpoint_id": "example/image-1", "unit_price": 0.001, "unit": "second", "currency": "USD"},
+                                    {"endpoint_id": "example/image-2", "unit_price": 0.05, "unit": "image", "currency": "EUR"}
+                                ],
+                                "next_cursor": null,
+                                "has_more": false
+                            })
+                            .to_string(),
+                        )
+                    } else if cursor.is_none() {
+                        (
+                            200,
+                            json!({
+                                "prices": [
+                                    {"endpoint_id": "example/edit-mp", "unit_price": 0.03, "unit": "megapixel", "currency": "USD"}
+                                ],
+                                "next_cursor": "page-2",
+                                "has_more": true
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        assert_eq!(cursor, Some("page-2"));
+                        (
+                            200,
+                            json!({
+                                "prices": [
+                                    {"endpoint_id": "example/video-sec", "unit_price": 0.095, "unit": "second", "currency": "USD"},
+                                    {"endpoint_id": "example/video-clip", "unit_price": 0.50, "unit": "video", "currency": "USD"}
+                                ],
+                                "next_cursor": null,
+                                "has_more": false
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                other => panic!("unexpected path {other}"),
+            }
+        })
+        .await;
+
+        let models = queue(Url::parse(&server.url).unwrap())
+            .list_models()
+            .await
+            .unwrap();
+        server.requests().await;
+        assert_eq!(models.len(), 54);
+        let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+
+        let img = by_id("example/image-0");
+        assert_eq!(img.pricing.image, Some("0.025".parse().unwrap()));
+        assert_eq!(img.pricing.image_unit, ImagePriceUnit::Image);
+        assert_eq!(img.pricing.video_second, None);
+
+        // GPU compute-seconds on an image model must not populate video_second.
+        assert_eq!(by_id("example/image-1").pricing.video_second, None);
+        assert_eq!(by_id("example/image-1").pricing.image, None);
+        // Non-USD entries are skipped.
+        assert_eq!(by_id("example/image-2").pricing.image, None);
+
+        let mp = by_id("example/edit-mp");
+        assert_eq!(mp.pricing.image, Some("0.03".parse().unwrap()));
+        assert_eq!(mp.pricing.image_unit, ImagePriceUnit::Megapixel);
+
+        let vid = by_id("example/video-sec");
+        assert_eq!(vid.pricing.video_second, Some("0.095".parse().unwrap()));
+        assert_eq!(vid.pricing.image, None);
+
+        // Per-clip video pricing without duration leaves video_second unknown.
+        assert_eq!(by_id("example/video-clip").pricing.video_second, None);
+    }
+
+    #[tokio::test]
+    async fn list_models_keeps_catalog_when_fal_pricing_fails() {
+        let server = crate::test_server::serve_routes(5, |req| {
+            let target = req.line.split_whitespace().nth(1).unwrap();
+            if target.starts_with("/models/pricing") {
+                return (
+                    500,
+                    json!({"error": {"type": "server_error", "message": "pricing down"}})
+                        .to_string(),
+                );
+            }
+            let models = if target.contains("category=text-to-image") {
+                json!([{"endpoint_id": "example/flux", "metadata": {"display_name": "Flux"}}])
+            } else {
+                json!([])
+            };
+            (
+                200,
+                json!({"models": models, "next_cursor": null}).to_string(),
+            )
+        })
+        .await;
+
+        let models = queue(Url::parse(&server.url).unwrap())
+            .list_models()
+            .await
+            .unwrap();
+        server.requests().await;
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "example/flux");
+        assert_eq!(models[0].pricing.image, None);
+        assert_eq!(models[0].pricing.video_second, None);
     }
 }

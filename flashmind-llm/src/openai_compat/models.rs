@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use chrono::DateTime;
 use flashmind_types::llm::ImageModelCapabilities;
-use flashmind_types::{ModelCapabilities, ModelCategory, ModelInfo, ModelPricing};
+use flashmind_types::{ImagePriceUnit, ModelCapabilities, ModelCategory, ModelInfo, ModelPricing};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
@@ -39,6 +39,8 @@ impl ModelsResponse {
 #[derive(Deserialize)]
 pub(crate) struct ModelEntry {
     pub id: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
     created: Option<i64>,
     max_model_len: Option<u32>,
     context_window: Option<u32>,
@@ -123,7 +125,7 @@ impl ModelEntry {
             OpenAiCompatProfile::Venice => {
                 if let Some(spec) = &self.model_spec {
                     spec.capabilities.apply(&mut capabilities);
-                    spec.pricing.per_token()
+                    spec.pricing(self.kind.as_deref())
                 } else {
                     ModelPricing::default()
                 }
@@ -242,6 +244,8 @@ pub(crate) fn subq_model_defaults(id: &str) -> Option<SubqModelDefaults> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VeniceSpec {
+    #[serde(rename = "type")]
+    kind: Option<String>,
     available_context_tokens: Option<u32>,
     #[serde(default)]
     capabilities: VeniceCapabilities,
@@ -259,6 +263,48 @@ struct VeniceConstraints {
     parameters: BTreeMap<String, serde_json::Value>,
 }
 
+impl VeniceConstraints {
+    fn str_param(&self, camel: &str, snake: &str) -> Option<&str> {
+        self.parameters
+            .get(camel)
+            .or_else(|| self.parameters.get(snake))
+            .and_then(serde_json::Value::as_str)
+    }
+
+    fn bool_param(&self, camel: &str, snake: &str) -> Option<bool> {
+        self.parameters
+            .get(camel)
+            .or_else(|| self.parameters.get(snake))
+            .and_then(serde_json::Value::as_bool)
+    }
+
+    fn default_resolution(&self) -> Option<&str> {
+        self.str_param("defaultResolution", "default_resolution")
+    }
+
+    fn default_quality(&self) -> Option<&str> {
+        self.str_param("defaultQuality", "default_quality")
+    }
+
+    fn resolutions(&self) -> Vec<&str> {
+        self.parameters
+            .get("resolutions")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect()
+    }
+
+    fn default_audio(&self) -> Option<bool> {
+        self.bool_param("audio", "audio")
+    }
+
+    fn audio_configurable(&self) -> Option<bool> {
+        self.bool_param("audioConfigurable", "audio_configurable")
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VeniceCapabilities {
@@ -268,6 +314,7 @@ struct VeniceCapabilities {
     supports_audio_input: Option<bool>,
     supports_video_input: Option<bool>,
     supports_style_references: Option<bool>,
+    audio_configurable: Option<bool>,
     max_input_images: Option<u32>,
     #[serde(default)]
     reasoning_effort_options: Vec<String>,
@@ -299,6 +346,16 @@ struct Prices {
     output: Option<Price>,
     cache_input: Option<Price>,
     cache_write: Option<Price>,
+    generation: Option<Price>,
+    inpaint: Option<Price>,
+    #[serde(default)]
+    resolutions: BTreeMap<String, Price>,
+    #[serde(default)]
+    quality: BTreeMap<String, BTreeMap<String, Price>>,
+    per_second: Option<Price>,
+    unit: Option<String>,
+    #[serde(default)]
+    rates: BTreeMap<String, Price>,
 }
 
 #[derive(Deserialize)]
@@ -309,13 +366,187 @@ enum Price {
 }
 
 impl Price {
-    fn per_token(&self) -> Decimal {
-        let price = match self {
-            Self::Usd { usd } => usd,
-            Self::Number(value) => value,
-        };
-        price / Decimal::from(1_000_000)
+    fn raw(&self) -> Decimal {
+        match self {
+            Self::Usd { usd } => *usd,
+            Self::Number(value) => *value,
+        }
     }
+
+    fn usd(&self) -> Option<Decimal> {
+        let price = self.raw();
+        (!price.is_sign_negative()).then(|| price.normalize())
+    }
+
+    fn per_token(&self) -> Decimal {
+        self.raw() / Decimal::from(1_000_000)
+    }
+}
+
+fn get_ci<'a, V>(map: &'a BTreeMap<String, V>, key: &str) -> Option<&'a V> {
+    map.get(key).or_else(|| {
+        map.iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value)
+    })
+}
+
+fn uniform_price<'a>(prices: impl IntoIterator<Item = &'a Price>) -> Option<Decimal> {
+    let mut found = None;
+    for price in prices {
+        let usd = price.usd()?;
+        if found.replace(usd).is_some_and(|prev| prev != usd) {
+            return None;
+        }
+    }
+    found
+}
+
+impl VeniceSpec {
+    fn pricing(&self, entry_kind: Option<&str>) -> ModelPricing {
+        let mut pricing = self.pricing.per_token();
+        let kind = entry_kind.or(self.kind.as_deref());
+        let is_music = kind == Some("music");
+        let is_video = kind == Some("video");
+
+        if !is_music
+            && !is_video
+            && let Some(image) = self.image_price()
+        {
+            pricing.image = Some(image);
+            pricing.image_unit = ImagePriceUnit::Image;
+        }
+        if !is_music {
+            pricing.video_second = self.video_second_price(is_video);
+        }
+        pricing
+    }
+
+    fn image_price(&self) -> Option<Decimal> {
+        let default_res = self.constraints.default_resolution();
+        let default_qual = self.constraints.default_quality();
+
+        if !self.pricing.quality.is_empty() {
+            if let (Some(res), Some(qual)) = (default_res, default_qual)
+                && let Some(price) = get_ci(&self.pricing.quality, res)
+                    .and_then(|tiers| get_ci(tiers, qual))
+                    .and_then(Price::usd)
+            {
+                return Some(price);
+            }
+            if let Some(price) =
+                uniform_price(self.pricing.quality.values().flat_map(BTreeMap::values))
+            {
+                return Some(price);
+            }
+        }
+
+        if !self.pricing.resolutions.is_empty() {
+            if let Some(res) = default_res
+                && let Some(price) = get_ci(&self.pricing.resolutions, res).and_then(Price::usd)
+            {
+                return Some(price);
+            }
+            if let Some(price) = self
+                .pricing
+                .inpaint
+                .as_ref()
+                .or(self.pricing.generation.as_ref())
+                .and_then(Price::usd)
+            {
+                return Some(price);
+            }
+            return uniform_price(self.pricing.resolutions.values());
+        }
+
+        self.pricing
+            .generation
+            .as_ref()
+            .or(self.pricing.inpaint.as_ref())
+            .and_then(Price::usd)
+    }
+
+    fn video_second_price(&self, is_video: bool) -> Option<Decimal> {
+        let per_second_unit = matches!(
+            self.pricing.unit.as_deref(),
+            Some("per_second" | "second" | "seconds")
+        );
+        if !is_video && !per_second_unit {
+            return None;
+        }
+        if is_video && let Some(price) = self.pricing.per_second.as_ref().and_then(Price::usd) {
+            return Some(price);
+        }
+        if !self.pricing.rates.is_empty()
+            && (per_second_unit || (is_video && self.pricing.unit.is_none()))
+        {
+            return self.video_rate_from_tiers();
+        }
+        if is_video && per_second_unit && !self.pricing.resolutions.is_empty() {
+            if let Some(res) = self.constraints.default_resolution()
+                && let Some(price) = get_ci(&self.pricing.resolutions, res).and_then(Price::usd)
+            {
+                return Some(price);
+            }
+            return uniform_price(self.pricing.resolutions.values());
+        }
+        None
+    }
+
+    fn video_rate_from_tiers(&self) -> Option<Decimal> {
+        if let Some(price) = uniform_price(self.pricing.rates.values()) {
+            return Some(price);
+        }
+        let supported = self.constraints.resolutions();
+        let resolutions = match self.constraints.default_resolution() {
+            Some(default) => vec![default],
+            None if !supported.is_empty() => supported,
+            None => vec![""],
+        };
+        let audio_configurable = self
+            .constraints
+            .audio_configurable()
+            .or(self.capabilities.audio_configurable);
+        let audio_modes = match self.constraints.default_audio() {
+            Some(audio) => vec![audio],
+            None if audio_configurable == Some(false) => vec![false],
+            None => vec![true, false],
+        };
+
+        let mut found = None;
+        for res in resolutions {
+            for &audio in &audio_modes {
+                let rate = lookup_venice_video_rate(&self.pricing.rates, res, audio)?;
+                if found.replace(rate).is_some_and(|prev| prev != rate) {
+                    return None;
+                }
+            }
+        }
+        found
+    }
+}
+
+fn lookup_venice_video_rate(
+    rates: &BTreeMap<String, Price>,
+    resolution: &str,
+    audio: bool,
+) -> Option<Decimal> {
+    let candidates: Vec<String> = if resolution.is_empty() {
+        let mode = if audio { "audio" } else { "silent" };
+        let alt = if audio { "with_audio" } else { "without_audio" };
+        vec![mode.into(), alt.into(), "default".into()]
+    } else {
+        let suffix = if audio { "audio" } else { "silent" };
+        let alt = if audio { "with_audio" } else { "without_audio" };
+        vec![
+            format!("{resolution}_{suffix}"),
+            format!("{resolution}_{alt}"),
+            resolution.into(),
+        ]
+    };
+    candidates
+        .iter()
+        .find_map(|key| get_ci(rates, key).and_then(Price::usd))
 }
 
 impl Prices {
@@ -371,6 +602,143 @@ mod tests {
         let info = entry.into_info(OpenAiCompatProfile::Venice);
         assert_eq!(info.image.style_references, Some(false));
         assert_eq!(info.image.max_edit_images, Some(4));
+    }
+
+    #[test]
+    fn venice_media_pricing_parses_generation_edit_quality_and_video_rates() {
+        let parse = |value: serde_json::Value| -> ModelInfo {
+            let entry: ModelEntry = serde_json::from_value(value).unwrap();
+            entry.into_info(OpenAiCompatProfile::Venice)
+        };
+
+        let flat_image = parse(json!({
+            "id": "example-sd",
+            "type": "image",
+            "model_spec": {
+                "pricing": {
+                    "generation": {"usd": 0.01, "diem": 0.01},
+                    "upscale": {"2x": {"usd": 0.02, "diem": 0.02}}
+                }
+            }
+        }));
+        assert_eq!(flat_image.pricing.image, Some("0.01".parse().unwrap()));
+        assert_eq!(flat_image.pricing.image_unit, ImagePriceUnit::Image);
+
+        let tiered_image = parse(json!({
+            "id": "example-tiered",
+            "type": "image",
+            "model_spec": {
+                "constraints": {
+                    "defaultResolution": "1K",
+                    "defaultQuality": "medium",
+                    "resolutions": ["1K", "2K"]
+                },
+                "pricing": {
+                    "resolutions": {
+                        "1K": {"usd": 0.07, "diem": 0.07},
+                        "2K": {"usd": 0.10, "diem": 0.10}
+                    },
+                    "quality": {
+                        "1K": {
+                            "low": {"usd": 0.05, "diem": 0.05},
+                            "medium": {"usd": 0.07, "diem": 0.07}
+                        },
+                        "2K": {
+                            "low": {"usd": 0.07, "diem": 0.07},
+                            "medium": {"usd": 0.10, "diem": 0.10}
+                        }
+                    }
+                }
+            }
+        }));
+        assert_eq!(tiered_image.pricing.image, Some("0.07".parse().unwrap()));
+        assert_eq!(
+            tiered_image.image.parameters.get("defaultResolution"),
+            Some(&json!("1K"))
+        );
+
+        let edit = parse(json!({
+            "id": "example-edit",
+            "type": "inpaint",
+            "model_spec": {
+                "constraints": {"defaultResolution": "2K"},
+                "pricing": {
+                    "inpaint": {"usd": 0.08, "diem": 0.08},
+                    "resolutions": {
+                        "2K": {"usd": 0.08, "diem": 0.08},
+                        "4K": {"usd": 0.12, "diem": 0.12}
+                    }
+                }
+            }
+        }));
+        assert_eq!(edit.pricing.image, Some("0.08".parse().unwrap()));
+
+        let video_tiered = parse(json!({
+            "id": "example-video",
+            "type": "video",
+            "model_spec": {
+                "type": "video",
+                "constraints": {
+                    "defaultResolution": "720p",
+                    "audio": true,
+                    "resolutions": ["480p", "720p", "1080p"]
+                },
+                "pricing": {
+                    "unit": "per_second",
+                    "rates": {
+                        "480p_silent": 0.0651,
+                        "480p_audio": 0.0651,
+                        "720p_silent": 0.0651,
+                        "720p_audio": 0.13,
+                        "1080p_silent": 0.13,
+                        "1080p_audio": 0.26
+                    }
+                }
+            }
+        }));
+        assert_eq!(
+            video_tiered.pricing.video_second,
+            Some("0.13".parse().unwrap())
+        );
+        assert_eq!(video_tiered.pricing.image, None);
+
+        let video_flat = parse(json!({
+            "id": "example-video-flat",
+            "type": "video",
+            "model_spec": {
+                "pricing": {"per_second": {"usd": 0.09, "diem": 0.09}}
+            }
+        }));
+        assert_eq!(
+            video_flat.pricing.video_second,
+            Some("0.09".parse().unwrap())
+        );
+
+        let video_ambiguous = parse(json!({
+            "id": "example-video-open",
+            "type": "video",
+            "model_spec": {
+                "constraints": {"resolutions": ["720p", "1080p"]},
+                "pricing": {
+                    "unit": "per_second",
+                    "rates": {"720p_audio": 0.10, "1080p_audio": 0.20}
+                }
+            }
+        }));
+        assert_eq!(video_ambiguous.pricing.video_second, None);
+
+        let music = parse(json!({
+            "id": "example-music",
+            "type": "music",
+            "model_spec": {
+                "pricing": {
+                    "generation": {"usd": 0.02, "diem": 0.02},
+                    "per_second": {"usd": 0.005, "diem": 0.005}
+                }
+            }
+        }));
+        assert_eq!(music.pricing.image, None);
+        assert_eq!(music.pricing.video_second, None);
     }
 
     #[test]

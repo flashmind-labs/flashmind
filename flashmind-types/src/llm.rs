@@ -280,18 +280,45 @@ impl ModelCategory {
     }
 }
 
-/// Pricing information for a model, including input/output token costs and caching discounts.
+/// Billing unit for [`ModelPricing::image`].
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    strum::Display,
+    strum::EnumString,
+    Serialize,
+    Deserialize,
+)]
+#[strum(serialize_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum ImagePriceUnit {
+    /// Price per generated or edited output image at the model's default settings.
+    #[default]
+    Image,
+    /// Price per output megapixel.
+    Megapixel,
+}
+
+/// Pricing information for a model, including token, media, and caching rates.
 ///
-/// All costs are per-token in USD. Use [`TokenUsage::cost`] to compute the total
-/// cost of a request from token counts and pricing.
+/// Token costs are per-token in USD; media costs are per unit in USD. Use
+/// [`TokenUsage::cost`] to compute the total cost of a request from token counts and pricing.
 #[derive(Debug, Clone, Default)]
 pub struct ModelPricing {
     /// Cost per input token (USD).
     pub prompt: Option<Decimal>,
     /// Cost per output token (USD).
     pub completion: Option<Decimal>,
-    /// Cost per image generated (USD).
+    /// Cost per generated or edited image in USD, billed per [`image_unit`](Self::image_unit).
     pub image: Option<Decimal>,
+    /// Billing unit for [`image`](Self::image).
+    pub image_unit: ImagePriceUnit,
+    /// Cost per second of output video in USD at the model's default resolution and audio setting.
+    pub video_second: Option<Decimal>,
     /// Cost per cached input token read (USD).
     pub cache_read: Option<Decimal>,
     /// Cost per cache creation (write) input token (USD).

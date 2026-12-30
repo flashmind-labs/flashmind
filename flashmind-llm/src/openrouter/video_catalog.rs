@@ -86,6 +86,26 @@ impl VideoModelInfo {
             .any(|frame| frame == "first_frame")
     }
 
+    fn parse_skus(&self) -> Option<Vec<Sku>> {
+        self.pricing_skus
+            .iter()
+            .map(|(key, value)| Sku::parse(key, value))
+            .collect()
+    }
+
+    /// Output video rate in USD per second for `query`, or `None` when the
+    /// catalog does not determine a single per-second rate.
+    pub fn rate_per_second(&self, query: &VideoPriceQuery<'_>) -> Option<Decimal> {
+        let skus = self.parse_skus()?;
+        if query.reference_videos > 0
+            || (query.reference_images > 0 && skus.contains(&Sku::ReferenceRate))
+        {
+            return None;
+        }
+        self.output_rate_per_second(&skus, query)
+            .map(|rate| rate.normalize())
+    }
+
     /// Estimate the price in USD from the published rates.
     ///
     /// Returns `None` when the price is not certain from the catalog: a model
@@ -104,16 +124,12 @@ impl VideoModelInfo {
         {
             return None;
         }
-        let skus = self
-            .pricing_skus
-            .iter()
-            .map(|(key, value)| Sku::parse(key, value))
-            .collect::<Option<Vec<_>>>()?;
+        let skus = self.parse_skus()?;
         if query.reference_images > 0 && skus.contains(&Sku::ReferenceRate) {
             return None;
         }
 
-        let rate = self.rate_per_second(&skus, query)?;
+        let rate = self.output_rate_per_second(&skus, query)?;
         let mut total = rate.checked_mul(seconds.into())?;
         let mut minimum = Decimal::ZERO;
         for sku in &skus {
@@ -138,7 +154,7 @@ impl VideoModelInfo {
 
     /// The one output rate that fits the query. An option left open is settled by
     /// the model's default, or by every supported value having the same rate.
-    fn rate_per_second(&self, skus: &[Sku], query: &VideoPriceQuery<'_>) -> Option<Decimal> {
+    fn output_rate_per_second(&self, skus: &[Sku], query: &VideoPriceQuery<'_>) -> Option<Decimal> {
         let supported = self.supported_resolutions.as_deref().unwrap_or_default();
         let resolutions = match query.resolution.or(self.default_resolution.as_deref()) {
             Some(wanted) => {
@@ -149,6 +165,17 @@ impl VideoModelInfo {
                     return None;
                 }
                 vec![wanted]
+            }
+            None if supported.is_empty() => {
+                let mut tiers = vec![""];
+                for rate in output_rates(skus) {
+                    if let Some(tier) = rate.resolution.as_deref()
+                        && !tiers.contains(&tier)
+                    {
+                        tiers.push(tier);
+                    }
+                }
+                tiers
             }
             None => supported.iter().map(String::as_str).collect(),
         };
@@ -443,6 +470,47 @@ mod tests {
         assert_eq!(defaulted.estimate_usd(&open), usd("1.2"));
         let flat = model(json!({"pricing_skus": {"duration_seconds": "0.1"}}));
         assert_eq!(flat.estimate_usd(&open), usd("0.4"));
+    }
+
+    #[test]
+    fn rate_per_second_resolves_defaults_and_resolutionless_models() {
+        let default_query = VideoPriceQuery::default();
+
+        let defaulted = model(json!({
+            "default_resolution": "720p",
+            "generate_audio": true,
+            "pricing_skus": {
+                "duration_seconds_with_audio": "0.40",
+                "duration_seconds_with_audio_4k": "0.60",
+                "duration_seconds_without_audio": "0.20",
+                "duration_seconds_without_audio_4k": "0.40",
+            }
+        }));
+        assert_eq!(defaulted.rate_per_second(&default_query), usd("0.4"));
+
+        let resolutionless = model(json!({
+            "supported_resolutions": null,
+            "default_resolution": null,
+            "generate_audio": false,
+            "pricing_skus": {
+                "cents_per_second_output": "28",
+                "minimum_cents_per_generation": "56",
+            }
+        }));
+        assert_eq!(resolutionless.rate_per_second(&default_query), usd("0.28"));
+
+        let ambiguous_without_resolutions = model(json!({
+            "supported_resolutions": null,
+            "default_resolution": null,
+            "pricing_skus": {
+                "duration_seconds": "0.10",
+                "duration_seconds_4k": "0.30",
+            }
+        }));
+        assert_eq!(
+            ambiguous_without_resolutions.rate_per_second(&default_query),
+            None
+        );
     }
 
     #[test]

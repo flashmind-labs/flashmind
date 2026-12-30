@@ -1153,12 +1153,11 @@ fn anthropic_pricing(model_id: &str) -> ModelPricing {
     ModelPricing {
         prompt: Some(per_token(model.input)),
         completion: Some(per_token(model.output)),
-        image: None,
         cache_read: Some(per_token(model.cache_read)),
         cache_write: Some(per_token(model.input) * Decimal::new(125, 2)),
         cache_write_1h: Some(per_token(model.input) * Decimal::TWO),
         long_prompt: model.long_prompt,
-        reference: None,
+        ..ModelPricing::default()
     }
 }
 
