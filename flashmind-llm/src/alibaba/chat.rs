@@ -184,6 +184,7 @@ mod tests {
         );
         request.reasoning = ReasoningLevel::High;
         request.tools = vec![ToolDefinition {
+            namespace: None,
             name: "lookup".into(),
             description: "Search".into(),
             parameters: json!({"type": "object"}),
@@ -250,6 +251,7 @@ mod tests {
         );
         req.reasoning = ReasoningLevel::Medium;
         req.tools = vec![ToolDefinition {
+            namespace: None,
             name: "read_file".into(),
             description: "Read file".into(),
             parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
@@ -373,6 +375,7 @@ mod tests {
                 output_format: None,
             }),
             coding.edit_image(ImageEditRequest {
+                edit_boxes: Vec::new(),
                 model: "qwen-image-2.0".into(),
                 prompt: "x".into(),
                 images: vec!["https://example.com/a.png".into()],

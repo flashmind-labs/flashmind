@@ -332,14 +332,26 @@ impl LlmProvider for RunwayProvider {
             .run_task("v1/text_to_image", model, "image/png", body)
     }
 
-    fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
-        let model = request.model.trim().to_owned();
-        let media_type = request
-            .output_format
-            .map_or("image/png", |format| format.media_type());
-        let body = build_image_edit_body(request, &self.extra_args);
-        self.clone()
-            .run_task("v1/text_to_image", model, media_type, body)
+    fn edit_image(&self, mut request: ImageEditRequest) -> CompletionStream {
+        let edit_boxes = std::mem::take(&mut request.edit_boxes);
+        let base_image = request.images.first().cloned();
+        let output_format = request.output_format;
+        let inner = {
+            let model = request.model.trim().to_owned();
+            let media_type = request
+                .output_format
+                .map_or("image/png", |format| format.media_type());
+            let body = build_image_edit_body(request, &self.extra_args);
+            self.clone()
+                .run_task("v1/text_to_image", model, media_type, body)
+        };
+        crate::image_edit::with_edit_boxes(
+            self.client.clone(),
+            base_image,
+            edit_boxes,
+            output_format,
+            inner,
+        )
     }
 
     fn generate_video(&self, request: VideoGenRequest) -> CompletionStream {
@@ -1258,6 +1270,7 @@ mod tests {
 
     fn image_edit_request() -> ImageEditRequest {
         ImageEditRequest {
+            edit_boxes: Vec::new(),
             model: "gen4_image_turbo".into(),
             prompt: "Change the sky to sunset".into(),
             images: vec![
@@ -1805,10 +1818,12 @@ mod tests {
 
         let invalid_edits = [
             ImageEditRequest {
+                edit_boxes: Vec::new(),
                 images: vec![],
                 ..image_edit_request()
             },
             ImageEditRequest {
+                edit_boxes: Vec::new(),
                 mask: Some("https://example.com/mask.png".into()),
                 ..image_edit_request()
             },

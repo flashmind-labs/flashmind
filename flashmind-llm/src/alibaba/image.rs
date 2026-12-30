@@ -438,6 +438,7 @@ mod tests {
         );
         let client = reqwest::Client::new();
         let request = ImageEditRequest {
+            edit_boxes: Vec::new(),
             model: "wan2.7-image-pro".into(),
             prompt: "blend the lighting".into(),
             images: vec![

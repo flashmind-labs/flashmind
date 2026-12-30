@@ -257,18 +257,30 @@ impl LlmProvider for BflProvider {
         })
     }
 
-    fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
-        let kind = EndpointKind::classify(&request.model);
-        let fallback = request
-            .output_format
-            .map_or_else(|| kind.default_media_type(), ImageOutputFormat::media_type);
-        let model = request.model.clone();
-        let client = self.client.clone();
-        let base_url = self.base_url.clone();
-        let extra = self.extra_args.clone();
-        self.clone().run_task(model, fallback, async move {
-            build_edit_body(&client, &base_url, kind, request, &extra).await
-        })
+    fn edit_image(&self, mut request: ImageEditRequest) -> CompletionStream {
+        let edit_boxes = std::mem::take(&mut request.edit_boxes);
+        let base_image = request.images.first().cloned();
+        let output_format = request.output_format;
+        let inner = {
+            let kind = EndpointKind::classify(&request.model);
+            let fallback = request
+                .output_format
+                .map_or_else(|| kind.default_media_type(), ImageOutputFormat::media_type);
+            let model = request.model.clone();
+            let client = self.client.clone();
+            let base_url = self.base_url.clone();
+            let extra = self.extra_args.clone();
+            self.clone().run_task(model, fallback, async move {
+                build_edit_body(&client, &base_url, kind, request, &extra).await
+            })
+        };
+        crate::image_edit::with_edit_boxes(
+            self.client.clone(),
+            base_image,
+            edit_boxes,
+            output_format,
+            inner,
+        )
     }
 }
 
@@ -1431,6 +1443,7 @@ mod tests {
 
     fn edit_request(model: &str, images: Vec<&str>) -> ImageEditRequest {
         ImageEditRequest {
+            edit_boxes: Vec::new(),
             model: model.into(),
             prompt: "paint the chair cobalt blue".into(),
             images: images.into_iter().map(str::to_owned).collect(),

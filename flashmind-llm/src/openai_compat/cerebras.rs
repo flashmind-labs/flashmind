@@ -237,6 +237,7 @@ mod tests {
         assert!(plain.get("prompt_cache_key").is_none());
 
         let tool = ToolDefinition {
+            namespace: None,
             name: "read_file".into(),
             description: "Read a file".into(),
             parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
@@ -382,6 +383,7 @@ mod tests {
             .unwrap();
 
         let tool = ToolDefinition {
+            namespace: None,
             name: "read_file".into(),
             description: "Read file contents".into(),
             parameters: json!({

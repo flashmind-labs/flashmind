@@ -279,6 +279,7 @@ mod tests {
         );
 
         let tool = ToolDefinition {
+            namespace: None,
             name: "read_file".into(),
             description: "Read a file".into(),
             parameters: json!({

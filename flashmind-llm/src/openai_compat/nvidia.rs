@@ -617,6 +617,7 @@ mod tests {
         .await;
         let provider = test_provider(format!("{}/v1", server.url));
         let tool = ToolDefinition {
+            namespace: None,
             name: "list_files".into(),
             description: "List directory entries".into(),
             parameters: json!({

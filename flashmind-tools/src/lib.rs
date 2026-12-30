@@ -1,3 +1,5 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 //! Built-in tool implementations for the Flashmind AI agent framework.
 //!
 //! This crate contains self-contained [`Tool`] implementations that don't depend

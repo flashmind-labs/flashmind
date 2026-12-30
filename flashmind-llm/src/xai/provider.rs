@@ -320,15 +320,27 @@ impl LlmProvider for XaiProvider {
         )
     }
 
-    fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
-        if self.subscription_mode {
-            return subscription_media_error();
-        }
-        media::edit_image(
-            self.base_url.clone(),
-            self.tokens.clone(),
-            request,
-            self.extra_args.clone(),
+    fn edit_image(&self, mut request: ImageEditRequest) -> CompletionStream {
+        let edit_boxes = std::mem::take(&mut request.edit_boxes);
+        let base_image = request.images.first().cloned();
+        let output_format = request.output_format;
+        let inner = {
+            if self.subscription_mode {
+                return subscription_media_error();
+            }
+            media::edit_image(
+                self.base_url.clone(),
+                self.tokens.clone(),
+                request,
+                self.extra_args.clone(),
+            )
+        };
+        crate::image_edit::with_edit_boxes(
+            self.client.clone(),
+            base_image,
+            edit_boxes,
+            output_format,
+            inner,
         )
     }
 
@@ -508,6 +520,7 @@ mod tests {
         );
         request.reasoning = ReasoningLevel::High;
         request.tools = vec![ToolDefinition {
+            namespace: None,
             name: "get_weather".into(),
             description: "Lookup weather".into(),
             parameters: json!({
@@ -668,6 +681,7 @@ mod tests {
                 output_format: None,
             }),
             provider.edit_image(ImageEditRequest {
+                edit_boxes: Vec::new(),
                 model: image_model.into(),
                 prompt: "Add a cushion".into(),
                 images: vec!["https://example.test/chair.png".into()],
@@ -1023,6 +1037,7 @@ mod tests {
 
         let single_edit: Vec<_> = provider
             .edit_image(ImageEditRequest {
+                edit_boxes: Vec::new(),
                 model: "grok-imagine-image-2.0".into(),
                 prompt: "Make it blue".into(),
                 images: vec!["https://example.com/a.png".into()],
@@ -1038,6 +1053,7 @@ mod tests {
 
         let multi_edit: Vec<_> = provider
             .edit_image(ImageEditRequest {
+                edit_boxes: Vec::new(),
                 model: "grok-imagine-image-2.0".into(),
                 prompt: "Combine <IMAGE_0> and <IMAGE_1>".into(),
                 images: vec![
@@ -1079,6 +1095,7 @@ mod tests {
         // Unsupported mask and output_format fail cleanly before making network calls.
         let mask_err: Vec<_> = provider
             .edit_image(ImageEditRequest {
+                edit_boxes: Vec::new(),
                 model: "grok-imagine-image-2.0".into(),
                 prompt: "Edit".into(),
                 images: vec!["https://example.com/a.png".into()],

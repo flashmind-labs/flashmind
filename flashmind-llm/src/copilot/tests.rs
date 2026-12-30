@@ -570,6 +570,7 @@ async fn tool_call_round_resumes_parked_copilot_session_natively() {
         .unwrap();
 
     let tool = ToolDefinition {
+        namespace: None,
         name: "get_weather".to_owned(),
         description: "Look up current weather".to_owned(),
         parameters: json!({

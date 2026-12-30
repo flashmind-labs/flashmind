@@ -229,7 +229,21 @@ async fn image_edit_forwards_every_declared_parameter_on_native_and_chat_paths()
         providers(&requests),
     );
     let sample_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEEAQBf580OAAAAAElFTkSuQmCC";
-    for provider in ["openai", "google", "fal", "openrouter", "venice","xai","bfl","kling","runway","alibaba","minimax","minimax-token-plan", "ollama"] {
+    for provider in [
+        "openai",
+        "google",
+        "fal",
+        "openrouter",
+        "venice",
+        "xai",
+        "bfl",
+        "kling",
+        "runway",
+        "alibaba",
+        "minimax",
+        "minimax-token-plan",
+        "ollama",
+    ] {
         let boxes = if provider == "ollama" {
             json!([])
         } else {

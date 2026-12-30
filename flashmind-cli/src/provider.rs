@@ -770,6 +770,7 @@ mod tests {
             output_format: None,
         };
         let edit = ImageEditRequest {
+            edit_boxes: Vec::new(),
             model: "flux-3.1-image".into(),
             prompt: "add snow on the roof".into(),
             images: vec!["data:image/png;base64,YQ==".into()],
@@ -1720,6 +1721,7 @@ mod tests {
 
         let mut req = CompletionRequest::new(model, vec![Message::user("ping")]);
         req.tools = vec![ToolDefinition {
+            namespace: None,
             name: "ping".into(),
             description: "Ping check".into(),
             parameters: serde_json::json!({"type": "object", "properties": {}}),

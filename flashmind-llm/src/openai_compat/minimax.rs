@@ -1482,6 +1482,7 @@ mod tests {
         );
 
         let edit_req = ImageEditRequest {
+            edit_boxes: Vec::new(),
             model: "MiniMax-H3-Image".into(),
             prompt: "add snow".into(),
             images: vec!["https://example.com/a.png".into()],
@@ -1778,6 +1779,7 @@ mod tests {
         );
 
         let tools = vec![ToolDefinition {
+            namespace: None,
             name: "get_weather".into(),
             description: "Fetch weather".into(),
             parameters: json!({"type": "object", "properties": {"city": {"type": "string"}}}),

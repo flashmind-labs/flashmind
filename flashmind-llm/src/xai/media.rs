@@ -165,6 +165,7 @@ pub(crate) fn generate_image(
             base_url,
             tokens,
             ImageEditRequest {
+                edit_boxes: Vec::new(),
                 model: request.model,
                 prompt: request.prompt,
                 images: request.input_references,

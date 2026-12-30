@@ -115,11 +115,23 @@ impl LlmProvider for KlingProvider {
         self.generate_media(image::prepare(request, &self.extra), "image", "image/png")
     }
 
-    fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
-        self.generate_media(
-            image::prepare_edit(request, &self.extra),
-            "image",
-            "image/png",
+    fn edit_image(&self, mut request: ImageEditRequest) -> CompletionStream {
+        let edit_boxes = std::mem::take(&mut request.edit_boxes);
+        let base_image = request.images.first().cloned();
+        let output_format = request.output_format;
+        let inner = {
+            self.generate_media(
+                image::prepare_edit(request, &self.extra),
+                "image",
+                "image/png",
+            )
+        };
+        crate::image_edit::with_edit_boxes(
+            self.client.clone(),
+            base_image,
+            edit_boxes,
+            output_format,
+            inner,
         )
     }
 }
@@ -1287,6 +1299,7 @@ mod tests {
             output_format: None,
         };
         let edit = ImageEditRequest {
+            edit_boxes: Vec::new(),
             model: generation.model.clone(),
             prompt: "Make the boat blue".into(),
             images: vec![
@@ -1359,6 +1372,7 @@ mod tests {
         let (events, requests) = run(
             |base| {
                 provider(base).edit_image(ImageEditRequest {
+                    edit_boxes: Vec::new(),
                     mask: Some("https://example.com/mask.png".into()),
                     ..edit
                 })

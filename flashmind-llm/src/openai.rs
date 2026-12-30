@@ -699,8 +699,7 @@ impl LlmProvider for OpenAiProvider {
             return error_stream(anyhow::anyhow!(
                 crate::alibaba::CODING_PLAN_INTERACTIVE_ONLY
             ));
-        }
-        else if profile == OpenAiCompatProfile::Alibaba {
+        } else if profile == OpenAiCompatProfile::Alibaba {
             let url = crate::alibaba::dashscope_api_url(
                 &self.base_url,
                 "services/aigc/multimodal-generation/generation",
