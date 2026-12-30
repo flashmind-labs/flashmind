@@ -152,6 +152,8 @@ impl ModelEntry {
         }
         let categories = if nvidia && self.id == super::nvidia::IMAGE_MODEL {
             vec![ModelCategory::ImageGeneration]
+        } else if nvidia && self.id == super::nvidia::speech::MODEL {
+            vec![ModelCategory::Tts]
         } else {
             subq.and_then(|defaults| defaults.categories)
                 .unwrap_or_else(|| capabilities.categories())

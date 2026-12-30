@@ -11,7 +11,7 @@ use crate::protected::ProtectedPaths;
 use crate::utils::truncate_utf8;
 use flashmind_types::StreamEvent;
 use flashmind_types::llm::{AudioFormat, SttRequest, TtsRequest};
-use flashmind_types::model::Model;
+use flashmind_types::model::{Model, Provider};
 use flashmind_types::tool::{Tool, ToolContext, ToolResult};
 
 pub use flashmind_types::llm::ProviderRegistry;
@@ -25,9 +25,6 @@ pub struct AudioConfig {
     pub voice: Option<String>,
 }
 
-/// Default voices for OpenAI TTS models.
-const DEFAULT_VOICES: &[&str] = &["alloy", "echo", "fable", "onyx", "nova", "shimmer"];
-
 // ============================================================================
 // TTS Tool
 // ============================================================================
@@ -39,6 +36,14 @@ struct TtsArgs {
     model: Option<Model>,
     voice: Option<String>,
     output_format: Option<AudioFormat>,
+}
+
+/// Native speech formats for providers that cannot return MP3.
+pub fn default_speech_format(model: &Model) -> AudioFormat {
+    match &model.provider {
+        Provider::Custom(name) if matches!(name.as_str(), "nvidia" | "alibaba") => AudioFormat::Wav,
+        _ => AudioFormat::Mp3,
+    }
 }
 
 /// Text-to-speech synthesis tool.
@@ -83,12 +88,12 @@ impl Tool for TtsTool {
                 },
                 "voice": {
                     "type": "string",
-                    "description": "Voice to use (e.g., 'alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer')"
+                    "description": "Voice ID from list_voices for the selected provider"
                 },
                 "output_format": {
                     "type": "string",
                     "enum": ["mp3", "wav", "opus", "aac", "flac"],
-                    "description": "Output format. Defaults to mp3."
+                    "description": "Output format supported by the selected provider. Omit for its default."
                 }
             },
             "required": ["text"]
@@ -106,7 +111,14 @@ impl Tool for TtsTool {
             ));
         };
 
-        let voice = args.voice.or_else(|| self.audio_config.voice.clone());
+        let voice = args.voice.or_else(|| {
+            if let Some(default) = &self.audio_config.model
+                && default.provider != model.provider
+            {
+                return None;
+            }
+            self.audio_config.voice.clone()
+        });
         let Some(voice) = voice else {
             return Ok(ToolResult::failure(
                 ctx.tool_call_id,
@@ -114,7 +126,9 @@ impl Tool for TtsTool {
             ));
         };
 
-        let output_format = args.output_format.unwrap_or_default();
+        let output_format = args
+            .output_format
+            .unwrap_or_else(|| default_speech_format(&model));
 
         tracing::debug!(text_len = args.text.len(), %model, %voice, %output_format, "TTS requested");
 
@@ -416,19 +430,28 @@ impl Tool for ListVoicesTool {
             ));
         };
 
-        let voice_structs = provider.list_voices(model.name()).await.unwrap_or_default();
-        if voice_structs.is_empty() {
+        let Some(voices) = provider.list_voices(model.name()).await else {
+            return Ok(ToolResult::failure(
+                ctx.tool_call_id,
+                format!("Could not list voices for {model}"),
+            ));
+        };
+        if voices.is_empty() {
             return Ok(ToolResult::success(
                 ctx.tool_call_id,
-                format!(
-                    "No voices found for model '{}'. Try using one of the default OpenAI voices: {}",
-                    model,
-                    DEFAULT_VOICES.join(", ")
-                ),
+                format!("No voices found for {model}"),
             ));
         }
-
-        let voice_list: Vec<String> = voice_structs.iter().map(|v| v.name.clone()).collect();
+        let voice_list: Vec<_> = voices
+            .into_iter()
+            .map(|voice| {
+                if voice.name.is_empty() || voice.name == voice.id {
+                    voice.id
+                } else {
+                    format!("{} ({})", voice.id, voice.name)
+                }
+            })
+            .collect();
         Ok(ToolResult::success(
             ctx.tool_call_id,
             format!("Available voices for {}: {}", model, voice_list.join(", ")),

@@ -1,6 +1,7 @@
-//! Direct image and video generation through the Kling AI REST API.
+//! Direct image, video and speech generation through the Kling AI REST API.
 
 mod image;
+mod speech;
 
 use std::time::Duration;
 
@@ -9,7 +10,8 @@ use async_stream::try_stream;
 use async_trait::async_trait;
 use flashmind_types::{
     CompletionRequest, CompletionStream, FinishReason, ImageEditRequest, ImageGenRequest,
-    LlmProvider, ModelCategory, ModelInfo, Provider, StreamEvent, VideoGenRequest,
+    LlmProvider, ModelCategory, ModelInfo, Provider, StreamEvent, TtsRequest, VideoGenRequest,
+    Voice,
 };
 use reqwest::{Client, RequestBuilder};
 use secrecy::{ExposeSecret, SecretString};
@@ -31,7 +33,7 @@ const RATIOS_LEGACY: &[&str] = &["16:9", "9:16", "1:1"];
 const RATIOS_WIDE: &[&str] = &["21:9", "16:9", "9:16", "1:1", "4:3", "3:4"];
 const RATIOS_ADAPTIVE: &[&str] = &["21:9", "16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"];
 
-/// Direct Kling AI image and video generation provider.
+/// Direct Kling AI image, video and speech generation provider.
 pub struct KlingProvider {
     client: Client,
     key: SecretString,
@@ -74,7 +76,7 @@ impl LlmProvider for KlingProvider {
     fn complete(&self, _request: CompletionRequest) -> CompletionStream {
         Box::pin(futures_util::stream::once(async {
             Err(anyhow::anyhow!(
-                "Kling only supports image and video generation"
+                "Kling only supports image, video and speech generation"
             ))
         }))
     }
@@ -92,8 +94,17 @@ impl LlmProvider for KlingProvider {
                     image::add_capabilities(&mut model);
                     model
                 })
+                .chain(std::iter::once(speech::model()))
                 .collect(),
         )
+    }
+
+    async fn list_voices(&self, model: &str) -> Option<Vec<Voice>> {
+        speech::list_voices(model)
+    }
+
+    fn text_to_speech(&self, request: TtsRequest) -> CompletionStream {
+        speech::generate(self, request)
     }
 
     fn generate_video(&self, request: VideoGenRequest) -> CompletionStream {
@@ -484,7 +495,7 @@ struct TaskOutput {
 }
 
 fn authorized(request: RequestBuilder, key: &SecretString) -> RequestBuilder {
-    request.header("Authorization", format!("Bearer {}", key.expose_secret()))
+    request.bearer_auth(key.expose_secret())
 }
 
 fn parse_error_detail(text: &str) -> Option<String> {
@@ -1382,7 +1393,10 @@ mod tests {
                 .contains(&ModelCategory::ImageEditing)
         );
         assert!(models.iter().any(|m| m.id == "kling-3.0-omni"));
-        assert!(models.iter().all(|m| {
+        let speech = models.iter().find(|m| m.id == speech::MODEL_ID).unwrap();
+        assert!(speech.capabilities.audio_output);
+        assert!(speech.categories.contains(&ModelCategory::Tts));
+        assert!(models.iter().filter(|m| m.id != speech::MODEL_ID).all(|m| {
             m.capabilities.video_generation
                 && m.categories.contains(&ModelCategory::VideoGeneration)
                 && m.categories.contains(&ModelCategory::ImageToVideo)

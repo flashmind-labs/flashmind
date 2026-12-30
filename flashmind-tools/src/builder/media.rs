@@ -294,6 +294,14 @@ fn register_provider_tools(
         ),
         (minimax(), "speech-2.8-hd"),
         (minimax_plan(), "speech-2.8-hd"),
+        (xai(), "grok-tts"),
+        (alibaba(), "qwen3-tts-flash"),
+        (kling(), "kling-tts"),
+        (runway(), "eleven_v4"),
+        (
+            Provider::Custom("nvidia".into()),
+            "nvidia/magpie-tts-multilingual",
+        ),
     ]) {
         let voice = matches!(default.provider, Provider::OpenAi | Provider::OpenRouter)
             .then(|| "alloy".into());
@@ -355,10 +363,16 @@ mod tests {
                 ApiKey::Fal,
                 vec!["generate_image", "generate_video", "image_edit"],
             ),
-            (ApiKey::Nvidia, vec!["generate_image"]),
+            (ApiKey::Nvidia, vec!["generate_image", "list_voices", "tts"]),
             (
                 ApiKey::Runway,
-                vec!["generate_image", "generate_video", "image_edit"],
+                vec![
+                    "generate_image",
+                    "generate_video",
+                    "image_edit",
+                    "list_voices",
+                    "tts",
+                ],
             ),
             (
                 ApiKey::Bfl,
@@ -366,7 +380,13 @@ mod tests {
             ),
             (
                 ApiKey::Kling,
-                vec!["generate_image", "generate_video", "image_edit"],
+                vec![
+                    "generate_image",
+                    "generate_video",
+                    "image_edit",
+                    "list_voices",
+                    "tts",
+                ],
             ),
             (
                 ApiKey::Venice,
@@ -424,13 +444,25 @@ mod tests {
             (ApiKey::KimiCode, vec![]),
             (
                 ApiKey::Alibaba,
-                vec!["generate_image", "generate_video", "image_edit"],
+                vec![
+                    "generate_image",
+                    "generate_video",
+                    "image_edit",
+                    "list_voices",
+                    "tts",
+                ],
             ),
             (ApiKey::AlibabaCoding, vec![]),
             (ApiKey::Subq, vec!["decision"]),
             (
                 ApiKey::Xai,
-                vec!["generate_image", "generate_video", "image_edit"],
+                vec![
+                    "generate_image",
+                    "generate_video",
+                    "image_edit",
+                    "list_voices",
+                    "tts",
+                ],
             ),
             (ApiKey::Firecrawl, vec![]),
         ] {
@@ -642,7 +674,7 @@ mod tests {
                     json!({"prompt": "chair", "reference_images": ["https://example.com/reference.png"]}),
                 ),
                 ("generate_video", json!({"description": "chair"})),
-                ("tts", json!({"text": "hello"})),
+                ("tts", json!({"text": "hello", "voice": "alloy"})),
                 ("transcribe", json!({"file_path": "input.mp3"})),
                 ("list_voices", json!({})),
             ] {

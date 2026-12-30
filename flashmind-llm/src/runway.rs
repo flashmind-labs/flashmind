@@ -1,4 +1,4 @@
-//! Direct image and video generation through the Runway API (`https://api.dev.runwayml.com`).
+//! Direct image, video, and speech generation through the Runway API (`https://api.dev.runwayml.com`).
 //!
 //! Runway starts asynchronous generation and edit tasks, then reports progress,
 //! final credit charges, and ephemeral asset URLs on `/v1/tasks/{id}`.
@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use flashmind_types::{
     CompletionRequest, CompletionStream, CreditBalance, CreditScope, CreditUnit, FinishReason,
     ImageEditRequest, ImageGenRequest, LlmProvider, ModelCategory, ModelInfo, Provider,
-    StreamEvent, TokenUsage, VideoGenRequest,
+    StreamEvent, TokenUsage, TtsRequest, VideoGenRequest, Voice,
 };
+use futures_util::TryStreamExt;
 use reqwest::{Client, Method, RequestBuilder};
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretString};
@@ -27,6 +28,8 @@ use crate::http::{add_extra_args, http_client};
 use crate::media_download::{DOWNLOAD_RETRY, Media, download, fetch};
 use crate::video_progress::{JobProgress, Poller};
 
+mod speech;
+
 const DEFAULT_BASE_URL: &str = "https://api.dev.runwayml.com/";
 const API_VERSION: &str = "2024-11-06";
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -36,7 +39,7 @@ const MAX_PROMPT_UTF16_UNITS: usize = 1000;
 /// Runway bills $0.01 USD per credit across API endpoints.
 const USD_PER_CREDIT: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 
-/// Direct Runway provider for image and video generation and editing.
+/// Direct Runway provider for image and video generation, editing, and speech.
 #[derive(Clone)]
 pub struct RunwayProvider {
     api_key: SecretString,
@@ -298,8 +301,27 @@ impl LlmProvider for RunwayProvider {
     fn complete(&self, _request: CompletionRequest) -> CompletionStream {
         Box::pin(futures_util::stream::once(async {
             Err(anyhow::anyhow!(
-                "Runway only supports image and video generation"
+                "Runway only supports image, video, and speech generation"
             ))
+        }))
+    }
+
+    async fn list_voices(&self, model: &str) -> Option<Vec<Voice>> {
+        speech::list(self, model).await
+    }
+
+    fn text_to_speech(&self, request: TtsRequest) -> CompletionStream {
+        let model = request.model.trim().to_owned();
+        let body = speech::build_body(request, &self.extra_args);
+        let stream = self
+            .clone()
+            .run_task(speech::ENDPOINT, model, "audio/mpeg", body);
+        Box::pin(stream.map_ok(|event| match event {
+            StreamEvent::FileAttachment { data, .. } => StreamEvent::AudioDelta {
+                data,
+                format: "mp3".into(),
+            },
+            other => other,
         }))
     }
 
@@ -416,6 +438,7 @@ fn endpoint_categories(path: &str, model: &str) -> Option<&'static [ModelCategor
             Some(&[ModelCategory::ImageGeneration, ModelCategory::ImageEditing])
         }
         "/v1/text_to_image" => Some(&[ModelCategory::ImageGeneration]),
+        "/v1/text_to_speech" if speech::supports(model) => Some(&[ModelCategory::Tts]),
         "/v1/text_to_video" => Some(&[ModelCategory::VideoGeneration]),
         "/v1/image_to_video" => {
             Some(&[ModelCategory::VideoGeneration, ModelCategory::ImageToVideo])
@@ -1208,7 +1231,7 @@ fn build_video_body(request: VideoGenRequest, extra: &Map<String, Value>) -> Res
 mod tests {
     use super::*;
     use crate::test_server::{files, last_error, run, serve};
-    use flashmind_types::FrameImage;
+    use flashmind_types::{AudioFormat, FrameImage};
 
     fn provider(base: Url) -> RunwayProvider {
         RunwayProvider {
@@ -1369,6 +1392,155 @@ mod tests {
             "{}",
             requests[3].headers
         );
+    }
+
+    #[tokio::test]
+    async fn speech_polls_and_emits_mp3_without_forwarding_credentials() {
+        for (voice, voice_body) in [
+            ("Maya", json!({"type": "runway-preset", "presetId": "Maya"})),
+            (
+                "550e8400-e29b-41d4-a716-446655440000",
+                json!({"type": "custom", "id": "550e8400-e29b-41d4-a716-446655440000"}),
+            ),
+        ] {
+            let (events, requests) = run(
+                |base| {
+                    provider(base).text_to_speech(TtsRequest {
+                        model: "eleven_v4".into(),
+                        input: "Hello.".into(),
+                        voice: voice.into(),
+                        response_format: AudioFormat::Mp3,
+                    })
+                },
+                vec![
+                    (
+                        200,
+                        "application/json",
+                        json!({"id": "speech-task"}).to_string(),
+                    ),
+                    (
+                        200,
+                        "application/json",
+                        json!({"status": "RUNNING"}).to_string(),
+                    ),
+                    (
+                        200,
+                        "application/json",
+                        json!({
+                            "status": "SUCCEEDED",
+                            "output": ["{base}/cdn/speech.mp3?signature=example"],
+                            "cost": {"credits": 1}
+                        })
+                        .to_string(),
+                    ),
+                    (200, "audio/mpeg", "mp3-bytes".into()),
+                ],
+            )
+            .await;
+
+            assert!(requests[0].line.starts_with("POST /v1/text_to_speech "));
+            assert_eq!(
+                requests[0].body,
+                json!({
+                    "model": "eleven_v4",
+                    "promptText": "Hello.",
+                    "voice": voice_body,
+                })
+            );
+            assert_runway_headers(&requests[0].headers);
+            for poll in &requests[1..3] {
+                assert!(poll.line.starts_with("GET /v1/tasks/speech-task "));
+                assert_runway_headers(&poll.headers);
+            }
+            assert!(
+                requests[3]
+                    .line
+                    .starts_with("GET /cdn/speech.mp3?signature=example ")
+            );
+            assert!(!requests[3].headers.contains("authorization:"));
+            assert!(!requests[3].headers.contains("x-runway-version:"));
+            assert!(matches!(
+                events.as_slice(),
+                [.., Ok(StreamEvent::Usage(usage)), Ok(StreamEvent::AudioDelta { data, format }), Ok(StreamEvent::Finished(FinishReason::Stop))]
+                    if usage.response_model.as_deref() == Some("eleven_v4")
+                        && data == b"mp3-bytes" && format == "mp3"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_rejects_non_mp3_before_submission() {
+        let (events, requests) = run(
+            |base| {
+                provider(base).text_to_speech(TtsRequest {
+                    model: "eleven_v4".into(),
+                    input: "Hello.".into(),
+                    voice: "Maya".into(),
+                    response_format: AudioFormat::Wav,
+                })
+            },
+            Vec::<(u16, String)>::new(),
+        )
+        .await;
+        assert!(requests.is_empty());
+        assert!(last_error(&events).contains("only supports MP3"));
+    }
+
+    #[tokio::test]
+    async fn speech_voices_include_presets_and_paginate_ready_custom_voices() {
+        let server = serve(vec![
+            (
+                200,
+                "application/json",
+                json!({
+                    "data": [
+                        {"id": "example-first", "name": "First", "status": "READY"},
+                        {"id": "example-pending", "name": "Pending", "status": "PROCESSING"},
+                    ],
+                    "nextCursor": "page+2"
+                })
+                .to_string(),
+            ),
+            (
+                200,
+                "application/json",
+                json!({
+                    "data": [{"id": "example-second", "name": "Second", "status": "READY"}],
+                    "nextCursor": null
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let client = provider(Url::parse(&server.url).unwrap());
+        // The CLI lists voices without selecting a speech model.
+        let voices = client.list_voices("").await.unwrap();
+        assert_eq!(voices.len(), 51);
+        assert!(
+            voices
+                .iter()
+                .any(|voice| voice.id == "Maya" && voice.name == "Maya")
+        );
+        let custom: Vec<_> = voices
+            .iter()
+            .filter(|voice| voice.id.starts_with("example-"))
+            .map(|voice| (voice.id.as_str(), voice.name.as_str()))
+            .collect();
+        assert_eq!(
+            custom,
+            [("example-first", "First"), ("example-second", "Second")]
+        );
+
+        let requests = server.requests().await;
+        assert!(requests[0].line.starts_with("GET /v1/voices "));
+        assert!(
+            requests[1]
+                .line
+                .starts_with("GET /v1/voices?cursor=page%2B2 ")
+        );
+        for request in requests {
+            assert_runway_headers(&request.headers);
+        }
     }
 
     #[tokio::test]
@@ -1837,6 +2009,7 @@ mod tests {
                     "aleph2",
                     vec![ModelCategory::VideoGeneration, ModelCategory::VideoInput]
                 ),
+                ("eleven_v3", vec![ModelCategory::Tts]),
             ]
         );
 

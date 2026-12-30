@@ -1,5 +1,5 @@
 //! xAI Grok provider supporting the Responses API, server-side search,
-//! and Grok Imagine image and video generation.
+//! Grok Imagine image and video generation, and text-to-speech.
 //!
 //! Authentication supports either a direct xAI API key (`https://api.x.ai/v1`)
 //! or an eligible subscription token routed through
@@ -10,6 +10,7 @@ mod models;
 mod provider;
 mod responses;
 mod search;
+mod speech;
 
 pub use provider::{XAI_API_BASE_URL, XAI_SUBSCRIPTION_PROXY_URL, XaiProvider};
 pub use search::{

@@ -346,6 +346,12 @@ mod tests {
                 .any(|m| m.id == "wan2.7-t2v" && ModelCategory::VideoGeneration.matches(m))
         );
 
+        assert!(
+            catalog.iter().any(|m| {
+                m.id == crate::alibaba::speech::MODEL && ModelCategory::Tts.matches(m)
+            })
+        );
+
         let coding = OpenAiProvider::builder("http://127.0.0.1:1/v1")
             .name("alibaba-coding")
             .provider("alibaba-coding".parse().unwrap())

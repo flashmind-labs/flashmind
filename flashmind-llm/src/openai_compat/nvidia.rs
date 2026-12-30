@@ -21,6 +21,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use url::Url;
 
+pub(crate) mod speech;
+
 use super::endpoint_url;
 use crate::http::{add_extra_args, error_body, wait_for_rate_limit};
 
@@ -54,6 +56,18 @@ pub(crate) fn add_image_model(models: &mut Vec<ModelInfo>) {
             Some("Cosmos3 Nano".into()),
             vec![ModelCategory::ImageGeneration],
         ));
+    }
+}
+
+pub(crate) fn add_speech_model(models: &mut Vec<ModelInfo>) {
+    if !models.iter().any(|model| model.id == speech::MODEL) {
+        let mut model = crate::fal_media::media_model(
+            speech::MODEL.into(),
+            Some("Magpie TTS Multilingual".into()),
+            vec![ModelCategory::Tts],
+        );
+        model.capabilities.audio_output = true;
+        models.push(model);
     }
 }
 
@@ -172,6 +186,10 @@ pub(crate) fn prepare_body(fields: &mut Map<String, Value>, request: &Completion
 
 pub(crate) fn model_capabilities(id: &str) -> Option<ModelCapabilities> {
     match id {
+        speech::MODEL => Some(ModelCapabilities {
+            audio_output: true,
+            ..Default::default()
+        }),
         IMAGE_MODEL => Some(ModelCapabilities {
             image_generation: true,
             ..Default::default()
@@ -274,6 +292,122 @@ mod tests {
             endpoint_url(&url, "v1/models").as_str(),
             "https://integrate.api.nvidia.com/v1/models"
         );
+        assert_eq!(
+            speech::url(&url, "v1/audio/synthesize").as_str(),
+            "https://877104f7-e885-42b9-8de8-f6e4c6303969.invocation.api.nvcf.nvidia.com/v1/audio/synthesize"
+        );
+    }
+
+    #[test]
+    fn advertises_hosted_magpie_as_a_speech_model() {
+        let mut models = Vec::new();
+        add_speech_model(&mut models);
+        add_speech_model(&mut models);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, speech::MODEL);
+        assert_eq!(models[0].categories, [ModelCategory::Tts]);
+        assert!(models[0].capabilities.audio_output);
+    }
+
+    #[tokio::test]
+    async fn synthesizes_wav_and_lists_nvidia_voices() {
+        let wav = b"RIFF&\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x11\x2b\0\0\x22\x56\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+        let server = serve(vec![
+            (200, "audio/wav", String::from_utf8(wav.to_vec()).unwrap()),
+            (200, "application/json", json!({
+                "en-US,fr-FR": {"voices": ["Magpie-Multilingual.FR-FR.Leo", "Magpie-Multilingual.EN-US.Aria"]}
+            }).to_string()),
+        ]).await;
+        let provider = test_provider(format!("{}/v1", server.url));
+        let events: Vec<_> = provider
+            .text_to_speech(flashmind_types::TtsRequest {
+                model: speech::MODEL.into(),
+                input: "Bonjour".into(),
+                voice: "Magpie-Multilingual.FR-FR.Leo".into(),
+                response_format: flashmind_types::AudioFormat::Wav,
+            })
+            .collect()
+            .await;
+        assert!(matches!(events.as_slice(), [
+            Ok(StreamEvent::AudioDelta { data, format }),
+            Ok(StreamEvent::Finished(FinishReason::Stop)),
+        ] if data == wav && format == "wav"));
+
+        let voices = provider.list_voices("").await.unwrap();
+        assert_eq!(
+            voices
+                .iter()
+                .map(|voice| voice.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Magpie-Multilingual.EN-US.Aria",
+                "Magpie-Multilingual.FR-FR.Leo",
+            ]
+        );
+        assert!(voices.iter().all(|voice| voice.name == voice.id));
+
+        let requests = server.requests().await;
+        assert_eq!(requests[0].line, "POST /v1/audio/synthesize HTTP/1.1");
+        assert_eq!(requests[1].line, "GET /v1/audio/list_voices HTTP/1.1");
+        for request in &requests {
+            assert!(
+                request
+                    .headers
+                    .contains("authorization: bearer test-nvidia-key\r\n")
+            );
+        }
+        assert!(
+            requests[0]
+                .headers
+                .contains("content-type: multipart/form-data; boundary=")
+        );
+        let body = std::str::from_utf8(&requests[0].raw_body).unwrap();
+        for (field, value) in [
+            ("text", "Bonjour"),
+            ("language", "fr-FR"),
+            ("voice", "Magpie-Multilingual.FR-FR.Leo"),
+            ("encoding", "LINEAR_PCM"),
+        ] {
+            assert!(body.contains(&format!("name=\"{field}\"\r\n\r\n{value}\r\n")));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_unsupported_speech_requests_and_hides_api_error_body() {
+        let server = serve(vec![
+            (
+                401,
+                "application/json",
+                r#"{"detail":"test-nvidia-key"}"#.into(),
+            ),
+            (
+                401,
+                "application/json",
+                r#"{"detail":"test-nvidia-key"}"#.into(),
+            ),
+        ])
+        .await;
+        let provider = test_provider(server.url.clone());
+        let request = |model: &str, response_format| flashmind_types::TtsRequest {
+            model: model.into(),
+            input: "Hello".into(),
+            voice: "Magpie-Multilingual.EN-US.Aria".into(),
+            response_format,
+        };
+        use flashmind_types::AudioFormat::{Mp3, Wav};
+        for (request, expected) in [
+            (request(speech::MODEL, Mp3), "requires WAV"),
+            (request("other-model", Wav), "supports nvidia/"),
+            (request(speech::MODEL, Wav), "401"),
+        ] {
+            let events = provider.text_to_speech(request).collect::<Vec<_>>().await;
+            let error = crate::test_server::last_error(&events);
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("test-nvidia-key"));
+        }
+        assert!(provider.list_voices("other-model").await.is_none());
+        assert!(provider.list_voices(speech::MODEL).await.is_none());
+        assert_eq!(server.requests().await.len(), 2);
     }
 
     fn image_request() -> ImageGenRequest {

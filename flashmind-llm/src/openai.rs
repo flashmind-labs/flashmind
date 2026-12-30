@@ -595,15 +595,27 @@ impl LlmProvider for OpenAiProvider {
         *table = new_map;
     }
 
-    async fn list_voices(&self, _model: &str) -> Option<Vec<flashmind_types::Voice>> {
-        if self.profile_for(&self.base_url) == OpenAiCompatProfile::AlibabaCoding {
+    async fn list_voices(&self, model: &str) -> Option<Vec<flashmind_types::Voice>> {
+        let profile = self.profile_for(&self.base_url);
+        if profile == OpenAiCompatProfile::Nvidia {
+            if !model.is_empty() && model != nvidia::speech::MODEL {
+                return None;
+            }
+            let url = nvidia::speech::url(&self.base_url, "v1/audio/list_voices");
+            return nvidia::speech::list_voices(self.authed_request(reqwest::Method::GET, url))
+                .await;
+        }
+        if profile == OpenAiCompatProfile::AlibabaCoding {
             return None;
         }
-        if self.profile_for(&self.base_url) == OpenAiCompatProfile::MiniMax {
+        if profile == OpenAiCompatProfile::MiniMax {
             return crate::openai_compat::minimax::list_voices(
                 self.authed_request(reqwest::Method::POST, self.url("v1/get_voice")),
             )
             .await;
+        }
+        if profile == OpenAiCompatProfile::Alibaba {
+            return crate::alibaba::speech::list_voices(model);
         }
         let url = self.url("/v1/audio/voices");
 
@@ -627,16 +639,36 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn text_to_speech(&self, request: flashmind_types::TtsRequest) -> CompletionStream {
-        if self.profile_for(&self.base_url) == OpenAiCompatProfile::AlibabaCoding {
+        let profile = self.profile_for(&self.base_url);
+        if profile == OpenAiCompatProfile::Nvidia {
+            let url = nvidia::speech::url(&self.base_url, "v1/audio/synthesize");
+            return nvidia::speech::synthesize(
+                self.authed_request(reqwest::Method::POST, url),
+                request,
+                self.rate_limiter.clone(),
+            );
+        }
+        if profile == OpenAiCompatProfile::AlibabaCoding {
             return error_stream(anyhow::anyhow!(
                 crate::alibaba::CODING_PLAN_INTERACTIVE_ONLY
             ));
         }
-        if self.profile_for(&self.base_url) == OpenAiCompatProfile::MiniMax {
+        if profile == OpenAiCompatProfile::MiniMax {
             return crate::openai_compat::minimax::text_to_speech(
                 self.authed_request(reqwest::Method::POST, self.url("v1/t2a_v2")),
                 request,
                 self.extra_args.clone(),
+            );
+        }
+        if profile == OpenAiCompatProfile::Alibaba {
+            let url = crate::alibaba::dashscope_api_url(
+                &self.base_url,
+                "services/aigc/multimodal-generation/generation",
+            );
+            return crate::alibaba::speech::generate(
+                self.client.clone(),
+                self.authed_request(reqwest::Method::POST, url),
+                request,
             );
         }
         let url = self.url("/v1/audio/speech");
@@ -959,6 +991,7 @@ impl LlmProvider for OpenAiProvider {
 
         if profile == OpenAiCompatProfile::Nvidia && nvidia::is_hosted(&self.base_url) {
             nvidia::add_image_model(&mut models);
+            nvidia::add_speech_model(&mut models);
         }
         if profile == OpenAiCompatProfile::Venice {
             for (kind, category) in [

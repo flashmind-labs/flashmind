@@ -7,7 +7,8 @@ use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use flashmind_types::{
     CompletionRequest, CompletionStream, ImageEditRequest, ImageGenRequest, LlmProvider, Model,
-    ModelCapabilities, ModelInfo, NativeCompaction, Provider, VideoGenRequest,
+    ModelCapabilities, ModelCategory, ModelInfo, NativeCompaction, Provider, TtsRequest,
+    VideoGenRequest, Voice,
 };
 use secrecy::SecretString;
 use serde_json::{Map, Value};
@@ -23,6 +24,7 @@ use super::search::{
     SearchCall, XaiSearchConfig, XaiSearchOutput, XaiWebSearchOptions, XaiXSearchOptions,
     execute_search,
 };
+use super::speech;
 
 /// Default base URL for direct xAI API-key requests.
 pub const XAI_API_BASE_URL: &str = "https://api.x.ai/v1";
@@ -213,6 +215,12 @@ impl LlmProvider for XaiProvider {
 
     async fn capabilities(&self, model: &Model) -> ModelCapabilities {
         let id = model.capability_name();
+        if id == speech::MODEL_ID {
+            return ModelCapabilities {
+                audio_output: !self.subscription_mode,
+                ..Default::default()
+            };
+        }
         if self.subscription_mode && (models::is_image_model(id) || models::is_video_model(id)) {
             return ModelCapabilities::default();
         }
@@ -220,7 +228,7 @@ impl LlmProvider for XaiProvider {
     }
 
     async fn list_models(&self) -> Option<Vec<ModelInfo>> {
-        models::list_models(
+        let mut catalog = models::list_models(
             &self.client,
             &self.base_url,
             self.tokens.as_ref(),
@@ -228,7 +236,43 @@ impl LlmProvider for XaiProvider {
             &self.efforts,
             self.subscription_mode,
         )
-        .await
+        .await?;
+        if !self.subscription_mode {
+            catalog.push(ModelInfo {
+                id: speech::MODEL_ID.into(),
+                name: Some("Grok Text to Speech".into()),
+                created_at: None,
+                context_length: None,
+                max_completion_tokens: None,
+                capabilities: ModelCapabilities {
+                    audio_output: true,
+                    ..Default::default()
+                },
+                categories: vec![ModelCategory::Tts],
+                pricing: Default::default(),
+                image: Default::default(),
+            });
+        }
+        Some(catalog)
+    }
+
+    async fn list_voices(&self, model: &str) -> Option<Vec<Voice>> {
+        if self.subscription_mode || !matches!(model, "" | speech::MODEL_ID) {
+            return None;
+        }
+        speech::list_voices(&self.client, &self.base_url, self.tokens.as_ref()).await
+    }
+
+    fn text_to_speech(&self, request: TtsRequest) -> CompletionStream {
+        if self.subscription_mode {
+            return crate::http::error_stream(anyhow::anyhow!(
+                "xAI text-to-speech requires a direct xAI API key"
+            ));
+        }
+        if request.model != speech::MODEL_ID {
+            return crate::http::error_stream(anyhow::anyhow!("xAI speech requires grok-tts"));
+        }
+        speech::generate(self.base_url.clone(), self.tokens.clone(), request)
     }
 
     fn complete(&self, request: CompletionRequest) -> CompletionStream {
@@ -308,8 +352,8 @@ mod tests {
 
     use base64::Engine;
     use flashmind_types::{
-        FinishReason, FrameImage, ImageOutputFormat, LlmError, LlmErrorKind, Message,
-        ModelCategory, ReasoningDetails, ReasoningLevel, StreamEvent, ToolCall, ToolDefinition,
+        AudioFormat, FinishReason, FrameImage, ImageOutputFormat, LlmError, LlmErrorKind, Message,
+        ReasoningDetails, ReasoningLevel, StreamEvent, ToolCall, ToolDefinition,
     };
     use futures_util::StreamExt;
     use rust_decimal::Decimal;
@@ -649,7 +693,108 @@ mod tests {
             let events: Vec<_> = stream.collect().await;
             assert!(last_error(&events).contains("requires direct xAI API-key mode"));
         }
+        let events: Vec<_> = provider
+            .text_to_speech(speech_request("eve", AudioFormat::Mp3))
+            .collect()
+            .await;
+        assert!(last_error(&events).contains("requires a direct xAI API key"));
+        assert!(provider.list_voices(speech::MODEL_ID).await.is_none());
         assert_eq!(tokens.calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn speech_request(voice: &str, response_format: AudioFormat) -> TtsRequest {
+        TtsRequest {
+            model: speech::MODEL_ID.into(),
+            input: "Hello".into(),
+            voice: voice.into(),
+            response_format,
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_posts_a_direct_request_and_emits_audio_then_stop() {
+        for (format, codec, mime, voice, voice_id) in [
+            (AudioFormat::Mp3, "mp3", "audio/mpeg", "", "eve"),
+            (AudioFormat::Wav, "wav", "audio/wav", "ara", "ara"),
+        ] {
+            let server = serve_one(200, mime, "test audio".into()).await;
+            let provider = XaiProvider::new("example-key")
+                .with_base_url(Url::parse(&format!("{}/v1/", server.url)).unwrap())
+                .unwrap();
+            let mut events: Vec<_> = provider
+                .text_to_speech(speech_request(voice, format))
+                .collect()
+                .await;
+            assert!(matches!(
+                events.pop(),
+                Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
+            ));
+            let mut audio = Vec::new();
+            for event in events {
+                let StreamEvent::AudioDelta { data, format } = event.unwrap() else {
+                    panic!("expected audio delta");
+                };
+                assert_eq!(format, codec);
+                audio.extend(data);
+            }
+            assert_eq!(audio, b"test audio");
+
+            let sent = server.request().await;
+            assert!(sent.line.starts_with("POST /v1/tts "));
+            assert!(sent.headers.contains("authorization: bearer example-key"));
+            assert_eq!(
+                sent.body,
+                json!({
+                    "text": "Hello",
+                    "voice_id": voice_id,
+                    "language": "auto",
+                    "output_format": { "codec": codec },
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_rejects_unsupported_formats_and_omits_error_bodies() {
+        let server = serve_one(401, "application/json", "example-key".into()).await;
+        let provider = XaiProvider::new("example-key")
+            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap())
+            .unwrap();
+        let unsupported: Vec<_> = provider
+            .text_to_speech(speech_request("eve", AudioFormat::Flac))
+            .collect()
+            .await;
+        assert!(last_error(&unsupported).contains("MP3 and WAV"));
+        let mut wrong_model = speech_request("eve", AudioFormat::Mp3);
+        wrong_model.model = "chat-model".into();
+        let rejected: Vec<_> = provider.text_to_speech(wrong_model).collect().await;
+        assert!(last_error(&rejected).contains("grok-tts"));
+        let unauthorized: Vec<_> = provider
+            .text_to_speech(speech_request("eve", AudioFormat::Mp3))
+            .collect()
+            .await;
+        assert_eq!(unauthorized.len(), 1);
+        let error = last_error(&unauthorized);
+        assert!(error.contains("401"));
+        assert!(!error.contains("example-key"));
+        assert_eq!(server.request().await.body["output_format"]["codec"], "mp3");
+    }
+
+    #[tokio::test]
+    async fn speech_lists_voice_ids_and_names() {
+        let body =
+            json!({"voices": [{"voice_id": "eve", "name": "Eve", "language": "multilingual"}]});
+        let server = serve_one(200, "application/json", body.to_string()).await;
+        let provider = XaiProvider::new("example-key")
+            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap())
+            .unwrap();
+        let voices = provider.list_voices(speech::MODEL_ID).await.unwrap();
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].id, "eve");
+        assert_eq!(voices[0].name, "Eve");
+        let sent = server.request().await;
+        assert!(sent.line.starts_with("GET /v1/tts/voices "));
+        assert!(sent.headers.contains("authorization: bearer example-key"));
     }
 
     #[tokio::test]
@@ -1125,7 +1270,10 @@ mod tests {
             .unwrap();
 
         let catalog = provider.list_models().await.unwrap();
-        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog.len(), 4);
+        let speech = catalog.iter().find(|m| m.id == speech::MODEL_ID).unwrap();
+        assert_eq!(speech.categories, [ModelCategory::Tts]);
+        assert!(speech.capabilities.audio_output);
 
         let grok = catalog.iter().find(|m| m.id == "grok-4.7").unwrap();
         assert_eq!(grok.context_length, Some(500_000));

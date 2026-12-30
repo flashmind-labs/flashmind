@@ -23,6 +23,7 @@ pub(crate) struct Request {
     pub(crate) headers: String,
     /// `Null` when the request has no JSON body.
     pub(crate) body: Value,
+    pub(crate) raw_body: Vec<u8>,
 }
 
 /// A status with a body. `{base}` in the body becomes the address of the server.
@@ -102,6 +103,7 @@ pub(crate) async fn serve<R: Into<Reply>>(replies: Vec<R>) -> Server {
                 line: head.lines().next().unwrap().to_owned(),
                 headers,
                 body: serde_json::from_slice(&sent).unwrap_or_default(),
+                raw_body: sent,
             });
             let body = reply.body.replace("{base}", &base);
             let answer = format!(

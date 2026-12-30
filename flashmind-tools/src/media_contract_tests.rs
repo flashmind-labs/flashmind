@@ -346,6 +346,17 @@ async fn tts_forwards_every_declared_parameter_and_rejects_extras() {
         dir.path().into(),
         providers(&requests),
     );
+    let missing_voice = tool
+        .execute(ToolContext::new(
+            "tts",
+            json!({"model":"openrouter:selected","text":"Hello"}),
+            None,
+            &CancellationToken::new(),
+        ))
+        .await
+        .unwrap();
+    assert!(!missing_voice.is_success());
+    assert!(requests.0.lock().unwrap().is_empty());
     for format in ["mp3", "wav", "opus", "aac", "flac"] {
         let args = json!({"model": "openrouter:selected", "text": "Hello", "voice": "chosen-voice", "output_format": format});
         let mut body = args.clone();
@@ -400,4 +411,14 @@ async fn list_voices_forwards_model_and_rejects_extras() {
         }),
     )
     .await;
+    let result = tool
+        .execute(ToolContext::new(
+            "voices",
+            json!({}),
+            None,
+            &CancellationToken::new(),
+        ))
+        .await
+        .unwrap();
+    assert!(result.output().contains("example (Example)"));
 }

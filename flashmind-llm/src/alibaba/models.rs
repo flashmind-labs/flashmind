@@ -318,6 +318,14 @@ fn media_catalog_models() -> Vec<ModelInfo> {
         models.push(media_model(id.into(), Some(name.into()), categories));
     }
 
+    let mut speech = media_model(
+        super::speech::MODEL.into(),
+        Some("Qwen3 TTS Flash".into()),
+        vec![ModelCategory::Tts],
+    );
+    speech.capabilities.audio_output = true;
+    models.push(speech);
+
     models
 }
 

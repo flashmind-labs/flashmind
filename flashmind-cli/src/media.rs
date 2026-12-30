@@ -167,8 +167,8 @@ pub(crate) struct SpeechArgs {
     #[arg(long)]
     voice: String,
     /// Audio format: mp3, wav, opus, aac or flac.
-    #[arg(long, default_value = "mp3", value_parser = crate::shell_completion::audio_formats())]
-    format: AudioFormat,
+    #[arg(long, value_parser = crate::shell_completion::audio_formats())]
+    format: Option<AudioFormat>,
 }
 
 #[derive(Args, Clone)]
@@ -667,7 +667,9 @@ pub(crate) async fn speech(
         model: model.capability_name().to_owned(),
         input: input_text(args.text)?,
         voice: args.voice,
-        response_format: args.format,
+        response_format: args
+            .format
+            .unwrap_or_else(|| flashmind_tools::audio::default_speech_format(model)),
     };
     let mut saver = Saver::new(args.output, "speech");
     drain(provider.text_to_speech(request), &mut saver, false).await?;

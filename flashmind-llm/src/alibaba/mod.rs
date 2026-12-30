@@ -1,8 +1,9 @@
-//! Alibaba Cloud Model Studio (DashScope) chat, Qwen Image, Wan video, and Coding Plan support.
+//! Alibaba Cloud Model Studio (DashScope) chat, image, video, speech, and Coding Plan support.
 
 pub(crate) mod chat;
 pub(crate) mod image;
 pub(crate) mod models;
+pub(crate) mod speech;
 pub(crate) mod video;
 
 /// Default international DashScope OpenAI-compatible base URL (Singapore).

@@ -373,10 +373,19 @@ flsh ocr document.pdf
 ```sh
 flsh speech -m mistral:voxtral-mini-tts-3-0 --voice voice_478 -o speech.mp3 "Hello"
 flsh speech -m 'elevenlabs:<model>' --voice '<voice-id>' -o speech.mp3 "Hello"
+flsh speech -m xai:grok-tts --voice eve -o grok.mp3 "Hello"
+flsh speech -m alibaba:qwen3-tts-flash --voice Cherry -o qwen.wav "Hello"
+flsh speech -m kling:kling-tts --voice oversea_male1 -o kling.mp3 "Hello"
+flsh speech -m runway:eleven_v4 --voice Maya -o runway.mp3 "Hello"
+flsh speech -m nvidia:nvidia/magpie-tts-multilingual --voice Magpie-Multilingual.EN-US.Aria -o magpie.wav "Hello"
 ```
 
-`voices` lists a provider's available voices. `speech` accepts `--format` for
-the audio format. `transcribe --json` prints the provider's full response;
+Use the first column of `flsh voices <provider>` as the voice ID.
+Alibaba and NVIDIA default to WAV. Other providers default to MP3.
+Use `--format` to request a supported format. Grok speech requires an xAI
+API key. Alibaba speech requires a DashScope API key.
+
+`transcribe --json` prints the provider's full response;
 `--timestamps segment,word` requests timings when supported. OCR uses Mistral
 and accepts a PDF, image or public URL. Add `--json` for the full OCR response,
 or `--image` if a URL points to an image without a recognizable extension.
