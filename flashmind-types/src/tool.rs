@@ -29,7 +29,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::llm::ToolDefinition;
+use crate::llm::{ToolDefinition, ToolNamespace};
 use crate::{AgentLlmConfig, ContentPart, LlmProvider};
 
 // ---------------------------------------------------------------------------
@@ -751,6 +751,11 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// The group a deferred tool loads with. See [`ToolDefinition::namespace`].
+    fn namespace(&self) -> Option<&ToolNamespace> {
+        None
+    }
+
     /// Whether a running call can continue as a managed background task.
     fn supports_background(&self) -> bool {
         false
@@ -1254,6 +1259,7 @@ impl ToolRegistry {
                 description: t.description().to_string(),
                 parameters: t.parameters(),
                 deferred: t.deferred(),
+                namespace: t.namespace().cloned(),
             })
             .collect();
 

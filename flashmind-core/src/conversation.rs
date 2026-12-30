@@ -3270,6 +3270,7 @@ mod tests {
                     description: "Find evidence".into(),
                     parameters: serde_json::json!({"type":"object"}),
                     deferred: false,
+                    namespace: None,
                 }],
             );
             let result = conversation
@@ -3492,6 +3493,7 @@ mod tests {
                     description: "Changed tools".into(),
                     parameters: serde_json::json!({}),
                     deferred: false,
+                    namespace: None,
                 }],
             );
             let summary = &conversation.to_messages_for_model(&model)[1].content;

@@ -302,6 +302,7 @@ mod tests {
             description: "a test tool".into(),
             parameters: serde_json::json!({}),
             deferred: false,
+            namespace: None,
         }];
 
         let config = RequestConfig::default();

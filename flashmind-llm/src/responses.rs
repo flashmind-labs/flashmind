@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -12,8 +11,8 @@ use flashmind_types::{
     CompletionRequest, CompletionStream, ContentPart, FinishReason, ImageEditRequest,
     ImageGenRequest, LlmError, LlmErrorKind, LlmProvider, Model, ModelCapabilities, ModelInfo,
     ModelPricing, NativeCompaction, NativeReasoningFormat, Provider, ReasoningDetails,
-    ReasoningSummary, Role, StreamEvent, SttRequest, TokenUsage, ToolDefinition, TtsRequest,
-    VideoGenRequest, Voice,
+    ReasoningSummary, Role, StreamEvent, SttRequest, TokenUsage, ToolDefinition, ToolNamespace,
+    TtsRequest, VideoGenRequest, Voice,
 };
 use futures_util::{Stream, StreamExt};
 use secrecy::{ExposeSecret, SecretString};
@@ -40,8 +39,6 @@ pub struct ResponsesProvider {
     api_provider: Option<Arc<dyn LlmProvider>>,
     /// Windows of the plan's models, from the model list.
     windows: ContextWindowCache,
-    /// Set once the endpoint refuses tools placed inside the conversation.
-    lists_loaded_tools: Arc<AtomicBool>,
 }
 
 /// What every model of a ChatGPT plan can do.
@@ -73,7 +70,6 @@ impl ResponsesProvider {
             base_url: "https://api.openai.com/v1".into(),
             api_provider: None,
             windows: ContextWindowCache::new(),
-            lists_loaded_tools: Arc::default(),
         }
     }
 
@@ -191,38 +187,26 @@ impl LlmProvider for ResponsesProvider {
         let tokens = self.tokens.clone();
         let url = format!("{}/responses", self.base_url);
         let api_key_mode = self.api_provider.is_some();
-        let lists_loaded_tools = self.lists_loaded_tools.clone();
         Box::pin(async_stream::try_stream! {
             let mut body = build_request(&request)?;
             if api_key_mode {
                 apply_api_options(&mut body, &request);
             }
-            if lists_loaded_tools.load(Ordering::Relaxed) {
-                list_loaded_tools(&mut body);
-            }
             let token = tokens.access_token().await?;
-            let response = loop {
-                let response = send_stream_with_retry(|| {
-                    client
-                        .post(&url)
-                        .bearer_auth(token.expose_secret())
-                        .json(&body)
-                })
-                .await
-                .map_err(|error| completion_request_error("openai", error))?;
-                let status = response.status();
-                if status.is_success() {
-                    break response;
-                }
+            let response = send_stream_with_retry(|| {
+                client
+                    .post(&url)
+                    .bearer_auth(token.expose_secret())
+                    .json(&body)
+            })
+            .await
+            .map_err(|error| completion_request_error("openai", error))?;
+            let status = response.status();
+            if !status.is_success() {
                 let text = error_body(response, idle_timeout).await.unwrap_or_default();
-                if refuses_loaded_tools(status, &text) && list_loaded_tools(&mut body) {
-                    tracing::debug!(model = %request.model, "Endpoint takes loaded tools only in the tool list; retrying");
-                    lists_loaded_tools.store(true, Ordering::Relaxed);
-                    continue;
-                }
                 Err(LlmError::classify(format!("openai error: OpenAI Responses API error {}: {text}", status.as_u16())))?;
                 return;
-            };
+            }
             let mut stream = process_response_with_timeouts(response, start_timeout, idle_timeout);
             while let Some(event) = stream.next().await { yield event?; }
         })
@@ -674,9 +658,15 @@ fn completed_reasoning(event: &Value, items: &BTreeMap<u64, Value>) -> Option<Re
         .filter(|output| !output.is_empty())
         .cloned()
         .unwrap_or_else(|| items.values().cloned().collect());
+    // A hosted tool search must be replayed, or the tools it loaded are gone.
     output
         .iter()
-        .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+        .any(|item| {
+            matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("reasoning" | "tool_search_call" | "tool_search_output")
+            )
+        })
         .then(|| ReasoningDetails::native(NativeReasoningFormat::Responses, output))
 }
 
@@ -733,62 +723,67 @@ pub(crate) fn requires_chat_completions(request: &CompletionRequest) -> bool {
             })
 }
 
-const ADDITIONAL_TOOLS: &str = "additional_tools";
-
-/// The history to compact. Loaded tools are left out: they are not part of
-/// what was said, and compaction unloads them.
+/// The history to compact.
 pub(crate) fn compaction_input(request: &CompletionRequest) -> Result<Vec<Value>> {
-    let Value::Array(mut input) = build_request(request)?["input"].take() else {
+    let Value::Array(input) = build_request(request)?["input"].take() else {
         bail!("Responses input is not a list");
     };
-    input.retain(|item| item["type"] != ADDITIONAL_TOOLS);
     Ok(input)
 }
 
-/// Whether an endpoint failed a request over its `additional_tools` items.
-pub(crate) fn refuses_loaded_tools(status: reqwest::StatusCode, body: &str) -> bool {
-    status == reqwest::StatusCode::BAD_REQUEST && body.contains(ADDITIONAL_TOOLS)
+/// The request's tool list. Tools of a namespace go in it. With `hosted`,
+/// deferred tools are marked to load through the API's own tool search, which
+/// shows the model a namespace's name and description until it loads it.
+fn tool_list<'a>(tools: impl IntoIterator<Item = &'a ToolDefinition>, hosted: bool) -> Vec<Value> {
+    let mut list = Vec::new();
+    let mut namespaces: Vec<(&ToolNamespace, Vec<Value>)> = Vec::new();
+    for tool in tools {
+        let mut function = json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false});
+        if hosted && tool.deferred {
+            function["defer_loading"] = json!(true);
+        }
+        match tool.namespace.as_ref().filter(|_| hosted) {
+            None => list.push(function),
+            Some(namespace) => match namespaces
+                .iter_mut()
+                .find(|(known, _)| known.name == namespace.name)
+            {
+                Some((_, members)) => members.push(function),
+                None => namespaces.push((namespace, vec![function])),
+            },
+        }
+    }
+    list.extend(namespaces.into_iter().map(|(namespace, tools)| {
+        json!({"type":"namespace","name":namespace.name,"description":namespace.description,"tools":tools})
+    }));
+    if hosted {
+        list.push(json!({"type":"tool_search"}));
+    }
+    list
 }
 
-/// Move loaded tools from the conversation to the request's tool list, which
-/// every endpoint takes but which starts a new cached prefix. Returns whether
-/// there were any.
-pub(crate) fn list_loaded_tools(body: &mut Value) -> bool {
-    let Some(input) = body["input"].as_array_mut() else {
-        return false;
+/// Gives a replayed or rebuilt function call the namespace its tool has now.
+/// Calls saved before namespaces carry one the request no longer has.
+fn set_namespace(call: &mut Value, tools: &[ToolDefinition], hosted: bool) {
+    let namespace = tools
+        .iter()
+        .find(|tool| call["name"] == tool.name.as_str())
+        .and_then(|tool| tool.namespace.as_ref())
+        .filter(|_| hosted);
+    let Some(fields) = call.as_object_mut() else {
+        return;
     };
-    let mut loaded = Vec::new();
-    input.retain_mut(|item| {
-        if item["type"] != ADDITIONAL_TOOLS {
-            return true;
-        }
-        if let Some(tools) = item["tools"][0]["tools"].as_array_mut() {
-            loaded.append(tools);
-        }
-        false
-    });
-    if loaded.is_empty() {
-        return false;
-    }
-    if let Some(tools) = body["tools"][0]["tools"].as_array_mut() {
-        tools.append(&mut loaded);
-    }
-    true
-}
-
-/// Tools in the namespace that every function call of ours carries.
-fn namespace<'a>(tools: impl IntoIterator<Item = &'a ToolDefinition>) -> Value {
-    let tools: Vec<_> = tools
-        .into_iter()
-        .map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false}))
-        .collect();
-    json!([{"type":"namespace","name":"flsh","description":"Tools available to the assistant.","tools":tools}])
+    match namespace {
+        Some(namespace) => fields.insert("namespace".into(), json!(namespace.name)),
+        None => fields.remove("namespace"),
+    };
 }
 
 /// Convert a completion request to a streaming Responses API request.
 ///
-/// Models known to take them there get deferred tools in the input, right after
-/// the search that loaded them, so the cached prefix before them stays valid.
+/// Models known to have it load deferred tools through the API's hosted tool
+/// search, in place of the request's own `tool_search`. It adds found tools at
+/// the end of the context, so the cached prefix stays valid.
 pub fn build_request(request: &CompletionRequest) -> Result<Value> {
     build_request_with_summary(request, ReasoningSummary::Auto)
 }
@@ -799,23 +794,22 @@ pub(crate) fn build_request_with_summary(
     request: &CompletionRequest,
     default_summary: ReasoningSummary,
 ) -> Result<Value> {
-    let native = crate::deferred::can_hide(&request.tools)
-        && Native::of(request.model.capability_name()) == Some(Native::AdditionalTools);
-    let mut loads = if native {
-        crate::deferred::loads(&request.messages, &request.tools)
-    } else {
-        Vec::new()
-    }
-    .into_iter()
-    .peekable();
+    let hosted = crate::deferred::can_hide(&request.tools)
+        && Native::of(request.model.capability_name()) == Some(Native::HostedSearch);
     let mut input = Vec::new();
-    for (index, message) in request.messages.iter().enumerate() {
+    for message in &request.messages {
         if message.role == Role::Assistant
             && let Some(items) = message
                 .reasoning_details
                 .native_items(NativeReasoningFormat::Responses)
         {
-            input.extend_from_slice(items);
+            for item in items {
+                let mut item = item.clone();
+                if item["type"] == "function_call" {
+                    set_namespace(&mut item, &request.tools, hosted);
+                }
+                input.push(item);
+            }
             continue;
         }
         if message.role == Role::Tool {
@@ -826,11 +820,6 @@ pub(crate) fn build_request_with_summary(
             input.push(
                 json!({"type":"function_call_output", "call_id":call_id, "output":message.content}),
             );
-            if let Some(load) = loads.next_if(|load| load.after == index) {
-                input.push(
-                    json!({"type":ADDITIONAL_TOOLS,"role":"developer","tools":namespace(load.tools)}),
-                );
-            }
             continue;
         }
         let mut content = Vec::new();
@@ -863,20 +852,31 @@ pub(crate) fn build_request_with_summary(
         }
         if let Some(calls) = &message.tool_calls {
             for call in calls {
-                input.push(json!({"type":"function_call","namespace":"flsh","call_id":call.id,"name":call.name,"arguments":serde_json::to_string(&call.arguments)?}));
+                let mut item = json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":serde_json::to_string(&call.arguments)?});
+                set_namespace(&mut item, &request.tools, hosted);
+                input.push(item);
             }
         }
     }
-    let tools: Vec<_> = if native {
-        request.tools.iter().filter(|tool| !tool.deferred).collect()
+    let tools = if hosted {
+        tool_list(
+            request
+                .tools
+                .iter()
+                .filter(|tool| tool.name != crate::deferred::TOOL_SEARCH),
+            true,
+        )
     } else {
-        crate::deferred::visible(&request.messages, &request.tools)
+        tool_list(
+            crate::deferred::visible(&request.messages, &request.tools),
+            false,
+        )
     };
     let mut body =
         json!({"model":request.model.capability_name(),"input":input,"stream":true,"store":false});
     body["include"] = json!(["reasoning.encrypted_content"]);
     if !tools.is_empty() {
-        body["tools"] = namespace(tools);
+        body["tools"] = json!(tools);
     }
     if request.reasoning.is_on() {
         let summary = request.reasoning_summary.unwrap_or(default_summary);
@@ -1044,7 +1044,7 @@ mod tests {
             {"type":"reasoning","id":"rs_first","summary":[{"type":"summary_text","text":"Plan"}],"encrypted_content":"opaque-final","extra":"keep"},
             {"type":"message","id":"msg_example","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Checking","annotations":[]}]},
             {"type":"reasoning","id":"rs_second","summary":[],"encrypted_content":"opaque-second"},
-            {"type":"function_call","id":"fc_example","call_id":"call_example","namespace":"flsh","name":"lookup","arguments":"{}","status":"completed"}
+            {"type":"function_call","id":"fc_example","call_id":"call_example","name":"lookup","arguments":"{}","status":"completed"}
         ]);
         for snapshot in [false, true] {
             let mut body = String::new();
@@ -1165,58 +1165,76 @@ mod tests {
             description: "Search".into(),
             parameters: json!({"type":"object"}),
             deferred: false,
+            namespace: None,
         });
         let body = build_request(&request).unwrap();
         assert_eq!(body["stream"], true);
         assert_eq!(body["store"], false);
         assert_eq!(body["input"][1]["call_id"], "call-1");
         assert_eq!(body["input"][2]["output"], "found");
-        assert_eq!(body["tools"][0]["tools"][0]["name"], "search");
+        assert_eq!(body["tools"][0]["name"], "search");
     }
 
     #[test]
-    fn loaded_tools_follow_the_results_that_loaded_them() {
-        let request = crate::deferred::tests::request("openai:gpt-6-luna");
-        let body = build_request(&request).unwrap();
-        let input = body["input"].as_array().unwrap();
-        let kinds: Vec<_> = input
-            .iter()
-            .skip(2)
-            .map(|item| item["type"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            kinds,
-            [
-                "function_call",
-                "function_call",
-                "function_call_output",
-                "function_call_output",
-                "additional_tools",
-                "function_call",
-                "function_call_output",
-                "additional_tools",
-            ]
+    fn hosted_search_loads_namespaced_tools_and_other_models_list_loaded_ones() {
+        let mut request = crate::deferred::tests::request("openai:gpt-6-luna");
+        let mail = ToolNamespace {
+            name: "mail".into(),
+            description: "Read and send email".into(),
+        };
+        request.tools[2].namespace = Some(mail.clone());
+        let mut legacy = request.messages[5].clone();
+        legacy.reasoning_details = ReasoningDetails::native(
+            NativeReasoningFormat::Responses,
+            vec![
+                json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque"}),
+                json!({"type":"function_call","call_id":"c3","namespace":"flsh","name":"mail","arguments":"{}"}),
+            ],
         );
-        let loaded = |index: usize| input[index]["tools"][0]["tools"].clone();
-        assert_eq!(loaded(6).as_array().unwrap().len(), 1);
-        assert_eq!(loaded(6)[0]["name"], "docs");
-        assert_eq!(loaded(9).as_array().unwrap().len(), 1);
-        assert_eq!(loaded(9)[0]["name"], "mail");
-        assert!(!body["tools"].to_string().contains("hidden"));
+        request.messages[5] = legacy;
+        let body = build_request(&request).unwrap();
+        assert_eq!(
+            body["tools"],
+            json!([
+                {"type":"function","name":"docs","description":"About docs","parameters":{"type":"object"},"strict":false,"defer_loading":true},
+                {"type":"function","name":"hidden","description":"About hidden","parameters":{"type":"object"},"strict":false,"defer_loading":true},
+                {"type":"function","name":"read","description":"About read","parameters":{"type":"object"},"strict":false},
+                {"type":"namespace","name":"mail","description":"Read and send email","tools":[
+                    {"type":"function","name":"mail","description":"About mail","parameters":{"type":"object"},"strict":false,"defer_loading":true}
+                ]},
+                {"type":"tool_search"},
+            ])
+        );
+        let input = body["input"].as_array().unwrap();
+        assert!(input.iter().all(|item| item["type"] != "additional_tools"));
+        let replayed = input
+            .iter()
+            .find(|item| item["call_id"] == "c3" && item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(replayed["namespace"], "mail");
 
         let unknown = crate::deferred::tests::request("openai:example-model");
         let unknown = build_request(&unknown).unwrap();
-        assert!(!unknown["input"].to_string().contains(ADDITIONAL_TOOLS));
-        let listed = unknown["tools"][0]["tools"].as_array().unwrap();
-        assert_eq!(listed.len(), 4);
-        assert_eq!(listed[3]["name"], "mail");
+        let names: Vec<_> = unknown["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["read", "tool_search", "docs", "mail"]);
+        assert!(!unknown.to_string().contains("defer_loading"));
+    }
 
-        let compacted = compaction_input(&request).unwrap();
-        assert!(
-            compacted
-                .iter()
-                .all(|item| item["type"] != ADDITIONAL_TOOLS)
-        );
+    #[tokio::test]
+    async fn a_hosted_search_without_reasoning_is_kept_for_replay() {
+        let output = json!([
+            {"type":"tool_search_call","execution":"server","call_id":null,"status":"completed","arguments":{"paths":["mail"]}},
+            {"type":"tool_search_output","execution":"server","call_id":null,"status":"completed","tools":[]},
+        ]);
+        let event = json!({"type":"response.completed","response":{"output":output}});
+        let response = crate::sse::tests::response(format!("data: {event}\n\n"), false).await;
+        let events = process_response(response).collect::<Vec<_>>().await;
+        assert!(events.iter().any(|event| matches!(event, Ok(StreamEvent::ReasoningDetailsDelta(details)) if details.native_items(NativeReasoningFormat::Responses).unwrap() == output.as_array().unwrap())));
     }
 
     #[test]

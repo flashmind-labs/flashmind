@@ -1865,6 +1865,7 @@ mod tests {
             description: "Find evidence".into(),
             parameters: json!({"type":"object"}),
             deferred: false,
+            namespace: None,
         });
         let compacted = provider
             .compact(request, "retain pending work")
@@ -2232,6 +2233,7 @@ mod tests {
             description: "Read a file".into(),
             parameters: serde_json::json!({"type": "object"}),
             deferred: false,
+            namespace: None,
         }];
         let first = serde_json::to_value(build_api_request(&request)).unwrap();
         assert!(first.get("cache_control").is_none());
@@ -2489,6 +2491,7 @@ mod tests {
             description: "Run command".into(),
             parameters: serde_json::json!({"type": "object"}),
             deferred: false,
+            namespace: None,
         }];
         let result = convert_tools(&tools, true).unwrap();
         assert_eq!(result.len(), 1);
@@ -2521,12 +2524,14 @@ mod tests {
                 description: "Load deferred tools".into(),
                 parameters: serde_json::json!({"type": "object"}),
                 deferred: false,
+                namespace: None,
             },
             ToolDefinition {
                 name: "mcp__docs__search".into(),
                 description: "Search the docs".into(),
                 parameters: serde_json::json!({"type": "object"}),
                 deferred: true,
+                namespace: None,
             },
         ];
         request

@@ -205,8 +205,6 @@ pub struct OpenRouterProvider {
     model_caps: Arc<tokio::sync::Mutex<CachedCapabilities>>,
     /// Models whose OpenRouter endpoint rejects `reasoning: { enabled: false }`.
     mandatory_reasoning: Arc<Mutex<HashSet<String>>>,
-    /// Models whose endpoint refused tools placed inside the conversation.
-    lists_loaded_tools: Arc<Mutex<HashSet<String>>>,
     /// Request rate limiter.
     rate_limiter: Arc<Ratelimiter>,
     /// App name shown in OpenRouter's rankings.
@@ -373,7 +371,6 @@ impl OpenRouterProvider {
             ctx_cache: Arc::new(ContextWindowCache::new()),
             model_caps: Arc::default(),
             mandatory_reasoning: Arc::new(Mutex::new(HashSet::new())),
-            lists_loaded_tools: Arc::new(Mutex::new(HashSet::new())),
             rate_limiter: crate::http::create_rate_limiter(rpm),
             app_name: DEFAULT_APP_NAME.into(),
             system_one_url: None,
@@ -2865,6 +2862,7 @@ mod tests {
             description: "Look something up.".into(),
             parameters: serde_json::json!({ "type": "object" }),
             deferred: false,
+            namespace: None,
         }];
         let json = serde_json::to_value(build_api_request(&request, None)).unwrap();
 

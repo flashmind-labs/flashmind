@@ -3,23 +3,23 @@
 //!
 //! The model always calls a loaded tool by its own name. Providers differ only
 //! in how they reveal it: Claude expands a `tool_reference`, the Responses API
-//! takes an `additional_tools` item where the tool was loaded, and the others
-//! get it at the end of the request's tool list.
+//! runs its own hosted tool search, and the others get it at the end of the
+//! request's tool list.
 
 use std::collections::{HashMap, HashSet};
 
 use flashmind_types::{ContentPart, Message, Role, ToolDefinition};
 
 /// The tool whose results load deferred tools.
-const TOOL_SEARCH: &str = "tool_search";
+pub(crate) const TOOL_SEARCH: &str = "tool_search";
 
 /// How a model takes a tool that was loaded after the conversation started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Native {
     /// Claude: tools sent with `defer_loading`, revealed by a `tool_reference`.
     ToolReference,
-    /// GPT on the Responses API: an `additional_tools` item in the input.
-    AdditionalTools,
+    /// GPT on the Responses API: the API's hosted `tool_search` loads them.
+    HostedSearch,
 }
 
 const CLAUDE_FAMILIES: &[&str] = &["opus", "sonnet", "haiku", "fable", "mythos"];
@@ -53,7 +53,7 @@ impl Native {
             && suffix
                 .iter()
                 .all(|part| GPT_VARIANTS.contains(part) || is_date(part));
-        (known && version >= (5, 4)).then_some(Self::AdditionalTools)
+        (known && version >= (5, 4)).then_some(Self::HostedSearch)
     }
 }
 
@@ -198,6 +198,7 @@ pub(crate) mod tests {
             description: format!("About {name}"),
             parameters: json!({"type": "object"}),
             deferred,
+            namespace: None,
         }
     }
 
@@ -274,7 +275,7 @@ pub(crate) mod tests {
             "openai/gpt-6-luna-20260922",
             "openai/gpt-6.2-sol-2026-10-01",
         ] {
-            assert_eq!(Native::of(model), Some(Native::AdditionalTools), "{model}");
+            assert_eq!(Native::of(model), Some(Native::HostedSearch), "{model}");
         }
         for model in [
             "claude-sonnet-4-20250514",

@@ -32,7 +32,6 @@ pub(super) struct Endpoint {
     app_name: String,
     rate_limiter: Arc<Ratelimiter>,
     mandatory_reasoning: Arc<Mutex<HashSet<String>>>,
-    lists_loaded_tools: Arc<Mutex<HashSet<String>>>,
     start_timeout: Duration,
     idle_timeout: Duration,
 }
@@ -50,7 +49,6 @@ impl OpenRouterProvider {
             app_name: self.app_name.clone(),
             rate_limiter: Arc::clone(&self.rate_limiter),
             mandatory_reasoning: Arc::clone(&self.mandatory_reasoning),
-            lists_loaded_tools: Arc::clone(&self.lists_loaded_tools),
             start_timeout,
             idle_timeout,
         }
@@ -99,12 +97,6 @@ impl Endpoint {
                         fields.remove("reasoning");
                     }
                     &self.mandatory_reasoning
-                } else if !retried
-                    && self.api == Some(NativeApi::Responses)
-                    && responses::refuses_loaded_tools(status, &text)
-                    && responses::list_loaded_tools(&mut body)
-                {
-                    &self.lists_loaded_tools
                 } else {
                     tracing::debug!(
                         %model,

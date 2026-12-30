@@ -217,18 +217,10 @@ impl OpenRouterProvider {
             self.add_routing(&mut body, &request)?;
             add_extra_args(body, &self.extra_args)
         });
-        let mut body = match body {
+        let body = match body {
             Ok(body) => body,
             Err(error) => return error_stream(error),
         };
-        if api == NativeApi::Responses
-            && self
-                .lists_loaded_tools
-                .lock()
-                .is_ok_and(|models| models.contains(request.model.name()))
-        {
-            responses::list_loaded_tools(&mut body);
-        }
         Box::pin(self.endpoint(Some(api), &request.model).stream(
             request.model,
             body,
@@ -240,7 +232,7 @@ impl OpenRouterProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_server::{Request, serve, serve_one};
+    use crate::test_server::{serve, serve_one};
     use flashmind_types::model::ReasoningLevel;
     use flashmind_types::{
         FinishReason, LlmProvider, Message, ReasoningDetails, SessionId, StreamEvent, TokenUsage,
@@ -865,40 +857,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loaded_tools_move_to_the_tool_list_when_an_endpoint_refuses_them_in_the_input() {
-        let refused = r#"{"error":{"message":"Invalid value: 'additional_tools'."}}"#;
-        let ok_stream = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n";
-        let server = serve(vec![
-            (400, "application/json", refused.into()),
-            (200, "text/event-stream", ok_stream.into()),
-            (200, "text/event-stream", ok_stream.into()),
-        ])
-        .await;
-        let provider = provider(&server.url);
-
-        for _ in 0..2 {
-            let request = crate::deferred::tests::request("openrouter:openai/gpt-6.3-astra");
-            let events = provider.complete(request).collect::<Vec<_>>().await;
-            assert!(matches!(events.last(), Some(Ok(StreamEvent::Finished(_)))));
-        }
-
-        let captured = server.requests().await;
-        let listed = |body: &Value| -> Vec<String> {
-            body["tools"][0]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|tool| tool["name"].as_str().unwrap().to_owned())
-                .collect()
-        };
-        assert_eq!(listed(&captured[0].body), ["read", "tool_search"]);
-        for Request { body, .. } in &captured[1..] {
-            assert_eq!(listed(body), ["read", "tool_search", "docs", "mail"]);
-            assert!(!body["input"].to_string().contains("additional_tools"));
-        }
-    }
-
-    #[tokio::test]
     async fn an_interrupted_stream_recovers_its_usage_from_the_generation_endpoint() {
         for model in [CHAT_MODEL, RESPONSES_MODEL] {
             let server = serve(vec![
@@ -958,7 +916,7 @@ mod tests {
     async fn openai_openrouter_respects_explicit_reasoning_summary_and_replays_tool_turns() {
         let output = json!([
             {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"**Check tool**"}],"encrypted_content":"opaque"},
-            {"type":"function_call","id":"fc_1","call_id":"call_1","namespace":"flsh","name":"lookup","arguments":"{\"q\":\"test\"}","status":"completed"}
+            {"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"test\"}","status":"completed"}
         ]);
         let turn1 = format!(
             "data: {{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{}}}\n\n\

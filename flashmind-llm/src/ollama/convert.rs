@@ -228,6 +228,7 @@ mod tests {
                     }
                 }),
                 deferred: false,
+                namespace: None,
             },
             ToolDefinition {
                 name: "bash".into(),
@@ -239,6 +240,7 @@ mod tests {
                     }
                 }),
                 deferred: false,
+                namespace: None,
             },
         ];
 

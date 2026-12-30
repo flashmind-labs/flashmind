@@ -54,6 +54,20 @@ pub struct ToolDefinition {
     /// loads it. Sent as usual when the request has no such tool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deferred: bool,
+    /// The group a deferred tool loads with, such as an app or an MCP
+    /// server. Providers with hosted tool search show the model only the
+    /// group's name and description until it loads the group's tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<ToolNamespace>,
+}
+
+/// A named group of deferred tools.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolNamespace {
+    /// Letters, digits, `_` and `-` only, as the Responses API takes them.
+    pub name: String,
+    /// What the group's tools do, so the model knows when to load them.
+    pub description: String,
 }
 
 /// A single completion request sent to an LLM provider.
@@ -1570,6 +1584,7 @@ mod tests {
             description: "Read a file".into(),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
             deferred: false,
+            namespace: None,
         };
         let json = serde_json::to_string(&def).unwrap();
         let parsed: ToolDefinition = serde_json::from_str(&json).unwrap();

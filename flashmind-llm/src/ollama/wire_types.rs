@@ -341,6 +341,7 @@ mod tests {
                 description: "Run a command".into(),
                 parameters: serde_json::json!({"type": "object"}),
                 deferred: false,
+                namespace: None,
             }]),
             think: false,
             options: NativeOptions {

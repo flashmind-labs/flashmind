@@ -246,6 +246,7 @@ mod tests {
             description: "Weather for a city".into(),
             parameters: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
             deferred: false,
+            namespace: None,
         }];
         let body = body(&request, false);
         assert_eq!(body["tool_choice"], "auto");
