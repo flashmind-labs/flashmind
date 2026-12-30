@@ -174,6 +174,7 @@ pub(crate) fn generate_image(
                 quality: request.quality,
                 mask: None,
                 output_format: request.output_format,
+                ..Default::default()
             },
             request.n,
             request.style,
@@ -243,6 +244,14 @@ fn build_image_edit_request(
     ensure!(
         request.mask.is_none(),
         "xAI image edit does not support mask images"
+    );
+    ensure!(
+        request.markup.is_none(),
+        "xAI image edit does not support markup overlays"
+    );
+    ensure!(
+        request.image_edit_details.is_empty(),
+        "xAI image edit does not support image_edit_details"
     );
     ensure!(
         request.output_format.is_none(),

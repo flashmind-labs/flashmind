@@ -240,6 +240,7 @@ impl Tool for ImageEditTool {
                 mask,
                 output_format: requested_format,
                 edit_boxes: edit_boxes.clone(),
+                ..Default::default()
             })
         } else {
             let image_config = ImageGenConfig {

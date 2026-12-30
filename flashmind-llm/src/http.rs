@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use flashmind_types::{
-    CompletionStream, FinishReason, ImageOutputFormat, LlmError, LlmErrorKind, StreamEvent,
-    SttRequest, TtsRequest, Voice,
+    CompletionStream, FinishReason, ImageEditDetail, ImageOutputFormat, LlmError, LlmErrorKind,
+    StreamEvent, SttRequest, TokenUsage, TtsRequest, Voice,
 };
 use futures_util::{Stream, StreamExt};
 use metrics;
 use ratelimit::Ratelimiter;
 use reqwest::{Client, ClientBuilder, Error, RequestBuilder, Response};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use tokio::time::Instant;
 
@@ -488,6 +489,19 @@ pub(crate) fn image_stream(
     #[derive(Deserialize)]
     struct ImageResponse {
         data: Vec<ImageData>,
+        #[serde(default)]
+        usage: Option<ImageUsage>,
+    }
+    #[derive(Deserialize)]
+    struct ImageUsage {
+        #[serde(default)]
+        prompt_tokens: u32,
+        #[serde(default)]
+        completion_tokens: u32,
+        #[serde(default)]
+        total_tokens: u32,
+        #[serde(default)]
+        cost: Option<Decimal>,
     }
     #[derive(Deserialize)]
     struct ImageData {
@@ -496,6 +510,8 @@ pub(crate) fn image_stream(
         media_type: Option<String>,
         #[serde(default)]
         revised_prompt: Option<String>,
+        #[serde(default)]
+        image_edit_details: Vec<ImageEditDetail>,
     }
 
     async_stream::try_stream! {
@@ -518,9 +534,27 @@ pub(crate) fn image_stream(
             .await
             .map_err(|e| anyhow::anyhow!("Failed to parse image response: {e}"))?;
 
+        if let Some(usage) = parsed.usage
+            && (usage.prompt_tokens > 0
+                || usage.completion_tokens > 0
+                || usage.total_tokens > 0
+                || usage.cost.is_some())
+        {
+            yield StreamEvent::Usage(TokenUsage {
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                total_tokens: usage.total_tokens,
+                billed_usd: usage.cost,
+                ..Default::default()
+            });
+        }
+
         for img in parsed.data {
             if let Some(prompt) = &img.revised_prompt {
                 yield StreamEvent::ContentDelta(format!("Revised prompt: {prompt}\n"));
+            }
+            if !img.image_edit_details.is_empty() {
+                yield StreamEvent::ImageEditDetails(img.image_edit_details);
             }
             let data = base64::engine::general_purpose::STANDARD
                 .decode(&img.b64_json)

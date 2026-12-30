@@ -117,7 +117,7 @@ pub(crate) fn merge_media_models(models: &mut Vec<ModelInfo>) {
                 editing: true,
                 style_references: Some(true),
                 max_edit_images: Some(16),
-                parameters: Default::default(),
+                ..Default::default()
             },
         ),
         media_model_info(
@@ -131,7 +131,7 @@ pub(crate) fn merge_media_models(models: &mut Vec<ModelInfo>) {
                 editing: true,
                 style_references: Some(true),
                 max_edit_images: Some(16),
-                parameters: Default::default(),
+                ..Default::default()
             },
         ),
         media_model_info(
@@ -144,7 +144,7 @@ pub(crate) fn merge_media_models(models: &mut Vec<ModelInfo>) {
                 editing: false,
                 style_references: Some(true),
                 max_edit_images: None,
-                parameters: Default::default(),
+                ..Default::default()
             },
         ),
         media_model_info(
@@ -157,7 +157,7 @@ pub(crate) fn merge_media_models(models: &mut Vec<ModelInfo>) {
                 editing: false,
                 style_references: Some(true),
                 max_edit_images: None,
-                parameters: Default::default(),
+                ..Default::default()
             },
         ),
         media_model_info(
@@ -420,6 +420,12 @@ pub(crate) fn edit_image(
     extra: Map<String, Value>,
 ) -> CompletionStream {
     Box::pin(async_stream::try_stream! {
+        if request.markup.is_some() {
+            Err(anyhow::anyhow!("MiniMax image editing does not support markup overlays"))?;
+        }
+        if !request.image_edit_details.is_empty() {
+            Err(anyhow::anyhow!("MiniMax image editing does not support image_edit_details"))?;
+        }
         let (url, body) = build_image_edit_request(&base_url, &request, &extra)?;
         if let Some(limiter) = &limiter {
             wait_for_rate_limit(limiter).await;
@@ -1491,6 +1497,7 @@ mod tests {
             quality: None,
             mask: None,
             output_format: None,
+            ..Default::default()
         };
         let edit_events: Vec<_> = edit_image(
             Client::new(),

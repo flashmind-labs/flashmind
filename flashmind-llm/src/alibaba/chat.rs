@@ -384,6 +384,7 @@ mod tests {
                 quality: None,
                 mask: None,
                 output_format: None,
+                ..Default::default()
             }),
             coding.generate_video(VideoGenRequest {
                 model: "wan2.7-t2v".into(),

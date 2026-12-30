@@ -74,11 +74,12 @@ pub use interaction_mode::InteractionMode;
 pub use llm::stitch_edit_boxes;
 pub use llm::{
     AudioFormat, AudioInputFormat, AudioOutputConfig, CompletionRequest, CompletionResponse,
-    CompletionStream, EDIT_BOX_SCALE, EditBox, FinishReason, FrameImage, ImageEditRequest,
-    ImageGenConfig, ImageGenRequest, ImageOutputFormat, LlmProvider, LongPromptPricing,
-    MAX_EDIT_BOXES, Modality, ModelCapabilities, ModelCategory, ModelInfo, ModelPricing,
-    NativeCompaction, ProviderRegistry, StreamEvent, SttRequest, TokenUsage, ToolDefinition,
-    ToolNamespace, TtsRequest, VideoGenRequest, Voice, mime_from_extension, validate_edit_boxes,
+    CompletionStream, EDIT_BOX_SCALE, EditBox, FinishReason, FrameImage, ImageEditDetail,
+    ImageEditProfile, ImageEditRequest, ImageGenConfig, ImageGenRequest, ImageLocalEditMode,
+    ImageOutputFormat, LlmProvider, LongPromptPricing, MAX_EDIT_BOXES, Modality, ModelCapabilities,
+    ModelCategory, ModelInfo, ModelPricing, NativeCompaction, ProviderRegistry, StreamEvent,
+    SttRequest, TokenUsage, ToolDefinition, ToolNamespace, TtsRequest, VideoGenRequest, Voice,
+    mime_from_extension, validate_edit_boxes,
 };
 pub use message::{ContentPart, Message, Role, ToolCall, ToolResult};
 pub use model::{

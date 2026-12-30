@@ -318,6 +318,7 @@ fn image_capabilities() -> ImageModelCapabilities {
         style_references: Some(true),
         max_edit_images: Some(5),
         parameters,
+        ..Default::default()
     }
 }
 

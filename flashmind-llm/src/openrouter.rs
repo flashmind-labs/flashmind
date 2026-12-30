@@ -43,10 +43,10 @@ use cache::CacheScheme;
 use flashmind_types::llm::ImageModelCapabilities;
 use flashmind_types::model::Provider;
 use flashmind_types::{
-    CompletionRequest, CompletionStream, CreditBalance, ImageEditRequest, ImageGenRequest,
-    ImageOutputFormat, LlmError, LlmErrorKind, LlmProvider, Model, ModelCapabilities,
-    ModelCategory, ModelInfo, ModelPricing, ProviderPreferences, ProviderSort, Quantization,
-    SessionId, TokenUsage,
+    CompletionRequest, CompletionStream, CreditBalance, ImageEditDetail, ImageEditProfile,
+    ImageEditRequest, ImageOutputFormat, LlmError, LlmErrorKind, LlmProvider, Model,
+    ModelCapabilities, ModelCategory, ModelInfo, ModelPricing, ProviderPreferences, ProviderSort,
+    Quantization, SessionId, TokenUsage,
 };
 use ratelimit::Ratelimiter;
 
@@ -1272,25 +1272,73 @@ impl LlmProvider for OpenRouterProvider {
     }
 
     fn edit_image(&self, mut request: ImageEditRequest) -> CompletionStream {
-        if request.mask.is_some() {
+        if request.images.is_empty() {
             return error_stream(anyhow::anyhow!(
-                "OpenRouter image editing does not support --mask"
+                "OpenRouter image editing requires at least one input image"
             ));
         }
+        if request.markup.is_some() && request.mask.is_some() {
+            return error_stream(anyhow::anyhow!(
+                "OpenRouter image editing accepts either `markup` or `mask`, not both"
+            ));
+        }
+        let profile = ImageEditProfile::for_model(&Provider::OpenRouter, &request.model);
+        if request.markup.is_some() && !profile.supports_markup {
+            return error_stream(anyhow::anyhow!(
+                "OpenRouter model {} does not support transparent `markup` overlays (supported on openai/gpt-image-2.6*)",
+                request.model
+            ));
+        }
+        if request.mask.is_some() && !profile.supports_mask {
+            return error_stream(anyhow::anyhow!(
+                "OpenRouter model {} does not support --mask (mask passthrough is supported on black-forest-labs/flux-3-1-image)",
+                request.model
+            ));
+        }
+        if !request.image_edit_details.is_empty() {
+            if request.image_edit_details.len() > 1 {
+                return error_stream(anyhow::anyhow!(
+                    "OpenRouter accepts at most one `image_edit_details` entry per edit request"
+                ));
+            }
+            let actual = request.image_edit_details[0].format.as_str();
+            if profile.edit_continuity_format != Some(actual) {
+                return error_stream(anyhow::anyhow!(
+                    "OpenRouter model {} does not accept `image_edit_details` format {actual}",
+                    request.model
+                ));
+            }
+        }
+
         let edit_boxes = std::mem::take(&mut request.edit_boxes);
         let base_image = request.images.first().cloned();
         let output_format = request.output_format;
-        let inner = self.generate_image(ImageGenRequest {
-            model: request.model,
-            prompt: request.prompt,
-            size: request.resolution,
-            aspect_ratio: request.aspect_ratio,
-            quality: request.quality,
-            style: None,
-            n: None,
-            input_references: request.images,
-            output_format,
-        });
+        let (size, resolution) = split_openrouter_size(request.resolution);
+        let inner = self.send_image_request(
+            ApiImageGenRequest {
+                model: request.model,
+                prompt: request.prompt,
+                size,
+                resolution,
+                aspect_ratio: request.aspect_ratio,
+                quality: request.quality,
+                style: None,
+                n: None,
+                input_references: request
+                    .images
+                    .into_iter()
+                    .map(|url| ApiInputReference::ImageUrl {
+                        image_url: ApiImageUrl { url },
+                    })
+                    .collect(),
+                markup: request.markup.map(|url| ApiInputReference::ImageUrl {
+                    image_url: ApiImageUrl { url },
+                }),
+                image_edit_details: request.image_edit_details,
+                output_format,
+            },
+            request.mask,
+        );
         crate::image_edit::with_edit_boxes(
             self.client.clone(),
             base_image,
@@ -1301,46 +1349,109 @@ impl LlmProvider for OpenRouterProvider {
     }
 
     fn generate_image(&self, request: flashmind_types::ImageGenRequest) -> CompletionStream {
-        #[derive(Serialize)]
-        struct ApiImageGenRequest {
-            model: String,
-            prompt: String,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            size: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            aspect_ratio: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            quality: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            style: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            n: Option<u32>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            input_references: Vec<ApiInputReference>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            output_format: Option<ImageOutputFormat>,
-        }
+        let (size, resolution) = split_openrouter_size(request.size);
+        self.send_image_request(
+            ApiImageGenRequest {
+                model: request.model,
+                prompt: request.prompt,
+                size,
+                resolution,
+                aspect_ratio: request.aspect_ratio,
+                quality: request.quality,
+                style: request.style,
+                n: request.n,
+                input_references: request
+                    .input_references
+                    .into_iter()
+                    .map(|url| ApiInputReference::ImageUrl {
+                        image_url: ApiImageUrl { url },
+                    })
+                    .collect(),
+                markup: None,
+                image_edit_details: Vec::new(),
+                output_format: request.output_format,
+            },
+            None,
+        )
+    }
 
-        let body = ApiImageGenRequest {
-            model: request.model,
-            prompt: request.prompt,
-            size: request.size,
-            aspect_ratio: request.aspect_ratio,
-            quality: request.quality,
-            style: request.style,
-            n: request.n,
-            input_references: request
-                .input_references
-                .into_iter()
-                .map(|url| ApiInputReference::ImageUrl {
-                    image_url: ApiImageUrl { url },
-                })
-                .collect(),
-            output_format: request.output_format,
-        };
+    fn generate_video(&self, request: flashmind_types::VideoGenRequest) -> CompletionStream {
+        self.video_stream(request)
+    }
+}
+
+#[derive(Serialize)]
+struct ApiImageGenRequest {
+    model: String,
+    prompt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aspect_ratio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    n: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    input_references: Vec<ApiInputReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    markup: Option<ApiInputReference>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    image_edit_details: Vec<ImageEditDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_format: Option<ImageOutputFormat>,
+}
+
+/// OpenRouter distinguishes explicit pixel `size` (`WIDTHxHEIGHT`) from normalized
+/// `resolution` tiers (`1K`, `2K`, `4K`, etc.).
+fn split_openrouter_size(value: Option<String>) -> (Option<String>, Option<String>) {
+    match value {
+        Some(v) if v.contains(['x', 'X']) => (Some(v), None),
+        Some(v) => (None, Some(v)),
+        None => (None, None),
+    }
+}
+
+impl OpenRouterProvider {
+    fn send_image_request(
+        &self,
+        body: ApiImageGenRequest,
+        flux_mask: Option<String>,
+    ) -> CompletionStream {
+        let output_format = body.output_format;
         let body = serde_json::to_value(body)
             .map_err(anyhow::Error::from)
-            .and_then(|body| add_extra_args(body, &self.extra_args));
+            .and_then(|body| add_extra_args(body, &self.extra_args))
+            .and_then(|mut body| {
+                if let Some(mask) = flux_mask {
+                    let obj = body
+                        .as_object_mut()
+                        .context("OpenRouter image request body must be an object")?;
+                    let provider = obj
+                        .entry("provider")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                        .as_object_mut()
+                        .context("OpenRouter `provider` option must be an object")?;
+                    let options = provider
+                        .entry("options")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                        .as_object_mut()
+                        .context("OpenRouter `provider.options` must be an object")?;
+                    let bfl = options
+                        .entry("black-forest-labs")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                        .as_object_mut()
+                        .context(
+                            "OpenRouter `provider.options.black-forest-labs` must be an object",
+                        )?;
+                    bfl.insert("mask".into(), Value::String(mask));
+                }
+                Ok(body)
+            });
         let body = match body {
             Ok(body) => body,
             Err(error) => return error_stream(error),
@@ -1353,13 +1464,9 @@ impl LlmProvider for OpenRouterProvider {
         Box::pin(image_stream(
             req,
             Some(self.rate_limiter.clone()),
-            request.output_format,
+            output_format,
             true,
         ))
-    }
-
-    fn generate_video(&self, request: flashmind_types::VideoGenRequest) -> CompletionStream {
-        self.video_stream(request)
     }
 }
 
@@ -1485,10 +1592,17 @@ impl ImageModelInfo {
             .and_then(|value| value.get("max"))
             .and_then(Value::as_u64)
             .and_then(|value| u32::try_from(value).ok());
+        let profile = ImageEditProfile::for_model(&Provider::OpenRouter, &self.id);
+        let editing = max_edit_images.is_some_and(|max| max > 0);
         ImageModelCapabilities {
-            editing: max_edit_images.is_some_and(|max| max > 0),
+            editing,
             style_references: None,
             max_edit_images,
+            markup: editing
+                && (profile.supports_markup || self.supported_parameters.contains_key("markup")),
+            mask: editing
+                && (profile.supports_mask || self.supported_parameters.contains_key("mask")),
+            edit_continuity: editing && profile.edit_continuity_format.is_some(),
             parameters: self.supported_parameters.clone(),
         }
     }
@@ -2109,6 +2223,260 @@ mod tests {
     fn test_openrouter_new() {
         let provider = OpenRouterProvider::with_rate_limit("test-key".into(), 200);
         assert_eq!(provider.name(), "openrouter");
+    }
+
+    #[tokio::test]
+    async fn openrouter_edit_sends_markup_and_emits_cost_and_edit_details_before_file() {
+        use futures_util::StreamExt;
+        use rust_decimal::Decimal;
+
+        let reply = serde_json::json!({
+            "created": 1748372400,
+            "data": [{
+                "b64_json": "YQ==",
+                "media_type": "image/png",
+                "image_edit_details": [{
+                    "type": "image_edit.encrypted",
+                    "format": "openai-images-v1",
+                    "data": "gAAAAABo_opaque",
+                    "id": "gen-1"
+                }]
+            }],
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 4175,
+                "total_tokens": 4295,
+                "cost": 0.042
+            }
+        });
+        let (provider, server) = answering(vec![(200, reply)]).await;
+        let events: Vec<_> = provider
+            .edit_image(ImageEditRequest {
+                model: "openai/gpt-image-2.6-sunburst".into(),
+                prompt: "Replace the sign inside the red circle".into(),
+                images: vec!["data:image/png;base64,YmFzZQ==".into()],
+                markup: Some("data:image/png;base64,bWFya3Vw".into()),
+                resolution: Some("1024x1024".into()),
+                quality: Some("high".into()),
+                output_format: Some(ImageOutputFormat::Png),
+                ..Default::default()
+            })
+            .collect()
+            .await;
+
+        let sent = server.requests().await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].headers.starts_with("post /images "));
+        assert_eq!(sent[0].body["model"], "openai/gpt-image-2.6-sunburst");
+        assert_eq!(
+            sent[0].body["input_references"][0]["image_url"]["url"],
+            "data:image/png;base64,YmFzZQ=="
+        );
+        assert_eq!(
+            sent[0].body["markup"],
+            serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": "data:image/png;base64,bWFya3Vw" }
+            })
+        );
+        assert_eq!(sent[0].body["size"], "1024x1024");
+        assert!(sent[0].body.get("resolution").is_none());
+
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let usage_pos = events
+            .iter()
+            .position(|e| matches!(e, Ok(StreamEvent::Usage(u)) if u.billed_usd == Some(Decimal::new(42, 3))))
+            .expect("Usage event with billed_usd");
+        let details_pos = events
+            .iter()
+            .position(|e| matches!(e, Ok(StreamEvent::ImageEditDetails(d)) if d.len() == 1 && d[0].format == "openai-images-v1" && d[0].data == "gAAAAABo_opaque"))
+            .expect("ImageEditDetails event");
+        let file_pos = events
+            .iter()
+            .position(|e| matches!(e, Ok(StreamEvent::FileAttachment { media_type, data, .. }) if media_type == "image/png" && data == b"a"))
+            .expect("FileAttachment event");
+        assert!(usage_pos < file_pos);
+        assert!(details_pos < file_pos);
+    }
+
+    #[tokio::test]
+    async fn openrouter_edit_forwards_continuity_details_and_rejects_mismatched_format() {
+        use futures_util::StreamExt;
+
+        let reply = serde_json::json!({
+            "data": [{ "b64_json": "YQ==", "media_type": "image/png" }]
+        });
+        let (provider, server) = answering(vec![(200, reply)]).await;
+        let gemini_detail = ImageEditDetail {
+            kind: "image_edit.encrypted".into(),
+            format: "google-gemini-v1".into(),
+            data: "thought-sig-123".into(),
+            id: None,
+        };
+        let events: Vec<_> = provider
+            .edit_image(ImageEditRequest {
+                model: "google/gemini-nano-banana-3".into(),
+                prompt: "Make the hat red".into(),
+                images: vec!["data:image/png;base64,YmFzZQ==".into()],
+                resolution: Some("2K".into()),
+                aspect_ratio: Some("16:9".into()),
+                image_edit_details: vec![gemini_detail.clone()],
+                ..Default::default()
+            })
+            .collect()
+            .await;
+
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+        // Mismatched provider format fails cleanly without hitting the network.
+        let bad: Vec<_> = provider
+            .edit_image(ImageEditRequest {
+                model: "openai/gpt-image-2.6-sunburst".into(),
+                prompt: "Make the hat red".into(),
+                images: vec!["data:image/png;base64,YmFzZQ==".into()],
+                image_edit_details: vec![gemini_detail],
+                ..Default::default()
+            })
+            .collect()
+            .await;
+        assert!(
+            bad.last()
+                .unwrap()
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("google-gemini-v1")
+        );
+
+        let sent = server.requests().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body["resolution"], "2K");
+        assert!(sent[0].body.get("size").is_none());
+        assert_eq!(
+            sent[0].body["image_edit_details"][0]["format"],
+            "google-gemini-v1"
+        );
+        assert_eq!(
+            sent[0].body["image_edit_details"][0]["data"],
+            "thought-sig-123"
+        );
+    }
+
+    #[tokio::test]
+    async fn openrouter_edit_routes_flux31_mask_passthrough_and_rejects_unsupported_models() {
+        use futures_util::StreamExt;
+
+        let reply = serde_json::json!({
+            "data": [{ "b64_json": "YQ==", "media_type": "image/png" }]
+        });
+        let (provider, server) = answering(vec![(200, reply)]).await;
+        let events: Vec<_> = provider
+            .edit_image(ImageEditRequest {
+                model: "black-forest-labs/flux-3-1-image".into(),
+                prompt: "Add snow".into(),
+                images: vec!["data:image/png;base64,YmFzZQ==".into()],
+                mask: Some("data:image/png;base64,bWFzaw==".into()),
+                ..Default::default()
+            })
+            .collect()
+            .await;
+
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+        // Unsupported markup and mask fail cleanly before hitting the network.
+        let bad_markup: Vec<_> = provider
+            .edit_image(ImageEditRequest {
+                model: "qwen/qwen-image-3".into(),
+                prompt: "Edit".into(),
+                images: vec!["data:image/png;base64,YmFzZQ==".into()],
+                markup: Some("data:image/png;base64,bWFya3Vw".into()),
+                ..Default::default()
+            })
+            .collect()
+            .await;
+        assert!(
+            bad_markup
+                .last()
+                .unwrap()
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("markup")
+        );
+
+        let bad_mask: Vec<_> = provider
+            .edit_image(ImageEditRequest {
+                model: "qwen/qwen-image-3".into(),
+                prompt: "Edit".into(),
+                images: vec!["data:image/png;base64,YmFzZQ==".into()],
+                mask: Some("data:image/png;base64,bWFzaw==".into()),
+                ..Default::default()
+            })
+            .collect()
+            .await;
+        assert!(
+            bad_mask
+                .last()
+                .unwrap()
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("mask")
+        );
+
+        let sent = server.requests().await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].body["provider"]["options"]["black-forest-labs"]["mask"],
+            "data:image/png;base64,bWFzaw=="
+        );
+    }
+
+    #[test]
+    fn openrouter_image_capabilities_and_profiles_match_provider_support() {
+        use flashmind_types::ImageLocalEditMode;
+
+        let gpt26 =
+            ImageEditProfile::for_model(&Provider::OpenRouter, "openai/gpt-image-2.6-sunburst");
+        assert_eq!(gpt26.local_edit_mode, ImageLocalEditMode::Markup);
+        assert!(gpt26.supports_markup);
+        assert!(!gpt26.supports_mask);
+        assert_eq!(gpt26.edit_continuity_format, Some("openai-images-v1"));
+
+        let gemini =
+            ImageEditProfile::for_model(&Provider::OpenRouter, "google/gemini-nano-banana-3");
+        assert_eq!(gemini.local_edit_mode, ImageLocalEditMode::Guide);
+        assert!(!gemini.supports_markup);
+        assert_eq!(gemini.edit_continuity_format, Some("google-gemini-v1"));
+
+        let flux =
+            ImageEditProfile::for_model(&Provider::OpenRouter, "black-forest-labs/flux-3-1-image");
+        assert_eq!(flux.local_edit_mode, ImageLocalEditMode::Guide);
+        assert!(flux.supports_mask);
+        assert!(!flux.supports_markup);
+
+        let openai_direct = ImageEditProfile::for_model(&Provider::OpenAi, "gpt-image-2.6-flare");
+        assert_eq!(openai_direct.local_edit_mode, ImageLocalEditMode::Mask);
+        assert!(openai_direct.supports_mask);
+        assert!(!openai_direct.supports_markup);
+        assert!(!openai_direct.supports_aspect_ratio);
+
+        let zai = ImageEditProfile::for_model(&Provider::Custom("zai".into()), "glm-image");
+        assert!(!zai.supports_editing);
+
+        let info: ImageModelInfo = serde_json::from_value(serde_json::json!({
+            "id": "openai/gpt-image-2.6-sunburst",
+            "supported_parameters": {
+                "input_references": { "type": "range", "min": 0, "max": 16 }
+            }
+        }))
+        .unwrap();
+        let caps = info.capabilities();
+        assert!(caps.editing);
+        assert!(caps.markup);
+        assert!(!caps.mask);
+        assert!(caps.edit_continuity);
+        assert_eq!(caps.max_edit_images, Some(16));
     }
 
     #[test]

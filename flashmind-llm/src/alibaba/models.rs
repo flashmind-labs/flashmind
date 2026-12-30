@@ -268,7 +268,7 @@ fn media_catalog_models() -> Vec<ModelInfo> {
                 editing,
                 style_references: Some(generation && editing),
                 max_edit_images,
-                parameters: Default::default(),
+                ..Default::default()
             },
         });
     }

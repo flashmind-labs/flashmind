@@ -47,6 +47,12 @@ pub(crate) fn edit(
     extra: Map<String, Value>,
 ) -> CompletionStream {
     Box::pin(async_stream::try_stream! {
+        if request.markup.is_some() {
+            Err(anyhow::anyhow!("Alibaba image editing does not support markup overlays"))?;
+        }
+        if !request.image_edit_details.is_empty() {
+            Err(anyhow::anyhow!("Alibaba image editing does not support image_edit_details"))?;
+        }
         let payload = build_edit_payload(request, &extra)?;
         let urls = send_multimodal_image_request(builder, &payload).await?;
         let client = http_client_builder().timeout(IMAGE_DOWNLOAD_TIMEOUT).build()?;
@@ -450,6 +456,7 @@ mod tests {
             quality: None,
             mask: None,
             output_format: None,
+            ..Default::default()
         };
         let events: Vec<_> = edit(client.post(&url), request, Map::new()).collect().await;
         let sent = server.request().await;

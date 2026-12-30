@@ -379,8 +379,185 @@ pub struct ImageModelCapabilities {
     pub style_references: Option<bool>,
     /// Maximum number of images for an edit, if reported.
     pub max_edit_images: Option<u32>,
+    /// Supports transparent PNG `markup` annotation overlays.
+    pub markup: bool,
+    /// Supports `mask` image editing (natively or via provider passthrough).
+    pub mask: bool,
+    /// Supports multi-turn `image_edit_details` edit continuity.
+    pub edit_continuity: bool,
     /// Provider-reported image options and their allowed values or ranges.
     pub parameters: BTreeMap<String, serde_json::Value>,
+}
+
+/// The most native local-correction artifact a model accepts for region-guided editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageLocalEditMode {
+    /// Transparent PNG annotation overlay (same dimensions as `images[0]`),
+    /// sent via `markup` (for example OpenRouter `openai/gpt-image-2.6*`).
+    Markup,
+    /// Transparent PNG mask where alpha=0 pixels mark editable areas, sent via
+    /// `mask` (for example OpenAI direct `gpt-image-*`).
+    Mask,
+    /// Clean base image (`image 1`) paired with a color-marked guide copy (`image 2`),
+    /// supported universally as a fallback across image-editing models.
+    Guide,
+}
+
+/// Native image editing capability profile for a `(Provider, model)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageEditProfile {
+    /// Whether the provider/model supports editing existing images.
+    pub supports_editing: bool,
+    /// Most native local-correction artifact mode for region-guided editing.
+    pub local_edit_mode: ImageLocalEditMode,
+    /// Whether transparent PNG `markup` overlays are accepted.
+    pub supports_markup: bool,
+    /// Whether a `mask` image is accepted natively (or via provider passthrough).
+    pub supports_mask: bool,
+    /// Expected `image_edit_details[].format` for multi-turn edit continuity, if supported.
+    pub edit_continuity_format: Option<&'static str>,
+    /// Whether `aspect_ratio` is accepted on edits.
+    pub supports_aspect_ratio: bool,
+    /// Whether `resolution` or pixel `size` is accepted on edits.
+    pub supports_resolution: bool,
+    /// Whether `quality` is accepted on edits.
+    pub supports_quality: bool,
+    /// Whether `output_format` is accepted on edits.
+    pub supports_output_format: bool,
+}
+
+impl ImageEditProfile {
+    /// Returns the native image editing profile for `provider` and `model`.
+    pub fn for_model(provider: &crate::model::Provider, model: &str) -> Self {
+        match provider {
+            crate::model::Provider::OpenRouter => {
+                let supports_markup = model.starts_with("openai/gpt-image-2.6");
+                let supports_mask = model == "black-forest-labs/flux-3-1-image";
+                let edit_continuity_format = if model.starts_with("openai/gpt-image") {
+                    Some("openai-images-v1")
+                } else if model.starts_with("google/gemini-") {
+                    Some("google-gemini-v1")
+                } else {
+                    None
+                };
+                let is_gemini = model.starts_with("google/gemini-");
+                Self {
+                    supports_editing: true,
+                    local_edit_mode: if supports_markup {
+                        ImageLocalEditMode::Markup
+                    } else {
+                        ImageLocalEditMode::Guide
+                    },
+                    supports_markup,
+                    supports_mask,
+                    edit_continuity_format,
+                    supports_aspect_ratio: true,
+                    supports_resolution: true,
+                    supports_quality: !is_gemini,
+                    supports_output_format: !is_gemini,
+                }
+            }
+            crate::model::Provider::OpenAi => Self {
+                supports_editing: true,
+                local_edit_mode: ImageLocalEditMode::Mask,
+                supports_markup: false,
+                supports_mask: true,
+                edit_continuity_format: None,
+                supports_aspect_ratio: false,
+                supports_resolution: true,
+                supports_quality: true,
+                supports_output_format: true,
+            },
+            crate::model::Provider::Custom(slug) => match slug.as_str() {
+                "openai" => Self::for_model(&crate::model::Provider::OpenAi, model),
+                "google" => Self {
+                    supports_editing: true,
+                    local_edit_mode: ImageLocalEditMode::Guide,
+                    supports_markup: false,
+                    supports_mask: false,
+                    edit_continuity_format: None,
+                    supports_aspect_ratio: true,
+                    supports_resolution: true,
+                    supports_quality: false,
+                    supports_output_format: false,
+                },
+                "fal" => Self {
+                    supports_editing: true,
+                    local_edit_mode: ImageLocalEditMode::Guide,
+                    supports_markup: false,
+                    supports_mask: false,
+                    edit_continuity_format: None,
+                    supports_aspect_ratio: false,
+                    supports_resolution: false,
+                    supports_quality: false,
+                    supports_output_format: true,
+                },
+                "venice" => Self {
+                    supports_editing: true,
+                    local_edit_mode: ImageLocalEditMode::Guide,
+                    supports_markup: false,
+                    supports_mask: false,
+                    edit_continuity_format: None,
+                    supports_aspect_ratio: true,
+                    supports_resolution: true,
+                    supports_quality: true,
+                    supports_output_format: true,
+                },
+                "bfl" => {
+                    let supports_mask = matches!(
+                        model,
+                        "flux-3.1-image" | "flux-pro-1.0-fill" | "flux-tools/erase-v1"
+                    );
+                    let supports_editing = !matches!(model, "flux-pro-1.1" | "flux-pro-1.1-ultra");
+                    Self {
+                        supports_editing,
+                        local_edit_mode: ImageLocalEditMode::Guide,
+                        supports_markup: false,
+                        supports_mask,
+                        edit_continuity_format: None,
+                        supports_aspect_ratio: true,
+                        supports_resolution: true,
+                        supports_quality: model == "flux-3.1-image",
+                        supports_output_format: true,
+                    }
+                }
+                "zai" => Self {
+                    supports_editing: false,
+                    local_edit_mode: ImageLocalEditMode::Guide,
+                    supports_markup: false,
+                    supports_mask: false,
+                    edit_continuity_format: None,
+                    supports_aspect_ratio: false,
+                    supports_resolution: false,
+                    supports_quality: false,
+                    supports_output_format: false,
+                },
+                _ => Self {
+                    supports_editing: true,
+                    local_edit_mode: ImageLocalEditMode::Guide,
+                    supports_markup: false,
+                    supports_mask: false,
+                    edit_continuity_format: None,
+                    supports_aspect_ratio: true,
+                    supports_resolution: true,
+                    supports_quality: true,
+                    supports_output_format: true,
+                },
+            },
+            _ => Self {
+                supports_editing: true,
+                local_edit_mode: ImageLocalEditMode::Guide,
+                supports_markup: false,
+                supports_mask: false,
+                edit_continuity_format: None,
+                supports_aspect_ratio: true,
+                supports_resolution: true,
+                supports_quality: true,
+                supports_output_format: true,
+            },
+        }
+    }
 }
 
 /// Feature flags describing what a model supports.
@@ -575,6 +752,9 @@ pub enum StreamEvent {
         media_type: String,
         data: Vec<u8>,
     },
+    /// Encrypted provider edit state returned alongside a generated image for
+    /// multi-turn edit continuity.
+    ImageEditDetails(Vec<ImageEditDetail>),
     /// Stream has ended; payload is the final finish reason.
     Finished(FinishReason),
 }
@@ -1094,6 +1274,23 @@ pub fn stitch_edit_boxes(
     }
 }
 
+/// Encrypted provider state returned alongside a generated image and passed
+/// back unchanged on a follow-up edit of that image for multi-turn continuity
+/// (for example OpenAI `encrypted_edit_state` or Gemini `thoughtSignature`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageEditDetail {
+    /// Entry type, e.g. `"image_edit.encrypted"`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Provider state format, e.g. `"openai-images-v1"` or `"google-gemini-v1"`.
+    pub format: String,
+    /// Opaque provider state passed back unchanged.
+    pub data: String,
+    /// Optional provider identifier of the generation the state belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
 /// Parameters for editing one or more images.
 #[derive(Debug, Clone, Default)]
 pub struct ImageEditRequest {
@@ -1111,6 +1308,13 @@ pub struct ImageEditRequest {
     pub quality: Option<String>,
     /// Mask as a URL or data URI. Transparent pixels indicate editable areas.
     pub mask: Option<String>,
+    /// Transparent PNG annotation overlay (same dimensions as `images[0]`) as a
+    /// URL or data URI, guiding where an edit applies on models that support
+    /// markup-guided editing (such as OpenRouter `openai/gpt-image-2.6*`).
+    pub markup: Option<String>,
+    /// Previous turn edit continuity state passed back unchanged alongside the
+    /// edited image.
+    pub image_edit_details: Vec<ImageEditDetail>,
     /// Requested output format, if supported by the provider.
     pub output_format: Option<ImageOutputFormat>,
     /// Optional normalized `0..=1000` rectangles on `images[0]` whose interiors may change while
