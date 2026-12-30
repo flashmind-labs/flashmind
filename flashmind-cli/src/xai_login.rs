@@ -1,7 +1,7 @@
 //! xAI Grok subscription token storage, token refresh, and OAuth 2.0 sign-in.
 //!
 //! Enforces standards-based OAuth client registration: login uses either an
-//! explicitly configured partner `client_id` or an RFC 7591
+//! explicitly configured xAI `client_id` or an RFC 7591
 //! `registration_endpoint` advertised by the OIDC discovery document. It never
 //! borrows third-party client identifiers and never falls back to `XAI_API_KEY`.
 
@@ -30,7 +30,7 @@ use crate::config::{Config, OpenAiChatAuth};
 use crate::paths::config_dir;
 
 const DEFAULT_XAI_ISSUER: &str = "https://auth.x.ai";
-const DEFAULT_XAI_SCOPE: &str = "openid profile email offline_access";
+const DEFAULT_XAI_SCOPE: &str = "openid offline_access grok-cli:access";
 pub(crate) const XAI_CREDENTIAL_FILE: &str = "xai.json";
 const XAI_LOCK_FILE: &str = "xai-auth.lock";
 
@@ -47,8 +47,7 @@ pub(crate) struct XaiLoginArgs {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct OidcDiscovery {
-    #[allow(dead_code)]
-    pub issuer: String,
+    pub issuer: Url,
     pub authorization_endpoint: Url,
     pub token_endpoint: Url,
     #[serde(default)]
@@ -125,7 +124,7 @@ fn form_body(pairs: &[(&str, &str)]) -> String {
 }
 
 fn oauth_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    flashmind_llm::http::http_client_builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -243,8 +242,8 @@ pub(crate) fn load_credentials_at(
         || auth.client_secret.is_some()
         || auth.id_token.is_some();
     if config_path.exists()
-        && (has_inline_secret
-            || (credentials.is_some() && auth.file.as_ref().is_none_or(|path| !path.is_absolute())))
+        && credentials.is_some()
+        && (has_inline_secret || auth.file.as_ref().is_none_or(|path| !path.is_absolute()))
     {
         let contents = std::fs::read_to_string(config_path)?;
         strip_inline_credentials(config_path, &contents)?;
@@ -301,6 +300,18 @@ pub(crate) async fn fetch_discovery(
     client: &reqwest::Client,
     issuer: &Url,
 ) -> Result<OidcDiscovery> {
+    let official = Url::parse(DEFAULT_XAI_ISSUER).expect("static xAI issuer URL is valid");
+    #[cfg(test)]
+    let official = if issuer.scheme() == "http" && issuer.host_str() == Some("127.0.0.1") {
+        issuer.clone()
+    } else {
+        official
+    };
+    ensure!(
+        issuer == &official,
+        "xAI OAuth issuer must be {DEFAULT_XAI_ISSUER}"
+    );
+
     let mut discovery_url = issuer.clone();
     {
         let mut segments = discovery_url
@@ -310,16 +321,38 @@ pub(crate) async fn fetch_discovery(
         segments.push(".well-known");
         segments.push("openid-configuration");
     }
-    client
+    let discovery = client
         .get(discovery_url.clone())
         .send()
         .await
         .with_context(|| format!("failed to contact xAI OAuth discovery at {discovery_url}"))?
         .error_for_status()
         .with_context(|| format!("xAI OAuth discovery returned an error at {discovery_url}"))?
-        .json()
+        .json::<OidcDiscovery>()
         .await
-        .context("invalid OIDC discovery document from xAI issuer")
+        .context("invalid OIDC discovery document from xAI issuer")?;
+    ensure!(
+        &discovery.issuer == issuer,
+        "xAI OAuth discovery issuer does not match"
+    );
+    for url in [
+        Some(&discovery.authorization_endpoint),
+        Some(&discovery.token_endpoint),
+        discovery.device_authorization_endpoint.as_ref(),
+        discovery.registration_endpoint.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!(
+            url.origin() == issuer.origin()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none(),
+            "xAI OAuth discovery endpoint must use the issuer origin"
+        );
+    }
+    Ok(discovery)
 }
 
 /// Resolve an OAuth client without ever borrowing third-party client IDs.
@@ -380,9 +413,9 @@ pub(crate) async fn resolve_client_registration(
     bail!(
         "xAI OAuth issuer {issuer} does not advertise public dynamic client registration \
          (registration_endpoint), and no registered OAuth client_id is configured. \
-         Configure a partner-registered client_id under [providers.xai.chat_auth] \
+         Configure an xAI-registered client_id with Grok CLI access under [providers.xai.chat_auth] \
          (or XAI_OAUTH_CLIENT_ID), or provide an eligible subscription token via \
-         XAI_SUBSCRIPTION_TOKEN or [providers.xai.chat_auth] access_token, or use XAI_API_KEY."
+         XAI_SUBSCRIPTION_TOKEN or [providers.xai.chat_auth] access_token."
     )
 }
 
@@ -540,8 +573,9 @@ async fn run_device_code_flow(
                 .await
                 .context("invalid xAI device token response")?;
             ensure!(
-                token.token_type.eq_ignore_ascii_case("bearer"),
-                "unexpected xAI OAuth token_type"
+                token.token_type.eq_ignore_ascii_case("bearer")
+                    && !token.access_token.trim().is_empty(),
+                "invalid xAI OAuth device token payload"
             );
             return Ok(token);
         }
@@ -663,7 +697,7 @@ pub(crate) async fn login(args: XaiLoginArgs) -> Result<()> {
             save_credentials_at(&config_path, &issuer, &client, &token)
         })
         .await??;
-        println!("xAI subscription connected via https://cli-chat-proxy.grok.com/v1.");
+        println!("Saved xAI subscription credentials.");
         return Ok(());
     }
 
@@ -782,7 +816,7 @@ pub(crate) async fn login(args: XaiLoginArgs) -> Result<()> {
         save_credentials_at(&config_path, &issuer, &client, &token)
     })
     .await??;
-    println!("xAI subscription connected via https://cli-chat-proxy.grok.com/v1.");
+    println!("Saved xAI subscription credentials.");
     Ok(())
 }
 
@@ -940,13 +974,7 @@ pub(crate) fn subscription_token_source(config: &Config) -> Result<Arc<dyn Acces
         {
             return Ok(Arc::new(EnvSubscriptionToken(inline.0.clone().into())));
         }
-        let path = match &auth.file {
-            Some(file) if file.is_absolute() => file
-                .parent()
-                .context("invalid xAI auth file")?
-                .join("config.toml"),
-            _ => config_dir()?.join("config.toml"),
-        };
+        let path = config_dir()?.join("config.toml");
         return Ok(Arc::new(XaiSubscriptionTokens::new(path)));
     }
     bail!("xAI subscription auth is not configured")
@@ -985,7 +1013,7 @@ mod tests {
         let http = oauth_http_client().unwrap();
         let issuer = Url::parse("https://auth.x.ai").unwrap();
         let discovery = OidcDiscovery {
-            issuer: "https://auth.x.ai".into(),
+            issuer: issuer.clone(),
             authorization_endpoint: Url::parse("https://auth.x.ai/oauth2/authorize").unwrap(),
             token_endpoint: Url::parse("https://auth.x.ai/oauth2/token").unwrap(),
             device_authorization_endpoint: Some(
@@ -1009,6 +1037,40 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("client_id"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn oauth_discovery_rejects_external_issuers_and_token_endpoints() {
+        let http = oauth_http_client().unwrap();
+        let external = Url::parse("https://example.test").unwrap();
+        let error = fetch_discovery(&http, &external).await.unwrap_err();
+        assert!(error.to_string().contains("OAuth issuer must be"));
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let issuer = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let discovery = json!({
+            "issuer": issuer,
+            "authorization_endpoint": issuer.join("/oauth2/authorize").unwrap(),
+            "token_endpoint": external.join("/oauth2/token").unwrap(),
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (head, _) = read_http_request(&mut socket).await;
+            assert!(head.starts_with("GET /.well-known/openid-configuration "));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{discovery}",
+                discovery.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let error = fetch_discovery(&http, &issuer).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("endpoint must use the issuer origin")
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

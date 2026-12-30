@@ -1,8 +1,10 @@
-//! Direct Black Forest Labs FLUX image generation and editing.
+//! Direct Black Forest Labs FLUX image and video generation.
 //!
-//! BFL image endpoints are asynchronous: `POST /v1/<model>` returns an `id` and
+//! BFL media endpoints are asynchronous: `POST /v1/<model>` returns an `id` and
 //! a cluster-specific `polling_url`, which is polled with `x-key` until
 //! `status` reaches `Ready`, then the signed `result.sample` URL is downloaded.
+
+mod video;
 
 use std::future::Future;
 use std::time::Duration;
@@ -14,7 +16,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use flashmind_types::{
     CompletionRequest, CompletionStream, CreditBalance, CreditScope, CreditUnit, FinishReason,
     ImageEditRequest, ImageGenRequest, ImageOutputFormat, LlmProvider, ModelCategory, ModelInfo,
-    Provider, StreamEvent, TokenUsage,
+    Provider, StreamEvent, TokenUsage, VideoGenRequest,
 };
 use futures_util::StreamExt;
 use reqwest::{Client, Method, RequestBuilder};
@@ -38,7 +40,7 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Initial `"Task not found"` polls tolerated while cluster state propagates.
 const MAX_NOT_FOUND_POLLS: u32 = 10;
 
-/// Direct Black Forest Labs FLUX provider for image generation and editing.
+/// Direct Black Forest Labs FLUX provider for image generation, editing, and video.
 #[derive(Clone)]
 pub struct BflProvider {
     api_key: SecretString,
@@ -128,7 +130,7 @@ impl BflProvider {
                 match state.status.as_str() {
                     "Ready" => {
                         let urls = extract_samples(&state.result)
-                            .with_context(|| format!("BFL job {} returned no image URL", submitted.id))?;
+                            .with_context(|| format!("BFL job {} returned no media URL", submitted.id))?;
                         break (urls, state.cost);
                     }
                     "Pending" | "Reasoning" | "Generating" => {
@@ -227,7 +229,7 @@ impl LlmProvider for BflProvider {
     fn complete(&self, _request: CompletionRequest) -> CompletionStream {
         Box::pin(futures_util::stream::once(async {
             Err(anyhow::anyhow!(
-                "Black Forest Labs only supports image generation and editing"
+                "Black Forest Labs only supports image generation, editing, and video generation"
             ))
         }))
     }
@@ -243,6 +245,15 @@ impl LlmProvider for BflProvider {
         let extra = self.extra_args.clone();
         self.clone().run_task(model, fallback, async move {
             build_generation_body(&client, &base_url, kind, request, &extra).await
+        })
+    }
+
+    fn generate_video(&self, request: VideoGenRequest) -> CompletionStream {
+        let model = request.model.clone();
+        let base_url = self.base_url.clone();
+        let extra = self.extra_args.clone();
+        self.clone().run_task(model, "video/mp4", async move {
+            video::build_body(&base_url, request, &extra)
         })
     }
 
@@ -363,7 +374,7 @@ fn catalog_models() -> Vec<ModelInfo> {
         info
     };
     let gen_and_edit = || vec![ImageGeneration, ImageEditing, StyleReference];
-    vec![
+    let mut models = vec![
         entry(
             "flux-3.1-image",
             "FLUX 3.1 Image",
@@ -518,7 +529,9 @@ fn catalog_models() -> Vec<ModelInfo> {
             Some(2),
             Some(false),
         ),
-    ]
+    ];
+    models.extend(video::catalog_models());
+    models
 }
 
 fn model_segments(model: &str) -> Result<Vec<&str>> {
@@ -1369,6 +1382,9 @@ fn resolve_media_type(
     sample_url: &str,
     fallback: &'static str,
 ) -> String {
+    if fallback == "video/mp4" {
+        return fallback.to_owned();
+    }
     if let Some(mime) = reported.filter(|mime| mime.starts_with("image/")) {
         return mime;
     }
@@ -1392,7 +1408,7 @@ mod tests {
     use super::*;
     use crate::test_server::{Reply, files, last_error, run, serve_one};
 
-    fn test_provider(base: Url) -> BflProvider {
+    pub(super) fn test_provider(base: Url) -> BflProvider {
         BflProvider {
             poll_interval: Duration::from_millis(1),
             ..BflProvider::new("example-key").unwrap().with_base_url(base)

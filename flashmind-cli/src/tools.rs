@@ -144,6 +144,7 @@ fn protected_paths(config: &Config) -> ProtectedPaths {
             .chain(mcp_sign_ins)
             .chain([
                 dir.join("chatgpt.json"),
+                dir.join(crate::provider::minimax::CREDENTIALS_FILE),
                 dir.join(crate::xai_login::XAI_CREDENTIAL_FILE),
             ]),
     )

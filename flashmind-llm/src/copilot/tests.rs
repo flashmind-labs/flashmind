@@ -843,3 +843,71 @@ while True:
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].id, "auto");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interactive_login_checks_auth_without_sending_a_prompt() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let script = r#"#!/bin/sh
+set -eu
+
+if [ "$*" = login ]; then
+    case "${0##*/}" in
+        failed) exit 7 ;;
+    esac
+    touch "$0.signed-in"
+    exit
+fi
+
+[ "$*" = "--server --stdio --no-auto-update" ]
+[ -f "$0.signed-in" ]
+
+request() {
+    read -r header
+    read -r separator
+    size=$(printf '%s' "${header#Content-Length: }" | tr -d '\r')
+    head -c "$size"
+}
+
+reply() {
+    printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
+}
+
+case "$(request)" in
+    *'"method":"connect"'*) reply '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4}}' ;;
+    *) exit 8 ;;
+esac
+case "$(request)" in
+    *'"method":"auth.getStatus"'*)
+        case "${0##*/}" in
+            signed-in) reply '{"jsonrpc":"2.0","id":2,"result":{"isAuthenticated":true}}' ;;
+            signed-out) reply '{"jsonrpc":"2.0","id":2,"result":{"isAuthenticated":false}}' ;;
+            legacy) reply '{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found"}}' ;;
+        esac ;;
+    *) exit 9 ;;
+esac
+"#;
+
+    for name in ["signed-in", "signed-out", "legacy", "failed"] {
+        let program = directory.path().join(name);
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = super::login(&program).await;
+        match name {
+            "signed-in" => assert!(matches!(result, Ok(true)), "{result:?}"),
+            "signed-out" => assert!(
+                matches!(result, Err(CopilotError::InvalidAuth(_))),
+                "{result:?}"
+            ),
+            "legacy" => assert!(matches!(result, Ok(false)), "{result:?}"),
+            "failed" => assert!(
+                matches!(result, Err(CopilotError::LoginFailed(status)) if status.code() == Some(7)),
+                "{result:?}"
+            ),
+            _ => unreachable!(),
+        }
+    }
+}

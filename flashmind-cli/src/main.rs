@@ -371,6 +371,15 @@ enum LoginProvider {
     Openai,
     /// Sign in to xAI Grok with a registered OAuth client
     Xai(xai_login::XaiLoginArgs),
+    /// Sign in with GitHub Copilot CLI
+    Copilot,
+    /// Sign in with a MiniMax Token Plan
+    #[command(name = "minimax-token-plan")]
+    MiniMaxTokenPlan {
+        /// MiniMax account region
+        #[arg(long, value_enum, default_value = "global")]
+        region: provider::minimax::Region,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +460,9 @@ async fn main() -> Result<()> {
             let titles = session_title::TitleWriter::new(&cli, &config.current(&cli))?;
             return acp::run(acp::FlshOpener::new(cli, config, titles)).await;
         }
+        Some(Command::Login {
+            provider: LoginProvider::MiniMaxTokenPlan { region },
+        }) => return provider::minimax::login(region).await,
         #[cfg(feature = "openai-login")]
         Some(Command::Login {
             provider: LoginProvider::Openai,
@@ -458,6 +470,9 @@ async fn main() -> Result<()> {
         Some(Command::Login {
             provider: LoginProvider::Xai(args),
         }) => return xai_login::login(args).await,
+        Some(Command::Login {
+            provider: LoginProvider::Copilot,
+        }) => return provider::login_copilot(&load_config()?).await,
         #[cfg(feature = "self-update")]
         Some(Command::Update) => return update::run().await,
         Some(Command::Setup) => {
@@ -966,6 +981,17 @@ pub(crate) async fn start_session(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn copilot_login_is_a_provider_subcommand() {
+        let cli = Cli::try_parse_from(["flsh", "login", "copilot"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Login {
+                provider: LoginProvider::Copilot,
+            })
+        ));
+    }
 
     #[test]
     fn image_edit_command_accepts_multiple_images_and_global_options() {

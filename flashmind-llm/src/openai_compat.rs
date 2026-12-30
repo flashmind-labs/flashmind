@@ -8,7 +8,6 @@ use url::Url;
 
 pub(crate) mod boundless_credits;
 pub(crate) mod cerebras;
-pub use cerebras::cerebras_pricing;
 pub(crate) mod fireworks_images;
 pub(crate) mod minimax;
 pub use minimax::is_us_payg_host as is_minimax_us_payg_host;

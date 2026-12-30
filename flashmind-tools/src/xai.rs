@@ -422,7 +422,7 @@ mod tests {
             bodies
         });
 
-        let provider = Arc::new(XaiProvider::new("example-key").with_base_url(base));
+        let provider = Arc::new(XaiProvider::new("example-key").with_base_url(base).unwrap());
         let web_tool = XaiWebSearchTool::new(provider.clone());
         let x_tool = XaiXSearchTool::new(provider);
 

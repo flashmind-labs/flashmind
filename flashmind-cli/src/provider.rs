@@ -1,3 +1,6 @@
+pub(crate) mod minimax;
+
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,7 +64,7 @@ pub(crate) fn xai_provider(config: &Config) -> Result<XaiProvider> {
         let tokens = crate::xai_login::subscription_token_source(config)?;
         let mut xai = XaiProvider::with_subscription(tokens);
         if let Some(url) = url {
-            xai = xai.with_base_url(url.clone());
+            xai = xai.with_base_url(url.clone())?;
         }
         if !extra.is_empty() {
             xai = xai.with_extra_args(extra.clone());
@@ -74,7 +77,7 @@ pub(crate) fn xai_provider(config: &Config) -> Result<XaiProvider> {
         .context("API key required; set XAI_API_KEY or providers.xai.api_key")?;
     let mut xai = XaiProvider::new(key.to_owned());
     if let Some(url) = url {
-        xai = xai.with_base_url(url.clone());
+        xai = xai.with_base_url(url.clone())?;
     }
     if !extra.is_empty() {
         xai = xai.with_extra_args(extra.clone());
@@ -109,6 +112,23 @@ pub(crate) fn ensure_non_interactive_allowed(provider: &Provider, config: &Confi
         bail!("{}", flashmind_llm::alibaba::CODING_PLAN_INTERACTIVE_ONLY);
     }
     Ok(())
+}
+
+pub(crate) async fn login_copilot(config: &Config) -> Result<()> {
+    if !flashmind_llm::copilot::login(copilot_cli_path(config)).await? {
+        eprintln!(
+            "Copilot CLI login completed. This runtime does not report authentication status."
+        );
+    }
+    Ok(())
+}
+
+fn copilot_cli_path(config: &Config) -> &Path {
+    config
+        .compatible_provider("copilot")
+        .and_then(|entry| entry.cli_path.as_deref())
+        .or(config.env_copilot_cli_path.as_deref())
+        .unwrap_or_else(|| Path::new("copilot"))
 }
 
 pub fn build_provider(provider: &Provider, config: &Config) -> Result<Arc<dyn LlmProvider>> {
@@ -229,13 +249,7 @@ pub fn build_provider(provider: &Provider, config: &Config) -> Result<Arc<dyn Ll
                 bail!("--extra-args is not supported for GitHub Copilot");
             }
             let entry = config.compatible_provider(name);
-            let mut builder = CopilotProvider::builder();
-            if let Some(cli_path) = entry
-                .and_then(|entry| entry.cli_path.as_ref())
-                .or(config.env_copilot_cli_path.as_ref())
-            {
-                builder = builder.cli_path(cli_path);
-            }
+            let mut builder = CopilotProvider::builder().cli_path(copilot_cli_path(config));
             if let Some(url) = config
                 .endpoint_override
                 .url
@@ -337,6 +351,17 @@ pub fn build_provider(provider: &Provider, config: &Config) -> Result<Arc<dyn Ll
             )?))
         }
         Provider::Custom(name) => {
+            if name == minimax::NAME && config.api_key_for(provider).is_none() {
+                let endpoint = config.endpoint_override.url.as_ref().or_else(|| {
+                    config
+                        .compatible_provider(name)
+                        .and_then(|entry| entry.url.as_ref())
+                });
+                if let Some(provider) = minimax::oauth_provider(extra, endpoint)? {
+                    return Ok(Arc::new(provider));
+                }
+                bail!("Run flsh login minimax-token-plan or set MINIMAX_TOKEN_PLAN_API_KEY");
+            }
             let default_endpoint = crate::config::OpenAiCompatConfig::default();
             let endpoint = match config.compatible_provider(name) {
                 Some(endpoint) => endpoint,
@@ -370,6 +395,7 @@ pub fn build_provider(provider: &Provider, config: &Config) -> Result<Arc<dyn Ll
             let key = config.api_key_for(provider).with_context(|| match name
                 .parse::<flashmind_types::ApiKey>(
             ) {
+                Ok(_) if name == "kimi-code" => "Create an API key in the Kimi Code Console and set KIMI_CODE_API_KEY or providers.kimi-code.api_key".to_owned(),
                 Ok(env) => format!(
                     "API key required; set {} or providers.{name}.api_key",
                     env.env_var()
@@ -406,14 +432,10 @@ pub async fn fetch_pricing(provider: &Arc<dyn LlmProvider>, model: &Model) -> Mo
         .iter()
         .find(|m| m.id == format!("{}:{name}", model.provider))
         .map(|m| m.pricing.clone())
-        .or_else(|| match &model.provider {
-            Provider::Custom(provider) if provider == "subq" => {
-                flashmind_llm::openai_compat::subq_pricing(name)
-            }
-            Provider::Custom(provider) if provider == "cerebras" => {
-                flashmind_llm::openai_compat::cerebras_pricing(name)
-            }
-            _ => None,
+        .or_else(|| {
+            matches!(&model.provider, Provider::Custom(provider) if provider == "subq")
+                .then(|| flashmind_llm::openai_compat::subq_pricing(name))
+                .flatten()
         })
         .unwrap_or_default();
     if pricing.prompt.is_none() || pricing.completion.is_none() {
@@ -459,7 +481,8 @@ pub(crate) fn configured_providers(config: &Config) -> Vec<(&str, Provider)> {
     for (label, name) in COMPATIBLE_PROVIDERS {
         let provider = Provider::Custom(name.into());
         let has_creds = config.api_key_for(&provider).is_some()
-            || (name == "xai" && config.has_xai_subscription());
+            || (name == "xai" && config.has_xai_subscription())
+            || (name == minimax::NAME && minimax::has_credentials());
         if has_creds && config.compatible_provider(name).is_none() {
             providers.push((label, provider));
         }

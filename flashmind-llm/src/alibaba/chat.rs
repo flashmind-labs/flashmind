@@ -46,15 +46,19 @@ pub(crate) fn prepare_chat_body(body: &mut Value, request: &CompletionRequest) {
         fields.remove("parallel_tool_calls");
     }
 
-    let model = request.model.capability_name().to_ascii_lowercase();
-    let enabled = request.reasoning.is_on();
+    let model = request.model.capability_name();
+    let known = super::model_defaults(model);
+    let enabled = request.reasoning.is_on()
+        && known
+            .as_ref()
+            .is_none_or(|model| model.capabilities.reasoning);
     if enabled {
         fields.insert("enable_thinking".into(), json!(true));
         fields.insert(
             "thinking_budget".into(),
             json!(thinking_budget(request.reasoning)),
         );
-    } else if !is_pure_thinking_model(&model) {
+    } else if known.is_some_and(|model| model.capabilities.reasoning) {
         fields.insert("enable_thinking".into(), json!(false));
     }
 
@@ -86,14 +90,6 @@ fn thinking_budget(level: ReasoningLevel) -> u32 {
         ReasoningLevel::XHigh => 32_768,
         ReasoningLevel::Max => 65_536,
     }
-}
-
-fn is_pure_thinking_model(model: &str) -> bool {
-    let slug = model.rsplit('/').next().unwrap_or(model);
-    slug.starts_with("qwq")
-        || slug.starts_with("qvq")
-        || slug.contains("thinking")
-        || slug.starts_with("deepseek-r1")
 }
 
 #[cfg(test)]
@@ -216,6 +212,14 @@ mod tests {
         let mut pure_body = serde_json::to_value(base).unwrap();
         OpenAiCompatProfile::Alibaba.prepare_body(&mut pure_body, &pure, None, &[]);
         assert!(pure_body.get("enable_thinking").is_none());
+
+        let mut coder = CompletionRequest::new("alibaba:qwen3-coder-plus".parse().unwrap(), vec![]);
+        coder.reasoning = ReasoningLevel::High;
+        let (base, _) = build_openai_compat_request(&coder, &RequestConfig::default());
+        let mut coder_body = serde_json::to_value(base).unwrap();
+        OpenAiCompatProfile::Alibaba.prepare_body(&mut coder_body, &coder, None, &[]);
+        assert!(coder_body.get("enable_thinking").is_none());
+        assert!(coder_body.get("thinking_budget").is_none());
     }
 
     #[tokio::test]
@@ -303,7 +307,11 @@ mod tests {
 
         let models_json = json!({
             "object": "list",
-            "data": [{"id": "qwen3.5-plus", "object": "model"}]
+            "data": [
+                {"id": "qwen3.5-plus", "object": "model"},
+                {"id": "qwen3-coder-plus", "context_length": 32_000},
+                {"id": "qwen-image-2.0-pro", "name": "Catalog image name"}
+            ]
         });
         let server = serve_one(200, "application/json", models_json.to_string()).await;
         let alibaba = OpenAiProvider::builder(format!("{}/compatible-mode/v1", server.url))
@@ -323,11 +331,15 @@ mod tests {
                 && qwen.capabilities.images
                 && qwen.capabilities.reasoning
         );
-        assert!(
-            catalog
-                .iter()
-                .any(|m| m.id == "qwen-image-2.0-pro" && ModelCategory::ImageEditing.matches(m))
-        );
+        let coder = catalog.iter().find(|m| m.id == "qwen3-coder-plus").unwrap();
+        assert_eq!(coder.context_length, Some(32_000));
+        assert!(!coder.capabilities.reasoning);
+        let image = catalog
+            .iter()
+            .find(|m| m.id == "qwen-image-2.0-pro")
+            .unwrap();
+        assert_eq!(image.name.as_deref(), Some("Catalog image name"));
+        assert!(ModelCategory::ImageEditing.matches(image));
         assert!(
             catalog
                 .iter()

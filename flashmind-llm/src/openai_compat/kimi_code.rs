@@ -318,11 +318,6 @@ mod tests {
         .await;
 
         let req1 = &turn1_requests[0];
-        assert_eq!(req1.line, "POST /coding/v1/chat/completions HTTP/1.1");
-        assert!(
-            req1.headers
-                .contains("authorization: bearer sk-kimi-sub\r\n")
-        );
         assert_eq!(req1.body["model"], "k3.2-flash");
         assert_eq!(req1.body["prompt_cache_key"], "session-abc");
         assert_eq!(req1.body["tool_choice"], "auto");
@@ -415,6 +410,19 @@ mod tests {
         .await;
 
         let req2 = &turn2_requests[0];
+        for request in [req1, req2] {
+            assert_eq!(request.line, "POST /coding/v1/chat/completions HTTP/1.1");
+            assert!(
+                request
+                    .headers
+                    .contains("authorization: bearer sk-kimi-sub\r\n")
+            );
+            assert!(
+                request
+                    .headers
+                    .contains("user-agent: flash/1.0 (flashmind labs)\r\n")
+            );
+        }
         assert_eq!(req2.body["reasoning_effort"], "max");
         assert_eq!(
             req2.body["messages"][1]["reasoning_content"],

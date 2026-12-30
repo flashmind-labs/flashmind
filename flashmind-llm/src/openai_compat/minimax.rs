@@ -1,4 +1,4 @@
-//! MiniMax chat, image generation, image editing, and Hailuo video generation.
+//! MiniMax chat, speech, image generation, image editing, and Hailuo video generation.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,9 +8,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use flashmind_types::llm::ImageModelCapabilities;
 use flashmind_types::{
-    CompletionRequest, CompletionStream, FinishReason, FrameImage, ImageEditRequest,
+    AudioFormat, CompletionRequest, CompletionStream, FinishReason, FrameImage, ImageEditRequest,
     ImageGenRequest, ModelCapabilities, ModelCategory, ModelInfo, ModelPricing, ReasoningLevel,
-    Role, StreamEvent, VideoGenRequest,
+    Role, StreamEvent, TtsRequest, VideoGenRequest, Voice,
 };
 use futures_util::StreamExt;
 use ratelimit::Ratelimiter;
@@ -39,7 +39,7 @@ pub(crate) struct MiniMaxModelDefaults {
 pub(crate) fn is_minimax_host(host: Option<&str>) -> bool {
     matches!(
         host,
-        Some("api.minimax.io" | "api-us.minimax.io" | "api.minimaxi.com")
+        Some("api.minimax.io" | "api-us.minimax.io" | "api.minimax.cn" | "api.minimaxi.com")
     )
 }
 
@@ -187,7 +187,9 @@ pub(crate) fn merge_media_models(models: &mut Vec<ModelInfo>) {
         ),
     ];
 
-    for media in known {
+    let speech = ["speech-2.8-hd", "speech-2.8-turbo"]
+        .map(|id| media_model_info(id, &[ModelCategory::Tts], ImageModelCapabilities::default()));
+    for media in known.into_iter().chain(speech) {
         if let Some(existing) = models
             .iter_mut()
             .find(|existing| existing.id.eq_ignore_ascii_case(&media.id))
@@ -199,6 +201,7 @@ pub(crate) fn merge_media_models(models: &mut Vec<ModelInfo>) {
             }
             existing.capabilities.image_generation |= media.capabilities.image_generation;
             existing.capabilities.video_generation |= media.capabilities.video_generation;
+            existing.capabilities.audio_output |= media.capabilities.audio_output;
             existing.image.editing |= media.image.editing;
             existing.image.style_references = media
                 .image
@@ -212,6 +215,80 @@ pub(crate) fn merge_media_models(models: &mut Vec<ModelInfo>) {
             models.push(media);
         }
     }
+}
+
+pub(crate) fn text_to_speech(
+    builder: reqwest::RequestBuilder,
+    request: TtsRequest,
+    extra: Map<String, Value>,
+) -> CompletionStream {
+    Box::pin(async_stream::try_stream! {
+        let format = match request.response_format {
+            AudioFormat::Mp3 => "mp3",
+            AudioFormat::Wav => "wav",
+            AudioFormat::Flac => "flac",
+            _ => Err(anyhow::anyhow!("MiniMax speech supports MP3, WAV, and FLAC"))?,
+        };
+        let mut body = add_extra_args(json!({
+            "model": request.model,
+            "text": request.input,
+            "voice_setting": {"voice_id": request.voice},
+            "audio_setting": {"format": format},
+        }), &extra)?;
+        body["stream"] = json!(false);
+        body["output_format"] = json!("hex");
+
+        let mut response = builder.json(&body).send().await?.error_for_status()?;
+        let mut bytes = Vec::new();
+        const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                Err(anyhow::anyhow!("MiniMax speech response is too large"))?;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let payload: Value = serde_json::from_slice(&bytes)?;
+        check_base_resp(&payload, "MiniMax speech failed")?;
+        let audio = payload.pointer("/data/audio")
+            .and_then(Value::as_str)
+            .filter(|audio| !audio.is_empty() && audio.len().is_multiple_of(2))
+            .context("MiniMax speech returned invalid audio")?;
+        let data = audio.as_bytes().as_chunks::<2>().0.iter().map(|pair| {
+            let high = char::from(pair[0]).to_digit(16)?;
+            let low = char::from(pair[1]).to_digit(16)?;
+            Some((high * 16 + low) as u8)
+        }).collect::<Option<Vec<_>>>().context("MiniMax speech returned invalid hex audio")?;
+        yield StreamEvent::AudioDelta { data, format: format.into() };
+        yield StreamEvent::Finished(FinishReason::Stop);
+    })
+}
+
+pub(crate) async fn list_voices(builder: reqwest::RequestBuilder) -> Option<Vec<Voice>> {
+    #[derive(Deserialize)]
+    struct SystemVoice {
+        voice_id: String,
+        voice_name: String,
+    }
+
+    let response = builder
+        .json(&json!({"voice_type": "system"}))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let mut payload: Value = response.json().await.ok()?;
+    check_base_resp(&payload, "MiniMax voice listing failed").ok()?;
+    let voices: Vec<SystemVoice> = serde_json::from_value(payload["system_voice"].take()).ok()?;
+    Some(
+        voices
+            .into_iter()
+            .map(|voice| Voice {
+                id: voice.voice_id,
+                name: voice.voice_name,
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn prepare_body(fields: &mut Map<String, Value>, request: &CompletionRequest) {
@@ -523,6 +600,7 @@ fn media_model_info(
         capabilities: ModelCapabilities {
             image_generation: categories.contains(&ModelCategory::ImageGeneration),
             video_generation: categories.contains(&ModelCategory::VideoGeneration),
+            audio_output: categories.contains(&ModelCategory::Tts),
             ..Default::default()
         },
         categories: categories.to_vec(),
@@ -1193,6 +1271,52 @@ mod tests {
     use crate::request_builder::{RequestConfig, build_openai_compat_request};
     use crate::test_server::{files, last_error, serve, serve_one};
     use flashmind_types::{Message, ReasoningDetails, ToolCall};
+
+    #[tokio::test]
+    async fn minimax_speech_uses_native_endpoint_and_decodes_audio() {
+        let server = serve_one(
+            200,
+            "application/json",
+            json!({
+                "base_resp": {"status_code": 0},
+                "data": {"audio": "00aBff", "status": 2},
+            })
+            .to_string(),
+        )
+        .await;
+        let provider = crate::OpenAiProvider::builder(format!("{}/v1", server.url))
+            .profile(crate::OpenAiCompatProfile::MiniMax)
+            .api_key("mock-speech-key")
+            .build()
+            .unwrap();
+        use flashmind_types::LlmProvider;
+        let events: Vec<_> = provider
+            .text_to_speech(TtsRequest {
+                model: "speech-2.8-hd".into(),
+                input: "Hello".into(),
+                voice: "English_expressive_narrator".into(),
+                response_format: AudioFormat::Wav,
+            })
+            .collect()
+            .await;
+        assert!(
+            matches!(&events[..], [Ok(StreamEvent::AudioDelta {data, format}), Ok(StreamEvent::Finished(FinishReason::Stop))] if data == &[0, 0xab, 0xff] && format == "wav")
+        );
+        let sent = server.request().await;
+        assert!(sent.headers.starts_with("post /v1/t2a_v2 "));
+        assert!(
+            sent.headers
+                .contains("authorization: bearer mock-speech-key")
+        );
+        assert_eq!(sent.body["text"], "Hello");
+        assert_eq!(
+            sent.body["voice_setting"]["voice_id"],
+            "English_expressive_narrator"
+        );
+        assert_eq!(sent.body["audio_setting"]["format"], "wav");
+        assert_eq!(sent.body["stream"], false);
+        assert_eq!(sent.body["output_format"], "hex");
+    }
 
     #[test]
     fn prepares_minimax_reasoning_and_clamps_temperature() {

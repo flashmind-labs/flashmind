@@ -104,6 +104,14 @@ pub enum CopilotError {
         source: std::io::Error,
     },
 
+    /// The interactive login command exited unsuccessfully.
+    #[error("Copilot CLI login failed ({0})")]
+    LoginFailed(std::process::ExitStatus),
+
+    /// The runtime did not return an authentication status before the deadline.
+    #[error("timed out checking Copilot CLI authentication status")]
+    AuthStatusTimeout,
+
     /// Failed to connect to a TCP Copilot runtime server.
     #[error("failed to connect to Copilot runtime at {host}:{port}: {source}")]
     TcpConnect {

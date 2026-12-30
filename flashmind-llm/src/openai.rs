@@ -38,7 +38,7 @@ use crate::openai_compat::kimi_code::{
     model_defaults as kimi_code_model_defaults,
 };
 use crate::openai_compat::models::{CatalogModel, ModelsResponse, subq_model_defaults};
-use crate::openai_compat::{OpenAiCompatProfile, endpoint_url};
+use crate::openai_compat::{OpenAiCompatProfile, endpoint_url, nvidia};
 use crate::oss_capabilities;
 use crate::request_builder::{RequestConfig, build_openai_compat_request};
 use crate::sse::{completion_request_error, process_sse_stream, stream_timeouts_for_model};
@@ -72,6 +72,7 @@ pub type TransformBodyFn = Arc<dyn Fn(&mut Value, &CompletionRequest) + Send + S
 /// Use [`OpenAiProvider::builder`] for full customization (name, extra body
 /// params, transform callbacks) or [`OpenAiProvider::new`] for the basic
 /// constructor.
+#[derive(Clone)]
 pub struct OpenAiProvider {
     client: Client,
     base_url: Url,
@@ -95,6 +96,14 @@ pub struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    /// Clone this provider with a bearer credential for one operation.
+    pub fn with_request_api_key(&self, key: &str) -> Self {
+        Self {
+            api_key: Some(key.to_owned()),
+            ..self.clone()
+        }
+    }
+
     /// Create a new OpenAI-compatible provider.
     ///
     /// # Arguments
@@ -196,6 +205,59 @@ impl OpenAiProvider {
     }
 
     async fn fetch_models(&self, url: Url) -> Option<Vec<ModelInfo>> {
+        let profile = self.profile_for(&url);
+        let mut public_models = None;
+        if profile == OpenAiCompatProfile::Cerebras
+            && let Some(public_url) = cerebras::public_catalog_url(&url)
+        {
+            match cerebras::fetch_public_catalog(&self.client, public_url).await {
+                Ok(models) => public_models = Some(models),
+                Err(error) => tracing::debug!(%error, "Cerebras public model catalog unavailable"),
+            }
+        }
+        let native_models = if profile == OpenAiCompatProfile::Alibaba
+            && let Some(workspace_url) = crate::alibaba::models::workspace_catalog_url(&url)
+        {
+            crate::alibaba::models::fetch_workspace_models(workspace_url, |url| {
+                self.authed_request(reqwest::Method::GET, url)
+            })
+            .await
+        } else {
+            None
+        };
+        let models = if let Some(models) = public_models {
+            models
+        } else if let Some(models) = native_models {
+            models
+                .into_iter()
+                .map(|info| CatalogModel {
+                    info,
+                    reasoning_efforts: Vec::new(),
+                })
+                .collect()
+        } else {
+            let mut models = self.fetch_compatible_models(url, profile).await?;
+            if profile == OpenAiCompatProfile::Alibaba {
+                crate::alibaba::models::add_compatible_media(&mut models);
+            }
+            models
+        };
+        match self.catalog.write() {
+            Ok(mut catalog) => {
+                for model in &models {
+                    catalog.insert(model.info.id.clone(), model.clone());
+                }
+            }
+            Err(_) => tracing::warn!("Model catalog lock poisoned; metadata will not be cached"),
+        }
+        Some(models.into_iter().map(|model| model.info).collect())
+    }
+
+    async fn fetch_compatible_models(
+        &self,
+        url: Url,
+        profile: OpenAiCompatProfile,
+    ) -> Option<Vec<CatalogModel>> {
         let response = match send_with_retry(|| {
             self.authed_request(reqwest::Method::GET, url.clone())
         })
@@ -217,24 +279,15 @@ impl OpenAiProvider {
                 return None;
             }
         };
-        let profile = self.profile_for(&url);
-        let models: Vec<_> = list
-            .entries()
-            .into_iter()
-            .map(|entry| CatalogModel {
-                reasoning_efforts: entry.reasoning_efforts(),
-                info: entry.into_info(profile),
-            })
-            .collect();
-        match self.catalog.write() {
-            Ok(mut catalog) => {
-                for model in &models {
-                    catalog.insert(model.info.id.clone(), model.clone());
-                }
-            }
-            Err(_) => tracing::warn!("Model catalog lock poisoned; metadata will not be cached"),
-        }
-        Some(models.into_iter().map(|model| model.info).collect())
+        Some(
+            list.entries()
+                .into_iter()
+                .map(|entry| CatalogModel {
+                    reasoning_efforts: entry.reasoning_efforts(),
+                    info: entry.into_info(profile),
+                })
+                .collect(),
+        )
     }
 
     /// Build a request with optional Bearer auth.
@@ -313,8 +366,6 @@ impl LlmProvider for OpenAiProvider {
             }
             OpenAiCompatProfile::KimiCode => kimi_code_model_defaults(model.capability_name())
                 .map(|defaults| defaults.context_length),
-            OpenAiCompatProfile::Cerebras => cerebras::model_defaults(model.capability_name())
-                .map(|defaults| defaults.context_length),
             _ => None,
         }
     }
@@ -327,6 +378,11 @@ impl LlmProvider for OpenAiProvider {
         }
         let url = self.url_for_model("v1/models", model.name());
         let profile = self.profile_for(&url);
+        if profile == OpenAiCompatProfile::Nvidia
+            && let Some(capabilities) = nvidia::model_capabilities(lookup_name)
+        {
+            return capabilities;
+        }
         // Discovery is optional; fall back to known local capabilities if unavailable.
         if let Some(models) = self.fetch_models(url).await
             && let Some(known) = models
@@ -345,10 +401,8 @@ impl LlmProvider for OpenAiProvider {
         {
             return defaults.capabilities;
         }
-        if profile == OpenAiCompatProfile::Cerebras
-            && let Some(defaults) = cerebras::model_defaults(lookup_name)
-        {
-            return defaults.capabilities;
+        if profile == OpenAiCompatProfile::Cerebras {
+            return ModelCapabilities::default();
         }
         if matches!(
             profile,
@@ -545,6 +599,12 @@ impl LlmProvider for OpenAiProvider {
         if self.profile_for(&self.base_url) == OpenAiCompatProfile::AlibabaCoding {
             return None;
         }
+        if self.profile_for(&self.base_url) == OpenAiCompatProfile::MiniMax {
+            return crate::openai_compat::minimax::list_voices(
+                self.authed_request(reqwest::Method::POST, self.url("v1/get_voice")),
+            )
+            .await;
+        }
         let url = self.url("/v1/audio/voices");
 
         if let Some(voices) = fetch_voices(self.authed_request(reqwest::Method::GET, url)).await {
@@ -571,6 +631,13 @@ impl LlmProvider for OpenAiProvider {
             return error_stream(anyhow::anyhow!(
                 crate::alibaba::CODING_PLAN_INTERACTIVE_ONLY
             ));
+        }
+        if self.profile_for(&self.base_url) == OpenAiCompatProfile::MiniMax {
+            return crate::openai_compat::minimax::text_to_speech(
+                self.authed_request(reqwest::Method::POST, self.url("v1/t2a_v2")),
+                request,
+                self.extra_args.clone(),
+            );
         }
         let url = self.url("/v1/audio/speech");
         let extra = self.extra_args.clone();
@@ -667,6 +734,20 @@ impl LlmProvider for OpenAiProvider {
             return crate::alibaba::image::generate(
                 self.authed_request(reqwest::Method::POST, url),
                 request,
+                extra,
+            );
+        }
+        if profile == OpenAiCompatProfile::Nvidia
+            && (nvidia::is_hosted(&self.base_url) || request.model == nvidia::IMAGE_MODEL)
+        {
+            let url = match nvidia::image_url(&self.base_url, &request.model) {
+                Ok(url) => url,
+                Err(error) => return error_stream(error),
+            };
+            return nvidia::generate_image(
+                self.authed_request(reqwest::Method::POST, url),
+                request,
+                self.rate_limiter.clone(),
                 extra,
             );
         }
@@ -875,12 +956,9 @@ impl LlmProvider for OpenAiProvider {
         if profile == OpenAiCompatProfile::MiniMax {
             crate::openai_compat::minimax::merge_media_models(&mut models);
         }
-        if profile == OpenAiCompatProfile::Alibaba {
-            for media in crate::alibaba::media_catalog_models() {
-                if !models.iter().any(|existing| existing.id == media.id) {
-                    models.push(media);
-                }
-            }
+
+        if profile == OpenAiCompatProfile::Nvidia && nvidia::is_hosted(&self.base_url) {
+            nvidia::add_image_model(&mut models);
         }
         if profile == OpenAiCompatProfile::Venice {
             for (kind, category) in [

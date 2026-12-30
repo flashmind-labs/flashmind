@@ -100,6 +100,9 @@ impl ModelEntry {
             .or_else(|| alibaba.as_ref().map(|defaults| defaults.capabilities))
             .or_else(|| kimi_code.as_ref().map(|defaults| defaults.capabilities))
             .unwrap_or_else(|| {
+                if profile == OpenAiCompatProfile::Cerebras {
+                    return ModelCapabilities::default();
+                }
                 let base = oss_capabilities::get_oss_capabilities_or_default(&self.id);
                 if profile == OpenAiCompatProfile::KimiCode {
                     kimi_code_fallback(base)
@@ -143,14 +146,17 @@ impl ModelEntry {
             capabilities.reasoning = true;
             capabilities.tool_calling = true;
         }
-        if profile == OpenAiCompatProfile::Nvidia {
-            super::nvidia::apply_model_capabilities(&self.id, &mut capabilities);
+        let nvidia = profile == OpenAiCompatProfile::Nvidia;
+        if nvidia && let Some(known) = super::nvidia::model_capabilities(&self.id) {
+            capabilities = known;
         }
-        let categories = subq
-            .and_then(|defaults| defaults.categories)
-            .unwrap_or_else(|| capabilities.categories());
-        let has_explicit_caps = self.model_spec.is_some();
-        let mut info = ModelInfo {
+        let categories = if nvidia && self.id == super::nvidia::IMAGE_MODEL {
+            vec![ModelCategory::ImageGeneration]
+        } else {
+            subq.and_then(|defaults| defaults.categories)
+                .unwrap_or_else(|| capabilities.categories())
+        };
+        ModelInfo {
             image: self
                 .model_spec
                 .as_ref()
@@ -175,11 +181,7 @@ impl ModelEntry {
             categories,
             capabilities,
             pricing,
-        };
-        if profile == OpenAiCompatProfile::Cerebras {
-            super::cerebras::apply_catalog_defaults(&mut info, has_explicit_caps);
         }
-        info
     }
 }
 

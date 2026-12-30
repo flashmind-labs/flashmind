@@ -1,130 +1,116 @@
 //! Cerebras Inference request conventions, catalog metadata, and mock tests.
 
+use std::time::Duration;
+
+use chrono::DateTime;
 use flashmind_types::{
     CompletionRequest, ModelCapabilities, ModelInfo, ModelPricing, ReasoningLevel,
 };
+use reqwest::Client;
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use url::Url;
+
+use super::models::CatalogModel;
 
 pub(crate) const DEFAULT_URL: &str = "https://api.cerebras.ai/v1";
 pub(crate) const HOST: &str = "api.cerebras.ai";
 
-pub(crate) struct CerebrasModelDefaults {
-    pub name: &'static str,
-    pub context_length: u32,
-    pub max_completion_tokens: Option<u32>,
-    pub capabilities: ModelCapabilities,
-    pub pricing: ModelPricing,
+pub(crate) fn public_catalog_url(models_url: &Url) -> Option<Url> {
+    // Shared model metadata only describes the official Shared Inference endpoint.
+    if models_url.as_str() != "https://api.cerebras.ai/v1/models" {
+        return None;
+    }
+    models_url.join("/public/v1/models").ok()
 }
 
-/// Published metadata for Cerebras Inference models, since `GET /v1/models`
-/// returns only `id`, `object`, `created`, and `owned_by`.
-pub fn cerebras_pricing(id: &str) -> Option<ModelPricing> {
-    model_defaults(id).map(|defaults| defaults.pricing)
+pub(crate) async fn fetch_public_catalog(
+    client: &Client,
+    url: Url,
+) -> Result<Vec<CatalogModel>, reqwest::Error> {
+    let catalog: PublicCatalog = client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(catalog
+        .data
+        .into_iter()
+        .map(PublicModel::into_catalog)
+        .collect())
 }
 
-pub(crate) fn model_defaults(id: &str) -> Option<CerebrasModelDefaults> {
-    let slug = normalized_slug(id);
-    if slug == "gpt-oss-120b" {
-        Some(CerebrasModelDefaults {
-            name: "OpenAI GPT OSS 120B",
-            context_length: 131_072,
-            max_completion_tokens: Some(40_960),
-            capabilities: ModelCapabilities {
-                tool_calling: true,
-                reasoning: true,
-                ..Default::default()
-            },
-            pricing: ModelPricing {
-                prompt: Some(Decimal::new(35, 8)),
-                completion: Some(Decimal::new(75, 8)),
-                ..Default::default()
-            },
-        })
-    } else if slug == "qwen-3.8-27b" {
-        Some(CerebrasModelDefaults {
-            name: "Qwen 3.8 27B",
-            context_length: 131_072,
-            max_completion_tokens: None,
-            capabilities: ModelCapabilities {
-                tool_calling: true,
-                images: true,
-                reasoning: true,
-                ..Default::default()
-            },
-            pricing: ModelPricing {
-                prompt: Some(Decimal::new(99, 8)),
-                completion: Some(Decimal::new(149, 8)),
-                ..Default::default()
-            },
-        })
-    } else if slug == "inkling-2-small" {
-        Some(CerebrasModelDefaults {
-            name: "Inkling 2 Small",
-            context_length: 262_144,
-            max_completion_tokens: None,
-            capabilities: ModelCapabilities {
-                tool_calling: true,
-                images: true,
-                reasoning: true,
-                ..Default::default()
-            },
-            pricing: ModelPricing {
-                prompt: Some(Decimal::new(19, 8)),
-                completion: Some(Decimal::new(150, 8)),
-                ..Default::default()
-            },
-        })
-    } else if slug == "gemma-4-31b" {
-        Some(CerebrasModelDefaults {
-            name: "Gemma 4 31B",
-            context_length: 131_072,
-            max_completion_tokens: None,
-            capabilities: ModelCapabilities {
-                tool_calling: true,
-                images: true,
-                reasoning: true,
-                ..Default::default()
-            },
-            pricing: ModelPricing::default(),
-        })
-    } else if slug == "zai-glm-5.3-flash" {
-        Some(CerebrasModelDefaults {
-            name: "Z.AI GLM 5.3 Flash",
-            context_length: 1_000_000,
-            max_completion_tokens: None,
-            capabilities: ModelCapabilities {
-                tool_calling: true,
-                images: true,
-                reasoning: true,
-                ..Default::default()
-            },
-            pricing: ModelPricing::default(),
-        })
-    } else {
-        None
-    }
+#[derive(Deserialize)]
+struct PublicCatalog {
+    data: Vec<PublicModel>,
 }
 
-pub(crate) fn apply_catalog_defaults(info: &mut ModelInfo, has_explicit_caps: bool) {
-    let Some(defaults) = model_defaults(&info.id) else {
-        return;
-    };
-    if info.name.is_none() {
-        info.name = Some(defaults.name.to_owned());
-    }
-    if info.context_length.is_none() {
-        info.context_length = Some(defaults.context_length);
-    }
-    if info.max_completion_tokens.is_none() {
-        info.max_completion_tokens = defaults.max_completion_tokens;
-    }
-    if !has_explicit_caps {
-        info.capabilities = defaults.capabilities;
-        info.categories = info.capabilities.categories();
-    }
-    if info.pricing.prompt.is_none() && info.pricing.completion.is_none() {
-        info.pricing = defaults.pricing;
+#[derive(Deserialize)]
+struct PublicModel {
+    id: String,
+    name: Option<String>,
+    created: Option<i64>,
+    capabilities: Option<PublicCapabilities>,
+    limits: Option<PublicLimits>,
+    pricing: Option<PublicPricing>,
+}
+
+#[derive(Default, Deserialize)]
+struct PublicCapabilities {
+    function_calling: Option<bool>,
+    tools: Option<bool>,
+    vision: Option<bool>,
+    reasoning: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+struct PublicLimits {
+    max_context_length: Option<u32>,
+    max_completion_tokens: Option<u32>,
+}
+
+#[derive(Default, Deserialize)]
+struct PublicPricing {
+    prompt: Option<Decimal>,
+    completion: Option<Decimal>,
+}
+
+impl PublicModel {
+    fn into_catalog(self) -> CatalogModel {
+        let flags = self.capabilities.unwrap_or_default();
+        let capabilities = ModelCapabilities {
+            tool_calling: flags.function_calling.or(flags.tools).unwrap_or_default(),
+            images: flags.vision.unwrap_or_default(),
+            reasoning: flags.reasoning.unwrap_or_default(),
+            ..Default::default()
+        };
+        let limits = self.limits.unwrap_or_default();
+        let prices = self.pricing.unwrap_or_default();
+        CatalogModel {
+            reasoning_efforts: Vec::new(),
+            info: ModelInfo {
+                id: self.id,
+                name: self.name,
+                created_at: self
+                    .created
+                    .filter(|&created| created > 0)
+                    .and_then(|created| DateTime::from_timestamp(created, 0)),
+                context_length: limits.max_context_length,
+                max_completion_tokens: limits.max_completion_tokens,
+                categories: capabilities.categories(),
+                capabilities,
+                pricing: ModelPricing {
+                    prompt: prices.prompt,
+                    completion: prices.completion,
+                    ..Default::default()
+                },
+                image: Default::default(),
+            },
+        }
     }
 }
 
@@ -208,8 +194,6 @@ pub(crate) fn prepare_body(fields: &mut Map<String, Value>, request: &Completion
             "none".to_owned()
         };
         fields.insert("reasoning_effort".into(), json!(effort));
-    } else if enabled && let Some(level) = request.reasoning.nearest(standard_efforts) {
-        fields.insert("reasoning_effort".into(), json!(level.to_string()));
     }
 }
 
@@ -305,7 +289,7 @@ mod tests {
         let plain_off = build_body("cerebras:llama3.1-8b", Off, vec![]);
         assert!(plain_off.get("reasoning_effort").is_none());
         let plain_on = build_body("cerebras:llama3.1-8b", XHigh, vec![]);
-        assert_eq!(plain_on["reasoning_effort"], "high");
+        assert!(plain_on.get("reasoning_effort").is_none());
     }
 
     #[tokio::test]
@@ -503,42 +487,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cerebras_catalog_populates_limits_capabilities_and_pricing() {
+    async fn cerebras_public_catalog_loads_metadata_for_new_models_without_auth() {
         let catalog = json!({
             "object": "list",
             "data": [
-                {"id": "gpt-oss-120b", "object": "model", "created": 1_754_438_400, "owned_by": "OpenAI"},
-                {"id": "qwen-3.8-27b", "object": "model", "created": 1_754_438_400, "owned_by": "Alibaba"},
-                {"id": "inkling-2-small", "object": "model", "created": 1_754_438_400, "owned_by": "Thinking Machines"}
+                {
+                    "id": "new-vision-model",
+                    "name": "New Vision Model",
+                    "created": 1_754_438_400,
+                    "capabilities": {"tools": true, "vision": true, "reasoning": false},
+                    "limits": {"max_context_length": 70_000, "max_completion_tokens": 9_000},
+                    "pricing": {"prompt": "0.00000042", "completion": "0.00000123"}
+                },
+                {
+                    "id": "new-text-model",
+                    "created": 0,
+                    "capabilities": {"function_calling": false, "vision": false, "reasoning": true}
+                }
             ]
         });
         let server = serve_one(200, "application/json", catalog.to_string()).await;
+        let url = Url::parse(&format!("{}/public/v1/models", server.url)).unwrap();
+        let models = fetch_public_catalog(&crate::http::http_client(), url)
+            .await
+            .unwrap();
+        let sent = server.request().await;
+        assert_eq!(sent.line, "GET /public/v1/models HTTP/1.1");
+        assert!(!sent.headers.contains("authorization:"));
+
+        let vision = &models[0].info;
+        assert_eq!(vision.id, "new-vision-model");
+        assert_eq!(vision.name.as_deref(), Some("New Vision Model"));
+        assert_eq!(vision.created_at.unwrap().timestamp(), 1_754_438_400);
+        assert!(vision.capabilities.images && vision.capabilities.tool_calling);
+        assert!(!vision.capabilities.reasoning);
+        assert!(flashmind_types::ModelCategory::Vision.matches(vision));
+        assert_eq!(vision.context_length, Some(70_000));
+        assert_eq!(vision.max_completion_tokens, Some(9_000));
+        assert_eq!(vision.pricing.prompt, Some(Decimal::new(42, 8)));
+        assert_eq!(vision.pricing.completion, Some(Decimal::new(123, 8)));
+
+        let text = &models[1].info;
+        assert!(!text.capabilities.images && !text.capabilities.tool_calling);
+        assert!(text.capabilities.reasoning);
+        assert_eq!(text.created_at, None);
+        assert_eq!(text.context_length, None);
+        assert_eq!(text.pricing.prompt, None);
+    }
+
+    #[tokio::test]
+    async fn cerebras_custom_endpoint_uses_its_own_catalog() {
+        let catalog = json!({"data": [{"id": "qwen-3.8-27b", "context_length": 4096}]});
+        let server = serve_one(200, "application/json", catalog.to_string()).await;
         let provider = OpenAiProvider::builder(format!("{}/v1", server.url))
-            .name("cerebras")
-            .provider(Provider::Custom("cerebras".into()))
             .profile(OpenAiCompatProfile::Cerebras)
-            .api_key("test-cerebras-key")
+            .api_key("example-key")
             .build()
             .unwrap();
 
         let models = provider.list_models().await.unwrap();
-        assert_eq!(models.len(), 3);
         let sent = server.request().await;
         assert_eq!(sent.line, "GET /v1/models HTTP/1.1");
-
-        let gpt: Model = "cerebras:gpt-oss-120b".parse().unwrap();
-        assert_eq!(provider.context_window(&gpt).await, Some(131_072));
-        let gpt_caps = provider.capabilities(&gpt).await;
-        assert!(gpt_caps.tool_calling && gpt_caps.reasoning && !gpt_caps.images);
+        assert!(sent.headers.contains("authorization: bearer example-key"));
 
         let qwen: Model = "cerebras:qwen-3.8-27b".parse().unwrap();
-        assert_eq!(provider.context_window(&qwen).await, Some(131_072));
-        let qwen_caps = provider.capabilities(&qwen).await;
-        assert!(qwen_caps.tool_calling && qwen_caps.reasoning && qwen_caps.images);
+        assert_eq!(provider.context_window(&qwen).await, Some(4096));
+        let caps = provider.capabilities(&qwen).await;
+        assert!(!caps.tool_calling && !caps.reasoning && !caps.images);
+        assert_eq!(models[0].pricing.prompt, None);
+    }
 
-        let inkling_info = models.iter().find(|m| m.id == "inkling-2-small").unwrap();
-        assert_eq!(inkling_info.context_length, Some(262_144));
-        assert_eq!(inkling_info.pricing.prompt, Some(Decimal::new(19, 8)));
-        assert_eq!(inkling_info.pricing.completion, Some(Decimal::new(150, 8)));
+    #[test]
+    fn cerebras_public_catalog_only_matches_the_official_models_endpoint() {
+        let official = Url::parse("https://api.cerebras.ai/v1/models").unwrap();
+        assert_eq!(
+            public_catalog_url(&official).unwrap().as_str(),
+            "https://api.cerebras.ai/public/v1/models"
+        );
+        for custom in [
+            "https://proxy.example/v1/models",
+            "https://api.cerebras.ai/gateway/v1/models",
+            "http://api.cerebras.ai/v1/models",
+        ] {
+            assert!(public_catalog_url(&Url::parse(custom).unwrap()).is_none());
+        }
     }
 }

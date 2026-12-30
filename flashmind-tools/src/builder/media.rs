@@ -35,6 +35,7 @@ pub(super) fn register(
         ApiKey::OpenRouter,
         ApiKey::OpenAi,
         ApiKey::Mistral,
+        ApiKey::Nvidia,
         ApiKey::Zai,
         ApiKey::MiniMax,
         ApiKey::MiniMaxTokenPlan,
@@ -63,6 +64,7 @@ pub(super) fn register(
         (ApiKey::OpenRouter, Provider::OpenRouter),
         (ApiKey::OpenAi, Provider::OpenAi),
         (ApiKey::Mistral, Provider::Mistral),
+        (ApiKey::Nvidia, Provider::Custom("nvidia".into())),
         (ApiKey::Zai, Provider::Custom("zai".into())),
         (ApiKey::MiniMax, Provider::Custom("minimax".into())),
         (
@@ -92,6 +94,12 @@ pub(super) fn register(
                 Default::default(),
             )
             .map(|p| Arc::new(p) as Arc<dyn LlmProvider>),
+            ApiKey::Nvidia => OpenAiProvider::builder("https://integrate.api.nvidia.com/v1")
+                .provider(provider.clone())
+                .profile(flashmind_llm::OpenAiCompatProfile::Nvidia)
+                .api_key(key.clone())
+                .build()
+                .map(|p| Arc::new(p) as Arc<dyn LlmProvider>),
             ApiKey::Zai => OpenAiProvider::builder("https://api.z.ai/api/paas/v4")
                 .provider(provider.clone())
                 .api_key(key.clone())
@@ -210,6 +218,7 @@ fn register_provider_tools(
     let fal = || Provider::Custom("fal".into());
     let runway = || Provider::Custom("runway".into());
     let bfl = || Provider::Custom("bfl".into());
+    let kling = || Provider::Custom("kling".into());
     let venice = || Provider::Custom("venice".into());
     let xai = || Provider::Custom("xai".into());
     let minimax = || Provider::Custom("minimax".into());
@@ -225,9 +234,11 @@ fn register_provider_tools(
         (bfl(), "flux-3.1-image"),
         (fal(), "fal-ai/flux-2"),
         (runway(), "gen4_image"),
+        (Provider::Custom("nvidia".into()), "nvidia/cosmos3-nano"),
         (venice(), "flux-3-1-image-fast"),
         (minimax(), "MiniMax-H3-Image"),
         (minimax_plan(), "MiniMax-H3-Image"),
+        (kling(), "kling-4.0"),
     ]) {
         builder.registry.register(Arc::new(
             GenerateImageTool::new(Some(default), output_dir.to_path_buf(), providers.clone())
@@ -242,9 +253,11 @@ fn register_provider_tools(
         (google(), "gemini-nano-banana-3"),
         (bfl(), "flux-3.1-image"),
         (fal(), "fal-ai/flux-2/edit"),
+        (runway(), "gen4_image_turbo"),
         (venice(), "flux-3-1-image-fast-edit"),
         (minimax(), "MiniMax-H3-Image"),
         (minimax_plan(), "MiniMax-H3-Image"),
+        (kling(), "kling-4.0"),
     ]) {
         builder.registry.register(Arc::new(
             ImageEditTool::new(Some(default), output_dir.to_path_buf(), providers.clone())
@@ -258,8 +271,9 @@ fn register_provider_tools(
         (google(), "gemini-omni-1.2-flash"),
         (fal(), "fal-ai/veo3.1/lite"),
         (runway(), "gen4.5"),
-        (Provider::Custom("kling".into()), "kling-4.0-flash"),
+        (bfl(), "flux-3.1-video"),
         (alibaba(), "wan2.6-t2v"),
+        (kling(), "kling-4.0-flash"),
         (venice(), "wan-3-0-text-to-video"),
         (minimax(), "MiniMax-Hailuo-2.3-Fast"),
         (minimax_plan(), "MiniMax-Hailuo-2.3-Fast"),
@@ -278,6 +292,8 @@ fn register_provider_tools(
             Provider::Custom("elevenlabs".into()),
             "eleven_multilingual_v2",
         ),
+        (minimax(), "speech-2.8-hd"),
+        (minimax_plan(), "speech-2.8-hd"),
     ]) {
         let voice = matches!(default.provider, Provider::OpenAi | Provider::OpenRouter)
             .then(|| "alloy".into());
@@ -339,9 +355,19 @@ mod tests {
                 ApiKey::Fal,
                 vec!["generate_image", "generate_video", "image_edit"],
             ),
-            (ApiKey::Runway, vec!["generate_image", "generate_video"]),
-            (ApiKey::Kling, vec!["generate_video"]),
-            (ApiKey::Bfl, vec!["generate_image", "image_edit"]),
+            (ApiKey::Nvidia, vec!["generate_image"]),
+            (
+                ApiKey::Runway,
+                vec!["generate_image", "generate_video", "image_edit"],
+            ),
+            (
+                ApiKey::Bfl,
+                vec!["generate_image", "generate_video", "image_edit"],
+            ),
+            (
+                ApiKey::Kling,
+                vec!["generate_image", "generate_video", "image_edit"],
+            ),
             (
                 ApiKey::Venice,
                 vec!["generate_image", "generate_video", "image_edit"],
@@ -377,11 +403,23 @@ mod tests {
             (ApiKey::Zai, vec!["generate_image"]),
             (
                 ApiKey::MiniMax,
-                vec!["generate_image", "generate_video", "image_edit"],
+                vec![
+                    "generate_image",
+                    "generate_video",
+                    "image_edit",
+                    "list_voices",
+                    "tts",
+                ],
             ),
             (
                 ApiKey::MiniMaxTokenPlan,
-                vec!["generate_image", "generate_video", "image_edit"],
+                vec![
+                    "generate_image",
+                    "generate_video",
+                    "image_edit",
+                    "list_voices",
+                    "tts",
+                ],
             ),
             (ApiKey::KimiCode, vec![]),
             (
@@ -530,9 +568,17 @@ mod tests {
             request: flashmind_types::VideoGenRequest,
         ) -> flashmind_types::CompletionStream {
             assert!(
-                ["veo", "omni", "wan", "kling", "grok-imagine-video"]
-                    .iter()
-                    .any(|name| request.model.contains(name))
+                [
+                    "veo",
+                    "omni",
+                    "wan",
+                    "kling",
+                    "flux-3.1-video",
+                    "gen4.5",
+                    "grok-imagine-video"
+                ]
+                .iter()
+                .any(|name| request.model.contains(name))
             );
             stream(flashmind_types::StreamEvent::FileAttachment {
                 filename: "test.mp4".into(),
@@ -581,6 +627,7 @@ mod tests {
             Provider::Custom("xai".into()),
             Provider::Custom("kling".into()),
             Provider::Custom("bfl".into()),
+            Provider::Custom("runway".into()),
             Provider::Custom("alibaba".into()),
         ] {
             let mut builder = ToolBuilder::new();

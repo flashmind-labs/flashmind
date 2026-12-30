@@ -1,15 +1,141 @@
-//! NVIDIA NIM request and catalog conventions on the shared chat completions transport.
+//! NVIDIA NIM chat, image generation and model catalog conventions.
 //!
 //! Hosted NVIDIA NIM endpoints live at `https://integrate.api.nvidia.com/v1`;
 //! self-hosted NIM containers expose the same `/v1/chat/completions` and
 //! `/v1/models` paths.
-//! See <https://docs.nvidia.com/nim/large-language-models/latest/reference/api-reference>.
+//! Chat API: <https://docs.nvidia.com/nim/large-language-models/reference/api-reference>.
+//! Image API: <https://build.nvidia.com/nvidia/cosmos3-nano/modelcard>.
 
-use flashmind_types::{CompletionRequest, ModelCapabilities, ReasoningLevel, Role};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use flashmind_types::{
+    CompletionRequest, CompletionStream, FinishReason, ImageGenRequest, ImageOutputFormat,
+    LlmError, ModelCapabilities, ModelCategory, ModelInfo, ReasoningLevel, Role, StreamEvent,
+};
+use ratelimit::Ratelimiter;
+use reqwest::{RequestBuilder, Response, StatusCode, header::ACCEPT};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use url::Url;
+
+use super::endpoint_url;
+use crate::http::{add_extra_args, error_body, wait_for_rate_limit};
 
 pub const DEFAULT_BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
 pub(crate) const HOST: &str = "integrate.api.nvidia.com";
+const IMAGE_HOST: &str = "ai.api.nvidia.com";
+pub(crate) const IMAGE_MODEL: &str = "nvidia/cosmos3-nano";
+
+pub(crate) fn is_hosted(base: &Url) -> bool {
+    matches!(base.host_str(), Some(HOST | IMAGE_HOST))
+}
+
+pub(crate) fn image_url(base: &Url, model: &str) -> anyhow::Result<Url> {
+    ensure!(
+        model == IMAGE_MODEL,
+        "NVIDIA image generation supports {IMAGE_MODEL}"
+    );
+    if is_hosted(base) {
+        Ok(Url::parse(
+            "https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano",
+        )?)
+    } else {
+        Ok(endpoint_url(base, "v1/infer"))
+    }
+}
+
+pub(crate) fn add_image_model(models: &mut Vec<ModelInfo>) {
+    if !models.iter().any(|model| model.id == IMAGE_MODEL) {
+        models.push(crate::fal_media::media_model(
+            IMAGE_MODEL.into(),
+            Some("Cosmos3 Nano".into()),
+            vec![ModelCategory::ImageGeneration],
+        ));
+    }
+}
+
+#[derive(Deserialize)]
+struct ImageResponse {
+    b64_image: Option<String>,
+}
+
+pub(crate) fn generate_image(
+    builder: RequestBuilder,
+    request: ImageGenRequest,
+    rate_limiter: Option<Arc<Ratelimiter>>,
+    extra: Map<String, Value>,
+) -> CompletionStream {
+    Box::pin(async_stream::try_stream! {
+        let body = image_body(request, &extra)?;
+        if let Some(limiter) = rate_limiter {
+            wait_for_rate_limit(&limiter).await;
+        }
+        let response = builder.header(ACCEPT, "application/json").json(&body).send().await
+            .context("NVIDIA image request failed")?;
+        let response = read_image_response(response).await?;
+        let encoded = response.b64_image.filter(|image| !image.is_empty())
+            .context("NVIDIA image response did not contain an image")?;
+        let data = STANDARD.decode(encoded).context("invalid base64 in NVIDIA image response")?;
+        yield StreamEvent::FileAttachment {
+            filename: String::new(),
+            media_type: ImageOutputFormat::Jpeg.media_type().into(),
+            data,
+        };
+        yield StreamEvent::Finished(FinishReason::Stop);
+    })
+}
+
+async fn read_image_response(mut response: Response) -> anyhow::Result<ImageResponse> {
+    let status = response.status();
+    if status != StatusCode::OK {
+        let error = error_body(response, Duration::from_secs(5)).await?;
+        return Err(LlmError::classify(format!("NVIDIA image API error {status}: {error}")).into());
+    }
+    const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("cannot read NVIDIA image response")?
+    {
+        ensure!(
+            chunk.len() <= MAX_RESPONSE_BYTES.saturating_sub(body.len()),
+            "NVIDIA image response exceeds 32 MiB"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).context("invalid NVIDIA image response")
+}
+
+fn image_body(request: ImageGenRequest, extra: &Map<String, Value>) -> anyhow::Result<Value> {
+    ensure!(
+        request.size.is_none()
+            && request.quality.is_none()
+            && request.style.is_none()
+            && request.input_references.is_empty()
+            && request.n.is_none_or(|n| n == 1)
+            && request
+                .output_format
+                .is_none_or(|format| format == ImageOutputFormat::Jpeg),
+        "NVIDIA Cosmos3 Nano produces one JPEG and supports --aspect-ratio"
+    );
+    ensure!(
+        !request.prompt.trim().is_empty() && request.prompt.chars().count() <= 20_000,
+        "NVIDIA Cosmos3 Nano requires a prompt of 1 to 20000 characters"
+    );
+    let mut body = json!({"model_mode": "text2image", "prompt": request.prompt});
+    if let Some(ratio) = request.aspect_ratio.as_deref() {
+        ensure!(
+            matches!(ratio, "16:9" | "1:1" | "9:16" | "4:3" | "3:4"),
+            "NVIDIA Cosmos3 Nano aspect ratios are 16:9, 1:1, 9:16, 4:3 and 3:4"
+        );
+        body["resolution"] = json!(format!("720_{}", ratio.replace(':', "_")));
+    }
+    add_extra_args(body, extra)
+}
 
 pub(crate) fn prepare_body(fields: &mut Map<String, Value>, request: &CompletionRequest) {
     // Hosted NIM per-model schemas reject unrecognized top-level OpenAI extensions with HTTP 422.
@@ -44,28 +170,22 @@ pub(crate) fn prepare_body(fields: &mut Map<String, Value>, request: &Completion
     }
 }
 
-pub(crate) fn apply_model_capabilities(id: &str, capabilities: &mut ModelCapabilities) {
-    let lower = id.to_ascii_lowercase();
-    let slug = lower.rsplit('/').next().unwrap_or(&lower);
-
-    if slug.starts_with("nemotron-3")
-        || slug.starts_with("gpt-oss-")
-        || slug.starts_with("qwq-")
-        || slug.starts_with("deepseek-v4")
-        || slug.starts_with("kimi-k3")
-        || slug.contains("reasoning")
-        || slug.contains("thinking")
-    {
-        capabilities.reasoning = true;
-    }
-
-    if slug.ends_with("-vl")
-        || slug.contains("-vl-")
-        || slug.contains("vision")
-        || lower.starts_with("nvidia/neva-")
-        || lower.starts_with("nvidia/vila")
-    {
-        capabilities.images = true;
+pub(crate) fn model_capabilities(id: &str) -> Option<ModelCapabilities> {
+    match id {
+        IMAGE_MODEL => Some(ModelCapabilities {
+            image_generation: true,
+            ..Default::default()
+        }),
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        | "moonshotai/kimi-k3.1-pro"
+        | "qwen/qwen3.5-122b-a10b" => Some(ModelCapabilities {
+            reasoning: true,
+            tool_calling: true,
+            images: true,
+            video: true,
+            ..Default::default()
+        }),
+        _ => None,
     }
 }
 
@@ -117,7 +237,7 @@ mod tests {
     use super::*;
     use crate::openai::OpenAiProvider;
     use crate::openai_compat::{OpenAiCompatProfile, endpoint_url};
-    use crate::test_server::{serve, serve_one};
+    use crate::test_server::{files, serve, serve_one};
     use flashmind_types::{
         CompletionRequest, FinishReason, LlmError, LlmErrorKind, LlmProvider, Message, Provider,
         ReasoningLevel, SessionId, StreamEvent, ToolCall, ToolDefinition,
@@ -154,6 +274,110 @@ mod tests {
             endpoint_url(&url, "v1/models").as_str(),
             "https://integrate.api.nvidia.com/v1/models"
         );
+    }
+
+    fn image_request() -> ImageGenRequest {
+        ImageGenRequest {
+            model: IMAGE_MODEL.into(),
+            prompt: "A yellow chair".into(),
+            size: None,
+            aspect_ratio: Some("4:3".into()),
+            quality: None,
+            style: None,
+            n: Some(1),
+            input_references: Vec::new(),
+            output_format: Some(ImageOutputFormat::Jpeg),
+        }
+    }
+
+    #[tokio::test]
+    async fn generates_a_jpeg_through_the_native_endpoint() {
+        let server = serve_one(
+            200,
+            "application/json",
+            r#"{"b64_image":"/9j/2Q=="}"#.into(),
+        )
+        .await;
+        let provider = test_provider(format!("{}/gateway/v1", server.url));
+        let events: Vec<_> = provider.generate_image(image_request()).collect().await;
+
+        let sent = server.request().await;
+        assert_eq!(sent.line, "POST /gateway/v1/infer HTTP/1.1");
+        assert!(
+            sent.headers
+                .contains("authorization: bearer test-nvidia-key\r\n")
+        );
+        assert_eq!(
+            sent.body,
+            json!({
+                "model_mode": "text2image",
+                "prompt": "A yellow chair",
+                "resolution": "720_4_3"
+            })
+        );
+        assert_eq!(
+            files(&events),
+            [("image/jpeg", &[0xff, 0xd8, 0xff, 0xd9][..])]
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reports_image_refusal_and_rejects_missing_image() {
+        let server = serve(vec![
+            (
+                422,
+                "application/json",
+                r#"{"error":{"message":"Request refused"}}"#.into(),
+            ),
+            (200, "application/json", r#"{"b64_image":null}"#.into()),
+        ])
+        .await;
+        let provider = test_provider(format!("{}/v1", server.url));
+        for expected in ["Request refused", "did not contain an image"] {
+            let events: Vec<_> = provider.generate_image(image_request()).collect().await;
+            assert_eq!(events.len(), 1);
+            let error = events[0].as_ref().unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(server.requests().await.len(), 2);
+    }
+
+    #[test]
+    fn hosted_image_route_and_catalog_agree() {
+        let base = Url::parse(DEFAULT_BASE_URL).unwrap();
+        let mut models = Vec::new();
+        add_image_model(&mut models);
+        add_image_model(&mut models);
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        let url = image_url(&base, &model.id).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano"
+        );
+        assert!(image_url(&base, "qwen/qwen-image").is_err());
+        assert!(model_capabilities("example/unknown-vision").is_none());
+        assert!(model_capabilities(IMAGE_MODEL).unwrap().image_generation);
+        assert_eq!(model.categories, [ModelCategory::ImageGeneration]);
+        assert!(model.capabilities.image_generation);
+        assert!(!model.capabilities.images);
+        assert!(!model.image.editing);
+    }
+
+    #[test]
+    fn rejects_options_outside_the_text_to_image_contract() {
+        let mut request = image_request();
+        request.output_format = Some(ImageOutputFormat::Png);
+        assert!(image_body(request, &Map::new()).is_err());
+        let mut request = image_request();
+        request.aspect_ratio = Some("21:9".into());
+        assert!(image_body(request, &Map::new()).is_err());
+        let extra = Map::from_iter([("model_mode".into(), json!("text2video"))]);
+        assert!(image_body(image_request(), &extra).is_err());
     }
 
     #[tokio::test]
@@ -432,7 +656,7 @@ mod tests {
                     "object": "model",
                     "created": 1735689600,
                     "owned_by": "nvidia",
-                    "context_length": 131072
+                    "max_model_len": 131072
                 },
                 {
                     "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -457,7 +681,11 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert!(models[0].capabilities.tool_calling && models[0].capabilities.reasoning);
         assert!(!models[0].capabilities.images);
-        assert!(models[1].capabilities.reasoning && models[1].capabilities.images);
+        assert!(models[1].capabilities.reasoning);
+        assert!(models[1].capabilities.tool_calling);
+        assert!(models[1].capabilities.images && models[1].capabilities.video);
+        assert!(!models[1].capabilities.image_generation);
+        assert!(models[1].context_length.is_none());
 
         let model: flashmind_types::Model =
             "nvidia:nvidia/nemotron-3-super-120b-a12b".parse().unwrap();

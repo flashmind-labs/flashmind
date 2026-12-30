@@ -1,9 +1,9 @@
 //! `XaiProvider` implementation and mock HTTP test suite.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use flashmind_types::{
     CompletionRequest, CompletionStream, ImageEditRequest, ImageGenRequest, LlmProvider, Model,
@@ -29,6 +29,28 @@ pub const XAI_API_BASE_URL: &str = "https://api.x.ai/v1";
 
 /// Base URL for eligible Grok subscription tokens.
 pub const XAI_SUBSCRIPTION_PROXY_URL: &str = "https://cli-chat-proxy.grok.com/v1";
+
+static SUBSCRIPTION_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::http::http_client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("the Grok subscription HTTP client must initialize")
+});
+
+static SUBSCRIPTION_STREAMING_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    crate::http::streaming_client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("the Grok subscription HTTP client must initialize")
+});
+
+fn subscription_media_error() -> CompletionStream {
+    Box::pin(futures_util::stream::once(async {
+        Err(anyhow::anyhow!(
+            "Grok Imagine requires direct xAI API-key mode. Disable xAI subscription auth and select an API key to use it."
+        ))
+    }))
+}
 
 struct StaticApiKey(SecretString);
 
@@ -72,7 +94,7 @@ impl XaiProvider {
     /// `https://cli-chat-proxy.grok.com/v1`. Never falls back to an API key.
     pub fn with_subscription(tokens: Arc<dyn AccessTokenSource>) -> Self {
         Self {
-            client: crate::http::http_client().clone(),
+            client: SUBSCRIPTION_CLIENT.clone(),
             tokens,
             base_url: Url::parse(XAI_SUBSCRIPTION_PROXY_URL)
                 .expect("static Grok subscription proxy URL is valid"),
@@ -86,9 +108,13 @@ impl XaiProvider {
     }
 
     /// Override the endpoint base URL (for example `https://api.grok.com/v1` or a mock server).
-    pub fn with_base_url(mut self, base_url: Url) -> Self {
+    pub fn with_base_url(mut self, base_url: Url) -> Result<Self> {
+        ensure!(
+            !self.subscription_mode || base_url == self.base_url,
+            "Grok subscription auth requires {XAI_SUBSCRIPTION_PROXY_URL}"
+        );
         self.base_url = base_url;
-        self
+        Ok(self)
     }
 
     /// Merge extra top-level JSON fields into outgoing request bodies.
@@ -186,7 +212,11 @@ impl LlmProvider for XaiProvider {
     }
 
     async fn capabilities(&self, model: &Model) -> ModelCapabilities {
-        models::capabilities_for_id(model.capability_name())
+        let id = model.capability_name();
+        if self.subscription_mode && (models::is_image_model(id) || models::is_video_model(id)) {
+            return ModelCapabilities::default();
+        }
+        models::capabilities_for_id(id)
     }
 
     async fn list_models(&self) -> Option<Vec<ModelInfo>> {
@@ -196,13 +226,19 @@ impl LlmProvider for XaiProvider {
             self.tokens.as_ref(),
             &self.windows,
             &self.efforts,
-            !self.subscription_mode,
+            self.subscription_mode,
         )
         .await
     }
 
     fn complete(&self, request: CompletionRequest) -> CompletionStream {
+        let client = if self.subscription_mode {
+            SUBSCRIPTION_STREAMING_CLIENT.clone()
+        } else {
+            crate::http::streaming_http_client()
+        };
         responses::complete(
+            client,
             self.base_url.clone(),
             self.tokens.clone(),
             request,
@@ -229,6 +265,9 @@ impl LlmProvider for XaiProvider {
     }
 
     fn generate_image(&self, request: ImageGenRequest) -> CompletionStream {
+        if self.subscription_mode {
+            return subscription_media_error();
+        }
         media::generate_image(
             self.base_url.clone(),
             self.tokens.clone(),
@@ -238,6 +277,9 @@ impl LlmProvider for XaiProvider {
     }
 
     fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
+        if self.subscription_mode {
+            return subscription_media_error();
+        }
         media::edit_image(
             self.base_url.clone(),
             self.tokens.clone(),
@@ -247,6 +289,9 @@ impl LlmProvider for XaiProvider {
     }
 
     fn generate_video(&self, request: VideoGenRequest) -> CompletionStream {
+        if self.subscription_mode {
+            return subscription_media_error();
+        }
         media::generate_video(
             self.base_url.clone(),
             self.tokens.clone(),
@@ -407,7 +452,8 @@ mod tests {
 
         let server = serve_one(200, "text/event-stream", sse).await;
         let provider = XaiProvider::new("example-xai-key")
-            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap());
+            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap())
+            .unwrap();
 
         let mut request = CompletionRequest::new(
             "xai:grok-4.7".parse().unwrap(),
@@ -523,10 +569,10 @@ mod tests {
             json!({"type": "response.completed", "response": {"id": "r1", "output": []}})
         ));
         let server = serve_one(200, "text/event-stream", sse).await;
-        let provider = XaiProvider::with_subscription(Arc::new(RotatingSubToken {
+        let mut provider = XaiProvider::with_subscription(Arc::new(RotatingSubToken {
             calls: AtomicUsize::new(0),
-        }))
-        .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap());
+        }));
+        provider.base_url = Url::parse(&format!("{}/v1", server.url)).unwrap();
 
         let request =
             CompletionRequest::new("xai:grok-4.7".parse().unwrap(), vec![Message::user("Hi")]);
@@ -551,6 +597,104 @@ mod tests {
             last_error(&fail_events).contains("subscription token expired"),
             "{fail_events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn subscription_rejects_endpoint_override_and_media_before_reading_token() {
+        let tokens = Arc::new(RotatingSubToken {
+            calls: AtomicUsize::new(0),
+        });
+        let result = XaiProvider::with_subscription(tokens.clone())
+            .with_base_url(Url::parse("https://example.test/v1").unwrap());
+        assert!(result.is_err());
+
+        let provider = XaiProvider::with_subscription(tokens.clone());
+        let image_model = "grok-imagine-image-2.0";
+        let video_model = "grok-imagine-video-1.5";
+        let streams = [
+            provider.generate_image(ImageGenRequest {
+                model: image_model.into(),
+                prompt: "Chair".into(),
+                size: None,
+                aspect_ratio: None,
+                quality: None,
+                style: None,
+                n: None,
+                input_references: vec![],
+                output_format: None,
+            }),
+            provider.edit_image(ImageEditRequest {
+                model: image_model.into(),
+                prompt: "Add a cushion".into(),
+                images: vec!["https://example.test/chair.png".into()],
+                resolution: None,
+                aspect_ratio: None,
+                quality: None,
+                mask: None,
+                output_format: None,
+            }),
+            provider.generate_video(VideoGenRequest {
+                model: video_model.into(),
+                description: "A moving chair".into(),
+                resolution: None,
+                aspect_ratio: None,
+                duration: None,
+                generate_audio: None,
+                frame_images: vec![],
+                input_references: vec![],
+                video_references: vec![],
+            }),
+        ];
+        for stream in streams {
+            let events: Vec<_> = stream.collect().await;
+            assert!(last_error(&events).contains("requires direct xAI API-key mode"));
+        }
+        assert_eq!(tokens.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn subscription_stream_does_not_follow_redirects() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            socket.read_exact(&mut vec![0; length]).await.unwrap();
+            socket
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let mut provider = XaiProvider::with_subscription(Arc::new(RotatingSubToken {
+            calls: AtomicUsize::new(0),
+        }));
+        provider.base_url = Url::parse(&format!("http://{base}/v1")).unwrap();
+
+        let request =
+            CompletionRequest::new("xai:grok-4.7".parse().unwrap(), vec![Message::user("Hi")]);
+        let events: Vec<_> = provider.complete(request).collect().await;
+        let error = last_error(&events);
+        assert!(error.contains("307"), "{error}");
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -593,7 +737,8 @@ mod tests {
         ])
         .await;
         let provider = XaiProvider::new("example-key")
-            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap());
+            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap())
+            .unwrap();
 
         let web = provider
             .web_search(
@@ -705,7 +850,8 @@ mod tests {
         ])
         .await;
         let provider = XaiProvider::new("example-key")
-            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap());
+            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap())
+            .unwrap();
 
         let gen_events: Vec<_> = provider
             .generate_image(ImageGenRequest {
@@ -853,6 +999,7 @@ mod tests {
         .await;
         let provider = XaiProvider::new("example-key")
             .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap())
+            .unwrap()
             .with_video_poll_interval(Duration::from_millis(1));
 
         let events: Vec<_> = provider
@@ -862,11 +1009,17 @@ mod tests {
                 resolution: Some("720P".into()),
                 aspect_ratio: Some("16:9".into()),
                 duration: Some(6),
-                generate_audio: Some(true),
-                frame_images: vec![FrameImage {
-                    url: "https://example.com/start.png".into(),
-                    frame_type: "first_frame".into(),
-                }],
+                generate_audio: Some(false),
+                frame_images: vec![
+                    FrameImage {
+                        url: "https://example.com/start.png".into(),
+                        frame_type: "first_frame".into(),
+                    },
+                    FrameImage {
+                        url: "https://example.com/end.png".into(),
+                        frame_type: "last_frame".into(),
+                    },
+                ],
                 input_references: vec!["https://example.com/style.png".into()],
                 video_references: vec![],
             })
@@ -884,7 +1037,7 @@ mod tests {
 
         let moderated: Vec<_> = provider
             .generate_video(VideoGenRequest {
-                model: "grok-imagine-video-1.5".into(),
+                model: "grok-imagine-video".into(),
                 description: "Add sunglasses".into(),
                 resolution: None,
                 aspect_ratio: None,
@@ -905,6 +1058,11 @@ mod tests {
         let sent = server.requests().await;
         assert!(sent[0].line.starts_with("POST /v1/videos/generations "));
         assert_eq!(sent[0].body["duration"], 6);
+        assert_eq!(sent[0].body["generate_audio"], false);
+        assert_eq!(
+            sent[0].body["last_frame"],
+            json!({"url": "https://example.com/end.png"})
+        );
         assert_eq!(sent[0].body["resolution"], "720p");
         assert_eq!(sent[0].body["aspect_ratio"], "16:9");
         assert_eq!(
@@ -963,7 +1121,8 @@ mod tests {
         ])
         .await;
         let provider = XaiProvider::new("example-key")
-            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap());
+            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap())
+            .unwrap();
 
         let catalog = provider.list_models().await.unwrap();
         assert_eq!(catalog.len(), 3);
@@ -1006,7 +1165,8 @@ mod tests {
         });
         let server = serve_one(200, "application/json", reply.to_string()).await;
         let provider = XaiProvider::new("example-key")
-            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap());
+            .with_base_url(Url::parse(&format!("{}/v1", server.url)).unwrap())
+            .unwrap();
         let compacted = provider
             .compact(
                 CompletionRequest::new(

@@ -1,8 +1,7 @@
 //! Direct image and video generation through the Runway API (`https://api.dev.runwayml.com`).
 //!
-//! Runway starts asynchronous generation tasks on `/v1/text_to_image`, `/v1/text_to_video`,
-//! and `/v1/image_to_video`, then reports progress, final credit charges, and ephemeral
-//! asset URLs on `/v1/tasks/{id}`.
+//! Runway starts asynchronous generation and edit tasks, then reports progress,
+//! final credit charges, and ephemeral asset URLs on `/v1/tasks/{id}`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -12,8 +11,8 @@ use async_stream::try_stream;
 use async_trait::async_trait;
 use flashmind_types::{
     CompletionRequest, CompletionStream, CreditBalance, CreditScope, CreditUnit, FinishReason,
-    ImageGenRequest, LlmProvider, ModelCategory, ModelInfo, Provider, StreamEvent, TokenUsage,
-    VideoGenRequest,
+    ImageEditRequest, ImageGenRequest, LlmProvider, ModelCategory, ModelInfo, Provider,
+    StreamEvent, TokenUsage, VideoGenRequest,
 };
 use reqwest::{Client, Method, RequestBuilder};
 use rust_decimal::Decimal;
@@ -37,7 +36,7 @@ const MAX_PROMPT_UTF16_UNITS: usize = 1000;
 /// Runway bills $0.01 USD per credit across API endpoints.
 const USD_PER_CREDIT: Decimal = Decimal::from_parts(1, 0, 0, false, 2);
 
-/// Direct Runway provider for text-to-image, text-to-video, and image-to-video generation.
+/// Direct Runway provider for image and video generation and editing.
 #[derive(Clone)]
 pub struct RunwayProvider {
     api_key: SecretString,
@@ -224,7 +223,7 @@ impl RunwayProvider {
         let mut index_by_id: BTreeMap<String, usize> = BTreeMap::new();
         let mut models: Vec<(String, Option<String>, Vec<ModelCategory>)> = Vec::new();
         let mut record = |request_name: String, display_name: Option<String>, path: &str| {
-            let Some(categories) = endpoint_categories(path) else {
+            let Some(categories) = endpoint_categories(path, &request_name) else {
                 return;
             };
             if let Some(&idx) = index_by_id.get(&request_name) {
@@ -311,8 +310,38 @@ impl LlmProvider for RunwayProvider {
             .run_task("v1/text_to_image", model, "image/png", body)
     }
 
+    fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
+        let model = request.model.trim().to_owned();
+        let media_type = request
+            .output_format
+            .map_or("image/png", |format| format.media_type());
+        let body = build_image_edit_body(request, &self.extra_args);
+        self.clone()
+            .run_task("v1/text_to_image", model, media_type, body)
+    }
+
     fn generate_video(&self, request: VideoGenRequest) -> CompletionStream {
-        let model = request.model.clone();
+        let model = request.model.trim().to_owned();
+        if let Some(source_field) = video_source_field(&model) {
+            // Keep reference-only generation available for models that accept it.
+            let source_reference = !request.video_references.is_empty()
+                && request.frame_images.is_empty()
+                && !supports_video_references(&model, false);
+            let edit_mode = matches!(
+                self.extra_args.get("mode").and_then(Value::as_str),
+                Some("edit" | "extend")
+            );
+            if model == "aleph2"
+                || source_reference
+                || edit_mode
+                || self.extra_args.contains_key(source_field)
+            {
+                let body = build_video_edit_body(request, &self.extra_args, source_field);
+                return self
+                    .clone()
+                    .run_task("v1/video_to_video", model, "video/mp4", body);
+            }
+        }
         let endpoint = if request.frame_images.is_empty() {
             "v1/text_to_video"
         } else {
@@ -378,12 +407,21 @@ struct CatalogEntry {
     state: String,
 }
 
-fn endpoint_categories(path: &str) -> Option<&'static [ModelCategory]> {
+fn endpoint_categories(path: &str, model: &str) -> Option<&'static [ModelCategory]> {
     match path {
+        "/v1/text_to_image" if matches!(model, "gen4_image_turbo" | "bria_fibo_edit_1_5") => {
+            Some(&[ModelCategory::ImageEditing])
+        }
+        "/v1/text_to_image" if image_edit_limit(model).is_some() => {
+            Some(&[ModelCategory::ImageGeneration, ModelCategory::ImageEditing])
+        }
         "/v1/text_to_image" => Some(&[ModelCategory::ImageGeneration]),
         "/v1/text_to_video" => Some(&[ModelCategory::VideoGeneration]),
         "/v1/image_to_video" => {
             Some(&[ModelCategory::VideoGeneration, ModelCategory::ImageToVideo])
+        }
+        "/v1/video_to_video" if video_source_field(model).is_some() => {
+            Some(&[ModelCategory::VideoGeneration, ModelCategory::VideoInput])
         }
         _ => None,
     }
@@ -563,6 +601,232 @@ fn build_image_body(request: ImageGenRequest, extra: &Map<String, Value>) -> Res
             .map(|uri| json!({"uri": uri}))
             .collect();
         body.insert("referenceImages".into(), Value::Array(refs));
+    }
+    add_extra_args(Value::Object(body), extra)
+}
+
+fn image_edit_limit(model: &str) -> Option<usize> {
+    match model {
+        "gen4_image" | "gen4_image_turbo" | "gemini_2.5_flash" | "grok_imagine_image_2" => Some(3),
+        "bria_fibo_edit_1_5" => Some(4),
+        "bria_fibo_1_5" | "ideogram_4_0" => Some(1),
+        "ideogram_4_5" | "ideogram_4_6" | "ideogram_vector" => Some(5),
+        "krea_image_3" => Some(7),
+        "muse_image" | "muse_image_2" | "seedream5_pro" | "seedream5_flash" | "seedream5.5" => {
+            Some(10)
+        }
+        "gemini_image3_pro"
+        | "gemini_image3.1_flash"
+        | "gemini_image3.1_flash_lite"
+        | "nano_banana_2.1"
+        | "nano_banana_3"
+        | "seedream5_lite" => Some(14),
+        "gpt_image_2"
+        | "gpt_image_2_5_flare"
+        | "gpt_image_2_5_sunburst"
+        | "gpt_image_2_6_flare"
+        | "gpt_image_2_6_sunburst"
+        | "minimax_h3_image" => Some(16),
+        _ => None,
+    }
+}
+
+fn build_image_edit_body(request: ImageEditRequest, extra: &Map<String, Value>) -> Result<Value> {
+    let model = request.model.trim();
+    ensure!(
+        !request.images.is_empty(),
+        "Runway image editing requires an input image"
+    );
+    if let Some(limit) = image_edit_limit(model) {
+        ensure!(
+            request.images.len() <= limit,
+            "Runway model {model} accepts at most {limit} input images"
+        );
+    }
+    ensure!(
+        request.mask.is_none(),
+        "Runway image editing does not support masks"
+    );
+    for uri in &request.images {
+        validate_media_uri(uri, "image")?;
+    }
+    let use_auto = request.resolution.is_none()
+        && request.aspect_ratio.is_none()
+        && !extra.contains_key("ratio")
+        && (model.starts_with("gpt_image_2")
+            || matches!(model, "muse_image" | "muse_image_2" | "krea_image_3"));
+    build_image_body(
+        ImageGenRequest {
+            model: request.model,
+            prompt: request.prompt,
+            size: request.resolution,
+            aspect_ratio: request
+                .aspect_ratio
+                .or_else(|| use_auto.then(|| "auto".into())),
+            quality: request.quality,
+            style: None,
+            n: None,
+            input_references: request.images,
+            output_format: request.output_format,
+        },
+        extra,
+    )
+}
+
+fn video_source_field(model: &str) -> Option<&'static str> {
+    match model {
+        "aleph2"
+        | "kling_4"
+        | "kling_4_flash"
+        | "gemini_omni_flash"
+        | "gemini_omni_flash_1.1"
+        | "gemini_omni_flash_1.2" => Some("videoUri"),
+        "klingO3_4k" | "klingO3_pro" | "klingO3_standard" | "hailuo3" | "hailuo3_highspeed"
+        | "hailuo3_lite" | "seedance2" | "seedance2_fast" | "seedance2_mini" | "seedance2_5"
+        | "seedance2_5_flash" | "seedance2_6" | "happywan" | "happywan_prime" | "pixverse_v7" => {
+            Some("promptVideo")
+        }
+        _ => None,
+    }
+}
+
+fn validate_media_uri(uri: &str, kind: &str) -> Result<()> {
+    let valid = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("runway://"))
+        .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
+        || uri.strip_prefix("data:").is_some_and(|rest| {
+            rest.starts_with(kind)
+                && rest.as_bytes().get(kind.len()) == Some(&b'/')
+                && rest
+                    .split_once(";base64,")
+                    .is_some_and(|(_, data)| !data.is_empty())
+                && uri.len() <= 5 * 1024 * 1024
+        });
+    ensure!(
+        valid,
+        "Runway needs an HTTPS URL, upload URI, or base64 {kind} data URI up to 5 MB"
+    );
+    Ok(())
+}
+
+fn build_video_edit_body(
+    request: VideoGenRequest,
+    extra: &Map<String, Value>,
+    source_field: &str,
+) -> Result<Value> {
+    let model = request.model.trim();
+    ensure!(
+        request.frame_images.is_empty(),
+        "Runway video-to-video takes model-specific keyframes in extra arguments"
+    );
+    validate_prompt(
+        &request.description,
+        model != "aleph2" || !extra.contains_key("keyframes"),
+    )?;
+    let mut body = Map::new();
+    body.insert("model".into(), json!(model));
+    if !request.description.trim().is_empty() {
+        body.insert("promptText".into(), json!(request.description));
+    }
+
+    let mut videos = request.video_references.into_iter();
+    if let Some(source) = extra.get(source_field) {
+        validate_media_uri(
+            source
+                .as_str()
+                .context("Runway source video must be a URI string")?,
+            "video",
+        )?;
+    } else {
+        let source = videos
+            .next()
+            .context("Runway video-to-video requires a source video (--video-reference)")?;
+        validate_media_uri(&source, "video")?;
+        body.insert(source_field.into(), json!(source));
+    }
+
+    if model == "aleph2" {
+        ensure!(
+            videos.len() == 0,
+            "Runway Aleph 2.0 accepts one source video"
+        );
+        ensure!(
+            request.input_references.is_empty(),
+            "Runway Aleph 2.0 takes timed images in the keyframes extra argument"
+        );
+        ensure!(
+            request.resolution.is_none()
+                && request.duration.is_none()
+                && request.generate_audio != Some(true),
+            "Runway Aleph 2.0 takes resolution and duration from the source and has no audio option"
+        );
+        if let Some(ratio) = request.aspect_ratio {
+            ensure!(
+                matches!(
+                    ratio.as_str(),
+                    "16:9" | "4:3" | "3:2" | "1:1" | "2:3" | "3:4" | "9:16" | "21:9"
+                ),
+                "Runway Aleph 2.0 requires a target aspect ratio such as 16:9"
+            );
+            body.insert("targetAspectRatio".into(), json!(ratio));
+        }
+    } else {
+        if !request.input_references.is_empty() {
+            let references = request
+                .input_references
+                .into_iter()
+                .map(|uri| {
+                    validate_media_uri(&uri, "image")?;
+                    Ok(if model.starts_with("klingO3_") {
+                        json!(uri)
+                    } else {
+                        json!({"uri": uri})
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            body.insert("references".into(), json!(references));
+        }
+        if videos.len() > 0 {
+            ensure!(
+                !model.starts_with("klingO3_") && !model.starts_with("gemini_omni_flash"),
+                "Runway model {model} accepts one source video"
+            );
+            let references = videos
+                .map(|uri| {
+                    validate_media_uri(&uri, "video")?;
+                    Ok(match model {
+                        "kling_4" => json!(uri),
+                        "kling_4_flash" => json!({"uri": uri}),
+                        _ => json!({"type": "video", "uri": uri}),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            body.insert("referenceVideos".into(), json!(references));
+        }
+        // Optional fields vary by model and mode. Leave server defaults intact.
+        if let Some(ratio) = request.aspect_ratio {
+            body.insert("ratio".into(), json!(pixel_ratio(&ratio).unwrap_or(ratio)));
+        }
+        if let Some(resolution) = request.resolution {
+            body.insert("resolution".into(), json!(resolution));
+        }
+        if let Some(duration) = request.duration {
+            ensure!(
+                duration > 0,
+                "Runway video duration must be at least 1 second"
+            );
+            body.insert("duration".into(), json!(duration));
+        }
+        if let Some(audio) = request.generate_audio {
+            ensure!(
+                model.starts_with("seedance")
+                    || model.starts_with("happywan")
+                    || model == "pixverse_v7",
+                "Runway model {model} has no audio option on video-to-video"
+            );
+            body.insert("audio".into(), json!(audio));
+        }
     }
     add_extra_args(Value::Object(body), extra)
 }
@@ -969,6 +1233,22 @@ mod tests {
         }
     }
 
+    fn image_edit_request() -> ImageEditRequest {
+        ImageEditRequest {
+            model: "gen4_image_turbo".into(),
+            prompt: "Change the sky to sunset".into(),
+            images: vec![
+                "https://example.com/input.png".into(),
+                "data:image/png;base64,cG5n".into(),
+            ],
+            resolution: None,
+            aspect_ratio: Some("16:9".into()),
+            quality: None,
+            mask: None,
+            output_format: None,
+        }
+    }
+
     fn video_request(model: &str) -> VideoGenRequest {
         VideoGenRequest {
             model: model.into(),
@@ -1089,6 +1369,97 @@ mod tests {
             "{}",
             requests[3].headers
         );
+    }
+
+    #[tokio::test]
+    async fn image_edit_submits_source_and_guidance_images() {
+        let (events, requests) = run(
+            |base| provider(base).edit_image(image_edit_request()),
+            vec![
+                (200, json!({"id": "edit-image"}).to_string()),
+                (
+                    200,
+                    json!({"status": "SUCCEEDED", "output": ["data:image/png;base64,cG5n"]})
+                        .to_string(),
+                ),
+            ],
+        )
+        .await;
+
+        assert_eq!(files(&events), [("image/png", b"png".as_slice())]);
+        assert!(requests[0].headers.starts_with("post /v1/text_to_image "));
+        assert_runway_headers(&requests[0].headers);
+        assert_eq!(
+            requests[0].body,
+            json!({
+                "model": "gen4_image_turbo",
+                "promptText": "Change the sky to sunset",
+                "ratio": "1280:720",
+                "referenceImages": [
+                    {"uri": "https://example.com/input.png"},
+                    {"uri": "data:image/png;base64,cG5n"}
+                ]
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn video_to_video_submits_model_specific_source_fields() {
+        let source = "https://example.com/input.mp4";
+        for (endpoint, request, extra, expected) in [
+            (
+                "post /v1/video_to_video ",
+                VideoGenRequest {
+                    video_references: vec![source.into()],
+                    aspect_ratio: Some("9:16".into()),
+                    ..video_request("aleph2")
+                },
+                json!({"keyframes": [{"uri": "https://example.com/guide.png", "at": 0}]}),
+                json!({
+                    "model": "aleph2", "promptText": "ocean waves at dusk",
+                    "videoUri": source, "targetAspectRatio": "9:16",
+                    "keyframes": [{"uri": "https://example.com/guide.png", "at": 0}]
+                }),
+            ),
+            (
+                "post /v1/video_to_video ",
+                VideoGenRequest {
+                    video_references: vec![source.into()],
+                    ..video_request("seedance2_5")
+                },
+                json!({"mode": "edit"}),
+                json!({
+                    "model": "seedance2_5", "promptText": "ocean waves at dusk",
+                    "promptVideo": source, "mode": "edit"
+                }),
+            ),
+            (
+                "post /v1/text_to_video ",
+                VideoGenRequest {
+                    video_references: vec![source.into()],
+                    ..video_request("seedance2_5")
+                },
+                json!({}),
+                json!({
+                    "model": "seedance2_5", "promptText": "ocean waves at dusk",
+                    "ratio": "1280:720", "referenceVideos": [{"type": "video", "uri": source}]
+                }),
+            ),
+        ] {
+            let (events, requests) = run(
+                |base| provider(base).with_extra_args(extra.as_object().unwrap().clone()).generate_video(request),
+                vec![
+                    (200, json!({"id": "edit-video"}).to_string()),
+                    (200, json!({"status": "SUCCEEDED", "output": ["data:video/mp4;base64,dmlkZW8="]}).to_string()),
+                ],
+            )
+            .await;
+
+            assert_eq!(files(&events), [("video/mp4", b"video".as_slice())]);
+            assert!(requests[0].headers.starts_with(endpoint));
+            assert_runway_headers(&requests[0].headers);
+            assert_eq!(requests[0].body, expected);
+        }
     }
 
     #[tokio::test]
@@ -1260,7 +1631,33 @@ mod tests {
             assert!(!last_error(&events).is_empty());
         }
 
+        let invalid_edits = [
+            ImageEditRequest {
+                images: vec![],
+                ..image_edit_request()
+            },
+            ImageEditRequest {
+                mask: Some("https://example.com/mask.png".into()),
+                ..image_edit_request()
+            },
+        ];
+        for bad in invalid_edits {
+            let (events, requests) = run(
+                |base| provider(base).edit_image(bad),
+                Vec::<(u16, String)>::new(),
+            )
+            .await;
+            assert!(requests.is_empty());
+            assert!(!last_error(&events).is_empty());
+        }
+
         let invalid_videos = [
+            video_request("aleph2"),
+            VideoGenRequest {
+                video_references: vec!["https://example.com/input.mp4".into()],
+                duration: Some(5),
+                ..video_request("aleph2")
+            },
             // gen4_turbo is image-to-video only.
             video_request("gen4_turbo"),
             // gen4_turbo does not support last_frame.
@@ -1386,6 +1783,14 @@ mod tests {
                     ]
                 },
                 {
+                    "id": "aleph2",
+                    "name": "Aleph 2.0",
+                    "medium": "video",
+                    "entries": [
+                        {"path": "/v1/video_to_video", "requestName": "aleph2", "state": "available"}
+                    ]
+                },
+                {
                     "id": "eleven-tts",
                     "name": "Eleven TTS",
                     "medium": "audio",
@@ -1424,7 +1829,14 @@ mod tests {
                     "gen4_turbo",
                     vec![ModelCategory::VideoGeneration, ModelCategory::ImageToVideo]
                 ),
-                ("gen4_image", vec![ModelCategory::ImageGeneration]),
+                (
+                    "gen4_image",
+                    vec![ModelCategory::ImageGeneration, ModelCategory::ImageEditing]
+                ),
+                (
+                    "aleph2",
+                    vec![ModelCategory::VideoGeneration, ModelCategory::VideoInput]
+                ),
             ]
         );
 

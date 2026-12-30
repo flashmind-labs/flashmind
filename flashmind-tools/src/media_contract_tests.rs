@@ -137,6 +137,8 @@ fn providers(requests: &Arc<Requests>) -> flashmind_types::llm::ProviderRegistry
             Provider::Custom("venice".into()),
             Provider::Custom("xai".into()),
             Provider::Custom("bfl".into()),
+            Provider::Custom("runway".into()),
+            Provider::Custom("kling".into()),
             Provider::Custom("alibaba".into()),
             Provider::Custom("minimax".into()),
             Provider::Custom("minimax-token-plan".into()),
@@ -227,7 +229,7 @@ async fn image_edit_forwards_every_declared_parameter_on_native_and_chat_paths()
         providers(&requests),
     );
     let sample_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYPgPAAEEAQBf580OAAAAAElFTkSuQmCC";
-    for provider in ["openai", "google", "fal", "openrouter", "venice","xai","bfl","alibaba","minimax","minimax-token-plan", "ollama"] {
+    for provider in ["openai", "google", "fal", "openrouter", "venice","xai","bfl","kling","runway","alibaba","minimax","minimax-token-plan", "ollama"] {
         let boxes = if provider == "ollama" {
             json!([])
         } else {

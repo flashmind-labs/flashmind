@@ -28,7 +28,7 @@ fn uses_native_edit(provider: &Provider) -> bool {
     matches!(provider, Provider::OpenAi | Provider::OpenRouter)
         || matches!(
             provider,
-            Provider::Custom(name) if matches!(name.as_str(), "google" | "fal" | "venice" | "xai" | "bfl" | "alibaba" | "minimax" | "minimax-token-plan")
+            Provider::Custom(name) if matches!(name.as_str(), "google" | "fal" | "venice" | "xai" | "bfl" | "runway" | "kling" | "alibaba" | "minimax" | "minimax-token-plan")
         )
 }
 

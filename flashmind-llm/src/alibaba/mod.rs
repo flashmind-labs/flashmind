@@ -15,4 +15,4 @@ pub const DEFAULT_CODING_PLAN_URL: &str = "https://coding-intl.dashscope.aliyunc
 pub const CODING_PLAN_INTERACTIVE_ONLY: &str = "Alibaba Coding Plan (alibaba-coding) is restricted to interactive coding chat and tools; use the alibaba provider for media or non-interactive runs";
 
 pub(crate) use chat::{dashscope_api_url, prepare_chat_body, profile_for_url};
-pub(crate) use models::{media_catalog_models, model_defaults};
+pub(crate) use models::model_defaults;

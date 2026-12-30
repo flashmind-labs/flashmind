@@ -29,7 +29,7 @@ pub(crate) fn generate(
         for url in urls {
             let image = load_image(&client, &url)
                 .await
-                .context("cannot download Alibaba Qwen image")?;
+                .context("cannot download Alibaba image")?;
             yield StreamEvent::FileAttachment {
                 filename: String::new(),
                 media_type: image.media_type,
@@ -53,7 +53,7 @@ pub(crate) fn edit(
         for url in urls {
             let image = load_image(&client, &url)
                 .await
-                .context("cannot download Alibaba Qwen edited image")?;
+                .context("cannot download Alibaba edited image")?;
             yield StreamEvent::FileAttachment {
                 filename: String::new(),
                 media_type: image.media_type,
@@ -97,27 +97,33 @@ fn build_generation_payload(request: ImageGenRequest, extra: &Map<String, Value>
     check_protected_extra(extra)?;
     ensure!(
         request.style.is_none(),
-        "Alibaba Qwen Image generation does not support --style"
+        "Alibaba image generation does not support --style"
     );
     ensure!(
         request.quality.is_none(),
-        "Alibaba Qwen Image generation does not support --quality"
+        "Alibaba image generation does not support --quality"
     );
     ensure!(
         request.output_format.is_none(),
-        "Alibaba Qwen Image generation does not support --format"
+        "Alibaba image generation does not support --format"
     );
     if let Some(n) = request.n {
+        let max_outputs = if is_wan27_image(&request.model) { 4 } else { 6 };
         ensure!(
-            (1..=6).contains(&n),
-            "Alibaba Qwen Image generation supports 1 to 6 images"
+            (1..=max_outputs).contains(&n),
+            "Alibaba image generation supports 1 to {max_outputs} images for this model"
         );
     }
+    check_image_count(&request.model, request.input_references.len())?;
     for reference in &request.input_references {
         validate_input_image(reference)?;
     }
 
-    let size = resolve_image_size(request.size.as_deref(), request.aspect_ratio.as_deref())?;
+    let size = resolve_image_size(
+        &request.model,
+        request.size.as_deref(),
+        request.aspect_ratio.as_deref(),
+    )?;
     let mut content = Vec::with_capacity(request.input_references.len() + 1);
     for image in request.input_references {
         content.push(json!({"image": image}));
@@ -142,21 +148,23 @@ fn build_edit_payload(request: ImageEditRequest, extra: &Map<String, Value>) -> 
     );
     ensure!(
         request.mask.is_none(),
-        "Alibaba Qwen Image editing does not support --mask"
+        "Alibaba image editing does not support --mask"
     );
     ensure!(
         request.quality.is_none(),
-        "Alibaba Qwen Image editing does not support --quality"
+        "Alibaba image editing does not support --quality"
     );
     ensure!(
         request.output_format.is_none(),
-        "Alibaba Qwen Image editing does not support --format"
+        "Alibaba image editing does not support --format"
     );
+    check_image_count(&request.model, request.images.len())?;
     for image in &request.images {
         validate_input_image(image)?;
     }
 
     let size = resolve_image_size(
+        &request.model,
         request.resolution.as_deref(),
         request.aspect_ratio.as_deref(),
     )?;
@@ -236,13 +244,39 @@ pub(crate) fn validate_input_image(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_image_size(size: Option<&str>, aspect_ratio: Option<&str>) -> Result<Option<String>> {
+fn is_wan27_image(model: &str) -> bool {
+    matches!(model, "wan2.7-image" | "wan2.7-image-pro")
+}
+
+fn check_image_count(model: &str, count: usize) -> Result<()> {
+    let max = match model {
+        "qwen-image-3.5" | "qwen-image-2.1-pro" | "qwen-image-2.1-turbo" => 10,
+        "qwen-image-3.0" | "qwen-image-3.0-pro" => 3,
+        "wan2.7-image" | "wan2.7-image-pro" => 9,
+        _ => return Ok(()),
+    };
+    ensure!(count <= max, "{model} supports up to {max} input images");
+    Ok(())
+}
+
+fn resolve_image_size(
+    model: &str,
+    size: Option<&str>,
+    aspect_ratio: Option<&str>,
+) -> Result<Option<String>> {
     ensure!(
         !(size.is_some() && aspect_ratio.is_some()),
-        "pass either --size or --aspect-ratio for Alibaba Qwen Image, not both"
+        "pass either --size or --aspect-ratio for Alibaba image, not both"
     );
     if let Some(raw) = size {
         let trimmed = raw.trim();
+        if is_wan27_image(model) {
+            let tier = trimmed.to_ascii_uppercase();
+            if matches!(tier.as_str(), "1K" | "2K") || (model == "wan2.7-image-pro" && tier == "4K")
+            {
+                return Ok(Some(tier));
+            }
+        }
         if trimmed.eq_ignore_ascii_case("auto") {
             return Ok(Some("auto".into()));
         }
@@ -253,14 +287,14 @@ fn resolve_image_size(size: Option<&str>, aspect_ratio: Option<&str>) -> Result<
             return Ok(Some("2048*2048".into()));
         }
         let Some((width, height)) = trimmed.split_once(['x', 'X', '*']) else {
-            bail!("Alibaba Qwen Image size must be WIDTHxHEIGHT, WIDTH*HEIGHT, 1K, 2K, or auto");
+            bail!("Alibaba image size must be WIDTHxHEIGHT, WIDTH*HEIGHT, 1K, 2K, or auto");
         };
         let (Ok(w), Ok(h)) = (width.parse::<u32>(), height.parse::<u32>()) else {
-            bail!("Alibaba Qwen Image size dimensions must be positive integers");
+            bail!("Alibaba image size dimensions must be positive integers");
         };
         ensure!(
             w > 0 && h > 0,
-            "Alibaba Qwen Image size dimensions must be positive integers"
+            "Alibaba image size dimensions must be positive integers"
         );
         return Ok(Some(format!("{w}*{h}")));
     }
@@ -275,7 +309,7 @@ fn resolve_image_size(size: Option<&str>, aspect_ratio: Option<&str>) -> Result<
             "2:3" => "1056*1584",
             "21:9" => "2016*864",
             other => bail!(
-                "unsupported Alibaba Qwen Image aspect ratio '{other}'; supported ratios: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9"
+                "unsupported Alibaba image aspect ratio '{other}'; supported ratios: 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9"
             ),
         };
         return Ok(Some(mapped.into()));
@@ -291,23 +325,23 @@ async fn send_multimodal_image_request(
         .json(payload)
         .send()
         .await
-        .context("Alibaba Qwen Image request failed")?;
+        .context("Alibaba image request failed")?;
     let status = response.status();
     let bytes = response
         .bytes()
         .await
-        .context("cannot read Alibaba Qwen Image response")?;
+        .context("cannot read Alibaba image response")?;
     if !status.is_success() {
         bail!(
-            "Alibaba Qwen Image request failed ({status}): {}",
+            "Alibaba image request failed ({status}): {}",
             String::from_utf8_lossy(&bytes)
         );
     }
     let parsed: MultimodalResponse =
-        serde_json::from_slice(&bytes).context("invalid Alibaba Qwen Image response")?;
+        serde_json::from_slice(&bytes).context("invalid Alibaba image response")?;
     if let Some(code) = parsed.code.filter(|code| !code.is_empty()) {
         let message = parsed.message.unwrap_or_default();
-        bail!("Alibaba Qwen Image failed ({code}): {message}");
+        bail!("Alibaba image failed ({code}): {message}");
     }
     let urls: Vec<String> = parsed
         .output
@@ -317,7 +351,7 @@ async fn send_multimodal_image_request(
         .filter_map(|item| item.image)
         .filter(|url| !url.is_empty())
         .collect();
-    ensure!(!urls.is_empty(), "Alibaba Qwen Image returned no image");
+    ensure!(!urls.is_empty(), "Alibaba image returned no image");
     Ok(urls)
 }
 
@@ -349,7 +383,7 @@ mod tests {
         );
         let client = reqwest::Client::new();
         let request = ImageGenRequest {
-            model: "qwen-image-2.0-pro".into(),
+            model: "qwen-image-3.5".into(),
             prompt: "a quiet mountain lake".into(),
             size: Some("1536x1024".into()),
             aspect_ratio: None,
@@ -372,7 +406,7 @@ mod tests {
                 .starts_with("post /api/v1/services/aigc/multimodal-generation/generation ")
         );
         assert!(sent.headers.contains("authorization: bearer example-key"));
-        assert_eq!(sent.body["model"], "qwen-image-2.0-pro");
+        assert_eq!(sent.body["model"], "qwen-image-3.5");
         assert_eq!(
             sent.body["input"]["messages"][0]["content"],
             json!([
@@ -386,7 +420,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edits_qwen_images_with_multiple_inputs_and_aspect_ratio() {
+    async fn edits_wan_images_with_multiple_inputs_and_resolution_tier() {
         let reply = json!({
             "output": {
                 "choices": [{
@@ -404,14 +438,14 @@ mod tests {
         );
         let client = reqwest::Client::new();
         let request = ImageEditRequest {
-            model: "qwen-image-2.0-pro".into(),
+            model: "wan2.7-image-pro".into(),
             prompt: "blend the lighting".into(),
             images: vec![
                 "data:image/png;base64,YQ==".into(),
                 "https://example.com/style.jpg".into(),
             ],
-            resolution: None,
-            aspect_ratio: Some("16:9".into()),
+            resolution: Some("2k".into()),
+            aspect_ratio: None,
             quality: None,
             mask: None,
             output_format: None,
@@ -426,7 +460,8 @@ mod tests {
                 {"text": "blend the lighting"}
             ])
         );
-        assert_eq!(sent.body["parameters"]["size"], "1664*928");
+        assert_eq!(sent.body["model"], "wan2.7-image-pro");
+        assert_eq!(sent.body["parameters"]["size"], "2K");
         assert_eq!(files(&events), [("image/webp", b"b".as_slice())]);
     }
 

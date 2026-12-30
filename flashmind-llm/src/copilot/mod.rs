@@ -6,9 +6,11 @@
 //! OAuth client identifiers.
 
 mod client;
+mod login;
 mod provider;
 mod types;
 
+pub use login::login;
 pub use provider::{CopilotProvider, CopilotProviderBuilder};
 pub use types::{CopilotAuth, CopilotError, CopilotTransport};
 

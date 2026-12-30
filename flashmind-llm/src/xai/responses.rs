@@ -170,6 +170,7 @@ pub(crate) fn build_request_body(
 }
 
 pub(crate) fn complete(
+    client: Client,
     base_url: Url,
     tokens: Arc<dyn AccessTokenSource>,
     mut request: CompletionRequest,
@@ -178,7 +179,6 @@ pub(crate) fn complete(
     extra: Map<String, Value>,
 ) -> CompletionStream {
     request.leave_out_audio();
-    let client = crate::http::streaming_http_client();
     let (start_timeout, idle_timeout) = stream_timeouts_for_model(&request.model, None, None);
     Box::pin(async_stream::try_stream! {
         let url = endpoint(&base_url, &["responses"])?;

@@ -512,12 +512,12 @@ pub(crate) async fn list_models(
     tokens: &dyn AccessTokenSource,
     windows: &ContextWindowCache,
     efforts: &ModelEffortCache,
-    probe_video_catalog: bool,
+    subscription_mode: bool,
 ) -> Option<Vec<ModelInfo>> {
     let token = tokens.access_token().await.ok()?;
     let secret = token.expose_secret();
     let models_url = endpoint(base_url, &["models"]).ok()?;
-    let entries = if probe_video_catalog {
+    let entries = if !subscription_mode {
         let video_url = endpoint(base_url, &["video-generation-models"]).ok()?;
         let (primary, videos) = tokio::join!(
             fetch_entries(client, models_url, secret),
@@ -535,6 +535,9 @@ pub(crate) async fn list_models(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for entry in entries {
+        if subscription_mode && (is_image_model(&entry.id) || is_video_model(&entry.id)) {
+            continue;
+        }
         if !seen.insert(entry.id.clone()) {
             continue;
         }

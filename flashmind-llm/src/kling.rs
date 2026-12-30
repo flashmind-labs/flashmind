@@ -1,8 +1,6 @@
-//! Direct video generation through the Kling AI REST API.
-//!
-//! Routes requests across Kling's `text-to-video`, `image-to-video` and
-//! `omni-video` endpoints according to the selected model and supplied media
-//! inputs, then polls `/tasks` and downloads the finished MP4 output.
+//! Direct image and video generation through the Kling AI REST API.
+
+mod image;
 
 use std::time::Duration;
 
@@ -10,8 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use async_stream::try_stream;
 use async_trait::async_trait;
 use flashmind_types::{
-    CompletionRequest, CompletionStream, FinishReason, LlmProvider, ModelCategory, ModelInfo,
-    Provider, StreamEvent, VideoGenRequest,
+    CompletionRequest, CompletionStream, FinishReason, ImageEditRequest, ImageGenRequest,
+    LlmProvider, ModelCategory, ModelInfo, Provider, StreamEvent, VideoGenRequest,
 };
 use reqwest::{Client, RequestBuilder};
 use secrecy::{ExposeSecret, SecretString};
@@ -33,7 +31,7 @@ const RATIOS_LEGACY: &[&str] = &["16:9", "9:16", "1:1"];
 const RATIOS_WIDE: &[&str] = &["21:9", "16:9", "9:16", "1:1", "4:3", "3:4"];
 const RATIOS_ADAPTIVE: &[&str] = &["21:9", "16:9", "9:16", "1:1", "4:3", "3:4", "adaptive"];
 
-/// Direct Kling AI video generation provider.
+/// Direct Kling AI image and video generation provider.
 pub struct KlingProvider {
     client: Client,
     key: SecretString,
@@ -75,7 +73,9 @@ impl LlmProvider for KlingProvider {
 
     fn complete(&self, _request: CompletionRequest) -> CompletionStream {
         Box::pin(futures_util::stream::once(async {
-            Err(anyhow::anyhow!("Kling only supports video generation"))
+            Err(anyhow::anyhow!(
+                "Kling only supports image and video generation"
+            ))
         }))
     }
 
@@ -84,26 +84,50 @@ impl LlmProvider for KlingProvider {
             MODELS
                 .iter()
                 .map(|spec| {
-                    media_model(
+                    let mut model = media_model(
                         spec.slug.to_owned(),
                         Some(spec.display_name.to_owned()),
                         vec![ModelCategory::VideoGeneration, ModelCategory::ImageToVideo],
-                    )
+                    );
+                    image::add_capabilities(&mut model);
+                    model
                 })
                 .collect(),
         )
     }
 
     fn generate_video(&self, request: VideoGenRequest) -> CompletionStream {
+        self.generate_media(build_request(request, &self.extra), "video", "video/mp4")
+    }
+
+    fn generate_image(&self, request: ImageGenRequest) -> CompletionStream {
+        self.generate_media(image::prepare(request, &self.extra), "image", "image/png")
+    }
+
+    fn edit_image(&self, request: ImageEditRequest) -> CompletionStream {
+        self.generate_media(
+            image::prepare_edit(request, &self.extra),
+            "image",
+            "image/png",
+        )
+    }
+}
+
+impl KlingProvider {
+    fn generate_media(
+        &self,
+        prepared: Result<PreparedRequest>,
+        kind: &'static str,
+        fallback_media_type: &'static str,
+    ) -> CompletionStream {
         let client = self.client.clone();
         let key = self.key.clone();
         let base_url = self.base_url.clone();
-        let extra = self.extra.clone();
         let poll_interval = self.poll_interval;
         let retry_delay = DOWNLOAD_RETRY.min(poll_interval.max(Duration::from_millis(1)));
 
         Box::pin(try_stream! {
-            let prepared = build_request(request, &extra)?;
+            let prepared = prepared?;
             let submit_url = endpoint(&base_url, &[prepared.route, prepared.slug])?;
             let response = authorized(client.post(submit_url), &key)
                 .json(&prepared.body)
@@ -183,14 +207,14 @@ impl LlmProvider for KlingProvider {
                         let urls: Vec<String> = task
                             .outputs
                             .iter()
-                            .filter(|item| item.kind.is_empty() || item.kind == "video")
+                            .filter(|item| item.kind.is_empty() || item.kind == kind)
                             .filter_map(|item| item.url.as_deref())
                             .filter(|url| !url.is_empty())
                             .map(str::to_owned)
                             .collect();
                         if urls.is_empty() {
                             Err(anyhow::anyhow!(
-                                "Kling job {} succeeded without a video URL",
+                                "Kling job {} succeeded without a {kind} URL",
                                 created.id
                             ))?;
                         }
@@ -218,15 +242,15 @@ impl LlmProvider for KlingProvider {
                 }
             };
 
-            for video_url in urls {
-                let media = download_video(&client, &base_url, &video_url, retry_delay)
+            for url in urls {
+                let media = download_output(&client, &base_url, &url, retry_delay)
                     .await
                     .with_context(|| {
                         format!("download failed for finished Kling job {}", created.id)
                     })?;
                 yield StreamEvent::FileAttachment {
                     filename: String::new(),
-                    media_type: media.media_type.unwrap_or_else(|| "video/mp4".into()),
+                    media_type: media.media_type.unwrap_or_else(|| fallback_media_type.into()),
                     data: media.data,
                 };
             }
@@ -718,6 +742,18 @@ fn build_request(request: VideoGenRequest, extra: &Map<String, Value>) -> Result
         body.insert("contents".into(), Value::Array(contents));
     }
 
+    Ok(PreparedRequest {
+        route,
+        slug: spec.slug,
+        body: request_body(body, settings, extra)?,
+    })
+}
+
+fn request_body(
+    mut body: Map<String, Value>,
+    mut settings: Map<String, Value>,
+    extra: &Map<String, Value>,
+) -> Result<Value> {
     let mut remaining_extra = extra.clone();
     if let Some(extra_settings) = remaining_extra.remove("settings") {
         let extra_map = extra_settings
@@ -735,11 +771,7 @@ fn build_request(request: VideoGenRequest, extra: &Map<String, Value>) -> Result
         body.insert("settings".into(), Value::Object(settings));
     }
 
-    Ok(PreparedRequest {
-        route,
-        slug: spec.slug,
-        body: add_extra_args(Value::Object(body), &remaining_extra)?,
-    })
+    add_extra_args(Value::Object(body), &remaining_extra)
 }
 
 fn validate_omni_limits(
@@ -846,17 +878,17 @@ fn apply_audio_setting(
     }
 }
 
-/// Download a finished video URL without forwarding the Kling API key to CDN hosts.
-async fn download_video(
+/// Download a finished output without forwarding the Kling API key.
+async fn download_output(
     client: &Client,
     base_url: &Url,
-    video_url: &str,
+    url: &str,
     retry_delay: Duration,
 ) -> Result<Media> {
-    if video_url.starts_with("data:") {
-        return fetch(client, video_url).await;
+    if url.starts_with("data:") {
+        return fetch(client, url).await;
     }
-    let parsed = Url::parse(video_url).map_err(|_| anyhow::anyhow!("invalid download URL"))?;
+    let parsed = Url::parse(url).map_err(|_| anyhow::anyhow!("invalid download URL"))?;
     ensure!(
         parsed.scheme() == "https" || parsed.origin() == base_url.origin(),
         "download URL must use HTTPS"
@@ -1231,10 +1263,124 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_video_and_image_to_video_models() {
+    async fn generates_and_edits_images_via_the_same_task_endpoint() {
+        let generation = ImageGenRequest {
+            model: "kling-4.0".into(),
+            prompt: "Draw a paper boat".into(),
+            size: Some("4K".into()),
+            aspect_ratio: Some("3:2".into()),
+            quality: None,
+            style: None,
+            n: Some(1),
+            input_references: vec![],
+            output_format: None,
+        };
+        let edit = ImageEditRequest {
+            model: generation.model.clone(),
+            prompt: "Make the boat blue".into(),
+            images: vec![
+                "data:image/png;base64,YQ==".into(),
+                "https://example.com/reference.jpg".into(),
+            ],
+            resolution: Some("2k".into()),
+            aspect_ratio: None,
+            quality: None,
+            mask: None,
+            output_format: None,
+        };
+        for (editing, expected_body) in [
+            (
+                false,
+                json!({
+                    "contents": [{"type": "prompt", "text": "Draw a paper boat"}],
+                    "settings": {"resolution": "4k", "aspect_ratio": "3:2", "result_type": "single", "n": 1},
+                }),
+            ),
+            (
+                true,
+                json!({
+                    "contents": [
+                        {"type": "prompt", "text": "Edit @image_1 according to these instructions:\nMake the boat blue"},
+                        {"type": "refer_image", "id": "image_1", "url": "YQ=="},
+                        {"type": "refer_image", "id": "image_2", "url": "https://example.com/reference.jpg"},
+                    ],
+                    "settings": {"resolution": "2k"},
+                }),
+            ),
+        ] {
+            let (events, requests) = run(
+                |base| {
+                    let provider = provider(base);
+                    if editing {
+                        provider.edit_image(edit.clone())
+                    } else {
+                        provider.generate_image(generation.clone())
+                    }
+                },
+                vec![
+                    (200, "application/json", r#"{"code":0,"data":{"id":"image-task","status":"submitted"}}"#.into()),
+                    (200, "application/json", r#"{"code":0,"data":[{"id":"image-task","status":"succeeded","outputs":[{"type":"image","url":"{base}/output.jpg"}]}]}"#.into()),
+                    (200, "image/jpeg", "image-bytes".into()),
+                ],
+            ).await;
+            assert_eq!(files(&events), [("image/jpeg", b"image-bytes".as_slice())]);
+            assert!(matches!(events.last(), Some(Ok(StreamEvent::Finished(_)))));
+            assert!(
+                requests[0]
+                    .headers
+                    .starts_with("post /image-generation/kling-4.0 ")
+            );
+            assert_eq!(requests[0].body, expected_body);
+            assert!(
+                requests[1]
+                    .headers
+                    .starts_with("get /tasks?task_ids=image-task ")
+            );
+            assert!(requests[0..2].iter().all(|request| {
+                request
+                    .headers
+                    .contains("authorization: bearer example-kling-key")
+            }));
+            assert!(requests[2].headers.starts_with("get /output.jpg "));
+            assert!(!requests[2].headers.contains("authorization:"));
+        }
+
+        let (events, requests) = run(
+            |base| {
+                provider(base).edit_image(ImageEditRequest {
+                    mask: Some("https://example.com/mask.png".into()),
+                    ..edit
+                })
+            },
+            Vec::<(u16, String)>::new(),
+        )
+        .await;
+        assert!(requests.is_empty());
+        assert!(last_error(&events).contains("does not support masks"));
+    }
+
+    #[tokio::test]
+    async fn lists_video_and_image_models() {
         let kling = KlingProvider::new("example-key", None, Map::new()).unwrap();
         let models = kling.list_models().await.unwrap();
-        assert!(models.iter().any(|m| m.id == "kling-4.0"));
+        let image_models: Vec<_> = models
+            .iter()
+            .filter(|m| m.capabilities.image_generation)
+            .collect();
+        assert_eq!(image_models.len(), 1);
+        assert_eq!(image_models[0].id, "kling-4.0");
+        assert!(image_models[0].image.editing);
+        assert_eq!(image_models[0].image.max_edit_images, Some(10));
+        assert!(
+            image_models[0]
+                .categories
+                .contains(&ModelCategory::ImageGeneration)
+        );
+        assert!(
+            image_models[0]
+                .categories
+                .contains(&ModelCategory::ImageEditing)
+        );
         assert!(models.iter().any(|m| m.id == "kling-3.0-omni"));
         assert!(models.iter().all(|m| {
             m.capabilities.video_generation

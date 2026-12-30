@@ -252,8 +252,8 @@ fn build_image_edit_request(
         "xAI image edit does not support style presets"
     );
     ensure!(
-        !request.images.is_empty(),
-        "xAI image edit requires at least one input image"
+        (1..=5).contains(&request.images.len()),
+        "xAI image edit requires one to five input images"
     );
     if let Some(n) = n {
         ensure!(
@@ -390,11 +390,11 @@ fn build_video_request(
     request: &VideoGenRequest,
     extra: &Map<String, Value>,
 ) -> Result<(&'static [&'static str], Value)> {
-    ensure!(
-        request.generate_audio != Some(false),
-        "xAI video always includes audio; omit audio disable or set generate_audio to true"
-    );
     if !request.video_references.is_empty() {
+        ensure!(
+            request.generate_audio != Some(false),
+            "xAI video edit does not support disabling audio"
+        );
         ensure!(
             request.video_references.len() == 1,
             "xAI video edit accepts only one reference video"
@@ -424,24 +424,26 @@ fn build_video_request(
         );
     }
     let resolution = normalize_video_resolution(request.resolution.as_deref())?;
-    let mut first_frame = None;
-    for frame in &request.frame_images {
-        if frame.frame_type != "first_frame" {
-            bail!(
-                "xAI video generation supports --first-frame, not {}",
-                frame.frame_type
-            );
-        }
-        ensure!(
-            first_frame.replace(frame.url.as_str()).is_none(),
-            "xAI video generation accepts at most one first_frame"
-        );
-    }
-
     let mut body = json!({
         "model": request.model,
         "prompt": request.description,
     });
+    for frame in &request.frame_images {
+        let field = match frame.frame_type.as_str() {
+            "first_frame" => "image",
+            "last_frame" => "last_frame",
+            other => bail!("unsupported xAI video frame type '{other}'"),
+        };
+        ensure!(
+            body.get(field).is_none(),
+            "xAI video generation accepts one {}",
+            frame.frame_type
+        );
+        body[field] = json!({"url": frame.url});
+    }
+    if let Some(generate_audio) = request.generate_audio {
+        body["generate_audio"] = json!(generate_audio);
+    }
     if let Some(duration) = request.duration {
         body["duration"] = json!(duration);
     }
@@ -450,9 +452,6 @@ fn build_video_request(
     }
     if let Some(res) = resolution {
         body["resolution"] = json!(res);
-    }
-    if let Some(first) = first_frame {
-        body["image"] = json!({"url": first});
     }
     if !request.input_references.is_empty() {
         let refs: Vec<Value> = request

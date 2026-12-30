@@ -214,14 +214,46 @@ fn prepare_video_request(
         );
     }
 
+    let model_lower = request.model.to_ascii_lowercase();
+    let wan27_i2v = wan27_model(&model_lower, "wan2.7-i2v");
+    let wan27_r2v = wan27_model(&model_lower, "wan2.7-r2v");
+    let continuation = wan27_i2v && !request.video_references.is_empty();
     let (first_frame, last_frame) = extract_frames(&request.frame_images)?;
-    let has_frames = first_frame.is_some() || last_frame.is_some();
     let has_references =
         !request.input_references.is_empty() || !request.video_references.is_empty();
     ensure!(
-        !(has_frames && has_references),
-        "Alibaba Wan video does not allow combining frame images with reference images or videos"
+        last_frame.is_none() || first_frame.is_some() || continuation,
+        "Alibaba Wan video requires a first frame or a continuation clip before the last frame"
     );
+    if wan27_i2v {
+        ensure!(
+            request.input_references.is_empty()
+                && request.video_references.len() <= 1
+                && first_frame.is_some() != continuation,
+            "Wan 2.7 image-to-video requires a first frame or one continuation clip"
+        );
+        ensure!(
+            request.aspect_ratio.is_none(),
+            "Wan 2.7 image-to-video inherits the aspect ratio from its input"
+        );
+        if let Some(clip) = request.video_references.first() {
+            ensure!(
+                clip.starts_with("https://"),
+                "Wan continuation requires an HTTPS video URL"
+            );
+        }
+    } else if wan27_r2v {
+        let reference_count = request.input_references.len() + request.video_references.len();
+        ensure!(
+            (1..=5).contains(&reference_count) && last_frame.is_none(),
+            "Wan 2.7 reference-to-video requires 1 to 5 references and accepts an optional first frame"
+        );
+    } else {
+        ensure!(
+            !(first_frame.is_some() && has_references),
+            "Alibaba Wan video does not allow combining frame images with reference images or videos"
+        );
+    }
     for reference in &request.input_references {
         validate_input_image(reference)?;
     }
@@ -229,7 +261,6 @@ fn prepare_video_request(
         validate_input_video(video)?;
     }
 
-    let model_lower = request.model.to_ascii_lowercase();
     let unified_media = is_wan_unified_media(&model_lower);
     let legacy_keyframes = !unified_media && (last_frame.is_some() || model_lower.contains("kf2v"));
     let endpoint_path = if legacy_keyframes {
@@ -247,14 +278,19 @@ fn prepare_video_request(
         if let Some(url) = first_frame {
             media.push(json!({"type": "first_frame", "url": url}));
         }
+        let video_type = if continuation {
+            "first_clip"
+        } else {
+            "reference_video"
+        };
+        for url in request.video_references {
+            media.push(json!({"type": video_type, "url": url}));
+        }
         if let Some(url) = last_frame {
             media.push(json!({"type": "last_frame", "url": url}));
         }
         for url in request.input_references {
             media.push(json!({"type": "reference_image", "url": url}));
-        }
-        for url in request.video_references {
-            media.push(json!({"type": "reference_video", "url": url}));
         }
         if !media.is_empty() {
             input.insert("media".into(), Value::Array(media));
@@ -284,7 +320,7 @@ fn prepare_video_request(
         input.insert("img_url".into(), json!(first));
         ensure!(
             request.aspect_ratio.is_none(),
-            "Alibaba Wan 2.6 and earlier image-to-video inherits aspect ratio from --first-frame; omit --aspect-ratio or use wan2.7-i2v"
+            "Alibaba Wan image-to-video inherits aspect ratio from --first-frame"
         );
         if let Some(res) = request.resolution {
             parameters.insert("resolution".into(), json!(normalize_resolution_tier(&res)?));
@@ -307,7 +343,12 @@ fn prepare_video_request(
         ensure!(seconds > 0, "video duration must be positive");
         parameters.insert("duration".into(), json!(seconds));
     }
-    if let Some(audio) = request.generate_audio {
+    if wan27_i2v || wan27_r2v || wan27_model(&model_lower, "wan2.7-t2v") {
+        ensure!(
+            request.generate_audio != Some(false),
+            "Wan 2.7 generates audio automatically"
+        );
+    } else if let Some(audio) = request.generate_audio {
         parameters.insert("audio".into(), json!(audio));
     }
 
@@ -341,10 +382,6 @@ fn extract_frames(frames: &[FrameImage]) -> Result<(Option<String>, Option<Strin
             frame.frame_type
         );
     }
-    ensure!(
-        last.is_none() || first.is_some(),
-        "Alibaba Wan video requires --first-frame when --last-frame is set"
-    );
     Ok((first, last))
 }
 
@@ -368,6 +405,13 @@ fn validate_input_video(value: &str) -> Result<()> {
         "reference video URL must use HTTPS"
     );
     Ok(())
+}
+
+fn wan27_model(id: &str, model: &str) -> bool {
+    id == model
+        || id
+            .strip_prefix(model)
+            .is_some_and(|suffix| suffix.starts_with('-'))
 }
 
 fn is_wan_unified_media(model_lower: &str) -> bool {
@@ -476,7 +520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wan27_creates_async_task_polls_and_downloads_video() {
+    async fn wan27_continues_clip_to_last_frame_and_downloads_video() {
         let server = serve(vec![
             (
                 200,
@@ -505,16 +549,12 @@ mod tests {
 
         let base = Url::parse(&format!("{}/compatible-mode/v1", server.url)).unwrap();
         let mut req = base_request("wan2.7-i2v");
-        req.frame_images = vec![
-            FrameImage {
-                url: "https://example.com/first.png".into(),
-                frame_type: "first_frame".into(),
-            },
-            FrameImage {
-                url: "https://example.com/last.png".into(),
-                frame_type: "last_frame".into(),
-            },
-        ];
+        req.aspect_ratio = None;
+        req.video_references = vec!["https://example.com/clip.mp4".into()];
+        req.frame_images = vec![FrameImage {
+            url: "https://example.com/last.png".into(),
+            frame_type: "last_frame".into(),
+        }];
 
         let events: Vec<_> = generate_with_poll_interval(
             base,
@@ -545,15 +585,13 @@ mod tests {
                 "input": {
                     "prompt": "a paper boat floating down a stream",
                     "media": [
-                        {"type": "first_frame", "url": "https://example.com/first.png"},
+                        {"type": "first_clip", "url": "https://example.com/clip.mp4"},
                         {"type": "last_frame", "url": "https://example.com/last.png"},
                     ]
                 },
                 "parameters": {
                     "resolution": "720P",
-                    "ratio": "16:9",
                     "duration": 5,
-                    "audio": true,
                 }
             })
         );
@@ -646,6 +684,30 @@ mod tests {
             err.contains("DataInspectionFailed") && err.contains("content blocked"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn wan27_reference_video_accepts_first_frame_and_mixed_references() {
+        let base = Url::parse("https://dashscope-intl.aliyuncs.com/compatible-mode/v1").unwrap();
+        let mut request = base_request("wan2.7-r2v");
+        request.frame_images = vec![FrameImage {
+            url: "https://example.com/first.png".into(),
+            frame_type: "first_frame".into(),
+        }];
+        request.input_references = vec!["https://example.com/reference.png".into()];
+        request.video_references = vec!["https://example.com/reference.mp4".into()];
+        let body = prepare_video_request(&base, request, &Map::new())
+            .unwrap()
+            .body;
+        assert_eq!(
+            body["input"]["media"],
+            json!([
+                {"type": "first_frame", "url": "https://example.com/first.png"},
+                {"type": "reference_video", "url": "https://example.com/reference.mp4"},
+                {"type": "reference_image", "url": "https://example.com/reference.png"},
+            ])
+        );
+        assert!(body["parameters"].get("audio").is_none());
     }
 
     #[test]
