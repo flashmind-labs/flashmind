@@ -465,8 +465,8 @@ impl ImageEditProfile {
             },
             crate::model::Provider::Custom(slug) => match slug.as_str() {
                 "openai" => Self::for_model(&crate::model::Provider::OpenAi, model),
-                "google" => Self {
-                    supports_editing: true,
+                "google" | "kling" => Self {
+                    supports_editing: slug == "google" || model == "kling-4.0",
                     local_edit_mode: ImageLocalEditMode::Guide,
                     supports_markup: false,
                     supports_mask: false,

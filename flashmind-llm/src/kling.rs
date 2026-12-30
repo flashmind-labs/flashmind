@@ -923,7 +923,7 @@ async fn download_output(
 mod tests {
     use super::*;
     use crate::test_server::{files, last_error, run};
-    use flashmind_types::FrameImage;
+    use flashmind_types::{FrameImage, ImageEditProfile};
 
     fn provider(base: Url) -> KlingProvider {
         KlingProvider {
@@ -1396,6 +1396,18 @@ mod tests {
         assert_eq!(image_models[0].id, "kling-4.0");
         assert!(image_models[0].image.editing);
         assert_eq!(image_models[0].image.max_edit_images, Some(10));
+
+        for model in &models {
+            let profile = ImageEditProfile::for_model(&kling.provider(), &model.id);
+            assert_eq!(
+                profile.supports_editing, model.image.editing,
+                "{}",
+                model.id
+            );
+            assert!(!profile.supports_quality);
+            assert!(!profile.supports_output_format);
+        }
+
         assert!(
             image_models[0]
                 .categories
