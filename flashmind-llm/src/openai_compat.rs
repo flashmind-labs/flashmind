@@ -7,9 +7,15 @@ use strum::EnumString;
 use url::Url;
 
 pub(crate) mod boundless_credits;
+pub(crate) mod cerebras;
+pub use cerebras::cerebras_pricing;
 pub(crate) mod fireworks_images;
+pub(crate) mod minimax;
+pub use minimax::is_us_payg_host as is_minimax_us_payg_host;
+pub(crate) mod kimi_code;
 pub(crate) mod models;
 pub use models::subq_pricing;
+pub mod nvidia;
 pub(crate) mod openai_edit;
 pub(crate) mod together_video;
 pub(crate) mod venice_edit;
@@ -36,9 +42,21 @@ pub enum OpenAiCompatProfile {
     #[strum(serialize = "deepseek")]
     DeepSeek,
     Moonshot,
+    #[serde(rename = "kimi_code", alias = "kimi-code")]
+    #[strum(serialize = "kimi_code", serialize = "kimi-code")]
+    KimiCode,
     Zai,
+    #[serde(rename = "minimax")]
+    #[strum(serialize = "minimax")]
+    MiniMax,
     Boundless,
     Subq,
+    Nvidia,
+    Cerebras,
+    Alibaba,
+    #[serde(alias = "alibaba-coding")]
+    #[strum(serialize = "alibaba_coding", serialize = "alibaba-coding")]
+    AlibabaCoding,
     Vllm,
 }
 
@@ -53,9 +71,15 @@ impl OpenAiCompatProfile {
             Self::Fireworks => Some("https://api.fireworks.ai/inference/v1"),
             Self::DeepSeek => Some("https://api.deepseek.com/v1"),
             Self::Moonshot => Some("https://api.moonshot.ai/v1"),
+            Self::KimiCode => Some(kimi_code::DEFAULT_URL),
             Self::Zai => Some("https://api.z.ai/api/paas/v4"),
+            Self::MiniMax => Some(minimax::DEFAULT_URL),
             Self::Boundless => Some("https://api.inference.boundless.network/v1"),
             Self::Subq => Some("https://api.subq.ai/v1"),
+            Self::Nvidia => Some(nvidia::DEFAULT_BASE_URL),
+            Self::Cerebras => Some(cerebras::DEFAULT_URL),
+            Self::Alibaba => Some(crate::alibaba::DEFAULT_DASHSCOPE_URL),
+            Self::AlibabaCoding => Some(crate::alibaba::DEFAULT_CODING_PLAN_URL),
             Self::Generic | Self::Vllm => None,
         }
     }
@@ -70,17 +94,21 @@ impl OpenAiCompatProfile {
             Some("api.fireworks.ai") => Self::Fireworks,
             Some("api.deepseek.com") => Self::DeepSeek,
             Some("api.moonshot.ai") => Self::Moonshot,
+            _ if kimi_code::matches_url(url) => Self::KimiCode,
             Some("api.z.ai") => Self::Zai,
+            host if minimax::is_minimax_host(host) => Self::MiniMax,
             Some("api.inference.boundless.network") => Self::Boundless,
             Some("api.subq.ai") => Self::Subq,
-            _ => Self::Generic,
+            Some(nvidia::HOST) => Self::Nvidia,
+            Some(cerebras::HOST) => Self::Cerebras,
+            _ => crate::alibaba::profile_for_url(url).unwrap_or(Self::Generic),
         }
     }
 
     pub(crate) fn cache_routing(self, configured: Option<bool>) -> bool {
         configured.unwrap_or(matches!(
             self,
-            Self::OpenAi | Self::Venice | Self::Fireworks
+            Self::OpenAi | Self::Venice | Self::Fireworks | Self::KimiCode
         ))
     }
 
@@ -104,12 +132,18 @@ impl OpenAiCompatProfile {
                 fields.remove(field);
             }
         }
+        if matches!(self, Self::Alibaba | Self::AlibabaCoding) {
+            crate::alibaba::prepare_chat_body(body, request);
+            return;
+        }
         if matches!(
             self,
             Self::Generic
                 | Self::DeepSeek
                 | Self::Moonshot
+                | Self::KimiCode
                 | Self::Zai
+                | Self::MiniMax
                 | Self::Boundless
                 | Self::Subq
         ) {
@@ -123,6 +157,10 @@ impl OpenAiCompatProfile {
             && let Some(session) = &request.session_id
         {
             fields.insert("prompt_cache_key".into(), json!(session.as_str()));
+        }
+        if self == Self::MiniMax {
+            minimax::prepare_body(fields, request);
+            return;
         }
         let model = request.model.capability_name();
         let enabled = request.reasoning.is_on();
@@ -197,6 +235,7 @@ impl OpenAiCompatProfile {
                 };
                 fields.insert("reasoning_effort".into(), json!(effort));
             }
+            Self::KimiCode => kimi_code::prepare_body(fields, request),
             // MiniMax M3.1 Flash cannot turn reasoning off, so it keeps its default.
             Self::Boundless if enabled || !model.starts_with("minimax/minimax-m3.1-flash") => {
                 // Only low, medium and high are known to work on Boundless.
@@ -225,6 +264,8 @@ impl OpenAiCompatProfile {
                     fields.insert("reasoning_effort".into(), json!(effort));
                 }
             }
+            Self::Nvidia => nvidia::prepare_body(fields, request),
+            Self::Cerebras => cerebras::prepare_body(fields, request),
             _ => {}
         }
         if self == Self::Together && enabled && model.to_ascii_lowercase().contains("/glm-5.3") {
@@ -239,14 +280,18 @@ impl OpenAiCompatProfile {
                     continue;
                 }
                 let field = match self {
-                    Self::OpenAi | Self::Subq => None,
-                    Self::Groq | Self::Vllm => Some("reasoning"),
+                    Self::OpenAi | Self::Subq | Self::Nvidia => None,
+                    Self::Groq | Self::Cerebras | Self::Vllm => Some("reasoning"),
                     Self::Venice
                     | Self::DeepSeek
                     | Self::Fireworks
                     | Self::Zai
+                    | Self::MiniMax
                     | Self::Moonshot
-                    | Self::Boundless => Some("reasoning_content"),
+                    | Self::KimiCode
+                    | Self::Boundless
+                    | Self::Alibaba
+                    | Self::AlibabaCoding => Some("reasoning_content"),
                     Self::Together => source
                         .reasoning_details
                         .chat_fields()
@@ -264,8 +309,8 @@ impl OpenAiCompatProfile {
                     source.reasoning.as_ref().filter(|text| !text.is_empty()),
                 ) {
                     message[field] = json!(reasoning);
-                } else if enabled
-                    && matches!(self, Self::DeepSeek | Self::Moonshot)
+                } else if (self == Self::KimiCode
+                    || (enabled && matches!(self, Self::DeepSeek | Self::Moonshot)))
                     && source
                         .tool_calls
                         .as_ref()
@@ -324,9 +369,14 @@ mod tests {
             OpenAiCompatProfile::Fireworks,
             OpenAiCompatProfile::DeepSeek,
             OpenAiCompatProfile::Moonshot,
+            OpenAiCompatProfile::KimiCode,
             OpenAiCompatProfile::Zai,
+            OpenAiCompatProfile::MiniMax,
             OpenAiCompatProfile::Boundless,
             OpenAiCompatProfile::Subq,
+            OpenAiCompatProfile::Cerebras,
+            OpenAiCompatProfile::Alibaba,
+            OpenAiCompatProfile::AlibabaCoding,
             OpenAiCompatProfile::Vllm,
         ] {
             for received_field in ["reasoning", "reasoning_content"] {
@@ -368,7 +418,9 @@ mod tests {
                 profile.prepare_body(&mut body, &request, None, &[]);
                 let expected = match profile {
                     OpenAiCompatProfile::OpenAi | OpenAiCompatProfile::Subq => None,
-                    OpenAiCompatProfile::Groq | OpenAiCompatProfile::Vllm => Some("reasoning"),
+                    OpenAiCompatProfile::Groq
+                    | OpenAiCompatProfile::Cerebras
+                    | OpenAiCompatProfile::Vllm => Some("reasoning"),
                     OpenAiCompatProfile::Generic | OpenAiCompatProfile::Together => {
                         Some(received_field)
                     }
@@ -442,6 +494,10 @@ mod tests {
             ("https://api.together.xyz/v1", "/v1/chat/completions"),
             ("https://api.moonshot.ai/v1", "/v1/chat/completions"),
             (
+                "https://api.kimi.ai/coding/v1",
+                "/coding/v1/chat/completions",
+            ),
+            (
                 "https://api.z.ai/api/paas/v4",
                 "/api/paas/v4/chat/completions",
             ),
@@ -450,6 +506,15 @@ mod tests {
                 "/v1/chat/completions",
             ),
             ("https://api.subq.ai/v1", "/v1/chat/completions"),
+            ("https://api.cerebras.ai/v1", "/v1/chat/completions"),
+            (
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                "/compatible-mode/v1/chat/completions",
+            ),
+            (
+                "https://coding-intl.dashscope.aliyuncs.com/v1",
+                "/v1/chat/completions",
+            ),
             (
                 "https://proxy.example/gateway/v1",
                 "/gateway/v1/chat/completions",
@@ -490,9 +555,14 @@ mod tests {
             OpenAiCompatProfile::Fireworks,
             OpenAiCompatProfile::DeepSeek,
             OpenAiCompatProfile::Moonshot,
+            OpenAiCompatProfile::KimiCode,
             OpenAiCompatProfile::Zai,
+            OpenAiCompatProfile::MiniMax,
             OpenAiCompatProfile::Boundless,
             OpenAiCompatProfile::Subq,
+            OpenAiCompatProfile::Cerebras,
+            OpenAiCompatProfile::Alibaba,
+            OpenAiCompatProfile::AlibabaCoding,
         ] {
             let url = Url::parse(profile.default_url().unwrap()).unwrap();
             assert_eq!(OpenAiCompatProfile::for_url(&url), profile);
@@ -540,7 +610,11 @@ mod tests {
 
     #[test]
     fn cache_hints_are_provider_specific_and_can_be_disabled() {
-        for profile in [OpenAiCompatProfile::OpenAi, OpenAiCompatProfile::Venice] {
+        for profile in [
+            OpenAiCompatProfile::OpenAi,
+            OpenAiCompatProfile::Venice,
+            OpenAiCompatProfile::KimiCode,
+        ] {
             assert_eq!(
                 body(profile, "custom:example", None)["prompt_cache_key"],
                 "example-session"
@@ -558,6 +632,9 @@ mod tests {
             OpenAiCompatProfile::Fireworks,
             OpenAiCompatProfile::Boundless,
             OpenAiCompatProfile::Subq,
+            OpenAiCompatProfile::Cerebras,
+            OpenAiCompatProfile::Alibaba,
+            OpenAiCompatProfile::AlibabaCoding,
         ] {
             assert!(
                 body(profile, "custom:example", None)
@@ -622,6 +699,14 @@ mod tests {
         assert_eq!(effort(DeepSeek, "deepseek:example", Minimal), "low");
         assert_eq!(effort(Moonshot, "moonshot:kimi-k3.1", Minimal), "low");
         assert_eq!(effort(Moonshot, "moonshot:kimi-k3.1", Max), "high");
+        assert_eq!(effort(KimiCode, "kimi-code:k3.2-flash", Minimal), "low");
+        assert_eq!(effort(KimiCode, "kimi-code:k3.2-flash", Medium), "high");
+        assert_eq!(effort(KimiCode, "kimi-code:k3.2-flash", XHigh), "max");
+        assert_eq!(effort(KimiCode, "kimi-code:k3.2-flash", Max), "max");
+        assert_eq!(
+            effort(KimiCode, "kimi-code:kimi-for-coding-highspeed", High),
+            Value::Null
+        );
         assert_eq!(effort(Boundless, "boundless:example", Minimal), "low");
         assert_eq!(effort(Boundless, "boundless:example", Max), "high");
         assert_eq!(effort(Subq, "subq:subq-savant-1.4", Minimal), "low");

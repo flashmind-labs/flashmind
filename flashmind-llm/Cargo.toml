@@ -34,7 +34,7 @@ request-compression = ["dep:flate2"]
 flashmind-types = { workspace = true }
 
 # Async runtime
-tokio = { workspace = true, features = ["sync", "time", "io-util", "fs", "macros", "rt"] }
+tokio = { workspace = true, features = ["sync", "time", "io-util", "fs", "macros", "net", "process", "rt"] }
 tokio-util = { workspace = true, features = ["io"] }
 async-stream = { workspace = true }
 async-trait = { workspace = true }

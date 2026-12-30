@@ -181,22 +181,26 @@ pub static OSS_MODEL_CAPABILITIES: &[(&str, ModelCapabilities)] = &[
     ("qwen/qwen2-vl-7b", TOOLS_IMAGE_VIDEO),
     ("qwen/qwen2-vl-72b", TOOLS_IMAGE_VIDEO),
     // ============ MiniMax Series ============
-    // MiniMax-M2.7: Latest generation, excellent coding and agentic capabilities
-    // MiniMax-M2.5: Excellent coding, agentic tool use, SWE-Bench verified
-    ("minimaxai/minimax-m2.5", TOOLS_REASONING),
-    ("minimaxai/minimax-m2.5-fp8", TOOLS_REASONING),
-    // MiniMax-M3
-    ("minimaxai/minimax-m3", TOOLS_REASONING),
-    // MiniMax-M2.7
+    ("minimaxai/minimax-m4", TOOLS_IMAGE_DOCUMENT_REASONING),
+    (
+        "minimaxai/minimax-m4-highspeed",
+        TOOLS_IMAGE_DOCUMENT_REASONING,
+    ),
+    (
+        "minimaxai/minimax-m3.1-flash",
+        TOOLS_IMAGE_DOCUMENT_REASONING,
+    ),
+    ("minimaxai/minimax-m3", TOOLS_IMAGE_DOCUMENT_REASONING),
     ("minimaxai/minimax-m2.7", TOOLS_REASONING),
-    // MiniMax-M2.1
+    ("minimaxai/minimax-m2.7-highspeed", TOOLS_REASONING),
+    ("minimaxai/minimax-m2.5", TOOLS_REASONING),
+    ("minimaxai/minimax-m2.5-highspeed", TOOLS_REASONING),
+    ("minimaxai/minimax-m2.5-fp8", TOOLS_REASONING),
     ("minimaxai/minimax-m2.1", TOOLS_REASONING),
-    // MiniMax-M2
+    ("minimaxai/minimax-m2.1-highspeed", TOOLS_REASONING),
     ("minimaxai/minimax-m2", TOOLS_REASONING),
-    // MiniMax-M1
     ("minimaxai/minimax-m1", TOOLS),
-    // MiniMax-Text series
-    ("minimaxai/minimax-text-01", TOOLS_REASONING),
+    ("minimaxai/minimax-text-01", TOOLS_IMAGE_DOCUMENT_REASONING),
     // ============ DeepSeek Series ============
     // DeepSeek V3 - 128K context, strong reasoning
     ("deepseek-ai/deepseek-v3", TOOLS_REASONING),

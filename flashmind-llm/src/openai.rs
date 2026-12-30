@@ -32,6 +32,11 @@ use crate::http::{
     tts_stream, wait_for_rate_limit,
 };
 use crate::openai_compat::boundless_credits::Credits;
+use crate::openai_compat::cerebras;
+use crate::openai_compat::kimi_code::{
+    fallback_capabilities as kimi_code_fallback_capabilities,
+    model_defaults as kimi_code_model_defaults,
+};
 use crate::openai_compat::models::{CatalogModel, ModelsResponse, subq_model_defaults};
 use crate::openai_compat::{OpenAiCompatProfile, endpoint_url};
 use crate::oss_capabilities;
@@ -291,10 +296,27 @@ impl LlmProvider for OpenAiProvider {
         {
             return Some(length);
         }
-        (profile == OpenAiCompatProfile::Subq)
-            .then(|| subq_model_defaults(model.capability_name()))
-            .flatten()
-            .map(|defaults| defaults.context_length)
+        if profile == OpenAiCompatProfile::MiniMax {
+            return crate::openai_compat::minimax::model_defaults(model.capability_name())
+                .map(|defaults| defaults.context_length);
+        }
+        if matches!(
+            profile,
+            OpenAiCompatProfile::Alibaba | OpenAiCompatProfile::AlibabaCoding
+        ) && let Some(defaults) = crate::alibaba::model_defaults(model.capability_name())
+        {
+            return Some(defaults.context_length);
+        }
+        match profile {
+            OpenAiCompatProfile::Subq => {
+                subq_model_defaults(model.capability_name()).map(|defaults| defaults.context_length)
+            }
+            OpenAiCompatProfile::KimiCode => kimi_code_model_defaults(model.capability_name())
+                .map(|defaults| defaults.context_length),
+            OpenAiCompatProfile::Cerebras => cerebras::model_defaults(model.capability_name())
+                .map(|defaults| defaults.context_length),
+            _ => None,
+        }
     }
 
     async fn capabilities(&self, model: &flashmind_types::Model) -> ModelCapabilities {
@@ -317,6 +339,31 @@ impl LlmProvider for OpenAiProvider {
             && let Some(defaults) = subq_model_defaults(lookup_name)
         {
             return defaults.capabilities;
+        }
+        if profile == OpenAiCompatProfile::MiniMax
+            && let Some(defaults) = crate::openai_compat::minimax::model_defaults(lookup_name)
+        {
+            return defaults.capabilities;
+        }
+        if profile == OpenAiCompatProfile::Cerebras
+            && let Some(defaults) = cerebras::model_defaults(lookup_name)
+        {
+            return defaults.capabilities;
+        }
+        if matches!(
+            profile,
+            OpenAiCompatProfile::Alibaba | OpenAiCompatProfile::AlibabaCoding
+        ) && let Some(defaults) = crate::alibaba::model_defaults(lookup_name)
+        {
+            return defaults.capabilities;
+        }
+        if profile == OpenAiCompatProfile::KimiCode {
+            if let Some(defaults) = kimi_code_model_defaults(lookup_name) {
+                return defaults.capabilities;
+            }
+            return kimi_code_fallback_capabilities(
+                oss_capabilities::get_oss_capabilities_or_default(lookup_name),
+            );
         }
 
         // Most custom models on OpenAI-compatible endpoints (vLLM, etc.) are text-only,
@@ -495,6 +542,9 @@ impl LlmProvider for OpenAiProvider {
     }
 
     async fn list_voices(&self, _model: &str) -> Option<Vec<flashmind_types::Voice>> {
+        if self.profile_for(&self.base_url) == OpenAiCompatProfile::AlibabaCoding {
+            return None;
+        }
         let url = self.url("/v1/audio/voices");
 
         if let Some(voices) = fetch_voices(self.authed_request(reqwest::Method::GET, url)).await {
@@ -517,6 +567,11 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn text_to_speech(&self, request: flashmind_types::TtsRequest) -> CompletionStream {
+        if self.profile_for(&self.base_url) == OpenAiCompatProfile::AlibabaCoding {
+            return error_stream(anyhow::anyhow!(
+                crate::alibaba::CODING_PLAN_INTERACTIVE_ONLY
+            ));
+        }
         let url = self.url("/v1/audio/speech");
         let extra = self.extra_args.clone();
         tts_stream(
@@ -527,6 +582,11 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn transcribe(&self, request: flashmind_types::SttRequest) -> CompletionStream {
+        if self.profile_for(&self.base_url) == OpenAiCompatProfile::AlibabaCoding {
+            return error_stream(anyhow::anyhow!(
+                crate::alibaba::CODING_PLAN_INTERACTIVE_ONLY
+            ));
+        }
         let url = self.url("/v1/audio/transcriptions");
         stt_stream(self.authed_request(reqwest::Method::POST, url), request)
     }
@@ -536,10 +596,34 @@ impl LlmProvider for OpenAiProvider {
         let edit_boxes = std::mem::take(&mut request.edit_boxes);
         let base_image = request.images.first().cloned();
         let output_format = request.output_format;
-        let inner = if profile == OpenAiCompatProfile::OpenAi {
+        let inner = if profile == OpenAiCompatProfile::AlibabaCoding {
+            return error_stream(anyhow::anyhow!(
+                crate::alibaba::CODING_PLAN_INTERACTIVE_ONLY
+            ));
+        }
+        else if profile == OpenAiCompatProfile::Alibaba {
+            let url = crate::alibaba::dashscope_api_url(
+                &self.base_url,
+                "services/aigc/multimodal-generation/generation",
+            );
+            crate::alibaba::image::edit(
+                self.authed_request(reqwest::Method::POST, url),
+                request,
+                self.extra_args.clone(),
+            )
+        } else if profile == OpenAiCompatProfile::OpenAi {
             crate::openai_compat::openai_edit::edit(
                 self.authed_request(reqwest::Method::POST, self.url("v1/images/edits")),
                 request,
+                self.extra_args.clone(),
+            )
+        } else if profile == OpenAiCompatProfile::MiniMax {
+            crate::openai_compat::minimax::edit_image(
+                self.client.clone(),
+                self.base_url.clone(),
+                self.api_key.clone(),
+                request,
+                self.rate_limiter.clone(),
                 self.extra_args.clone(),
             )
         } else if profile != OpenAiCompatProfile::Venice {
@@ -570,10 +654,36 @@ impl LlmProvider for OpenAiProvider {
     fn generate_image(&self, request: flashmind_types::ImageGenRequest) -> CompletionStream {
         let profile = self.profile_for(&self.base_url);
         let extra = self.extra_args.clone();
+        if profile == OpenAiCompatProfile::AlibabaCoding {
+            return error_stream(anyhow::anyhow!(
+                crate::alibaba::CODING_PLAN_INTERACTIVE_ONLY
+            ));
+        }
+        if profile == OpenAiCompatProfile::Alibaba {
+            let url = crate::alibaba::dashscope_api_url(
+                &self.base_url,
+                "services/aigc/multimodal-generation/generation",
+            );
+            return crate::alibaba::image::generate(
+                self.authed_request(reqwest::Method::POST, url),
+                request,
+                extra,
+            );
+        }
         if profile == OpenAiCompatProfile::Zai {
             return crate::openai_compat::zai_images::generate(
                 self.authed_request(reqwest::Method::POST, self.url("v1/images/generations")),
                 request,
+                extra,
+            );
+        }
+        if profile == OpenAiCompatProfile::MiniMax {
+            return crate::openai_compat::minimax::generate_image(
+                self.client.clone(),
+                self.base_url.clone(),
+                self.api_key.clone(),
+                request,
+                self.rate_limiter.clone(),
                 extra,
             );
         }
@@ -708,6 +818,19 @@ impl LlmProvider for OpenAiProvider {
     fn generate_video(&self, request: flashmind_types::VideoGenRequest) -> CompletionStream {
         let profile = self.profile_for(&self.base_url);
         let extra = self.extra_args.clone();
+        if profile == OpenAiCompatProfile::AlibabaCoding {
+            return error_stream(anyhow::anyhow!(
+                crate::alibaba::CODING_PLAN_INTERACTIVE_ONLY
+            ));
+        }
+        if profile == OpenAiCompatProfile::Alibaba {
+            return crate::alibaba::video::generate(
+                self.base_url.clone(),
+                self.api_key.clone(),
+                request,
+                extra,
+            );
+        }
         if profile == OpenAiCompatProfile::Together {
             let mut base = self.base_url.clone();
             let path = base
@@ -731,6 +854,16 @@ impl LlmProvider for OpenAiProvider {
                 extra,
             );
         }
+        if profile == OpenAiCompatProfile::MiniMax {
+            return crate::openai_compat::minimax::generate_video(
+                self.client.clone(),
+                self.base_url.clone(),
+                self.api_key.clone(),
+                request,
+                extra,
+                crate::openai_compat::minimax::POLL_INTERVAL,
+            );
+        }
         error_stream(anyhow::anyhow!(
             "Video generation is not supported for this provider"
         ))
@@ -739,6 +872,16 @@ impl LlmProvider for OpenAiProvider {
     async fn list_models(&self) -> Option<Vec<ModelInfo>> {
         let mut models = self.fetch_models(self.url("v1/models")).await?;
         let profile = self.profile_for(&self.base_url);
+        if profile == OpenAiCompatProfile::MiniMax {
+            crate::openai_compat::minimax::merge_media_models(&mut models);
+        }
+        if profile == OpenAiCompatProfile::Alibaba {
+            for media in crate::alibaba::media_catalog_models() {
+                if !models.iter().any(|existing| existing.id == media.id) {
+                    models.push(media);
+                }
+            }
+        }
         if profile == OpenAiCompatProfile::Venice {
             for (kind, category) in [
                 ("image", flashmind_types::ModelCategory::ImageGeneration),

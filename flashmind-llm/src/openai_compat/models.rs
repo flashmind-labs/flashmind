@@ -9,6 +9,9 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use super::OpenAiCompatProfile;
+use super::kimi_code::{
+    fallback_capabilities as kimi_code_fallback, model_defaults as kimi_code_defaults,
+};
 use crate::oss_capabilities;
 
 #[derive(Clone)]
@@ -43,6 +46,9 @@ pub(crate) struct ModelEntry {
     max_completion_tokens: Option<u32>,
     display_name: Option<String>,
     name: Option<String>,
+    supports_reasoning: Option<bool>,
+    supports_image_in: Option<bool>,
+    supports_video_in: Option<bool>,
     #[serde(default)]
     pricing: Prices,
     model_spec: Option<VeniceSpec>,
@@ -69,13 +75,47 @@ impl ModelEntry {
         let subq = (profile == OpenAiCompatProfile::Subq)
             .then(|| subq_model_defaults(&self.id))
             .flatten();
+        let minimax = (profile == OpenAiCompatProfile::MiniMax)
+            .then(|| super::minimax::model_defaults(&self.id))
+            .flatten();
+        let kimi_code = (profile == OpenAiCompatProfile::KimiCode)
+            .then(|| kimi_code_defaults(&self.id))
+            .flatten();
+        let alibaba = matches!(
+            profile,
+            OpenAiCompatProfile::Alibaba | OpenAiCompatProfile::AlibabaCoding
+        )
+        .then(|| crate::alibaba::model_defaults(&self.id))
+        .flatten();
         let context_length = self
             .context_length()
-            .or_else(|| subq.as_ref().map(|defaults| defaults.context_length));
+            .or_else(|| subq.as_ref().map(|defaults| defaults.context_length))
+            .or_else(|| minimax.as_ref().map(|defaults| defaults.context_length))
+            .or_else(|| kimi_code.as_ref().map(|defaults| defaults.context_length))
+            .or_else(|| alibaba.as_ref().map(|defaults| defaults.context_length));
         let mut capabilities = subq
             .as_ref()
             .map(|defaults| defaults.capabilities)
-            .unwrap_or_else(|| oss_capabilities::get_oss_capabilities_or_default(&self.id));
+            .or_else(|| minimax.as_ref().map(|defaults| defaults.capabilities))
+            .or_else(|| alibaba.as_ref().map(|defaults| defaults.capabilities))
+            .or_else(|| kimi_code.as_ref().map(|defaults| defaults.capabilities))
+            .unwrap_or_else(|| {
+                let base = oss_capabilities::get_oss_capabilities_or_default(&self.id);
+                if profile == OpenAiCompatProfile::KimiCode {
+                    kimi_code_fallback(base)
+                } else {
+                    base
+                }
+            });
+        if let Some(reasoning) = self.supports_reasoning {
+            capabilities.reasoning = reasoning;
+        }
+        if let Some(images) = self.supports_image_in {
+            capabilities.images = images;
+        }
+        if let Some(video) = self.supports_video_in {
+            capabilities.video = video;
+        }
         let pricing = match profile {
             OpenAiCompatProfile::Venice => {
                 if let Some(spec) = &self.model_spec {
@@ -103,10 +143,14 @@ impl ModelEntry {
             capabilities.reasoning = true;
             capabilities.tool_calling = true;
         }
+        if profile == OpenAiCompatProfile::Nvidia {
+            super::nvidia::apply_model_capabilities(&self.id, &mut capabilities);
+        }
         let categories = subq
             .and_then(|defaults| defaults.categories)
             .unwrap_or_else(|| capabilities.categories());
-        ModelInfo {
+        let has_explicit_caps = self.model_spec.is_some();
+        let mut info = ModelInfo {
             image: self
                 .model_spec
                 .as_ref()
@@ -131,7 +175,11 @@ impl ModelEntry {
             categories,
             capabilities,
             pricing,
+        };
+        if profile == OpenAiCompatProfile::Cerebras {
+            super::cerebras::apply_catalog_defaults(&mut info, has_explicit_caps);
         }
+        info
     }
 }
 

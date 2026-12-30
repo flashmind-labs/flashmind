@@ -130,12 +130,22 @@ fn protected_paths(config: &Config) -> ProtectedPaths {
         .and_then(|openai| openai.chat_auth.as_ref())
         .and_then(|auth| auth.file.as_ref())
         .map(|file| dir.join(file));
+    let xai_sign_in = config
+        .providers
+        .get("xai")
+        .and_then(|xai| xai.chat_auth.as_ref())
+        .and_then(|auth| auth.file.as_ref())
+        .map(|file| dir.join(file));
     let mcp_sign_ins = data_dir().ok().map(|dir| dir.join("mcp"));
     ProtectedPaths::new(&dir).with_private(
         sign_in
             .into_iter()
+            .chain(xai_sign_in)
             .chain(mcp_sign_ins)
-            .chain([dir.join("chatgpt.json")]),
+            .chain([
+                dir.join("chatgpt.json"),
+                dir.join(crate::xai_login::XAI_CREDENTIAL_FILE),
+            ]),
     )
 }
 
@@ -177,7 +187,15 @@ async fn build_coding_tools(
         .js()
         // No Brave key: Firecrawl covers search as well as scraping, and one
         // provider with a key is worth more than two with a half-configured one.
-        .search(None, config.firecrawl_key().map(str::to_owned));
+        .search(None, config.firecrawl_key().map(str::to_owned))
+        .xai_search(
+            (config.has_xai_subscription()
+                || config
+                    .api_key_for(&flashmind_types::Provider::Custom("xai".into()))
+                    .is_some())
+            .then(|| crate::provider::xai_provider(config).ok().map(Arc::new))
+            .flatten(),
+        );
 
     let (mut registry, sync) = builder.models().build_with_sync().await;
     match crate::agents::AgentStore::open() {
@@ -552,12 +570,14 @@ mod tests {
     #[tokio::test]
     async fn configured_keys_are_kept_from_the_model() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let config: Config = toml::from_str(
+        let config: Config = crate::config::parse_config(
             r#"
             openrouter_api_key = "example-openrouter-key"
             firecrawl_api_key = "example-firecrawl-key"
             [providers.venice]
             api_key = "example-venice-key"
+            [providers.xai]
+            api_key = "example-xai-key"
             [[mcp_servers]]
             name = "docs"
             command = "docs-server"
@@ -584,17 +604,20 @@ mod tests {
 
         let shown = run(
             "exec",
-            json!({"command": "echo example-openrouter-key example-venice-key example-docs-token /srv/example-docs"}),
+            json!({"command": "echo example-openrouter-key example-venice-key example-xai-key example-docs-token /srv/example-docs"}),
         )
         .await;
         assert_eq!(
             shown.output().trim(),
-            "[exit code: 0]\n[REDACTED] [REDACTED] [REDACTED] /srv/example-docs"
+            "[exit code: 0]\n[REDACTED] [REDACTED] [REDACTED] [REDACTED] /srv/example-docs"
         );
+        assert!(registry.get("xai_web_search").is_some());
+        assert!(registry.get("xai_x_search").is_some());
 
         let private = [
             config_dir().unwrap().join("config.toml"),
             config_dir().unwrap().join("chatgpt.json"),
+            config_dir().unwrap().join("xai.json"),
             data_dir().unwrap().join("mcp/server.json"),
         ];
         for path in private {

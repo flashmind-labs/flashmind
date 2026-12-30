@@ -93,6 +93,16 @@ async fn fetch_mistral_catalog() -> Result<HashMap<String, MistralEntry>> {
 }
 
 fn model_id(model: &Model) -> Option<String> {
+    let name = model.capability_name();
+    if name.contains('/') || name.contains(':') {
+        return None;
+    }
+    if matches!(
+        &model.provider,
+        Provider::Custom(provider) if provider == "minimax" || provider == "minimax-token-plan"
+    ) {
+        return Some(format!("minimax/{}", name.to_ascii_lowercase()));
+    }
     let author = match &model.provider {
         Provider::OpenAi => "openai",
         Provider::Anthropic => "anthropic",
@@ -100,12 +110,10 @@ fn model_id(model: &Model) -> Option<String> {
         Provider::Custom(name) if name == "google" => "google",
         Provider::Custom(name) if name == "moonshot" => "moonshotai",
         Provider::Custom(name) if name == "zai" => "z-ai",
+        Provider::Custom(name) if name == "xai" => "x-ai",
+        Provider::Custom(name) if name == "alibaba" => "qwen",
         _ => return None,
     };
-    let name = model.capability_name();
-    if name.contains('/') || name.contains(':') {
-        return None;
-    }
     Some(format!("{author}/{name}"))
 }
 
@@ -229,6 +237,23 @@ mod tests {
             model_id(&"openai:example-model".parse().unwrap()).as_deref(),
             Some("openai/example-model")
         );
+        assert_eq!(
+            model_id(&"xai:grok-4.7".parse().unwrap()).as_deref(),
+            Some("x-ai/grok-4.7")
+        );
+        assert_eq!(
+            model_id(&"minimax:MiniMax-M4".parse().unwrap()).as_deref(),
+            Some("minimax/minimax-m4")
+        );
+        assert_eq!(
+            model_id(&"minimax-token-plan:MiniMax-M2.7".parse().unwrap()).as_deref(),
+            Some("minimax/minimax-m2.7")
+        );
+        assert_eq!(
+            model_id(&"alibaba:qwen3.5-plus".parse().unwrap()).as_deref(),
+            Some("qwen/qwen3.5-plus")
+        );
+        assert!(model_id(&"alibaba-coding:qwen3-coder-plus".parse().unwrap()).is_none());
         assert!(model_id(&"ollama:example-model".parse().unwrap()).is_none());
         assert!(model_id(&"openai:other/example-model".parse().unwrap()).is_none());
     }

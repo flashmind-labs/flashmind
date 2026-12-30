@@ -1112,7 +1112,11 @@ mod tests {
         assert_eq!(wizard.next_after(Step::Routing), None);
 
         let config = Config {
-            openrouter_api_key: Some("example-key".into()),
+            legacy_keys: [(
+                "openrouter_api_key".into(),
+                crate::ApiKey("example-key".into()),
+            )]
+            .into(),
             ..Config::default()
         };
         let mut wizard = Wizard::new(&config);
@@ -1283,7 +1287,7 @@ api_key = "example-venice-key"
 [openrouter]
 routing = { zdr = true, order = ["example"] }  # privacy
 "#;
-        let mut config: Config = toml::from_str(text).unwrap();
+        let mut config: Config = crate::config::parse_config(text).unwrap();
         config.endpoint_override.api_key = Some(crate::ApiKey("example-openai-key".into()));
         let output = saved(&mut Wizard::new(&config), 3, text);
         assert_eq!(
@@ -1294,7 +1298,7 @@ routing = { zdr = true, order = ["example"] }  # privacy
                 + "\n[providers.openai]\napi_key = \"example-openai-key\"\n"
         );
 
-        let config: Config = toml::from_str(text).unwrap();
+        let config: Config = crate::config::parse_config(text).unwrap();
         let mut wizard = Wizard::new(&config);
         wizard.entered_key = Some("example-openrouter-key".into());
         wizard.routing = Some(ProviderPreferences {
@@ -1330,21 +1334,21 @@ routing = { zdr = true, order = ["example"] }  # privacy
                 "# Mine.\n{provider}_api_key = \"old\"  # secret\nauto_compact_tokens = 80000\n\
                  fal_api_key = \"fal\"\n"
             );
-            let config: Config = toml::from_str(&text).unwrap();
+            let config: Config = crate::config::parse_config(&text).unwrap();
             assert_eq!(config.api_key_for(provider), Some("old"));
 
             // No new key: the file keeps its spelling, and nothing is doubled.
             let output = saved(&mut Wizard::new(&config), index, &text);
             assert_eq!(output.matches("\"old\"").count(), 1, "{output}");
             assert!(output.starts_with("# Mine.\n"), "{output}");
-            let reloaded: Config = toml::from_str(&output).unwrap();
+            let reloaded: Config = crate::config::parse_config(&output).unwrap();
             assert_eq!(reloaded.api_key_for(provider), Some("old"));
 
             let mut wizard = Wizard::new(&config);
             wizard.entered_key = Some("new".into());
             let output = saved(&mut wizard, index, &text);
             assert!(!output.contains("\"old\""), "{output}");
-            let reloaded: Config = toml::from_str(&output).unwrap();
+            let reloaded: Config = crate::config::parse_config(&output).unwrap();
             assert_eq!(reloaded.api_key_for(provider), Some("new"));
             assert_eq!(reloaded.api_key_for(&"fal".parse().unwrap()), Some("fal"));
             assert_eq!(reloaded.global_auto_compact().tokens, Some(80000));
@@ -1377,7 +1381,7 @@ routing = { zdr = true, order = ["example"] }  # privacy
     #[test]
     fn values_from_the_environment_are_not_saved() {
         let text = "anthropic_api_key = \"in-the-file\"\n";
-        let mut config: Config = toml::from_str(text).unwrap();
+        let mut config: Config = crate::config::parse_config(text).unwrap();
         config.openai_base_url = Some("https://env.example/v1".into());
         config.ollama_url = Some("http://env.example".into());
         config

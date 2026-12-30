@@ -242,7 +242,7 @@ mod tests {
         ));
         assert_eq!(request.model, "subq-snap-latest");
 
-        let config: Config = toml::from_str("subq_api_key = 'example-key'\n").unwrap();
+        let config: Config = crate::config::parse_config("subq_api_key = 'example-key'\n").unwrap();
         let (backend, request) = parse_request(INPUT, None, &config).unwrap();
         assert!(matches!(
             backend,

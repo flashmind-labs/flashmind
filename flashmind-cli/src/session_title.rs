@@ -54,6 +54,9 @@ impl TitleWriter {
                 .parse::<Model>()
                 .with_context(|| format!("invalid title model: {name}"))?,
         };
+        if cli.prompt.is_some() {
+            crate::provider::ensure_non_interactive_allowed(&model.provider, config)?;
+        }
         let provider = crate::provider::build_provider(&model.provider, config)
             .with_context(|| format!("could not set up the title model {model}"))?;
         Ok(Self::Model(Titler::new(provider, model)))

@@ -38,6 +38,7 @@ pub struct OpenAiCompatConfig {
     pub cache_routing: Option<bool>,
     pub url: Option<Url>,
     pub api_key: Option<ApiKey>,
+    pub cli_path: Option<PathBuf>,
     /// Authentication method used for OpenAI chat requests.
     pub chat_auth: Option<OpenAiChatAuth>,
 }
@@ -46,8 +47,10 @@ pub struct OpenAiCompatConfig {
 #[serde(deny_unknown_fields)]
 pub struct OpenAiChatAuth {
     pub file: Option<PathBuf>,
+    pub issuer: Option<Url>,
     pub host_id: Option<String>,
     pub client_id: Option<String>,
+    pub client_secret: Option<ApiKey>,
     pub subject: Option<String>,
     pub email: Option<String>,
     pub access_token: Option<ApiKey>,
@@ -108,6 +111,12 @@ pub struct Config {
     /// `FIRECRAWL_API_KEY`, used when the file sets no key. Never saved.
     #[serde(skip)]
     pub(crate) env_firecrawl_key: Option<ApiKey>,
+    /// `XAI_SUBSCRIPTION_TOKEN`, routed only through `cli-chat-proxy.grok.com/v1`. Never saved.
+    #[serde(skip)]
+    pub(crate) env_xai_subscription_token: Option<ApiKey>,
+    /// `COPILOT_CLI_PATH`, used when `providers.copilot.cli_path` is unset. Never saved.
+    #[serde(skip)]
+    pub(crate) env_copilot_cli_path: Option<PathBuf>,
     /// Keys in the file that are no settings, such as `openrouter.sort`.
     #[serde(skip)]
     pub(crate) unknown_keys: Vec<String>,
@@ -124,23 +133,12 @@ pub struct Config {
     /// model to verify each requirement before it finishes.
     pub final_check: Option<bool>,
 
-    pub elevenlabs_api_key: Option<ApiKey>,
-    pub meshy_api_key: Option<ApiKey>,
-    pub tripo_api_key: Option<ApiKey>,
-    pub google_api_key: Option<ApiKey>,
-    pub fal_api_key: Option<ApiKey>,
-    pub moonshot_api_key: Option<ApiKey>,
-    pub kimi_code_api_key: Option<ApiKey>,
-    pub zai_api_key: Option<ApiKey>,
-    pub boundless_api_key: Option<ApiKey>,
-    pub subq_api_key: Option<ApiKey>,
-    pub openrouter_api_key: Option<String>,
+    /// Top-level keys from older files do not create model picker entries.
+    #[serde(flatten, skip_deserializing)]
+    pub(crate) legacy_keys: BTreeMap<String, ApiKey>,
     #[serde(default)]
     pub openrouter: OpenRouterConfig,
-    pub anthropic_api_key: Option<String>,
-    pub openai_api_key: Option<String>,
     pub openai_base_url: Option<String>,
-    pub mistral_api_key: Option<String>,
     pub ollama_url: Option<String>,
 
     /// Enables the Firecrawl tools: web search, scrape, crawl and map. Absent
@@ -224,43 +222,32 @@ impl Config {
         {
             return Some(&key.0);
         }
-        if let Some(key) = self.env_keys.get(&provider.to_string()) {
-            return Some(&key.0);
-        }
-        if let Some(key) = self
-            .compatible_provider(&provider.to_string())
-            .and_then(|endpoint| endpoint.api_key.as_ref())
-        {
-            return Some(&key.0);
-        }
-        match provider {
-            Provider::Custom(name) => match name.as_str() {
-                "meshy" => &self.meshy_api_key,
-                "tripo" => &self.tripo_api_key,
-                "elevenlabs" => &self.elevenlabs_api_key,
-                "google" => &self.google_api_key,
-                "fal" => &self.fal_api_key,
-                "moonshot" => &self.moonshot_api_key,
-                "kimi-code" => &self.kimi_code_api_key,
-                "zai" => &self.zai_api_key,
-                "boundless" => &self.boundless_api_key,
-                "subq" => &self.subq_api_key,
-                _ => return None,
-            }
-            .as_ref()
-            .map(|key| key.0.as_str()),
-            Provider::OpenRouter => self.openrouter_api_key.as_deref(),
-            Provider::Anthropic => self.anthropic_api_key.as_deref(),
-            Provider::OpenAi => self.openai_api_key.as_deref(),
-            Provider::Mistral => self.mistral_api_key.as_deref(),
-            _ => None,
-        }
+        let name = provider.to_string();
+        self.env_keys
+            .get(&name)
+            .or_else(|| self.compatible_provider(&name)?.api_key.as_ref())
+            .or_else(|| {
+                if name.contains('_') {
+                    return None;
+                }
+                self.legacy_keys
+                    .get(&format!("{}_api_key", name.replace('-', "_")))
+            })
+            .map(|key| key.0.as_str())
     }
 
     pub fn firecrawl_key(&self) -> Option<&str> {
         self.firecrawl_api_key
             .as_deref()
             .or(self.env_firecrawl_key.as_ref().map(|key| key.0.as_str()))
+    }
+
+    pub fn has_xai_subscription(&self) -> bool {
+        self.env_xai_subscription_token.is_some()
+            || self
+                .providers
+                .get("xai")
+                .is_some_and(|provider| provider.chat_auth.is_some())
     }
 
     /// Environment variables to keep from the shell commands the model runs.
@@ -272,6 +259,12 @@ impl Config {
         EnvironmentApiKey::VARIANTS
             .iter()
             .flat_map(|key| std::iter::once(key.env_var()).chain(key.env_aliases().iter().copied()))
+            .chain([
+                "XAI_SUBSCRIPTION_TOKEN",
+                "XAI_OAUTH_CLIENT_ID",
+                "XAI_OAUTH_CLIENT_SECRET",
+            ])
+            .chain(std::iter::once("COPILOT_GITHUB_TOKEN"))
             .collect()
     }
 
@@ -281,6 +274,7 @@ impl Config {
             .env_keys
             .values()
             .chain(&self.env_firecrawl_key)
+            .chain(&self.env_xai_subscription_token)
             .chain(&self.endpoint_override.api_key)
             .map(|key| key.0.clone())
             .collect();
@@ -472,19 +466,35 @@ pub fn load_config() -> Result<Config> {
 fn parse_config_bytes(bytes: &[u8], path: &Path) -> Result<Config> {
     let text = std::str::from_utf8(bytes)
         .with_context(|| format!("invalid UTF-8 in config: {}", path.display()))?;
-    let mut unknown_keys = Vec::new();
-    let mut config: Config = toml::Deserializer::parse(text)
-        .and_then(|file| {
-            serde_ignored::deserialize(file, |key| {
-                // An optional table adds a `?` of its own to the path.
-                unknown_keys.push(key.to_string().replace(".?", ""));
-            })
-        })
-        .with_context(|| format!("invalid config: {}", path.display()))?;
-    config.unknown_keys = unknown_keys;
+    let config =
+        parse_config(text).with_context(|| format!("invalid config: {}", path.display()))?;
     if let Some(notice) = config.unknown_keys_notice() {
         tracing::warn!("{notice}");
     }
+    Ok(config)
+}
+
+pub(crate) fn parse_config(text: &str) -> Result<Config> {
+    let mut table = toml::Table::new();
+    let mut legacy_keys = BTreeMap::new();
+    for (field, value) in toml::from_str::<toml::Table>(text)? {
+        let legacy = field.strip_suffix("_api_key").is_some_and(|name| {
+            name == "google"
+                || (name != "firecrawl"
+                    && name.replace('_', "-").parse::<EnvironmentApiKey>().is_ok())
+        });
+        if legacy {
+            legacy_keys.insert(field, value.try_into()?);
+        } else {
+            table.insert(field, value);
+        }
+    }
+    let mut unknown_keys = Vec::new();
+    let mut config: Config = serde_ignored::deserialize(table, |key| {
+        unknown_keys.push(key.to_string().replace(".?", ""));
+    })?;
+    config.legacy_keys = legacy_keys;
+    config.unknown_keys = unknown_keys;
     Ok(config)
 }
 
@@ -505,6 +515,15 @@ fn apply_env(
     config.env_firecrawl_key = read_key(EnvironmentApiKey::Firecrawl)
         .filter(|key| !key.is_empty())
         .map(ApiKey);
+    config.env_xai_subscription_token = read_var("XAI_SUBSCRIPTION_TOKEN")
+        .filter(|token| !token.trim().is_empty())
+        .map(ApiKey);
+    if let Some(token) = read_var("COPILOT_GITHUB_TOKEN").filter(|value| !value.is_empty()) {
+        config.env_keys.insert("copilot".to_owned(), ApiKey(token));
+    }
+    config.env_copilot_cli_path = read_var("COPILOT_CLI_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
 
     macro_rules! env_override {
         ($field:ident, env $var:literal) => {
@@ -708,6 +727,14 @@ mod tests {
             "GEMINI_API_KEY",
             "GOOGLE_API_KEY",
             "FAL_KEY",
+            "XAI_API_KEY",
+            "XAI_SUBSCRIPTION_TOKEN",
+            "XAI_OAUTH_CLIENT_ID",
+            "XAI_OAUTH_CLIENT_SECRET",
+            "RUNWAYML_API_SECRET",
+            "RUNWAY_API_KEY",
+            "COPILOT_GITHUB_TOKEN",
+            "BFL_API_KEY",
         ] {
             assert!(hidden.contains(&name), "{name}");
         }
@@ -720,19 +747,48 @@ mod tests {
         let config = apply_env(
             Config::default(),
             |kind| Some(format!("example-{kind}-key")),
-            |_| None,
+            |var| match var {
+                "XAI_SUBSCRIPTION_TOKEN" => Some("example-xai-sub-token".into()),
+                "COPILOT_GITHUB_TOKEN" => Some("gho_example_copilot_key".into()),
+                "COPILOT_CLI_PATH" => Some("/srv/project/bin/copilot".into()),
+                _ => None,
+            },
         );
         let saved = toml::to_string(&config).unwrap();
         assert!(!saved.contains("example-"), "{saved}");
+        assert!(!saved.contains("copilot"), "{saved}");
         assert_eq!(
             config.api_key_for(&"moonshot".parse().unwrap()),
             Some("example-moonshot-key")
         );
+        assert_eq!(
+            config.api_key_for(&"copilot".parse().unwrap()),
+            Some("gho_example_copilot_key")
+        );
+        assert_eq!(
+            config.env_copilot_cli_path.as_deref(),
+            Some(Path::new("/srv/project/bin/copilot"))
+        );
+        assert_eq!(
+            config.api_key_for(&"xai".parse().unwrap()),
+            Some("example-xai-key")
+        );
+        assert!(config.has_xai_subscription());
         assert_eq!(config.firecrawl_key(), Some("example-firecrawl-key"));
         assert!(
             config
                 .secrets()
                 .contains(&"example-firecrawl-key".to_owned())
+        );
+        assert!(
+            config
+                .secrets()
+                .contains(&"example-xai-sub-token".to_owned())
+        );
+        assert!(
+            config
+                .secrets()
+                .contains(&"gho_example_copilot_key".to_owned())
         );
     }
 
@@ -788,7 +844,7 @@ mod tests {
 
     #[test]
     fn environment_keys_outrank_config() {
-        let mut config: Config = toml::from_str(
+        let mut config: Config = crate::config::parse_config(
             r#"
             openrouter_api_key = "legacy-key"
             google_api_key = "configured-google"
@@ -822,8 +878,11 @@ mod tests {
     #[test]
     fn three_d_provider_keys_are_resolved() {
         let config = Config {
-            meshy_api_key: Some(ApiKey("example-meshy-key".into())),
-            tripo_api_key: Some(ApiKey("example-tripo-key".into())),
+            legacy_keys: [
+                ("meshy_api_key".into(), ApiKey("example-meshy-key".into())),
+                ("tripo_api_key".into(), ApiKey("example-tripo-key".into())),
+            ]
+            .into(),
             ..Default::default()
         };
         assert_eq!(
@@ -838,7 +897,7 @@ mod tests {
 
     #[test]
     fn provider_sections_and_autocompact_override_legacy_settings() {
-        let config: Config = toml::from_str(
+        let config: Config = crate::config::parse_config(
             r#"
             openrouter_api_key = "legacy-key"
             auto_compact = false
@@ -1057,11 +1116,15 @@ mod tests {
             tripo_api_key = "old-tripo"
             google_api_key = "old-google"
             fal_api_key = "old-fal"
+            bfl_api_key = "old-bfl"
             moonshot_api_key = "old-moonshot"
             kimi_code_api_key = "old-kimi-code"
             zai_api_key = "old-zai"
             boundless_api_key = "old-boundless"
             subq_api_key = "old-subq"
+            cerebras_api_key = "old-cerebras"
+            alibaba_api_key = "old-alibaba"
+            alibaba_coding_api_key = "old-alibaba-coding"
             auto_compact = false
             auto_compact_tokens = 80000
             [openrouter.openai_compat.example]
@@ -1086,10 +1149,14 @@ mod tests {
             "tripo",
             "google",
             "fal",
+            "bfl",
             "moonshot",
             "kimi-code",
             "boundless",
             "subq",
+            "cerebras",
+            "alibaba",
+            "alibaba-coding",
             "example",
         ] {
             assert_eq!(key(&config, name), Some(format!("old-{name}")), "{name}");
@@ -1121,6 +1188,12 @@ mod tests {
         assert_eq!(key(&config, "openai").as_deref(), Some("old-openai"));
         assert_eq!(key(&config, "mistral").as_deref(), Some("new-mistral"));
         assert_eq!(key(&config, "example"), None);
+        assert_eq!(key(&config, "kimi_code"), None);
+        let reloaded = load(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            key(&reloaded, "kimi-code").as_deref(),
+            Some("old-kimi-code")
+        );
         assert_eq!(config.global_auto_compact(), AutoCompactSettings::default());
     }
 
@@ -1226,5 +1299,34 @@ enable = false
         assert!(c4.openrouter.model_quantizations["vendor/a"].is_empty());
         assert!(!c4.global_auto_compact().enabled);
         assert_eq!(c4.endpoint_override.extra_args["trace_tag"], 1);
+    }
+
+    #[test]
+    fn kling_key_resolves_from_env_section_and_legacy_field() {
+        let hidden = Config::default().hidden_shell_vars();
+        assert!(hidden.contains(&"KLING_API_KEY"));
+        assert!(hidden.contains(&"KLINGAI_API_KEY"));
+
+        let kling: Provider = "kling".parse().unwrap();
+        let legacy =
+            parse_config_bytes(b"kling_api_key = 'legacy-kling'\n", Path::new("c.toml")).unwrap();
+        assert!(legacy.unknown_keys.is_empty());
+        assert_eq!(legacy.api_key_for(&kling), Some("legacy-kling"));
+        assert!(legacy.secrets().contains(&"legacy-kling".to_owned()));
+
+        let section = parse_config_bytes(
+            b"kling_api_key = 'legacy-kling'\n[providers.kling]\napi_key = 'section-kling'\n",
+            Path::new("c.toml"),
+        )
+        .unwrap();
+        assert!(section.unknown_keys.is_empty());
+        assert_eq!(section.api_key_for(&kling), Some("section-kling"));
+
+        let with_env = apply_env(
+            section,
+            |kind| (kind == EnvironmentApiKey::Kling).then(|| "env-kling".into()),
+            |_| None,
+        );
+        assert_eq!(with_env.api_key_for(&kling), Some("env-kling"));
     }
 }

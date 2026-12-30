@@ -15,17 +15,24 @@ use tokio::io::AsyncWriteExt;
 
 /// OpenAI-compatible providers that need only a key, as (label, name) in the
 /// order of the model picker.
-pub(crate) const COMPATIBLE_PROVIDERS: [(&str, &str); 10] = [
+pub(crate) const COMPATIBLE_PROVIDERS: [(&str, &str); 17] = [
     ("Moonshot", "moonshot"),
     ("Kimi Code", "kimi-code"),
     ("Z.ai", "zai"),
+    ("MiniMax", "minimax"),
+    ("MiniMax Token Plan", "minimax-token-plan"),
+    ("Alibaba", "alibaba"),
+    ("Alibaba Coding", "alibaba-coding"),
     ("Boundless", "boundless"),
     ("SubQ", "subq"),
     ("Venice", "venice"),
     ("Groq", "groq"),
+    ("Cerebras", "cerebras"),
     ("Together", "together"),
     ("Fireworks", "fireworks"),
     ("DeepSeek", "deepseek"),
+    ("xAI", "xai"),
+    ("NVIDIA", "nvidia"),
 ];
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -297,7 +304,7 @@ mod tests {
         assert!(
             script.contains(
                 "'ollama openrouter anthropic openai mistral elevenlabs moonshot kimi-code zai \
-                 boundless subq venice groq together fireworks deepseek'"
+                 minimax minimax-token-plan alibaba alibaba-coding boundless subq venice groq cerebras together fireworks deepseek xai nvidia'"
             ),
             "{script}"
         );
@@ -306,9 +313,10 @@ mod tests {
             .unwrap()
             .map(|value| value.get_name().to_owned())
             .collect();
-        assert_eq!(values.len(), 16);
+        assert_eq!(values.len(), 23);
         assert_eq!(values[6], "moonshot");
-        assert_eq!(values[15], "deepseek");
+        assert_eq!(values[20], "deepseek");
+        assert_eq!(values[21], "xai");
     }
 
     #[test]

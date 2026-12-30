@@ -92,6 +92,8 @@ pub mod brave;
 #[cfg(feature = "http")]
 pub mod firecrawl;
 pub mod search_read;
+#[cfg(feature = "http")]
+pub mod xai;
 
 // Audio tools
 pub mod audio;

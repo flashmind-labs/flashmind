@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use flashmind_llm::OpenAiProvider;
 use flashmind_llm::elevenlabs::ElevenLabsProvider;
 use flashmind_llm::image_edit::{ImageEditBackend, ImageEditProvider};
+use flashmind_llm::{BflProvider, OpenAiProvider};
 use flashmind_types::model::AliasedModel;
 use flashmind_types::{ApiKey, LlmProvider, Provider};
 
@@ -36,13 +36,20 @@ pub(super) fn register(
         ApiKey::OpenAi,
         ApiKey::Mistral,
         ApiKey::Zai,
+        ApiKey::MiniMax,
+        ApiKey::MiniMaxTokenPlan,
+        ApiKey::Alibaba,
         ApiKey::Venice,
         ApiKey::Gemini,
         ApiKey::Fal,
+        ApiKey::Runway,
+        ApiKey::Kling,
+        ApiKey::Bfl,
         ApiKey::ElevenLabs,
         ApiKey::Meshy,
         ApiKey::Tripo,
         ApiKey::Subq,
+        ApiKey::Xai,
     ]
     .into_iter()
     .filter_map(|kind| {
@@ -57,10 +64,20 @@ pub(super) fn register(
         (ApiKey::OpenAi, Provider::OpenAi),
         (ApiKey::Mistral, Provider::Mistral),
         (ApiKey::Zai, Provider::Custom("zai".into())),
+        (ApiKey::MiniMax, Provider::Custom("minimax".into())),
+        (
+            ApiKey::MiniMaxTokenPlan,
+            Provider::Custom("minimax-token-plan".into()),
+        ),
+        (ApiKey::Alibaba, Provider::Custom("alibaba".into())),
         (ApiKey::Venice, Provider::Custom("venice".into())),
         (ApiKey::Gemini, Provider::Custom("google".into())),
         (ApiKey::Fal, Provider::Custom("fal".into())),
+        (ApiKey::Runway, Provider::Custom("runway".into())),
+        (ApiKey::Kling, Provider::Custom("kling".into())),
+        (ApiKey::Bfl, Provider::Custom("bfl".into())),
         (ApiKey::ElevenLabs, Provider::Custom("elevenlabs".into())),
+        (ApiKey::Xai, Provider::Custom("xai".into())),
     ] {
         let Some(key) = keys.get(&kind) else { continue };
         let created: anyhow::Result<Arc<dyn LlmProvider>> = match kind {
@@ -80,11 +97,35 @@ pub(super) fn register(
                 .api_key(key.clone())
                 .build()
                 .map(|p| Arc::new(p) as Arc<dyn LlmProvider>),
+            ApiKey::MiniMax | ApiKey::MiniMaxTokenPlan => {
+                OpenAiProvider::builder("https://api.minimax.io/v1")
+                    .profile(flashmind_llm::OpenAiCompatProfile::MiniMax)
+                    .provider(provider.clone())
+                    .api_key(key.clone())
+                    .build()
+                    .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+            }
+            ApiKey::Alibaba => {
+                OpenAiProvider::builder(flashmind_llm::alibaba::DEFAULT_DASHSCOPE_URL)
+                    .name("alibaba")
+                    .provider(provider.clone())
+                    .profile(flashmind_llm::OpenAiCompatProfile::Alibaba)
+                    .api_key(key.clone())
+                    .build()
+                    .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+            }
             ApiKey::Venice => OpenAiProvider::builder("https://api.venice.ai/api/v1")
                 .provider(provider.clone())
                 .api_key(key.clone())
                 .build()
                 .map(|p| Arc::new(p) as Arc<dyn LlmProvider>),
+            ApiKey::Kling => {
+                flashmind_llm::KlingProvider::new(key.clone(), None, Default::default())
+                    .map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+            }
+            ApiKey::Bfl => {
+                BflProvider::new(key.clone()).map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
+            }
             ApiKey::ElevenLabs => {
                 ElevenLabsProvider::new(key.clone()).map(|p| Arc::new(p) as Arc<dyn LlmProvider>)
             }
@@ -167,14 +208,26 @@ fn register_provider_tools(
     };
     let google = || Provider::Custom("google".into());
     let fal = || Provider::Custom("fal".into());
+    let runway = || Provider::Custom("runway".into());
+    let bfl = || Provider::Custom("bfl".into());
     let venice = || Provider::Custom("venice".into());
+    let xai = || Provider::Custom("xai".into());
+    let minimax = || Provider::Custom("minimax".into());
+    let minimax_plan = || Provider::Custom("minimax-token-plan".into());
+    let alibaba = || Provider::Custom("alibaba".into());
     if let Some(default) = choose(&[
         (Provider::OpenAi, "gpt-image-2.6-flare"),
         (Provider::OpenRouter, "google/gemini-nano-banana-3"),
+        (xai(), "grok-imagine-image-2.0"),
         (Provider::Custom("zai".into()), "glm-image"),
+        (alibaba(), "qwen-image-2.0-pro"),
         (google(), "gemini-nano-banana-3"),
+        (bfl(), "flux-3.1-image"),
         (fal(), "fal-ai/flux-2"),
+        (runway(), "gen4_image"),
         (venice(), "flux-3-1-image-fast"),
+        (minimax(), "MiniMax-H3-Image"),
+        (minimax_plan(), "MiniMax-H3-Image"),
     ]) {
         builder.registry.register(Arc::new(
             GenerateImageTool::new(Some(default), output_dir.to_path_buf(), providers.clone())
@@ -184,9 +237,14 @@ fn register_provider_tools(
     if let Some(default) = choose(&[
         (Provider::OpenRouter, "google/gemini-nano-banana-3"),
         (Provider::OpenAi, "gpt-image-2.6-flare"),
+        (xai(), "grok-imagine-image-2.0"),
+        (alibaba(), "qwen-image-2.0-pro"),
         (google(), "gemini-nano-banana-3"),
+        (bfl(), "flux-3.1-image"),
         (fal(), "fal-ai/flux-2/edit"),
         (venice(), "flux-3-1-image-fast-edit"),
+        (minimax(), "MiniMax-H3-Image"),
+        (minimax_plan(), "MiniMax-H3-Image"),
     ]) {
         builder.registry.register(Arc::new(
             ImageEditTool::new(Some(default), output_dir.to_path_buf(), providers.clone())
@@ -196,9 +254,15 @@ fn register_provider_tools(
     // The cheaper models of each service, because a video costs far more than an image.
     if let Some(default) = choose(&[
         (Provider::OpenRouter, "google/veo-3.1-lite"),
+        (xai(), "grok-imagine-video-1.5-lite"),
         (google(), "gemini-omni-1.2-flash"),
         (fal(), "fal-ai/veo3.1/lite"),
+        (runway(), "gen4.5"),
+        (Provider::Custom("kling".into()), "kling-4.0-flash"),
+        (alibaba(), "wan2.6-t2v"),
         (venice(), "wan-3-0-text-to-video"),
+        (minimax(), "MiniMax-Hailuo-2.3-Fast"),
+        (minimax_plan(), "MiniMax-Hailuo-2.3-Fast"),
     ]) {
         builder.registry.register(Arc::new(GenerateVideoTool::new(
             Some(default),
@@ -275,6 +339,9 @@ mod tests {
                 ApiKey::Fal,
                 vec!["generate_image", "generate_video", "image_edit"],
             ),
+            (ApiKey::Runway, vec!["generate_image", "generate_video"]),
+            (ApiKey::Kling, vec!["generate_video"]),
+            (ApiKey::Bfl, vec!["generate_image", "image_edit"]),
             (
                 ApiKey::Venice,
                 vec!["generate_image", "generate_video", "image_edit"],
@@ -308,8 +375,25 @@ mod tests {
             (ApiKey::Anthropic, vec![]),
             (ApiKey::Moonshot, vec![]),
             (ApiKey::Zai, vec!["generate_image"]),
+            (
+                ApiKey::MiniMax,
+                vec!["generate_image", "generate_video", "image_edit"],
+            ),
+            (
+                ApiKey::MiniMaxTokenPlan,
+                vec!["generate_image", "generate_video", "image_edit"],
+            ),
             (ApiKey::KimiCode, vec![]),
+            (
+                ApiKey::Alibaba,
+                vec!["generate_image", "generate_video", "image_edit"],
+            ),
+            (ApiKey::AlibabaCoding, vec![]),
             (ApiKey::Subq, vec!["decision"]),
+            (
+                ApiKey::Xai,
+                vec!["generate_image", "generate_video", "image_edit"],
+            ),
             (ApiKey::Firecrawl, vec![]),
         ] {
             let registry = ToolBuilder::new()
@@ -446,7 +530,7 @@ mod tests {
             request: flashmind_types::VideoGenRequest,
         ) -> flashmind_types::CompletionStream {
             assert!(
-                ["veo", "omni"]
+                ["veo", "omni", "wan", "kling", "grok-imagine-video"]
                     .iter()
                     .any(|name| request.model.contains(name))
             );
@@ -494,6 +578,10 @@ mod tests {
             Provider::OpenAi,
             Provider::Custom("google".into()),
             Provider::Custom("fal".into()),
+            Provider::Custom("xai".into()),
+            Provider::Custom("kling".into()),
+            Provider::Custom("bfl".into()),
+            Provider::Custom("alibaba".into()),
         ] {
             let mut builder = ToolBuilder::new();
             let providers: ProviderRegistry =

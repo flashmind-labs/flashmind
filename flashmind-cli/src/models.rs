@@ -24,8 +24,9 @@ impl Output {
 }
 
 /// The categories whose models make more than text.
-const MEDIA_OUTPUT: [ModelCategory; 5] = [
+const MEDIA_OUTPUT: [ModelCategory; 6] = [
     ModelCategory::ImageGeneration,
+    ModelCategory::ImageEditing,
     ModelCategory::ImageToVideo,
     ModelCategory::VideoGeneration,
     ModelCategory::Tts,
@@ -153,7 +154,11 @@ fn catalogs(filter: Option<&Provider>, config: &Config) -> Result<ProviderRegist
         .providers()
         .as_ref()
         .clone();
-    for provider in providers {
+    let media = ["runway", "kling", "bfl"]
+        .into_iter()
+        .map(|name| Provider::Custom(name.into()))
+        .filter(|provider| filter.is_none() && config.api_key_for(provider).is_some());
+    for provider in providers.into_iter().chain(media) {
         if registry.contains_key(&provider) {
             continue;
         }
@@ -173,7 +178,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn cli_catalog_uses_configured_three_d_keys() {
-        let config: Config = toml::from_str(
+        let config: Config = crate::config::parse_config(
             "meshy_api_key = 'example-meshy-key'\ntripo_api_key = 'example-tripo-key'\n",
         )
         .unwrap();
@@ -194,6 +199,28 @@ mod tests {
                     .iter()
                     .all(|model| model.id.starts_with(&format!("{provider}:")))
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_catalog_lists_bfl_generation_and_editing_models() {
+        let config: Config =
+            crate::config::parse_config("bfl_api_key = 'example-bfl-key'\n").unwrap();
+        let bfl: Provider = "bfl".parse().unwrap();
+        let registry = catalogs(None, &config).unwrap();
+        for (category, expected_id) in [
+            (ModelCategory::ImageGeneration, "bfl:flux-2-pro"),
+            (ModelCategory::ImageEditing, "bfl:flux-3.1-image"),
+            (ModelCategory::ImageEditing, "bfl:flux-pro-1.0-fill"),
+        ] {
+            let models = list_models(&registry, Some(category), Some(&bfl), None)
+                .await
+                .unwrap();
+            assert!(
+                models.iter().any(|model| model.id == expected_id),
+                "missing {expected_id} in {category}"
+            );
+            assert!(models.iter().all(|model| !Output::Text.matches(model)));
         }
     }
 
@@ -270,5 +297,28 @@ mod tests {
         assert!(lines[0].contains("TAG") && lines[0].contains("IN/OUT ($/M)"));
         assert!(lines[1].contains("google-vertex/global"));
         assert!(lines[1].contains("$4 / $20"));
+    }
+
+    #[tokio::test]
+    async fn cli_catalog_lists_kling_video_models_and_hides_them_from_text_output() {
+        let kling: Provider = "kling".parse().unwrap();
+        assert!(catalogs(Some(&kling), &Config::default()).is_err());
+
+        let config: Config =
+            crate::config::parse_config("kling_api_key = 'example-kling-key'\n").unwrap();
+        for filter in [None, Some(&kling)] {
+            let registry = catalogs(filter, &config).unwrap();
+            let models = list_models(
+                &registry,
+                Some(ModelCategory::VideoGeneration),
+                Some(&kling),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(models.iter().any(|m| m.id == "kling:kling-4.0"));
+            assert!(models.iter().any(|m| m.id == "kling:kling-3.0-omni"));
+            assert!(models.iter().all(|m| !Output::Text.matches(m)));
+        }
     }
 }

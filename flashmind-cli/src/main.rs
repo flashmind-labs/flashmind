@@ -41,6 +41,7 @@ mod tools;
 #[cfg(feature = "self-update")]
 mod update;
 mod usage;
+mod xai_login;
 
 use std::convert::Infallible;
 use std::fmt::{Debug, Formatter};
@@ -241,9 +242,7 @@ impl Cli {
         if let Some(base_url) = &self.base_url {
             config.openai_base_url = Some(base_url.to_string());
         }
-        if let Some(api_key) = &self.api_key {
-            config.openai_api_key = Some(api_key.0.clone());
-        }
+
         config
     }
 }
@@ -262,7 +261,6 @@ enum Command {
         system: Option<String>,
     },
     /// Sign in to a provider
-    #[cfg(feature = "openai-login")]
     Login {
         #[command(subcommand)]
         provider: LoginProvider,
@@ -366,11 +364,13 @@ enum Command {
     },
 }
 
-#[cfg(feature = "openai-login")]
 #[derive(Subcommand)]
 enum LoginProvider {
     /// Sign in with a ChatGPT plan
+    #[cfg(feature = "openai-login")]
     Openai,
+    /// Sign in to xAI Grok with a registered OAuth client
+    Xai(xai_login::XaiLoginArgs),
 }
 
 // ---------------------------------------------------------------------------
@@ -439,7 +439,9 @@ async fn main() -> Result<()> {
         Some(Command::Decide(ref args)) => {
             let mut config = cli.apply_provider_overrides(load_config()?);
             if let Some(key) = &cli.api_key {
-                config.openrouter_api_key = Some(key.0.clone());
+                config
+                    .legacy_keys
+                    .insert("openrouter_api_key".into(), key.clone());
             }
             return decide::run(args, cli.model.as_deref(), &config).await;
         }
@@ -453,6 +455,9 @@ async fn main() -> Result<()> {
         Some(Command::Login {
             provider: LoginProvider::Openai,
         }) => return openai_login::login().await,
+        Some(Command::Login {
+            provider: LoginProvider::Xai(args),
+        }) => return xai_login::login(args).await,
         #[cfg(feature = "self-update")]
         Some(Command::Update) => return update::run().await,
         Some(Command::Setup) => {
@@ -499,6 +504,7 @@ async fn main() -> Result<()> {
         }
         Some(Command::Voices { ref provider }) => {
             let config = cli.apply_provider_overrides(load_config()?);
+            provider::ensure_non_interactive_allowed(provider, &config)?;
             let llm = build_provider(provider, &config)?;
             let voices =
                 tokio::time::timeout(std::time::Duration::from_secs(15), llm.list_voices(""))
@@ -741,6 +747,7 @@ fn media_model(cli: &Cli) -> Result<Model> {
 fn media_provider(cli: &Cli) -> Result<(Model, Arc<dyn flashmind_types::LlmProvider>)> {
     let model = media_model(cli)?;
     let config = cli.apply_provider_overrides(load_config()?);
+    provider::ensure_non_interactive_allowed(&model.provider, &config)?;
     let provider = build_provider(&model.provider, &config)?;
     Ok((model, provider))
 }
@@ -777,6 +784,16 @@ pub(crate) async fn start_session(
     cwd: &Path,
     subagent_tools: bool,
 ) -> Result<Startup> {
+    if cli.prompt.is_some() {
+        provider::ensure_non_interactive_allowed(&model.provider, config)?;
+        if let Some(vm) = config
+            .vision_model
+            .as_deref()
+            .and_then(|s| s.parse::<Model>().ok())
+        {
+            provider::ensure_non_interactive_allowed(&vm.provider, config)?;
+        }
+    }
     let provider = build_provider(&model.provider, config)?;
 
     let reasoning = config.reasoning.unwrap_or(ReasoningLevel::Off);
@@ -1528,7 +1545,11 @@ mod cli_tests {
             let cli = Cli::try_parse_from(args).unwrap();
             let config = Config {
                 system_prompt: Some("Example configured instructions.".into()),
-                anthropic_api_key: Some("example-key".into()),
+                legacy_keys: [(
+                    "anthropic_api_key".into(),
+                    crate::ApiKey("example-key".into()),
+                )]
+                .into(),
                 ..Default::default()
             };
             let startup = start_session(&cli, &config, &model, &cwd, true)
@@ -1650,14 +1671,21 @@ mod cli_tests {
                 let cli = Cli::try_parse_from(args).unwrap();
                 let config = cli.apply_provider_overrides(Config {
                     openai_base_url: Some("https://configured.example/v1".into()),
-                    openai_api_key: Some("configured-key".into()),
+                    legacy_keys: [(
+                        "openai_api_key".into(),
+                        crate::ApiKey("configured-key".into()),
+                    )]
+                    .into(),
                     ..Default::default()
                 });
                 assert_eq!(
                     config.openai_base_url.as_deref(),
                     Some("https://provider.example/v1")
                 );
-                assert_eq!(config.openai_api_key.as_deref(), Some("example-key"));
+                assert_eq!(
+                    config.api_key_for(&flashmind_types::Provider::OpenAi),
+                    Some("example-key")
+                );
                 let model = resolve_model(&cli, &config).unwrap();
                 assert!(build_provider(&model.provider, &config).is_ok());
                 assert_eq!(format!("{:?}", cli.api_key.as_ref().unwrap()), "[redacted]");
@@ -1670,14 +1698,21 @@ mod cli_tests {
         let cli = Cli::try_parse_from(["flsh"]).unwrap();
         let config = cli.apply_provider_overrides(Config {
             openai_base_url: Some("https://configured.example/v1".into()),
-            openai_api_key: Some("configured-key".into()),
+            legacy_keys: [(
+                "openai_api_key".into(),
+                crate::ApiKey("configured-key".into()),
+            )]
+            .into(),
             ..Default::default()
         });
         assert_eq!(
             config.openai_base_url.as_deref(),
             Some("https://configured.example/v1")
         );
-        assert_eq!(config.openai_api_key.as_deref(), Some("configured-key"));
+        assert_eq!(
+            config.api_key_for(&flashmind_types::Provider::OpenAi),
+            Some("configured-key")
+        );
         assert!(Cli::try_parse_from(["flsh", "--base-url", "invalid"]).is_err());
     }
 
@@ -1697,5 +1732,48 @@ mod cli_tests {
             let selected = Cli::try_parse_from(args).unwrap();
             assert_eq!(selected.tools.unwrap(), ["read", "exec"]);
         }
+    }
+
+    #[tokio::test]
+    async fn alibaba_coding_plan_is_allowed_interactively_and_blocked_in_oneshot() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let config: Config = crate::config::parse_config(
+            "alibaba_api_key = 'dashscope-key'\nalibaba_coding_api_key = 'coding-key'\n",
+        )
+        .unwrap();
+        let coding_model: Model = "alibaba-coding:qwen3-coder-plus".parse().unwrap();
+        let standard_model: Model = "alibaba:qwen3.5-plus".parse().unwrap();
+
+        let interactive = Cli::try_parse_from(["flsh"]).unwrap();
+        let startup = start_session(&interactive, &config, &coding_model, dir.path(), true)
+            .await
+            .unwrap();
+        startup.tool_sync.shutdown().await;
+
+        let oneshot = Cli::try_parse_from(["flsh", "-p", "automated batch task"]).unwrap();
+        let err = match start_session(&oneshot, &config, &coding_model, dir.path(), true).await {
+            Ok(startup) => {
+                startup.tool_sync.shutdown().await;
+                panic!("alibaba-coding must be rejected in --prompt mode");
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains("interactive coding"), "{err}");
+
+        let title_cli = Cli::try_parse_from([
+            "flsh",
+            "-p",
+            "automated batch task",
+            "--title-model",
+            "alibaba-coding:qwen3-coder-plus",
+        ])
+        .unwrap();
+        assert!(session_title::TitleWriter::new(&title_cli, &config).is_err());
+
+        let ok = start_session(&oneshot, &config, &standard_model, dir.path(), true)
+            .await
+            .unwrap();
+        ok.tool_sync.shutdown().await;
     }
 }

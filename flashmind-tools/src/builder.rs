@@ -285,6 +285,21 @@ impl ToolBuilder {
         self
     }
 
+    /// Register xAI Grok search tools (`xai_web_search` and `xai_x_search`).
+    /// Skipped in offline mode or when no provider is configured.
+    #[cfg(feature = "http")]
+    pub fn xai_search(mut self, provider: Option<Arc<flashmind_llm::XaiProvider>>) -> Self {
+        if self.offline {
+            return self;
+        }
+        if let Some(provider) = provider {
+            for tool in crate::xai::tools(provider) {
+                self.registry.register(tool);
+            }
+        }
+        self
+    }
+
     /// Register semantic navigation using installed language servers.
     #[cfg(feature = "lsp")]
     pub fn lsp(self) -> Self {

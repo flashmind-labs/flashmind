@@ -47,7 +47,10 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod alibaba;
 pub mod anthropic;
+pub mod bfl;
+pub mod copilot;
 pub mod decisions;
 mod deferred;
 pub mod elevenlabs;
@@ -57,6 +60,7 @@ pub mod gemini_live;
 pub(crate) mod google_video;
 pub mod http;
 pub mod image_edit;
+pub mod kling;
 pub(crate) mod media_download;
 pub mod mistral;
 pub mod ollama;
@@ -68,6 +72,7 @@ pub mod openrouter;
 pub mod oss_capabilities;
 pub mod request_builder;
 pub mod responses;
+pub mod runway;
 pub mod sse;
 #[cfg(test)]
 pub(crate) mod test_server;
@@ -88,6 +93,7 @@ pub mod voice;
 ))]
 pub(crate) mod websocket;
 pub mod wire_types;
+pub mod xai;
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -100,10 +106,15 @@ pub use flashmind_types::llm::{
 };
 
 pub use anthropic::AnthropicProvider;
+pub use bfl::BflProvider;
+pub use copilot::{
+    CopilotAuth, CopilotError, CopilotProvider, CopilotProviderBuilder, CopilotTransport,
+};
 pub use elevenlabs::ElevenLabsProvider;
 #[cfg(feature = "image-edit")]
 #[cfg_attr(docsrs, doc(cfg(feature = "image-edit")))]
 pub use flashmind_types::stitch_edit_boxes;
+pub use kling::KlingProvider;
 pub use mistral::MistralProvider;
 pub use ollama::OllamaProvider;
 pub use openai::{OpenAiProvider, OpenAiProviderBuilder, RoutingTable};
@@ -111,6 +122,8 @@ pub use openai_compat::OpenAiCompatProfile;
 pub use openrouter::{
     JEV_LATEST_MODEL, JevQuestion, JevRequest, JevResponse, JevUsage, OpenRouterProvider,
 };
+pub use runway::RunwayProvider;
+pub use xai::XaiProvider;
 
 use flashmind_types::model::Provider;
 use std::sync::Arc;
@@ -174,6 +187,21 @@ pub fn create_provider(
             anyhow::bail!(
                 "Connect provider requires a remote server configuration — use OpenAiProvider::builder() directly"
             )
+        }
+        Provider::Custom(ref name) if name == "xai" => {
+            let key = api_key.ok_or_else(|| anyhow::anyhow!("xAI requires an API key"))?;
+            Ok(Arc::new(XaiProvider::new(key)))
+        }
+        Provider::Custom(name) if name == "runway" => {
+            let key = api_key.ok_or_else(|| anyhow::anyhow!("Runway requires an API key"))?;
+            Ok(Arc::new(RunwayProvider::new(key)?))
+        }
+        Provider::Custom(name) if name == "copilot" => {
+            let mut builder = CopilotProvider::builder();
+            if let Some(token) = api_key {
+                builder = builder.auth_token(token)?;
+            }
+            Ok(Arc::new(builder.build()?))
         }
         Provider::Custom(name) => {
             anyhow::bail!("Custom provider '{name}' must be constructed by its implementing crate")

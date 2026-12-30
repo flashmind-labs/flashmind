@@ -181,6 +181,15 @@ pub enum ApiKey {
     /// Fal API key.
     #[strum(serialize = "fal")]
     Fal,
+    /// Runway API key.
+    #[strum(serialize = "runway")]
+    Runway,
+    /// Kling API key.
+    #[strum(serialize = "kling")]
+    Kling,
+    /// Black Forest Labs API key.
+    #[strum(serialize = "bfl")]
+    Bfl,
     /// Moonshot API key.
     #[strum(serialize = "moonshot")]
     Moonshot,
@@ -211,6 +220,27 @@ pub enum ApiKey {
     /// SubQ API key.
     #[strum(serialize = "subq")]
     Subq,
+    /// xAI API key.
+    #[strum(serialize = "xai")]
+    Xai,
+    /// NVIDIA NIM API key.
+    #[strum(serialize = "nvidia")]
+    Nvidia,
+    /// MiniMax API key.
+    #[strum(serialize = "minimax")]
+    MiniMax,
+    /// MiniMax Token Plan subscription key.
+    #[strum(serialize = "minimax-token-plan")]
+    MiniMaxTokenPlan,
+    /// Cerebras API key.
+    #[strum(serialize = "cerebras")]
+    Cerebras,
+    /// Alibaba Cloud Model Studio (DashScope) API key.
+    #[strum(serialize = "alibaba")]
+    Alibaba,
+    /// Alibaba Cloud Coding Plan subscription API key.
+    #[strum(serialize = "alibaba-coding")]
+    AlibabaCoding,
     /// Firecrawl API key.
     #[strum(serialize = "firecrawl")]
     Firecrawl,
@@ -229,6 +259,9 @@ impl ApiKey {
             Self::Tripo => "TRIPO_API_KEY",
             Self::Gemini => "GEMINI_API_KEY",
             Self::Fal => "FAL_KEY",
+            Self::Runway => "RUNWAYML_API_SECRET",
+            Self::Kling => "KLING_API_KEY",
+            Self::Bfl => "BFL_API_KEY",
             Self::Moonshot => "MOONSHOT_API_KEY",
             Self::Zai => "ZAI_API_KEY",
             Self::KimiCode => "KIMI_CODE_API_KEY",
@@ -239,6 +272,13 @@ impl ApiKey {
             Self::Fireworks => "FIREWORKS_API_KEY",
             Self::DeepSeek => "DEEPSEEK_API_KEY",
             Self::Subq => "SUBQ_API_KEY",
+            Self::Xai => "XAI_API_KEY",
+            Self::Nvidia => "NVIDIA_API_KEY",
+            Self::MiniMax => "MINIMAX_API_KEY",
+            Self::MiniMaxTokenPlan => "MINIMAX_TOKEN_PLAN_API_KEY",
+            Self::Cerebras => "CEREBRAS_API_KEY",
+            Self::Alibaba => "DASHSCOPE_API_KEY",
+            Self::AlibabaCoding => "ALIBABA_CODING_API_KEY",
             Self::Firecrawl => "FIRECRAWL_API_KEY",
         }
     }
@@ -247,6 +287,11 @@ impl ApiKey {
     pub const fn env_aliases(self) -> &'static [&'static str] {
         match self {
             Self::Gemini => &["GOOGLE_API_KEY"],
+            Self::Runway => &["RUNWAY_API_KEY"],
+            Self::MiniMaxTokenPlan => &["MINIMAX_CODING_PLAN_API_KEY"],
+            Self::Kling => &["KLINGAI_API_KEY"],
+            Self::Alibaba => &["ALIBABA_API_KEY"],
+            Self::AlibabaCoding => &["DASHSCOPE_CODING_API_KEY", "BAILIAN_CODING_PLAN_API_KEY"],
             _ => &[],
         }
     }
@@ -263,6 +308,9 @@ impl ApiKey {
             Self::Tripo => "Tripo",
             Self::Gemini => "Gemini",
             Self::Fal => "Fal",
+            Self::Runway => "Runway",
+            Self::Kling => "Kling",
+            Self::Bfl => "Black Forest Labs",
             Self::Moonshot => "Moonshot",
             Self::Zai => "Z.ai",
             Self::KimiCode => "Kimi Code",
@@ -273,6 +321,13 @@ impl ApiKey {
             Self::Fireworks => "Fireworks",
             Self::DeepSeek => "DeepSeek",
             Self::Subq => "SubQ",
+            Self::Xai => "xAI",
+            Self::Nvidia => "NVIDIA",
+            Self::MiniMax => "MiniMax",
+            Self::MiniMaxTokenPlan => "MiniMax Token Plan",
+            Self::Cerebras => "Cerebras",
+            Self::Alibaba => "Alibaba",
+            Self::AlibabaCoding => "Alibaba Coding",
             Self::Firecrawl => "Firecrawl",
         }
     }
@@ -764,6 +819,27 @@ mod tests {
             ),
             (ApiKey::Fal, "fal", "FAL_KEY", &[][..], "Fal"),
             (
+                ApiKey::Runway,
+                "runway",
+                "RUNWAYML_API_SECRET",
+                &["RUNWAY_API_KEY"][..],
+                "Runway",
+            ),
+            (
+                ApiKey::Kling,
+                "kling",
+                "KLING_API_KEY",
+                &["KLINGAI_API_KEY"][..],
+                "Kling",
+            ),
+            (
+                ApiKey::Bfl,
+                "bfl",
+                "BFL_API_KEY",
+                &[][..],
+                "Black Forest Labs",
+            ),
+            (
                 ApiKey::Moonshot,
                 "moonshot",
                 "MOONSHOT_API_KEY",
@@ -815,6 +891,49 @@ mod tests {
                 "DeepSeek",
             ),
             (ApiKey::Subq, "subq", "SUBQ_API_KEY", &[][..], "SubQ"),
+            (ApiKey::Xai, "xai", "XAI_API_KEY", &[][..], "xAI"),
+            (
+                ApiKey::Nvidia,
+                "nvidia",
+                "NVIDIA_API_KEY",
+                &[][..],
+                "NVIDIA",
+            ),
+            (
+                ApiKey::MiniMax,
+                "minimax",
+                "MINIMAX_API_KEY",
+                &[][..],
+                "MiniMax",
+            ),
+            (
+                ApiKey::MiniMaxTokenPlan,
+                "minimax-token-plan",
+                "MINIMAX_TOKEN_PLAN_API_KEY",
+                &["MINIMAX_CODING_PLAN_API_KEY"][..],
+                "MiniMax Token Plan",
+            ),
+            (
+                ApiKey::Cerebras,
+                "cerebras",
+                "CEREBRAS_API_KEY",
+                &[][..],
+                "Cerebras",
+            ),
+            (
+                ApiKey::Alibaba,
+                "alibaba",
+                "DASHSCOPE_API_KEY",
+                &["ALIBABA_API_KEY"][..],
+                "Alibaba",
+            ),
+            (
+                ApiKey::AlibabaCoding,
+                "alibaba-coding",
+                "ALIBABA_CODING_API_KEY",
+                &["DASHSCOPE_CODING_API_KEY", "BAILIAN_CODING_PLAN_API_KEY"][..],
+                "Alibaba Coding",
+            ),
             (
                 ApiKey::Firecrawl,
                 "firecrawl",
