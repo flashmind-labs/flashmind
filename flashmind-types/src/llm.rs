@@ -552,6 +552,67 @@ impl ImageEditProfile {
             },
         }
     }
+
+    /// Returns the nearest native square context crop side in
+    /// `requested_side..=available_side` without altering output resolution.
+    ///
+    /// Prefers reported `resolution` tiers (`1024` pixels per `K`) and square
+    /// `size` (`WxH`) values when present in `parameters`, falling back to
+    /// model profile tiers otherwise. Honors `input_references.min_edge` and
+    /// `max_pixels` hard input limits while treating output tiers as hints
+    /// rather than upper bounds on input size.
+    pub fn context_tile_side(
+        provider: &Provider,
+        model: &str,
+        parameters: Option<&BTreeMap<String, serde_json::Value>>,
+        requested_side: u32,
+        available_side: u32,
+    ) -> Option<u32> {
+        if requested_side == 0 || requested_side > available_side {
+            return None;
+        }
+
+        let mut min_side = requested_side;
+        let mut max_side = available_side;
+        let mut reported = Vec::new();
+
+        if let Some(params) = parameters {
+            let input_refs = params.get("input_references");
+            if let Some(min_edge) = input_refs
+                .and_then(|value| value.get("min_edge"))
+                .or_else(|| params.get("min_edge"))
+                .and_then(parse_parameter_u64)
+            {
+                let min_edge = u32::try_from(min_edge).ok()?;
+                min_side = min_side.max(min_edge);
+            }
+            if let Some(max_pixels) = input_refs
+                .and_then(|value| value.get("max_pixels"))
+                .or_else(|| params.get("max_pixels"))
+                .and_then(parse_parameter_u64)
+            {
+                let max_edge = u32::try_from(max_pixels.isqrt()).unwrap_or(u32::MAX);
+                max_side = max_side.min(max_edge);
+            }
+            reported = reported_context_tile_tiers(params);
+        }
+
+        if min_side > max_side {
+            return None;
+        }
+
+        let tiers = if reported.is_empty() {
+            fallback_context_tile_tiers(provider, model)
+        } else {
+            reported.as_slice()
+        };
+
+        tiers
+            .iter()
+            .copied()
+            .find(|&side| side >= min_side && side <= max_side)
+            .or(Some(min_side))
+    }
 }
 
 /// Feature flags describing what a model supports.
@@ -1518,6 +1579,181 @@ pub trait LlmProvider: Send + Sync {
 /// switch providers without reconnecting.
 pub type ProviderRegistry = Arc<HashMap<Provider, Arc<dyn LlmProvider>>>;
 
+fn parse_parameter_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|raw| raw.trim().parse().ok()))
+}
+
+fn parameter_values(param: &serde_json::Value) -> Option<&[serde_json::Value]> {
+    param
+        .get("values")
+        .or_else(|| param.get("enum"))
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| param.as_array())
+        .map(Vec::as_slice)
+}
+
+fn parse_square_size(raw: &str) -> Option<u32> {
+    let (width, height) = raw.trim().split_once(['x', 'X', '*'])?;
+    let width: u32 = width.trim().parse().ok()?;
+    let height: u32 = height.trim().parse().ok()?;
+    (width > 0 && width == height).then_some(width)
+}
+
+fn parse_resolution_tier(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if let Some(k_raw) = trimmed.strip_suffix(['k', 'K']) {
+        let factor: Decimal = k_raw.trim().parse().ok()?;
+        if factor <= Decimal::ZERO {
+            return None;
+        }
+        let pixels = (factor * Decimal::from(1024_u32)).round();
+        return u32::try_from(pixels).ok().filter(|&side| side > 0);
+    }
+    let digits = trimmed
+        .strip_suffix("sq")
+        .or_else(|| trimmed.strip_suffix("SQ"))
+        .unwrap_or(trimmed)
+        .trim();
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|&side| side > 0)
+        .or_else(|| parse_square_size(trimmed))
+}
+
+fn reported_context_tile_tiers(params: &BTreeMap<String, serde_json::Value>) -> Vec<u32> {
+    let mut tiers = Vec::new();
+    if let Some(values) = params.get("resolution").and_then(parameter_values) {
+        for value in values {
+            let parsed = value
+                .as_str()
+                .and_then(parse_resolution_tier)
+                .or_else(|| value.as_u64().and_then(|n| u32::try_from(n).ok()))
+                .filter(|&side| side > 0);
+            if let Some(side) = parsed {
+                tiers.push(side);
+            }
+        }
+    }
+    if let Some(values) = params.get("size").and_then(parameter_values) {
+        for value in values {
+            if let Some(side) = value.as_str().and_then(parse_square_size) {
+                tiers.push(side);
+            }
+        }
+    }
+    tiers.sort_unstable();
+    tiers.dedup();
+    tiers
+}
+
+fn fallback_context_tile_tiers(provider: &Provider, model: &str) -> &'static [u32] {
+    let model = model.trim().to_ascii_lowercase();
+    let slug = match provider {
+        Provider::OpenRouter => "openrouter",
+        Provider::OpenAi => "openai",
+        Provider::Ollama => "ollama",
+        Provider::Anthropic => "anthropic",
+        Provider::Mistral => "mistral",
+        Provider::Connect => "connect",
+        Provider::Custom(custom) => custom.trim(),
+    };
+
+    if slug.eq_ignore_ascii_case("kling")
+        || model.starts_with("kling-")
+        || model.starts_with("kling_")
+        || model.contains("/kling-")
+    {
+        return &[2048, 4096, 8192];
+    }
+
+    if slug.eq_ignore_ascii_case("xai") {
+        return &[1024, 1536, 2048];
+    }
+
+    if model.contains("dall-e-2") {
+        return &[256, 512, 1024];
+    }
+    if slug.eq_ignore_ascii_case("openai")
+        || model.contains("gpt-image")
+        || model.contains("gpt_image")
+        || model.contains("gpt-5.4-image")
+        || model.contains("dall-e-3")
+    {
+        return &[1024];
+    }
+
+    if model.contains("qwen-image") {
+        return &[1024, 2048];
+    }
+    if model.contains("wan2.7-image-pro") {
+        return &[1024, 2048, 4096];
+    }
+    if slug.eq_ignore_ascii_case("alibaba") || model.contains("wan2.7-image") {
+        return &[1024, 2048];
+    }
+
+    if model.contains("gemini-3.1-flash-lite")
+        || model.contains("gemini_image3.1_flash_lite")
+        || model.contains("gemini-2.5-flash")
+        || model.contains("gemini_2.5_flash")
+    {
+        return &[1024];
+    }
+    if model.contains("gemini-3.1-flash") || model.contains("gemini_image3.1_flash") {
+        return &[512, 1024, 2048, 4096];
+    }
+    if slug.eq_ignore_ascii_case("google")
+        || slug.eq_ignore_ascii_case("gemini")
+        || model.contains("nano-banana")
+        || model.contains("nano_banana")
+        || model.contains("gemini-")
+        || model.contains("gemini_")
+    {
+        return &[1024, 2048, 4096];
+    }
+
+    if model.contains("flux-3.1-image") || model.contains("flux-3-1-image") {
+        return &[1024, 2048, 4096];
+    }
+    if model.contains("flux-3-image") {
+        return &[768, 1024, 1536, 2048, 4096];
+    }
+    if slug.eq_ignore_ascii_case("bfl") || model.contains("flux") {
+        return &[1024, 2048];
+    }
+
+    if model.contains("grok-imagine") || model.contains("grok_imagine") {
+        return &[1024, 2048];
+    }
+
+    if slug.eq_ignore_ascii_case("minimax")
+        || slug.eq_ignore_ascii_case("minimax-token-plan")
+        || model.contains("minimax-h3-image")
+        || model.contains("minimax_h3_image")
+    {
+        return &[1024, 2048, 4096];
+    }
+
+    if model.contains("seedream-5-0-lite") || model.contains("seedream5_lite") {
+        return &[2048, 4096];
+    }
+    if model.contains("seedream-4") {
+        return &[1024, 2048, 4096];
+    }
+    if model.contains("seedream") {
+        return &[1024, 1536, 2048];
+    }
+
+    if slug.eq_ignore_ascii_case("runway") || model.starts_with("gen4_image") {
+        return &[1024, 2048, 4096];
+    }
+
+    &[512, 1024, 2048, 4096]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1869,5 +2105,304 @@ mod tests {
         assert_eq!(decoded.get_pixel(5, 5).0, [10, 20, 30, 255]);
         assert_eq!(decoded.get_pixel(195, 195).0, [10, 20, 30, 255]);
         assert_eq!(decoded.get_pixel(100, 100).0, [240, 180, 60, 255]);
+    }
+
+    fn param_map(value: serde_json::Value) -> BTreeMap<String, serde_json::Value> {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn context_tile_side_normalizes_openrouter_resolutions_and_square_sizes() {
+        let all_tiers = param_map(serde_json::json!({
+            "resolution": {
+                "type": "enum",
+                "values": ["512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"]
+            },
+            "size": { "type": "boolean" }
+        }));
+        for (requested, expected) in [
+            (300, 512),
+            (512, 512),
+            (513, 768),
+            (900, 1024),
+            (1200, 1536),
+            (1600, 2048),
+            (2200, 2560),
+            (3000, 3584),
+            (3900, 4096),
+            (5000, 8192),
+        ] {
+            assert_eq!(
+                ImageEditProfile::context_tile_side(
+                    &Provider::OpenRouter,
+                    "qwen/qwen-image-3",
+                    Some(&all_tiers),
+                    requested,
+                    9000,
+                ),
+                Some(expected)
+            );
+        }
+
+        // Square size.values override profile fallbacks while non-square sizes are ignored.
+        let square_sizes = param_map(serde_json::json!({
+            "size": {
+                "type": "enum",
+                "values": ["auto", "1536x1024", "1024x1536", "768x768", "1536x1536"]
+            }
+        }));
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "qwen/qwen-image-3",
+                Some(&square_sizes),
+                600,
+                3000,
+            ),
+            Some(768)
+        );
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "qwen/qwen-image-3",
+                Some(&square_sizes),
+                900,
+                3000,
+            ),
+            Some(1536)
+        );
+    }
+
+    #[test]
+    fn context_tile_side_uses_standardized_fallbacks_when_tiers_are_absent() {
+        let no_tiers = param_map(serde_json::json!({
+            "input_references": { "type": "range", "min": 0, "max": 16 },
+            "size": { "type": "boolean" }
+        }));
+
+        // OpenRouter qwen/qwen-image-3 fallback is [1024, 2048].
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "qwen/qwen-image-3",
+                None,
+                600,
+                4096,
+            ),
+            Some(1024)
+        );
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "qwen/qwen-image-3",
+                Some(&no_tiers),
+                1200,
+                4096,
+            ),
+            Some(2048)
+        );
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::Custom("fal".into()),
+                "alibaba/qwen-image-3.5/edit",
+                None,
+                1200,
+                4096,
+            ),
+            Some(2048)
+        );
+
+        // OpenRouter and direct Google gemini-nano-banana-3 fallback is [1024, 2048, 4096].
+        for (provider, model) in [
+            (Provider::OpenRouter, "google/gemini-nano-banana-3"),
+            (Provider::Custom("google".into()), "gemini-nano-banana-3"),
+        ] {
+            assert_eq!(
+                ImageEditProfile::context_tile_side(&provider, model, None, 600, 5000),
+                Some(1024)
+            );
+            assert_eq!(
+                ImageEditProfile::context_tile_side(&provider, model, None, 2500, 5000),
+                Some(4096)
+            );
+        }
+
+        // OpenAI direct, Custom("openai"), and OpenRouter gpt-image fallback is [1024].
+        for (provider, model) in [
+            (Provider::OpenAi, "gpt-image-2.6-flare"),
+            (Provider::Custom("openai".into()), "gpt-image-2.6-flare"),
+            (Provider::OpenRouter, "openai/gpt-image-2.6-sunburst"),
+        ] {
+            assert_eq!(
+                ImageEditProfile::context_tile_side(&provider, model, Some(&no_tiers), 700, 3000),
+                Some(1024)
+            );
+            assert_eq!(
+                ImageEditProfile::context_tile_side(&provider, model, None, 1400, 3000),
+                Some(1400)
+            );
+        }
+
+        // Direct Kling fallback is [2048, 4096, 8192].
+        let kling = Provider::Custom("kling".into());
+        assert_eq!(
+            ImageEditProfile::context_tile_side(&kling, "kling-4.0", None, 900, 9000),
+            Some(2048)
+        );
+        assert_eq!(
+            ImageEditProfile::context_tile_side(&kling, "kling-4.0", None, 2500, 9000),
+            Some(4096)
+        );
+        assert_eq!(
+            ImageEditProfile::context_tile_side(&kling, "kling-4.0", None, 5000, 9000),
+            Some(8192)
+        );
+
+        // Unknown models use generic [512, 1024, 2048, 4096].
+        for (requested, expected) in [(300, 512), (700, 1024), (1500, 2048), (3000, 4096)] {
+            assert_eq!(
+                ImageEditProfile::context_tile_side(
+                    &Provider::OpenRouter,
+                    "unknown/editor-v1",
+                    None,
+                    requested,
+                    5000,
+                ),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn context_tile_side_keeps_native_requested_side_on_small_photos_and_above_output_tiers() {
+        // Tiny photo smaller than every tier keeps requested native side.
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "qwen/qwen-image-3",
+                None,
+                320,
+                480,
+            ),
+            Some(320)
+        );
+
+        // Photo fits between tiers (requested 1200, available 1800, tiers [1024, 2048]):
+        // never shrinks below requested_side, so keeps requested 1200.
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "qwen/qwen-image-3",
+                None,
+                1200,
+                1800,
+            ),
+            Some(1200)
+        );
+
+        // Output resolution tiers are hints, not hard input caps.
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "qwen/qwen-image-3",
+                None,
+                2600,
+                3600,
+            ),
+            Some(2600)
+        );
+    }
+
+    #[test]
+    fn context_tile_side_honors_available_bounds_min_edge_and_max_pixels() {
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "qwen/qwen-image-3",
+                None,
+                0,
+                1024,
+            ),
+            None
+        );
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "qwen/qwen-image-3",
+                None,
+                1025,
+                1024,
+            ),
+            None
+        );
+
+        let limits = param_map(serde_json::json!({
+            "resolution": { "type": "enum", "values": ["512", "1K", "2K", "4K"] },
+            "input_references": {
+                "type": "range",
+                "min": 0,
+                "max": 10,
+                "min_edge": 600,
+                "max_pixels": 4_194_304
+            }
+        }));
+
+        // Skips 512 tier below min_edge=600 and picks 1024.
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "black-forest-labs/flux-3-1-image",
+                Some(&limits),
+                300,
+                4096,
+            ),
+            Some(1024)
+        );
+
+        // Small photo with no fitting tier lifts requested 300 up to min_edge 600 when available.
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "black-forest-labs/flux-3-1-image",
+                Some(&limits),
+                300,
+                800,
+            ),
+            Some(600)
+        );
+
+        // Fails when available_side cannot satisfy min_edge.
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "black-forest-labs/flux-3-1-image",
+                Some(&limits),
+                300,
+                599,
+            ),
+            None
+        );
+
+        // max_pixels=4_194_304 caps square side at 2048; 4K tier is excluded.
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "black-forest-labs/flux-3-1-image",
+                Some(&limits),
+                1500,
+                4096,
+            ),
+            Some(2048)
+        );
+        assert_eq!(
+            ImageEditProfile::context_tile_side(
+                &Provider::OpenRouter,
+                "black-forest-labs/flux-3-1-image",
+                Some(&limits),
+                2049,
+                4096,
+            ),
+            None
+        );
     }
 }
