@@ -1979,7 +1979,7 @@ checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flashmind"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2098,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-llm"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2277,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "flashmind-types"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "async-stream",
