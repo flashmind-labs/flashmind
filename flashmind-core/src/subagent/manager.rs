@@ -175,6 +175,7 @@ impl AgentManager {
                 llm = Some(AgentLlmConfig::new(model));
             }
         }
+        let id = Uuid::new_v4();
         let mut agent_builder = Agent::builder(builder.provider)
             .tools(tools)
             .compaction_override(self.compaction_override);
@@ -184,7 +185,10 @@ impl AgentManager {
         if let Some(path) = &builder.working_dir {
             agent_builder = agent_builder.working_dir(path.clone());
         }
-        let agent = agent_builder.build().await;
+        let mut agent = agent_builder.build().await;
+        if agent.llm().session_id.is_none() {
+            agent.llm_mut().session_id = Some(id.into());
+        }
         let mut conversation = Conversation::new();
         let mut system = builder.system_prompt.unwrap_or_else(|| {
             String::from(
@@ -209,7 +213,6 @@ impl AgentManager {
             conversation.track_saves();
         }
 
-        let id = Uuid::new_v4();
         let session = Arc::new(Session {
             id,
             name: builder.name.clone(),
@@ -1512,5 +1515,7 @@ mod tests {
         assert_eq!(first.0.lock().unwrap().len(), 1);
         assert_eq!(second.0.lock().unwrap().len(), 1);
         assert!(unrelated.requests.lock().unwrap().is_empty());
+        assert_eq!(first.0.lock().unwrap()[0].session_id, Some(id.into()));
+        assert_eq!(second.0.lock().unwrap()[0].session_id, Some(id.into()));
     }
 }

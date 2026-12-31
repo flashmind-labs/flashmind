@@ -26,10 +26,11 @@ pub(crate) struct Request {
     pub(crate) raw_body: Vec<u8>,
 }
 
-/// A status with a body. `{base}` in the body becomes the address of the server.
+/// A status with a body and optional response headers. `{base}` in the body becomes the address of the server.
 pub(crate) struct Reply {
     status: u16,
     content_type: &'static str,
+    headers: Vec<(&'static str, &'static str)>,
     body: String,
 }
 
@@ -38,6 +39,25 @@ impl From<(u16, &'static str, String)> for Reply {
         Self {
             status,
             content_type,
+            headers: Vec::new(),
+            body,
+        }
+    }
+}
+
+impl From<(u16, &'static str, Vec<(&'static str, &'static str)>, String)> for Reply {
+    fn from(
+        (status, content_type, headers, body): (
+            u16,
+            &'static str,
+            Vec<(&'static str, &'static str)>,
+            String,
+        ),
+    ) -> Self {
+        Self {
+            status,
+            content_type,
+            headers,
             body,
         }
     }
@@ -106,8 +126,15 @@ pub(crate) async fn serve<R: Into<Reply>>(replies: Vec<R>) -> Server {
                 raw_body: sent,
             });
             let body = reply.body.replace("{base}", &base);
+            let mut extra_headers = String::new();
+            for (name, value) in reply.headers {
+                extra_headers.push_str(name);
+                extra_headers.push_str(": ");
+                extra_headers.push_str(value);
+                extra_headers.push_str("\r\n");
+            }
             let answer = format!(
-                "HTTP/1.1 {} Example\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {} Example\r\nContent-Type: {}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 reply.status,
                 reply.content_type,
                 body.len()

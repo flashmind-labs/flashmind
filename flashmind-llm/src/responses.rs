@@ -1,7 +1,8 @@
 //! Responses API support for API keys and ChatGPT plan usage.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -9,14 +10,15 @@ use async_trait::async_trait;
 use flashmind_types::llm::ImageModelCapabilities;
 use flashmind_types::{
     CompletionRequest, CompletionStream, ContentPart, FinishReason, ImageEditRequest,
-    ImageGenRequest, LlmError, LlmErrorKind, LlmProvider, Model, ModelCapabilities, ModelInfo,
-    ModelPricing, NativeCompaction, NativeReasoningFormat, Provider, ReasoningDetails,
-    ReasoningSummary, Role, StreamEvent, SttRequest, TokenUsage, ToolDefinition, ToolNamespace,
-    TtsRequest, VideoGenRequest, Voice,
+    ImageGenRequest, LlmError, LlmErrorKind, LlmProvider, Message, Model, ModelCapabilities,
+    ModelInfo, ModelPricing, NativeCompaction, NativeReasoningFormat, Provider, ReasoningDetails,
+    ReasoningSummary, Role, SessionId, StreamEvent, SttRequest, TokenUsage, ToolDefinition,
+    ToolNamespace, TtsRequest, VideoGenRequest, Voice,
 };
 use futures_util::{Stream, StreamExt};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use crate::ContextWindowCache;
 use crate::deferred::Native;
@@ -24,6 +26,12 @@ use crate::http::{error_body, error_stream, send_stream_with_retry};
 use crate::sse::{
     StreamWatchdog, completion_request_error, server_events, stream_timeouts_for_model,
 };
+
+const SESSION_ID_HEADER: &str = "session-id";
+const TURN_STATE_HEADER: &str = "x-codex-turn-state";
+const MAX_TURN_STATES: usize = 256;
+const TURN_STATE_TTL: Duration = Duration::from_secs(15 * 60);
+const RETRY_TURN_STATE_TTL: Duration = Duration::from_secs(3 * 60);
 
 /// Supplies an authorization token, refreshing it when necessary.
 #[async_trait]
@@ -39,6 +47,8 @@ pub struct ResponsesProvider {
     api_provider: Option<Arc<dyn LlmProvider>>,
     /// Windows of the plan's models, from the model list.
     windows: ContextWindowCache,
+    /// Per-turn sticky worker routing tokens (`x-codex-turn-state`), cleared when a turn stops.
+    turn_states: Arc<Mutex<TurnStates>>,
 }
 
 /// What every model of a ChatGPT plan can do.
@@ -70,6 +80,7 @@ impl ResponsesProvider {
             base_url: "https://api.openai.com/v1".into(),
             api_provider: None,
             windows: ContextWindowCache::new(),
+            turn_states: Arc::new(Mutex::new(TurnStates::default())),
         }
     }
 
@@ -187,6 +198,16 @@ impl LlmProvider for ResponsesProvider {
         let tokens = self.tokens.clone();
         let url = format!("{}/responses", self.base_url);
         let api_key_mode = self.api_provider.is_some();
+        let turn_states = self.turn_states.clone();
+        let session = request.session_id.clone();
+        let model_name = request.model.capability_name().to_owned();
+        let retry_fingerprint = RetryFingerprint::from_messages(&request.messages);
+        let turn_header = session.as_ref().and_then(|id| {
+            turn_states
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .header_for_request(id, &request)
+        });
         Box::pin(async_stream::try_stream! {
             let mut body = build_request(&request)?;
             if api_key_mode {
@@ -194,10 +215,16 @@ impl LlmProvider for ResponsesProvider {
             }
             let token = tokens.access_token().await?;
             let response = send_stream_with_retry(|| {
-                client
+                let mut builder = client
                     .post(&url)
-                    .bearer_auth(token.expose_secret())
-                    .json(&body)
+                    .bearer_auth(token.expose_secret());
+                if let Some(id) = &session {
+                    builder = builder.header(SESSION_ID_HEADER, id.as_str());
+                }
+                if let Some(state) = &turn_header {
+                    builder = builder.header(TURN_STATE_HEADER, state.as_str());
+                }
+                builder.json(&body)
             })
             .await
             .map_err(|error| completion_request_error("openai", error))?;
@@ -207,8 +234,55 @@ impl LlmProvider for ResponsesProvider {
                 Err(LlmError::classify(format!("openai error: OpenAI Responses API error {}: {text}", status.as_u16())))?;
                 return;
             }
+            // Keep the turn's first sticky routing token unchanged across all steps of the turn.
+            let active_header = turn_header.or_else(|| {
+                response
+                    .headers()
+                    .get(TURN_STATE_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            });
+            let mut turn_guard = session.zip(active_header).map(|(session_id, header)| {
+                TurnStateGuard::new(
+                    turn_states,
+                    session_id,
+                    model_name,
+                    header,
+                    retry_fingerprint,
+                )
+            });
             let mut stream = process_response_with_timeouts(response, start_timeout, idle_timeout);
-            while let Some(event) = stream.next().await { yield event?; }
+            while let Some(event) = stream.next().await {
+                match &event {
+                    Ok(StreamEvent::Finished(FinishReason::ToolCalls)) => {
+                        if let Some(guard) = &mut turn_guard {
+                            guard.finish(TurnContinuation::ToolCalls);
+                        }
+                    }
+                    Ok(StreamEvent::Finished(FinishReason::Length)) => {
+                        if let Some(guard) = &mut turn_guard {
+                            guard.finish(TurnContinuation::Length);
+                        }
+                    }
+                    Ok(StreamEvent::Finished(FinishReason::Stop | FinishReason::ContentFilter)) => {
+                        if let Some(guard) = &mut turn_guard {
+                            guard.clear();
+                        }
+                    }
+                    Err(error)
+                        if error
+                            .downcast_ref::<LlmError>()
+                            .is_some_and(|err| err.kind == LlmErrorKind::ContentFiltered) =>
+                    {
+                        if let Some(guard) = &mut turn_guard {
+                            guard.clear();
+                        }
+                    }
+                    _ => {}
+                }
+                yield event?;
+            }
         })
     }
 
@@ -220,6 +294,7 @@ impl LlmProvider for ResponsesProvider {
         if requires_chat_completions(&request) {
             return Ok(None);
         }
+        let session = request.session_id.clone();
         let system = request
             .messages
             .iter()
@@ -240,11 +315,15 @@ impl LlmProvider for ResponsesProvider {
         tracing::debug!(model = %request.model, input_items = input.len(), "Requesting native Responses compaction");
         let (compaction_timeout, _) = stream_timeouts_for_model(&request.model, None, None);
         let token = self.tokens.access_token().await?;
-        let response = self
+        let mut builder = self
             .client
             .post(format!("{}/responses/compact", self.base_url))
             .bearer_auth(token.expose_secret())
-            .timeout(compaction_timeout)
+            .timeout(compaction_timeout);
+        if let Some(id) = &session {
+            builder = builder.header(SESSION_ID_HEADER, id.as_str());
+        }
+        let response = builder
             .json(&compact_body)
             .send()
             .await
@@ -693,12 +772,239 @@ pub(crate) fn apply_api_options(body: &mut Value, request: &CompletionRequest) {
 }
 
 pub(crate) fn has_compaction_checkpoint(request: &CompletionRequest) -> bool {
-    request.messages.iter().any(|message| {
-        message
-            .reasoning_details
-            .native_items(NativeReasoningFormat::Responses)
-            .is_some_and(|items| items.iter().any(|item| item["type"] == "compaction"))
-    })
+    request.messages.iter().any(message_has_compaction)
+}
+
+fn message_has_compaction(message: &Message) -> bool {
+    message
+        .reasoning_details
+        .native_items(NativeReasoningFormat::Responses)
+        .is_some_and(|items| items.iter().any(|item| item["type"] == "compaction"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RetryFingerprint {
+    message_count: usize,
+    tail_digest: u64,
+}
+
+impl RetryFingerprint {
+    fn from_messages(messages: &[Message]) -> Self {
+        let mut hasher = DefaultHasher::new();
+        if let Some(last) = messages.last() {
+            last.role.to_string().hash(&mut hasher);
+            last.content.hash(&mut hasher);
+            last.tool_call_id.hash(&mut hasher);
+        }
+        Self {
+            message_count: messages.len(),
+            tail_digest: hasher.finish(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnContinuation {
+    ToolCalls,
+    Length,
+    Retry(RetryFingerprint),
+}
+
+struct ActiveTurnState {
+    model: String,
+    header: String,
+    continuation: TurnContinuation,
+    updated_at: Instant,
+    sequence: u64,
+}
+
+impl ActiveTurnState {
+    fn ttl(&self) -> Duration {
+        match self.continuation {
+            TurnContinuation::ToolCalls | TurnContinuation::Length => TURN_STATE_TTL,
+            TurnContinuation::Retry(_) => RETRY_TURN_STATE_TTL,
+        }
+    }
+
+    fn continues(&self, request: &CompletionRequest) -> bool {
+        if self.model != request.model.capability_name() {
+            return false;
+        }
+        match self.continuation {
+            TurnContinuation::ToolCalls => continues_tool_round(&request.messages),
+            TurnContinuation::Length => request
+                .messages
+                .last()
+                .is_some_and(|message| message.role == Role::Developer),
+            TurnContinuation::Retry(expected) => {
+                let current = RetryFingerprint::from_messages(&request.messages);
+                current == expected
+                    || (request.messages.len() <= expected.message_count
+                        && request
+                            .messages
+                            .last()
+                            .is_some_and(|message| message.role == Role::Developer))
+            }
+        }
+    }
+}
+
+/// True when `messages` continues an active tool round or mid-turn compaction,
+/// rather than starting a new user turn after a finished or interrupted turn.
+fn continues_tool_round(messages: &[Message]) -> bool {
+    if messages
+        .last()
+        .is_some_and(|message| matches!(message.role, Role::Tool | Role::Developer))
+    {
+        return true;
+    }
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .is_some_and(|assistant| {
+            assistant
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+                || message_has_compaction(assistant)
+        })
+}
+
+#[derive(Default)]
+struct TurnStates {
+    entries: HashMap<SessionId, ActiveTurnState>,
+    next_sequence: u64,
+}
+
+impl TurnStates {
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, state| now.duration_since(state.updated_at) <= state.ttl());
+    }
+
+    fn header_for_request(
+        &mut self,
+        session: &SessionId,
+        request: &CompletionRequest,
+    ) -> Option<String> {
+        let now = Instant::now();
+        self.prune_expired(now);
+        match self.entries.get(session) {
+            Some(state) if state.continues(request) => Some(state.header.clone()),
+            Some(_) => {
+                self.entries.remove(session);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn store(
+        &mut self,
+        session: SessionId,
+        model: String,
+        header: String,
+        continuation: TurnContinuation,
+    ) {
+        let now = Instant::now();
+        self.prune_expired(now);
+        if !self.entries.contains_key(&session) && self.entries.len() >= MAX_TURN_STATES {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, state)| state.sequence)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.entries.insert(
+            session,
+            ActiveTurnState {
+                model,
+                header,
+                continuation,
+                updated_at: now,
+                sequence: self.next_sequence,
+            },
+        );
+    }
+
+    fn remove(&mut self, session: &SessionId) {
+        self.entries.remove(session);
+    }
+}
+
+/// Records how a response stream ended so intra-turn steps and retries keep sticky routing
+/// while completed turns immediately drop it.
+struct TurnStateGuard {
+    turn_states: Arc<Mutex<TurnStates>>,
+    session: Option<SessionId>,
+    model: String,
+    header: String,
+    retry_fingerprint: RetryFingerprint,
+}
+
+impl TurnStateGuard {
+    fn new(
+        turn_states: Arc<Mutex<TurnStates>>,
+        session: SessionId,
+        model: String,
+        header: String,
+        retry_fingerprint: RetryFingerprint,
+    ) -> Self {
+        Self {
+            turn_states,
+            session: Some(session),
+            model,
+            header,
+            retry_fingerprint,
+        }
+    }
+
+    fn finish(&mut self, continuation: TurnContinuation) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        self.turn_states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store(
+                session,
+                std::mem::take(&mut self.model),
+                std::mem::take(&mut self.header),
+                continuation,
+            );
+    }
+
+    fn clear(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        self.turn_states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&session);
+    }
+}
+
+impl Drop for TurnStateGuard {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        self.turn_states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .store(
+                session,
+                std::mem::take(&mut self.model),
+                std::mem::take(&mut self.header),
+                TurnContinuation::Retry(self.retry_fingerprint),
+            );
+    }
 }
 
 pub(crate) fn requires_chat_completions(request: &CompletionRequest) -> bool {
@@ -1584,5 +1890,237 @@ mod tests {
         let mut provider = ResponsesProvider::new(Arc::new(TestToken));
         provider.base_url = crate::test_server::refused_url().await;
         crate::test_server::assert_unreachable(&provider, "openai:example-model").await;
+    }
+
+    #[tokio::test]
+    async fn sticky_turn_headers_stay_within_one_turn_and_reset_between_turns() {
+        let tool_reply = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,",
+            "\"item\":{\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"lookup\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{}\"}\n\n",
+            "data: {\"type\":\"response.completed\"}\n\n"
+        )
+        .to_owned();
+        let stop_reply = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+            "data: {\"type\":\"response.completed\"}\n\n"
+        )
+        .to_owned();
+        let server = crate::test_server::serve(vec![
+            (
+                200,
+                "text/event-stream",
+                vec![("x-codex-turn-state", "turn-one-token")],
+                tool_reply,
+            ),
+            (
+                200,
+                "text/event-stream",
+                vec![("x-codex-turn-state", "ignored-replacement")],
+                stop_reply.clone(),
+            ),
+            (
+                200,
+                "text/event-stream",
+                vec![("x-codex-turn-state", "turn-two-token")],
+                stop_reply,
+            ),
+        ])
+        .await;
+
+        let mut provider = ResponsesProvider::new(Arc::new(TestToken));
+        provider.base_url = format!("{}/v1", server.url);
+        let model: Model = "openai:example-model".parse().unwrap();
+        let session: SessionId = "chat-alpha".parse().unwrap();
+
+        let step_one = CompletionRequest::new(model.clone(), vec![Message::user("check status")])
+            .with_session_id(session.clone());
+        let events = provider.complete(step_one).collect::<Vec<_>>().await;
+        assert!(matches!(
+            events.last(),
+            Some(Ok(StreamEvent::Finished(FinishReason::ToolCalls)))
+        ));
+
+        let step_two = CompletionRequest::new(
+            model.clone(),
+            vec![
+                Message::user("check status"),
+                Message::assistant_with_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "call-1".into(),
+                        name: "lookup".into(),
+                        arguments: json!({}),
+                    }],
+                ),
+                Message::tool_result("call-1", "all green"),
+            ],
+        )
+        .with_session_id(session.clone());
+        let events = provider.complete(step_two).collect::<Vec<_>>().await;
+        assert!(matches!(
+            events.last(),
+            Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
+        ));
+
+        let next_turn = CompletionRequest::new(
+            model,
+            vec![
+                Message::user("check status"),
+                Message::assistant("done"),
+                Message::user("next question"),
+            ],
+        )
+        .with_session_id(session);
+        let events = provider.complete(next_turn).collect::<Vec<_>>().await;
+        assert!(matches!(
+            events.last(),
+            Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
+        ));
+
+        let requests = server.requests().await;
+        assert_eq!(requests.len(), 3);
+        for sent in &requests {
+            assert!(sent.headers.contains("\r\nsession-id: chat-alpha\r\n"));
+            assert_eq!(sent.body["prompt_cache_key"], "chat-alpha");
+        }
+        assert!(!requests[0].headers.contains("x-codex-turn-state:"));
+        assert!(
+            requests[1]
+                .headers
+                .contains("\r\nx-codex-turn-state: turn-one-token\r\n")
+        );
+        assert!(!requests[2].headers.contains("x-codex-turn-state:"));
+    }
+
+    #[tokio::test]
+    async fn sticky_turn_headers_clear_on_cancelled_tool_turn_or_model_switch_and_keep_retries() {
+        let tool_reply = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,",
+            "\"item\":{\"type\":\"function_call\",\"call_id\":\"call-1\",\"name\":\"lookup\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{}\"}\n\n",
+            "data: {\"type\":\"response.completed\"}\n\n"
+        )
+        .to_owned();
+        let broken_reply =
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"part\"}\n\n".to_owned();
+        let stop_reply = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\"}\n\n"
+        )
+        .to_owned();
+        let server = crate::test_server::serve(vec![
+            (
+                200,
+                "text/event-stream",
+                vec![("x-codex-turn-state", "cancelled-turn-token")],
+                tool_reply.clone(),
+            ),
+            (
+                200,
+                "text/event-stream",
+                vec![("x-codex-turn-state", "retry-turn-token")],
+                broken_reply,
+            ),
+            (200, "text/event-stream", Vec::new(), stop_reply.clone()),
+            (
+                200,
+                "text/event-stream",
+                vec![("x-codex-turn-state", "switch-model-token")],
+                tool_reply,
+            ),
+            (200, "text/event-stream", Vec::new(), stop_reply),
+        ])
+        .await;
+
+        let mut provider = ResponsesProvider::new(Arc::new(TestToken));
+        provider.base_url = format!("{}/v1", server.url);
+        let model_a: Model = "openai:model-a".parse().unwrap();
+        let model_b: Model = "openai:model-b".parse().unwrap();
+        let session: SessionId = "chat-beta".parse().unwrap();
+
+        // 1. Start a tool turn, then cancel it and start a fresh user turn.
+        let _ = provider
+            .complete(
+                CompletionRequest::new(model_a.clone(), vec![Message::user("first")])
+                    .with_session_id(session.clone()),
+            )
+            .collect::<Vec<_>>()
+            .await;
+
+        // 2. Fresh turn after cancellation must NOT send cancelled-turn-token;
+        //    this response breaks mid-stream so the immediate retry DOES reuse retry-turn-token.
+        let fresh_prompt = vec![
+            Message::user("first"),
+            Message::assistant("User interrupted the task"),
+            Message::user("second"),
+        ];
+        let broken = provider
+            .complete(
+                CompletionRequest::new(model_a.clone(), fresh_prompt.clone())
+                    .with_session_id(session.clone()),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        assert!(broken.last().unwrap().is_err());
+
+        // 3. Retry of the exact broken turn reuses retry-turn-token and finishes with Stop.
+        let retried = provider
+            .complete(
+                CompletionRequest::new(model_a.clone(), fresh_prompt)
+                    .with_session_id(session.clone()),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        assert!(matches!(
+            retried.last(),
+            Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
+        ));
+
+        // 4. Start a tool turn on model-a, then switch to model-b mid-turn: model-b gets no stale token.
+        let _ = provider
+            .complete(
+                CompletionRequest::new(model_a, vec![Message::user("third")])
+                    .with_session_id(session.clone()),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        let switched = provider
+            .complete(
+                CompletionRequest::new(
+                    model_b,
+                    vec![
+                        Message::user("third"),
+                        Message::assistant_with_tool_calls(
+                            "",
+                            vec![ToolCall {
+                                id: "call-1".into(),
+                                name: "lookup".into(),
+                                arguments: json!({}),
+                            }],
+                        ),
+                        Message::tool_result("call-1", "done"),
+                    ],
+                )
+                .with_session_id(session),
+            )
+            .collect::<Vec<_>>()
+            .await;
+        assert!(matches!(
+            switched.last(),
+            Some(Ok(StreamEvent::Finished(FinishReason::Stop)))
+        ));
+
+        let requests = server.requests().await;
+        assert_eq!(requests.len(), 5);
+        assert!(!requests[0].headers.contains("x-codex-turn-state:"));
+        assert!(!requests[1].headers.contains("x-codex-turn-state:"));
+        assert!(
+            requests[2]
+                .headers
+                .contains("\r\nx-codex-turn-state: retry-turn-token\r\n")
+        );
+        assert!(!requests[3].headers.contains("x-codex-turn-state:"));
+        assert!(!requests[4].headers.contains("x-codex-turn-state:"));
     }
 }
