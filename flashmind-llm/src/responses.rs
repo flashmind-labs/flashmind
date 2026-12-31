@@ -16,6 +16,7 @@ use flashmind_types::{
     ToolNamespace, TtsRequest, VideoGenRequest, Voice,
 };
 use futures_util::{Stream, StreamExt};
+use reqwest::header::HeaderMap;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -44,6 +45,8 @@ pub struct ResponsesProvider {
     client: reqwest::Client,
     tokens: Arc<dyn AccessTokenSource>,
     base_url: String,
+    /// Extra headers for every request to `base_url`.
+    headers: HeaderMap,
     api_provider: Option<Arc<dyn LlmProvider>>,
     /// Windows of the plan's models, from the model list.
     windows: ContextWindowCache,
@@ -78,6 +81,7 @@ impl ResponsesProvider {
             client: crate::http::streaming_http_client(),
             tokens,
             base_url: "https://api.openai.com/v1".into(),
+            headers: HeaderMap::new(),
             api_provider: None,
             windows: ContextWindowCache::new(),
             turn_states: Arc::new(Mutex::new(TurnStates::default())),
@@ -89,6 +93,15 @@ impl ResponsesProvider {
         let mut result = Self::new(Arc::new(ApiKeyToken(key.into())));
         result.api_provider = Some(provider);
         result
+    }
+
+    /// Send requests to another service's Responses API at `base_url`, with
+    /// `headers` on each of them. Work handed to the provider given to
+    /// [`with_api_key`](Self::with_api_key) does not use either.
+    pub fn with_endpoint(mut self, base_url: impl Into<String>, headers: HeaderMap) -> Self {
+        self.base_url = base_url.into();
+        self.headers = headers;
+        self
     }
 }
 
@@ -132,6 +145,7 @@ impl LlmProvider for ResponsesProvider {
             .client
             .get(format!("{}/models", self.base_url))
             .bearer_auth(token.expose_secret())
+            .headers(self.headers.clone())
             .send()
             .await
             .ok()?
@@ -197,6 +211,7 @@ impl LlmProvider for ResponsesProvider {
         let (start_timeout, idle_timeout) = stream_timeouts_for_model(&request.model, None, None);
         let tokens = self.tokens.clone();
         let url = format!("{}/responses", self.base_url);
+        let headers = self.headers.clone();
         let api_key_mode = self.api_provider.is_some();
         let turn_states = self.turn_states.clone();
         let session = request.session_id.clone();
@@ -224,7 +239,7 @@ impl LlmProvider for ResponsesProvider {
                 if let Some(state) = &turn_header {
                     builder = builder.header(TURN_STATE_HEADER, state.as_str());
                 }
-                builder.json(&body)
+                builder.headers(headers.clone()).json(&body)
             })
             .await
             .map_err(|error| completion_request_error("openai", error))?;
@@ -324,6 +339,7 @@ impl LlmProvider for ResponsesProvider {
             builder = builder.header(SESSION_ID_HEADER, id.as_str());
         }
         let response = builder
+            .headers(self.headers.clone())
             .json(&compact_body)
             .send()
             .await
@@ -1203,6 +1219,14 @@ mod tests {
     use super::*;
     use crate::test_server::serve_one;
     use flashmind_types::{CompletionRequest, Message, ToolCall, ToolDefinition};
+    use reqwest::header::{HeaderName, HeaderValue};
+
+    fn example_headers() -> HeaderMap {
+        HeaderMap::from_iter([(
+            HeaderName::from_static("x-example-client"),
+            HeaderValue::from_static("example"),
+        )])
+    }
 
     #[test]
     fn usage_reports_reasoning_tokens() {
@@ -1278,8 +1302,8 @@ mod tests {
             .to_string(),
         )
         .await;
-        let mut provider = ResponsesProvider::new(Arc::new(TestToken));
-        provider.base_url = endpoint.url.clone();
+        let provider = ResponsesProvider::new(Arc::new(TestToken))
+            .with_endpoint(endpoint.url.clone(), example_headers());
         let request = CompletionRequest::new(
             "openai:example-model".parse().unwrap(),
             vec![
@@ -1296,6 +1320,11 @@ mod tests {
         assert_eq!(compacted.usage.total_tokens, 15);
         let captured = endpoint.request().await;
         assert!(captured.line.starts_with("POST /responses/compact "));
+        assert!(
+            captured
+                .headers
+                .contains("\r\nx-example-client: example\r\n")
+        );
         assert_eq!(
             captured.body["instructions"],
             "original instructions\n\nretain pending work"
@@ -1595,8 +1624,8 @@ mod tests {
             {"slug":"hidden-model","visibility":"hide"}
         ]}"#;
         let server = serve_one(200, "application/json", body.into()).await;
-        let mut provider = ResponsesProvider::new(Arc::new(TestToken));
-        provider.base_url = format!("{}/v1", server.url);
+        let mut provider = ResponsesProvider::new(Arc::new(TestToken))
+            .with_endpoint(format!("{}/v1", server.url), example_headers());
         // Asking for a window fetches the list once and keeps it for the next model.
         let window = async |id: &str| {
             let model = format!("openai:{id}").parse().unwrap();
@@ -1607,6 +1636,7 @@ mod tests {
         let sent = server.request().await;
         assert!(sent.line.starts_with("GET /v1/models "));
         assert!(sent.headers.contains("authorization: bearer example-token"));
+        assert!(sent.headers.contains("\r\nx-example-client: example\r\n"));
 
         let server = serve_one(200, "application/json", body.into()).await;
         provider.base_url = format!("{}/v1", server.url);
@@ -1629,8 +1659,8 @@ mod tests {
     async fn api_key_chat_uses_responses_and_preserves_generation_options() {
         let data = "data: {\"type\":\"response.completed\"}\n\n";
         let server = serve_one(200, "text/event-stream", data.into()).await;
-        let mut provider = ResponsesProvider::with_api_key("example-api-key", Arc::new(Fallback));
-        provider.base_url = format!("{}/v1", server.url);
+        let provider = ResponsesProvider::with_api_key("example-api-key", Arc::new(Fallback))
+            .with_endpoint(format!("{}/v1", server.url), example_headers());
         let mut request = CompletionRequest::new(
             "openai:example-model".parse().unwrap(),
             vec![Message::user("hello")],
@@ -1644,6 +1674,7 @@ mod tests {
             sent.headers
                 .contains("authorization: bearer example-api-key")
         );
+        assert!(sent.headers.contains("\r\nx-example-client: example\r\n"));
         assert_eq!(sent.body["max_output_tokens"], 64);
         assert_eq!(sent.body["temperature"], 0.5);
         assert!(matches!(
