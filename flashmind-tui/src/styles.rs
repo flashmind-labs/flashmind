@@ -72,7 +72,9 @@ pub const S_SHELL: Style = Style::new().fg(Color::Yellow);
 pub const S_SELECTION: Style = Style::new().bg(Color::Rgb(38, 79, 120));
 
 /// User echoed input — subtle highlighted background.
-pub const S_USER_ECHO: Style = Style::new().bg(Color::Rgb(40, 40, 46));
+pub const S_USER_ECHO: Style = Style::new()
+    .fg(Color::Rgb(235, 235, 240))
+    .bg(Color::Rgb(40, 40, 46));
 
 /// Agent output / thinking indicator: teal accent, bold.
 pub const S_AGENT: Style = Style::new().fg(TEAL).add_modifier(Modifier::BOLD);

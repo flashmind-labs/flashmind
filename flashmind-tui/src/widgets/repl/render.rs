@@ -1194,6 +1194,11 @@ mod tests {
             ["", "> First line", "  Second line"]
         );
         assert!(lines[1..].iter().all(|line| line.style.bg.is_some()));
+        for row in layout_line(&lines[1], 8) {
+            let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 8, 1));
+            buffer.set_line(0, 0, &row, 8);
+            assert_eq!(buffer[(2, 0)].fg, ratatui::style::Color::Rgb(235, 235, 240));
+        }
         let rows = layout_line(&lines[1], 20);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].width(), 20);
