@@ -24,12 +24,12 @@ use super::protocol::{
     render_diagnostics, symbol_kind_name,
 };
 
-const READY_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_RESULTS: usize = 50;
 const HOVER_MAX_CHARS: usize = 2000;
 const SOURCE_LINE_MAX_CHARS: usize = 200;
 /// How far from the given line to look for the symbol.
-const LINE_SLACK: usize = 3;
+pub(super) const LINE_SLACK: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
@@ -93,9 +93,9 @@ impl LspTool {
 }
 
 /// A point in a file the server is asked about.
-struct Target {
-    path: PathBuf,
-    position: Position,
+pub(super) struct Target {
+    pub(super) path: PathBuf,
+    pub(super) position: Position,
 }
 
 /// Everything one call needs, resolved from the arguments.
@@ -535,7 +535,11 @@ impl<'a> SourceCache<'a> {
 }
 
 /// Find `symbol` in `path`, at or near `line` (1-based), or its first occurrence.
-fn locate_in_file(path: &Path, symbol: &str, line: Option<usize>) -> anyhow::Result<Target> {
+pub(super) fn locate_in_file(
+    path: &Path,
+    symbol: &str,
+    line: Option<usize>,
+) -> anyhow::Result<Target> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| anyhow!("Cannot read {}: {e}", path.display()))?;
     let position = find_position(&text, last_segment(symbol), line).map_err(anyhow::Error::msg)?;
@@ -896,6 +900,54 @@ pub fn make() -> Square {
             output.output().contains("pub struct Box"),
             "{}",
             output.output()
+        );
+    }
+
+    /// A rename across files with a real rust-analyzer: it follows an alias
+    /// import and leaves a local of the same name alone.
+    #[tokio::test]
+    async fn renames_across_files_with_rust_analyzer() {
+        let Some(command) = crate::lsp::find_rust_analyzer() else {
+            eprintln!("rust-analyzer not on PATH, skipping");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("src")).expect("create src");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write manifest");
+        let lib = "pub mod shapes;\nuse shapes::area as size;\n\n\
+                   pub fn total() -> u32 {\n    size() + shapes::area()\n}\n\n\
+                   pub fn local() -> u32 {\n    let area = 1;\n    area\n}\n";
+        std::fs::write(root.join("src/lib.rs"), lib).expect("write lib");
+        std::fs::write(
+            root.join("src/shapes.rs"),
+            "pub fn area() -> u32 {\n    4\n}\n",
+        )
+        .expect("write module");
+        let manager = LspManager::new(command);
+        let cancel = CancellationToken::new();
+        let file = root.join("src/shapes.rs");
+        let request = crate::lsp::RenameRequest {
+            file: &file,
+            symbol: "area",
+            line: Some(1),
+            new_name: "surface",
+        };
+        let plan = manager
+            .plan_rename(request, Some(&root), &guard(), &cancel)
+            .await
+            .expect("rename plan");
+        let after: Vec<_> = plan.files.iter().map(|file| file.after.as_str()).collect();
+        assert_eq!(
+            after,
+            [
+                lib.replace("shapes::area", "shapes::surface").as_str(),
+                "pub fn surface() -> u32 {\n    4\n}\n",
+            ]
         );
     }
 

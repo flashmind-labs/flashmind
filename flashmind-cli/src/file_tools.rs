@@ -10,7 +10,7 @@ use flashmind_tools::file_ops::{
 };
 use flashmind_tools::glob::GlobTool;
 use flashmind_tools::grep::GrepTool;
-use flashmind_tools::lsp::LspManager;
+use flashmind_tools::lsp::{LspManager, RenamePlan, RenameRequest};
 use flashmind_tools::protected::ProtectedPaths;
 use flashmind_tools::text_replace::{StrReplaceTool, TextEdit};
 use flashmind_types::tool::{Tool, ToolConcurrency, ToolContext, ToolRegistry, ToolResult};
@@ -144,9 +144,16 @@ pub fn register_file_tools(
         tool: StrReplaceTool {
             protected: protected.clone(),
         },
-        lsp,
-        tracker,
+        lsp: lsp.clone(),
+        tracker: tracker.clone(),
     }));
+    if let Some(lsp) = lsp {
+        registry.register(Arc::new(RenameTool {
+            lsp,
+            protected: protected.clone(),
+            tracker,
+        }));
+    }
     registry.register(Arc::new(FindTool {
         files: GlobTool {
             protected: protected.clone(),
@@ -945,6 +952,202 @@ impl Tool for EditTool {
     }
 }
 
+/// Changed lines shown for a rename.
+const RENAME_PREVIEW_LINES: usize = 60;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameArgs {
+    file: String,
+    symbol: String,
+    line: Option<usize>,
+    new_name: String,
+    plan: Option<String>,
+}
+
+struct RenameTool {
+    lsp: Arc<LspManager>,
+    protected: Arc<ProtectedPaths>,
+    tracker: Arc<FileReadTracker>,
+}
+
+/// Names a plan by the files and text it changes, so that only the previewed
+/// changes are applied.
+fn plan_id(plan: &RenamePlan) -> String {
+    let mut bytes = Vec::new();
+    for file in &plan.files {
+        for part in [
+            file.path.as_os_str().as_encoded_bytes(),
+            file.before.as_bytes(),
+            file.after.as_bytes(),
+        ] {
+            bytes.extend_from_slice(&part.len().to_le_bytes());
+            bytes.extend_from_slice(part);
+        }
+    }
+    format!("{:016x}", FileStamp::from_bytes(&bytes).hash)
+}
+
+fn render_plan(plan: &RenamePlan, cwd: Option<&Path>) -> String {
+    let total: usize = plan.files.iter().map(|file| file.changes.len()).sum();
+    let mut output = format!(
+        "Rename preview: {total} changed lines in {} files. Nothing is written.",
+        plan.files.len()
+    );
+    let mut shown = 0;
+    for file in &plan.files {
+        let path = cwd
+            .and_then(|cwd| file.path.strip_prefix(cwd).ok())
+            .unwrap_or(&file.path);
+        output.push_str(&format!("\n{} ({})", path.display(), file.changes.len()));
+        for change in file.changes.iter().take(RENAME_PREVIEW_LINES - shown) {
+            output.push_str(&format!(
+                "\n  {}: - {}\n  {}: + {}",
+                change.line,
+                truncate_preview(change.before.trim(), 160),
+                change.line,
+                truncate_preview(change.after.trim(), 160),
+            ));
+            shown += 1;
+        }
+    }
+    if total > shown {
+        output.push_str(&format!("\n... {} changed lines not shown", total - shown));
+    }
+    output.push_str(&format!(
+        "\nTo apply, call `rename` again with plan \"{}\".",
+        plan_id(plan)
+    ));
+    output
+}
+
+impl RenameTool {
+    /// Write a plan. Every file is checked before the first one is written.
+    async fn apply(&self, plan: &RenamePlan) -> Result<String, String> {
+        let mut fresh = Vec::new();
+        for file in &plan.files {
+            let current = tokio::fs::read(&file.path)
+                .await
+                .map_err(|error| format!("Cannot read {}: {error}", file.path.display()))?;
+            if current != file.before.as_bytes() {
+                return Err(format!(
+                    "{} changed after planning. Nothing was written.",
+                    file.path.display()
+                ));
+            }
+            fresh.push(self.tracker.verify(&file.path, &current) == TrackedState::Fresh);
+        }
+        for (written, (file, fresh)) in plan.files.iter().zip(fresh).enumerate() {
+            tokio::fs::write(&file.path, &file.after)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "Rename is incomplete: {written} of {} files written, then {} failed: {error}",
+                        plan.files.len(),
+                        file.path.display()
+                    )
+                })?;
+            // A file the model had read stays editable. Others stay unread.
+            if fresh {
+                self.tracker.record(&file.path, file.after.as_bytes());
+            }
+        }
+        if let Err(error) = self.lsp.refresh_documents().await {
+            tracing::warn!(%error, "language server not told about renamed files");
+        }
+        Ok(format!(
+            "Renamed in {} files. Run the project's check to verify.",
+            plan.files.len()
+        ))
+    }
+}
+
+#[async_trait]
+impl Tool for RenameTool {
+    /// Its targets are unknown until it runs, so it runs alone.
+    fn concurrency(&self, _args: &Value, _working_dir: Option<&PathBuf>) -> ToolConcurrency {
+        ToolConcurrency::Serial
+    }
+
+    fn name(&self) -> &str {
+        "rename"
+    }
+
+    fn description(&self) -> &str {
+        "Rename a symbol across the workspace through the language server, including imports and \
+         other uses text search would miss or wrongly change. The first call previews and writes \
+         nothing. Call again with the same arguments and the returned `plan` to apply it."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "file": {"type": "string", "description": "File where the symbol appears."},
+                "symbol": {"type": "string", "description": "Current name, as written there."},
+                "line": {"type": "integer", "description": "1-based line of the occurrence. Default: the first one."},
+                "new_name": {"type": "string", "description": "New name."},
+                "plan": {"type": "string", "description": "Plan ID from the preview. Applies it."}
+            },
+            "required": ["file", "symbol", "new_name"]
+        })
+    }
+
+    fn timeout_secs(&self) -> Option<u64> {
+        Some(180)
+    }
+
+    async fn execute(&self, ctx: ToolContext<'_>) -> Result<ToolResult> {
+        let args: RenameArgs = ctx.parse_args(self.name())?;
+        let cwd = ctx.working_dir.map(PathBuf::as_path);
+        let path = absolute_path(&args.file, ctx.working_dir);
+        let request = RenameRequest {
+            file: &path,
+            symbol: &args.symbol,
+            line: args.line,
+            new_name: &args.new_name,
+        };
+        let plan = match self
+            .lsp
+            .plan_rename(request, cwd, &self.protected, ctx.cancel_token())
+            .await
+        {
+            Ok(plan) => plan,
+            Err(error) => return Ok(ToolResult::failure(ctx.tool_call_id, format!("{error:#}"))),
+        };
+        let Some(wanted) = args.plan else {
+            return Ok(ToolResult::success(
+                ctx.tool_call_id,
+                render_plan(&plan, cwd),
+            ));
+        };
+        if wanted != plan_id(&plan) {
+            return Ok(ToolResult::failure(
+                ctx.tool_call_id,
+                format!(
+                    "The preview is out of date. Nothing was written.\n{}",
+                    render_plan(&plan, cwd)
+                ),
+            ));
+        }
+        Ok(match self.apply(&plan).await {
+            Ok(output) => ToolResult::success(ctx.tool_call_id, output),
+            Err(error) => ToolResult::failure(ctx.tool_call_id, error),
+        })
+    }
+
+    fn humanize(&self, args: &Value) -> String {
+        let name = |key| args.get(key).and_then(Value::as_str).unwrap_or("?");
+        let verb = if args.get("plan").is_some_and(Value::is_string) {
+            "Renaming"
+        } else {
+            "Previewing rename of"
+        };
+        format!("{verb} {} to {}", name("symbol"), name("new_name"))
+    }
+}
+
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum FindMode {
@@ -1330,6 +1533,102 @@ mod tests {
             "{}",
             edited.output()
         );
+    }
+
+    #[tokio::test]
+    async fn rename_previews_then_writes_only_the_previewed_text() {
+        use flashmind_tools::lsp::LanguageServerConfig;
+        use std::collections::BTreeMap;
+
+        if !std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let mut fixture = Fixture::new();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("flashmind-tools/tests/fixtures/lsp_server.py");
+        let lsp = Arc::new(LspManager::with_servers(BTreeMap::from([(
+            "python".into(),
+            LanguageServerConfig {
+                command: vec![
+                    "python3".into(),
+                    "-u".into(),
+                    script.to_string_lossy().into_owned(),
+                ],
+                extensions: vec!["py".into()],
+                root_markers: vec!["pyproject.toml".into()],
+                initialization: Value::Null,
+                disabled: false,
+            },
+        )])));
+        let root = fixture.dir.path().to_path_buf();
+        fs::write(root.join("pyproject.toml"), "").unwrap();
+        fs::write(root.join("a.py"), "def total(): pass\n").unwrap();
+        fs::write(root.join("b.py"), "from a import total\ntotal()\n").unwrap();
+        let protected = Arc::new(ProtectedPaths::new(&root));
+        register_file_tools(&mut fixture.registry, &protected, Some(lsp));
+        fixture.run("read", json!({"path":"a.py"})).await;
+
+        let args = json!({"file":"a.py", "symbol":"total", "new_name":"sum_all"});
+        let preview = fixture.run("rename", args.clone()).await;
+        assert!(preview.is_success(), "{}", preview.output());
+        assert!(preview.output().contains("3 changed lines in 2 files"));
+        assert!(
+            fs::read_to_string(root.join("a.py"))
+                .unwrap()
+                .contains("total")
+        );
+        let plan = preview.output().split('"').nth(1).unwrap().to_owned();
+
+        fs::write(root.join("b.py"), "from a import total\n\ntotal()\n").unwrap();
+        let mut apply = args.clone();
+        apply["plan"] = json!(plan);
+        let stale = fixture.run("rename", apply).await;
+        assert!(!stale.is_success());
+        assert!(
+            fs::read_to_string(root.join("a.py"))
+                .unwrap()
+                .contains("total")
+        );
+
+        let mut apply = args;
+        apply["plan"] = json!(stale.output().split('"').nth(1).unwrap());
+        let applied = fixture.run("rename", apply).await;
+        assert!(applied.is_success(), "{}", applied.output());
+        assert_eq!(
+            fs::read_to_string(root.join("b.py")).unwrap(),
+            "from a import sum_all\n\nsum_all()\n"
+        );
+        // The server is told the new text, so the next rename finds it.
+        let args = json!({"file":"a.py", "symbol":"sum_all", "new_name":"add_up"});
+        let preview = fixture.run("rename", args.clone()).await;
+        assert!(
+            preview.output().contains("3 changed lines in 2 files"),
+            "{}",
+            preview.output()
+        );
+        let mut apply = args;
+        apply["plan"] = json!(preview.output().split('"').nth(1).unwrap());
+        assert!(fixture.run("rename", apply).await.is_success());
+        assert!(
+            fs::read_to_string(root.join("b.py"))
+                .unwrap()
+                .contains("add_up()")
+        );
+
+        // The file read before the rename can still be edited.
+        let edited = fixture
+            .run(
+                "edit",
+                json!({"path":"a.py", "old_string":"pass", "new_string":"return"}),
+            )
+            .await;
+        assert!(edited.is_success(), "{}", edited.output());
     }
 
     #[test]

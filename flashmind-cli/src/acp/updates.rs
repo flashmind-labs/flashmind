@@ -314,7 +314,7 @@ fn title(name: &str, humanized: &str) -> String {
 fn kind(name: &str) -> ToolKind {
     match name {
         "read" | "image_read" | "attach" => ToolKind::Read,
-        "edit" | "write" => ToolKind::Edit,
+        "edit" | "write" | "rename" => ToolKind::Edit,
         "exec" | "process" => ToolKind::Execute,
         "find" | "glob" | "grep" | "lsp" => ToolKind::Search,
         "http_request" | "brave_search" | "web_search_read" => ToolKind::Fetch,

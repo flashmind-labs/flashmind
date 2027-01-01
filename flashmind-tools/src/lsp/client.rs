@@ -136,8 +136,9 @@ impl LspClient {
                     "definition": {"linkSupport": true},
                     "implementation": {"linkSupport": true},
                     "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                    "rename": {},
                 },
-                "workspace": {"symbol": {}},
+                "workspace": {"symbol": {}, "workspaceEdit": {"documentChanges": true}},
                 "experimental": {"serverStatusNotification": true},
             },
             "initializationOptions": if !config.initialization.is_null() { config.initialization.clone() } else if rust { json!({
@@ -327,6 +328,30 @@ impl LspClient {
                 Ok(())
             }
         }
+    }
+
+    /// Send the current text of every open file that changed on disk, and
+    /// close the ones that are gone. The server trusts its open copy over
+    /// the disk.
+    pub(super) async fn refresh_documents(&self) -> anyhow::Result<()> {
+        let mut paths: Vec<PathBuf> = self.documents.lock().await.keys().cloned().collect();
+        paths.sort();
+        for path in paths {
+            if tokio::fs::try_exists(&path).await? {
+                self.sync_document(&path).await?;
+            } else {
+                let params = json!({"textDocument": {"uri": file_uri(&path)?.as_str()}});
+                self.notify("textDocument/didClose", params).await?;
+                self.documents.lock().await.remove(&path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Version of the text last sent for `path`.
+    pub(super) async fn document_version(&self, path: &Path) -> Option<i32> {
+        let documents = self.documents.lock().await;
+        documents.get(path).map(|document| document.version)
     }
 
     pub(super) async fn diagnostics(

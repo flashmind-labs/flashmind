@@ -1,7 +1,10 @@
 """A stdio language server fixture with deterministic diagnostics."""
 
 import json
+import re
 import sys
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 
 def send(message):
@@ -64,6 +67,28 @@ while True:
         result = {"kind": "full", "items": diagnostics(documents[params["textDocument"]["uri"]])}
     elif method == "textDocument/hover":
         result = {"contents": {"kind": "plaintext", "value": documents[params["textDocument"]["uri"]]["languageId"]}}
+    elif method == "textDocument/rename":
+        # Renames the word at the position in each file beside this one.
+        path = Path(unquote(urlparse(params["textDocument"]["uri"]).path))
+        position = params["position"]
+        # An open document wins over the disk, as in real servers.
+        def current(file):
+            opened = documents.get(file.as_uri())
+            return opened["text"] if opened else file.read_text()
+
+        line = current(path).splitlines()[position["line"]]
+        word = re.match(r"\w+", line[position["character"]:]).group()
+        result = {"changes": {}}
+        for other in sorted(path.parent.glob("*.py")):
+            edits = [
+                {"range": {"start": {"line": number, "character": found.start()},
+                           "end": {"line": number, "character": found.end()}},
+                 "newText": params["newName"]}
+                for number, text in enumerate(current(other).splitlines())
+                for found in re.finditer(rf"\b{word}\b", text)
+            ]
+            if edits:
+                result["changes"][other.as_uri()] = edits
     elif method == "exit":
         sys.exit(0)
     if "id" in message:

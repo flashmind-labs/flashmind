@@ -8,12 +8,14 @@ mod client;
 mod history;
 mod manager;
 mod protocol;
+mod rename;
 mod servers;
 mod tool;
 
 use std::path::PathBuf;
 
 pub use manager::LspManager;
+pub use rename::{LineChange, PlannedFile, RenamePlan, RenameRequest};
 pub use servers::LanguageServerConfig;
 pub use tool::LspTool;
 

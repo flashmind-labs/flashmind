@@ -172,6 +172,15 @@ impl LspManager {
         Ok(Some(reported.report(conversation, path, diagnostics)))
     }
 
+    /// Tell every running server about open files that changed on disk.
+    pub async fn refresh_documents(&self) -> anyhow::Result<()> {
+        let clients: Vec<_> = self.servers.lock().await.values().cloned().collect();
+        for client in clients.iter().filter(|client| client.is_alive()) {
+            client.refresh_documents().await?;
+        }
+        Ok(())
+    }
+
     /// Return the running server for `root`, starting one if needed.
     #[allow(
         clippy::await_holding_invalid_type,

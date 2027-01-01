@@ -47,7 +47,8 @@ installed `rust-analyzer`, `typescript-language-server`, `pyright-langserver`,
 `gopls`, and `clangd`. Writes and edits include diagnostics when a server is
 available. After the first report for a file, only new diagnostics are listed and
 unchanged ones are counted. Use `lsp` with `operation = "diagnostics"` for the
-full list.
+full list. The `rename` tool previews a symbol rename across the workspace and
+writes it only when called again with the preview's plan ID.
 Override a server in `config.toml`, or disable it:
 
 ```toml

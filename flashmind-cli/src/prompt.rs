@@ -147,6 +147,10 @@ const TOOL_RULES: &[(&str, &str)] = &[
         "`lsp`: use for definitions, references, types, and diagnostics before text search.",
     ),
     (
+        "rename",
+        "`rename`: use to rename a symbol across files instead of editing each use.",
+    ),
+    (
         "edit",
         "`edit`: read a file before editing. Keep `old_string` minimal and unique; use `edits` for multiple changes.",
     ),

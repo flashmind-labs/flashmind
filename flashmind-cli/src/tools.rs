@@ -882,6 +882,7 @@ mod tests {
                 "list_models",
                 "process",
                 "read",
+                "rename",
                 "skill_load",
                 "worktree",
                 "write",
