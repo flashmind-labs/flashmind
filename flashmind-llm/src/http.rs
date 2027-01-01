@@ -324,7 +324,7 @@ async fn send_with_retry_mode(
     }
 }
 
-fn retry_after_delay(value: &str, now: DateTime<Utc>) -> Option<Duration> {
+pub(crate) fn retry_after_delay(value: &str, now: DateTime<Utc>) -> Option<Duration> {
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
     }

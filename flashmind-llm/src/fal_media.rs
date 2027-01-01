@@ -4,7 +4,9 @@
 //! fitted to the input schema that fal publishes for the model. An option that
 //! the model does not have is an error before the job is paid for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -15,15 +17,16 @@ use flashmind_types::{
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
-use reqwest::{Client, RequestBuilder};
+use futures_util::stream::FuturesUnordered;
+use reqwest::{Client, RequestBuilder, StatusCode, header};
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use url::Url;
 
-use crate::http::http_client;
+use crate::http::{http_client, retry_after_delay};
 use crate::media_download::fetch;
 use crate::video_progress::{JobProgress, Poller};
 
@@ -34,7 +37,26 @@ const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 const CATALOG_PAGES: usize = 5;
 /// fal `/v1/models/pricing` accepts 1 to 50 `endpoint_id` parameters per request.
 const PRICING_BATCH_SIZE: usize = 50;
-const PRICING_CONCURRENCY: usize = 8;
+/// fal documents no rate limit. Eight requests at once got 429 replies.
+const PRICING_CONCURRENCY: usize = 2;
+/// Caps pricing requests, with retries and the splits of batches that fal rejects.
+const PRICING_REQUESTS: usize = 300;
+/// Time from the start of a model list until pricing stops, so that a caller
+/// with an 8 s timeout still gets the catalog and the prices read so far.
+const PRICING_DEADLINE: Duration = Duration::from_secs(7);
+/// Shortest wait after a 429 reply. It doubles up to
+/// eight times this.
+const PRICING_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// Keeps a large `Retry-After` from overflowing the clock.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// How long a price, or the lack of one, is used before fal is asked again.
+const PRICE_TTL: Duration = Duration::from_secs(60 * 60);
+/// Far above the catalog of a few accounts. A full cache starts over.
+const PRICE_CACHE_ENTRIES: usize = 20_000;
+
+/// Prices read so far, so that a model list that ran out of time is finished by
+/// the next one. It is process-wide because a `FalQueue` lives for one call.
+static PRICE_CACHE: LazyLock<Mutex<HashMap<PriceKey, CachedPrice>>> = LazyLock::new(Mutex::default);
 
 #[derive(Clone)]
 pub(crate) struct FalQueue {
@@ -44,7 +66,47 @@ pub(crate) struct FalQueue {
     pub(crate) schema_url: Url,
     pub(crate) catalog_url: Url,
     pub(crate) poll_interval: Duration,
+    pub(crate) pricing_retry_delay: Duration,
     pub(crate) extra: Map<String, Value>,
+}
+
+/// fal prices can differ between accounts, so each URL and API key has its own.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PriceKey {
+    account: u64,
+    endpoint_id: String,
+}
+
+struct CachedPrice {
+    /// `None` when fal has no price for the model.
+    price: Option<EndpointPrice>,
+    read_at: Instant,
+}
+
+impl CachedPrice {
+    fn is_fresh(&self) -> bool {
+        self.read_at.elapsed() < PRICE_TTL
+    }
+}
+
+fn price_cache() -> MutexGuard<'static, HashMap<PriceKey, CachedPrice>> {
+    // Each entry is written whole, so a poisoned cache is still valid.
+    PRICE_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn cache_price(account: u64, endpoint_id: String, price: Option<EndpointPrice>) {
+    let mut cache = price_cache();
+    if cache.len() >= PRICE_CACHE_ENTRIES {
+        cache.clear();
+    }
+    let read_at = Instant::now();
+    cache.insert(
+        PriceKey {
+            account,
+            endpoint_id,
+        },
+        CachedPrice { price, read_at },
+    );
 }
 
 /// Path segments of a fal model ID.
@@ -530,46 +592,173 @@ impl FalQueue {
         Ok(url)
     }
 
-    async fn pricing_batch(
+    async fn pricing_page(
         &self,
         url: Url,
-        endpoint_ids: Vec<String>,
-    ) -> Result<Vec<EndpointPrice>> {
-        let mut prices = Vec::new();
-        let mut cursor: Option<String> = None;
-        let query: Vec<(&str, &str)> = endpoint_ids
+        request: PricingRequest,
+        start: Instant,
+    ) -> (PricingRequest, Result<PricingReply>) {
+        sleep_until(start).await;
+        let reply = self.pricing_reply(url, &request).await;
+        (request, reply)
+    }
+
+    async fn pricing_reply(&self, url: Url, request: &PricingRequest) -> Result<PricingReply> {
+        let query: Vec<_> = request
+            .endpoint_ids
             .iter()
             .map(|id| ("endpoint_id", id.as_str()))
             .collect();
-        for _ in 0..CATALOG_PAGES {
-            let mut request = self.client.get(url.clone()).query(&query);
-            if let Some(ref cursor) = cursor {
-                request = request.query(&[("cursor", cursor.as_str())]);
+        let mut builder = self.client.get(url).query(&query);
+        if let Some(cursor) = &request.cursor {
+            builder = builder.query(&[("cursor", cursor)]);
+        }
+        let response = self
+            .authorized(builder)
+            .timeout(CATALOG_TIMEOUT)
+            .send()
+            .await
+            .context("fal model pricing request failed")?;
+        let status = response.status();
+        match status {
+            StatusCode::NOT_FOUND => return Ok(PricingReply::NotFound),
+            StatusCode::TOO_MANY_REQUESTS => {
+                let retry_after = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| retry_after_delay(value, chrono::Utc::now()));
+                return Ok(PricingReply::RateLimited(retry_after));
             }
-            let request = self.authorized(request).timeout(CATALOG_TIMEOUT);
-            let page: PricingPage =
-                match json_reply(request, "model pricing")
-                    .await
-                    .and_then(|value| {
-                        serde_json::from_value(value).context("invalid fal model pricing response")
-                    }) {
-                    Ok(page) => page,
-                    Err(error) if prices.is_empty() => return Err(error),
-                    Err(error) => {
-                        tracing::warn!(%error, "Could not read every page of fal model pricing");
-                        break;
-                    }
+            _ => {}
+        }
+        let body = response
+            .text()
+            .await
+            .context("cannot read the fal model pricing response")?;
+        ensure!(
+            status.is_success(),
+            "fal model pricing failed ({status}): {body}"
+        );
+        let page = serde_json::from_str(&body).context("invalid fal model pricing response")?;
+        Ok(PricingReply::Page(page))
+    }
+
+    fn price_account(&self, url: &Url) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        url.as_str().hash(&mut hasher);
+        self.key.expose_secret().hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Reads into the cache the prices it lacks. Each reply is cached as it
+    /// arrives, so that a dropped call keeps what it read. fal rejects a whole batch for one ID that it
+    /// cannot price, so such a batch is split until that ID is alone.
+    async fn read_prices(
+        &self,
+        url: Url,
+        account: u64,
+        endpoint_ids: &[String],
+        deadline: Instant,
+    ) {
+        let missing: Vec<_> = {
+            let cache = price_cache();
+            endpoint_ids
+                .iter()
+                .filter(|id| {
+                    let key = PriceKey {
+                        account,
+                        endpoint_id: (*id).clone(),
+                    };
+                    !cache.get(&key).is_some_and(CachedPrice::is_fresh)
+                })
+                .cloned()
+                .collect()
+        };
+        // First in, first out: every whole batch is asked before any split.
+        let mut pending: VecDeque<_> = missing
+            .chunks(PRICING_BATCH_SIZE)
+            .map(|batch| PricingRequest::new(batch.to_vec()))
+            .collect();
+        let mut running = FuturesUnordered::new();
+        let mut requests_left = PRICING_REQUESTS;
+        let mut resume_at = Instant::now();
+        let mut retry_delay = self.pricing_retry_delay;
+        let mut failed = false;
+        loop {
+            while running.len() < PRICING_CONCURRENCY && requests_left > 0 && resume_at < deadline {
+                let Some(request) = pending.pop_front() else {
+                    break;
                 };
-            prices.extend(page.prices);
-            cursor = page.next_cursor.filter(|next| !next.is_empty());
-            if cursor.is_none() {
+                requests_left -= 1;
+                running.push(self.pricing_page(url.clone(), request, resume_at));
+            }
+            let Ok(Some((mut request, reply))) = timeout_at(deadline, running.next()).await else {
                 break;
+            };
+            match reply {
+                Ok(PricingReply::Page(page)) => {
+                    retry_delay = self.pricing_retry_delay;
+                    for price in page.prices {
+                        cache_price(account, price.endpoint_id.clone(), Some(price));
+                    }
+                    request.cursor = page.next_cursor.filter(|next| !next.is_empty());
+                    request.page += 1;
+                    if request.cursor.is_none() {
+                        // fal may leave a model without a price out of the reply.
+                        for id in request.endpoint_ids {
+                            let key = PriceKey {
+                                account,
+                                endpoint_id: id,
+                            };
+                            let read = price_cache().get(&key).is_some_and(CachedPrice::is_fresh);
+                            if !read {
+                                cache_price(account, key.endpoint_id, None);
+                            }
+                        }
+                    } else if request.page < CATALOG_PAGES {
+                        pending.push_back(request);
+                    }
+                }
+                Ok(PricingReply::NotFound) if request.endpoint_ids.len() > 1 => {
+                    let mut first = request.endpoint_ids;
+                    let second = first.split_off(first.len() / 2);
+                    pending.extend([first, second].map(PricingRequest::new));
+                }
+                Ok(PricingReply::NotFound) => {
+                    for id in request.endpoint_ids {
+                        tracing::debug!(model = %id, "fal has no price for the model");
+                        cache_price(account, id, None);
+                    }
+                }
+                Ok(PricingReply::RateLimited(retry_after)) => {
+                    // `Retry-After: 0` or a past date must not spend the request cap at once.
+                    let delay = retry_after
+                        .unwrap_or_default()
+                        .clamp(retry_delay, MAX_RETRY_AFTER);
+                    resume_at = resume_at.max(Instant::now() + delay);
+                    retry_delay = (retry_delay * 2).min(self.pricing_retry_delay * 8);
+                    pending.push_front(request);
+                }
+                Err(error) => {
+                    failed = true;
+                    tracing::warn!(%error, "Could not fetch fal model pricing");
+                }
             }
         }
-        Ok(prices)
+        let unasked = pending.len() + running.len();
+        if unasked > 0 || failed {
+            tracing::warn!(
+                unfinished_requests = unasked,
+                asked_models = missing.len(),
+                listed_models = endpoint_ids.len(),
+                "fal model pricing is incomplete"
+            );
+        }
     }
 
     pub(crate) async fn list_models(&self) -> Option<Vec<ModelInfo>> {
+        let pricing_deadline = Instant::now() + PRICING_DEADLINE;
         let categories = [
             ("text-to-image", ModelCategory::ImageGeneration),
             ("image-to-image", ModelCategory::ImageEditing),
@@ -591,43 +780,51 @@ impl FalQueue {
             }
         }
         let mut models = result?;
-        if !models.is_empty() {
-            match self.pricing_url() {
-                Ok(url) => {
-                    let batches: Vec<Vec<String>> = models
-                        .chunks(PRICING_BATCH_SIZE)
-                        .map(|chunk| chunk.iter().map(|model| model.id.clone()).collect())
-                        .collect();
-                    let mut stream = futures_util::stream::iter(
-                        batches
-                            .into_iter()
-                            .map(|batch| self.pricing_batch(url.clone(), batch)),
-                    )
-                    .buffer_unordered(PRICING_CONCURRENCY);
-                    let mut by_id = HashMap::new();
-                    while let Some(batch) = stream.next().await {
-                        match batch {
-                            Ok(prices) => {
-                                for price in prices {
-                                    by_id.insert(price.endpoint_id.clone(), price);
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "Could not fetch fal model pricing");
-                            }
-                        }
-                    }
-                    for model in &mut models {
-                        if let Some(price) = by_id.get(&model.id) {
-                            apply_fal_price(model, price);
-                        }
+        match self.pricing_url() {
+            Ok(url) => {
+                let ids: Vec<_> = models.iter().map(|model| model.id.clone()).collect();
+                let account = self.price_account(&url);
+                self.read_prices(url, account, &ids, pricing_deadline).await;
+                // An expired price that could not be read again is still shown.
+                let cache = price_cache();
+                for model in &mut models {
+                    let key = PriceKey {
+                        account,
+                        endpoint_id: model.id.clone(),
+                    };
+                    if let Some(price) = cache.get(&key).and_then(|cached| cached.price.as_ref()) {
+                        apply_fal_price(model, price);
                     }
                 }
-                Err(error) => tracing::warn!(%error, "Could not build fal model pricing URL"),
             }
+            Err(error) => tracing::warn!(%error, "Could not build fal model pricing URL"),
         }
         Some(models)
     }
+}
+
+/// One request for the prices of a batch, or for one more page of them.
+struct PricingRequest {
+    endpoint_ids: Vec<String>,
+    cursor: Option<String>,
+    page: usize,
+}
+
+impl PricingRequest {
+    fn new(endpoint_ids: Vec<String>) -> Self {
+        Self {
+            endpoint_ids,
+            cursor: None,
+            page: 0,
+        }
+    }
+}
+
+enum PricingReply {
+    Page(PricingPage),
+    /// At least one of the IDs has no price.
+    NotFound,
+    RateLimited(Option<Duration>),
 }
 
 #[derive(Deserialize)]
@@ -753,6 +950,7 @@ impl FalQueue {
             schema_url: Url::parse("https://fal.ai/api/openapi/queue/openapi.json")?,
             catalog_url: Url::parse("https://api.fal.ai/v1/models")?,
             poll_interval: POLL_INTERVAL,
+            pricing_retry_delay: PRICING_RETRY_DELAY,
             extra,
         })
     }
@@ -812,6 +1010,7 @@ mod tests {
             schema_url: base.join("schema").unwrap(),
             catalog_url: base.join("models").unwrap(),
             poll_interval: Duration::from_millis(1),
+            pricing_retry_delay: Duration::from_millis(1),
             ..FalQueue::new("example-key".into(), Some(base), Map::new()).unwrap()
         }
     }
@@ -1175,6 +1374,99 @@ mod tests {
 
         // Per-clip video pricing without duration leaves video_second unknown.
         assert_eq!(by_id("example/video-clip").pricing.video_second, None);
+    }
+
+    #[tokio::test]
+    async fn list_models_prices_every_model_despite_rate_limits_and_unknown_ids() {
+        let limited = std::sync::atomic::AtomicBool::new(true);
+        // 4 category requests, then pricing: 429, 404 for all four IDs, their
+        // halves (one 404), and the two IDs of that half.
+        let server = crate::test_server::serve_routes(10, move |req| {
+            let target = req.line.split_whitespace().nth(1).unwrap();
+            let url = Url::parse(&format!("http://localhost{target}")).unwrap();
+            if url.path() == "/models" {
+                let models = if target.contains("category=text-to-image") {
+                    ["a", "b", "unknown", "c"]
+                        .map(|name| json!({"endpoint_id": format!("example/{name}"), "metadata": {}}))
+                        .to_vec()
+                } else {
+                    vec![]
+                };
+                return (
+                    200,
+                    json!({"models": models, "next_cursor": null}).to_string(),
+                );
+            }
+            let error = |status, kind: &str| (status, json!({"error": {"type": kind}}).to_string());
+            if limited.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return error(429, "rate_limited");
+            }
+            let ids: Vec<String> = url.query_pairs().map(|(_, id)| id.into_owned()).collect();
+            if ids.iter().any(|id| id == "example/unknown") {
+                return error(404, "not_found");
+            }
+            let prices: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"endpoint_id": id, "unit_price": 0.5, "unit": "image", "currency": "USD"}))
+                .collect();
+            (200, json!({"prices": prices}).to_string())
+        })
+        .await;
+
+        let models = queue(Url::parse(&server.url).unwrap())
+            .list_models()
+            .await
+            .unwrap();
+        server.requests().await;
+
+        let priced: Vec<_> = models
+            .iter()
+            .filter(|model| model.pricing.image.is_some())
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(priced, ["example/a", "example/b", "example/c"]);
+    }
+
+    #[tokio::test]
+    async fn list_models_asks_only_for_prices_it_has_not_read() {
+        let failing = std::sync::atomic::AtomicBool::new(true);
+        // 4 category requests per call. Pricing: the first call gets a 404, a
+        // price and a failure, the second a 404, the third asks nothing.
+        let server = crate::test_server::serve_routes(16, move |req| {
+            let target = req.line.split_whitespace().nth(1).unwrap();
+            let url = Url::parse(&format!("http://localhost{target}")).unwrap();
+            if url.path() == "/models" {
+                let models = if target.contains("category=text-to-image") {
+                    ["cached", "unpriced"]
+                        .map(|name| json!({"endpoint_id": format!("example/{name}"), "metadata": {}}))
+                        .to_vec()
+                } else {
+                    vec![]
+                };
+                return (
+                    200,
+                    json!({"models": models, "next_cursor": null}).to_string(),
+                );
+            }
+            let ids: Vec<String> = url.query_pairs().map(|(_, id)| id.into_owned()).collect();
+            if ids == ["example/cached"] {
+                let price = json!({"endpoint_id": "example/cached", "unit_price": 0.5, "unit": "image", "currency": "USD"});
+                return (200, json!({"prices": [price]}).to_string());
+            }
+            if ids == ["example/unpriced"] && failing.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return (500, String::new());
+            }
+            (404, String::new())
+        })
+        .await;
+
+        let queue = queue(Url::parse(&server.url).unwrap());
+        for _ in 0..3 {
+            let models = queue.list_models().await.unwrap();
+            assert!(models[0].pricing.image.is_some());
+            assert!(models[1].pricing.image.is_none());
+        }
+        server.requests().await;
     }
 
     #[tokio::test]

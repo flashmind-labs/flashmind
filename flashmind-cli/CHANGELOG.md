@@ -16,6 +16,8 @@
 
 ### Fixed
 
+- fal model lists keep their prices when fal limits the request rate or has no
+  price for one of the models.
 - `/autocompact` no longer breaks a `config.toml` that spells its setting the
   other way (`enable` or `enabled`).
 
