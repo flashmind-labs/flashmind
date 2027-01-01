@@ -406,6 +406,7 @@ impl Tool for JsTool {
 
         let env = ScriptEnv {
             parent_call_id: ctx.tool_call_id.to_owned(),
+            conversation: ctx.conversation(),
             registry,
             access,
             working_dir: RefCell::new(ctx.working_dir.cloned()),
@@ -469,6 +470,7 @@ impl CpuBudget {
 
 struct ScriptEnv {
     parent_call_id: String,
+    conversation: u64,
     registry: ToolRegistry,
     access: JsAccess,
     working_dir: RefCell<Option<PathBuf>>,
@@ -985,7 +987,8 @@ async fn execute_nested_tool(
         sub_call.arguments.clone(),
         current_dir.as_ref(),
         &env.cancel,
-    );
+    )
+    .with_conversation(env.conversation);
     if let Some(llm) = &env.llm {
         nested_ctx = nested_ctx.with_llm(llm);
     }

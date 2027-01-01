@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use super::AsyncMutex;
 use super::client::LspClient;
-use super::protocol::render_diagnostics;
+use super::history::DiagnosticHistory;
 use super::servers::{LanguageServerConfig, builtins, executable};
 use anyhow::{Context, bail};
 use tokio_util::sync::CancellationToken;
@@ -37,6 +38,7 @@ type Servers = AsyncMutex<HashMap<ServerKey, Arc<LspClient>>>;
 pub struct LspManager {
     configs: BTreeMap<String, LanguageServerConfig>,
     servers: Arc<Servers>,
+    reported: Mutex<DiagnosticHistory>,
 }
 
 impl LspManager {
@@ -50,6 +52,7 @@ impl LspManager {
         Self {
             configs,
             servers: Arc::default(),
+            reported: Mutex::default(),
         }
     }
 
@@ -73,6 +76,7 @@ impl LspManager {
         Self {
             configs,
             servers: Arc::default(),
+            reported: Mutex::default(),
         }
     }
 
@@ -139,11 +143,15 @@ impl LspManager {
     }
 
     /// Return diagnostics after an edit when a matching server is installed.
+    ///
+    /// Diagnostics this `conversation` was already told about for the file are
+    /// counted instead of repeated.
     pub async fn diagnostics_after_edit(
         &self,
         path: &Path,
         cwd: Option<&Path>,
         cancel: &CancellationToken,
+        conversation: u64,
     ) -> anyhow::Result<Option<String>> {
         // Missing optional servers do not make an otherwise successful edit fail.
         if !self.configs.values().any(|config| {
@@ -160,7 +168,8 @@ impl LspManager {
         let client = self.client(&selection).await?;
         let diagnostics = client.diagnostics(path, cancel).await?;
         client.touch();
-        Ok(Some(render_diagnostics(path, &diagnostics, 20)))
+        let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Some(reported.report(conversation, path, diagnostics)))
     }
 
     /// Return the running server for `root`, starting one if needed.

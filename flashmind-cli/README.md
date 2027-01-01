@@ -45,7 +45,9 @@ model requests never wait for display timers.
 The `lsp` tool supports Rust, TypeScript/JavaScript, Python, Go, and C/C++ using
 installed `rust-analyzer`, `typescript-language-server`, `pyright-langserver`,
 `gopls`, and `clangd`. Writes and edits include diagnostics when a server is
-available. Use `lsp` with `operation = "diagnostics"` to check a file explicitly.
+available. After the first report for a file, only new diagnostics are listed and
+unchanged ones are counted. Use `lsp` with `operation = "diagnostics"` for the
+full list.
 Override a server in `config.toml`, or disable it:
 
 ```toml

@@ -11,9 +11,19 @@ def send(message):
 
 
 def diagnostics(document):
+    # Each "#error text" line is one diagnostic whose message stays the same.
+    marked = [
+        {
+            "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 1}},
+            "severity": 1,
+            "message": text.removeprefix("#error "),
+        }
+        for line, text in enumerate(document["text"].splitlines())
+        if text.startswith("#error ")
+    ]
     if "broken" not in document["text"]:
-        return []
-    return [{
+        return marked
+    return marked + [{
         "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
         "severity": 1,
         "message": f"type error in {document['languageId']} version {document['version']}",

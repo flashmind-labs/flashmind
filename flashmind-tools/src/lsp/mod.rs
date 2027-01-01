@@ -5,6 +5,7 @@
 //! for each language and project, and stops them when idle.
 
 mod client;
+mod history;
 mod manager;
 mod protocol;
 mod servers;

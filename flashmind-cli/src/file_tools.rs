@@ -187,12 +187,16 @@ async fn append_diagnostics(
     cwd: Option<&Path>,
     cancel: &CancellationToken,
     prior_syntax_error: Option<&str>,
+    conversation: u64,
 ) {
     if !result.is_success() {
         return;
     }
     if let Some(lsp) = lsp {
-        match lsp.diagnostics_after_edit(path, cwd, cancel).await {
+        match lsp
+            .diagnostics_after_edit(path, cwd, cancel, conversation)
+            .await
+        {
             Ok(Some(message)) => {
                 result.append_text(&format!("\n\n{message}"));
                 return;
@@ -781,6 +785,7 @@ impl Tool for WriteTool {
         ctx.args = json!({"path": args.path, "content": args.content});
         let cwd = ctx.working_dir.cloned();
         let cancel = ctx.cancel_token().clone();
+        let conversation = ctx.conversation();
         let mut result = self.tool.execute(ctx).await?;
         if result.is_success() {
             if let Ok(written_bytes) = tokio::fs::read(&path).await {
@@ -802,6 +807,7 @@ impl Tool for WriteTool {
             cwd.as_deref(),
             &cancel,
             prior_error.as_deref(),
+            conversation,
         )
         .await;
         Ok(result)
@@ -910,6 +916,7 @@ impl Tool for EditTool {
             return Ok(ToolResult::failure(ctx.tool_call_id, msg));
         }
         let prior_error = syntax_check(&abs_path).await;
+        let conversation = ctx.conversation();
         let mut result = self
             .tool
             .edit_file(ctx.tool_call_id, &path, ctx.working_dir, &edits)
@@ -926,6 +933,7 @@ impl Tool for EditTool {
             ctx.working_dir.map(PathBuf::as_path),
             ctx.cancel_token(),
             prior_error.as_deref(),
+            conversation,
         )
         .await;
         Ok(result)
@@ -1259,13 +1267,68 @@ mod tests {
             .await;
         assert!(edited.is_success());
         assert!(
-            edited.output().contains("No diagnostics reported."),
+            edited
+                .output()
+                .contains("No diagnostics reported. 1 earlier cleared."),
             "{}",
             edited.output()
         );
         assert_eq!(
             fs::read_to_string(fixture.dir.path().join("app.py")).unwrap(),
             "fixed = 1"
+        );
+
+        // A diagnostic that stays is counted, not repeated.
+        let two_errors = "#error first\n#error second\n";
+        let edited = fixture
+            .run(
+                "write",
+                json!({"path":"app.py", "content":"#error first\n"}),
+            )
+            .await;
+        assert!(
+            edited.output().contains("error: first"),
+            "{}",
+            edited.output()
+        );
+        let edited = fixture
+            .run("write", json!({"path":"app.py", "content":two_errors}))
+            .await;
+        assert!(
+            edited.output().contains("error: second"),
+            "{}",
+            edited.output()
+        );
+        assert!(
+            !edited.output().contains("error: first"),
+            "{}",
+            edited.output()
+        );
+        assert!(
+            edited.output().contains("1 unchanged"),
+            "{}",
+            edited.output()
+        );
+        // A new conversation has not seen them.
+        fixture.registry.start_session();
+        let edited = fixture
+            .run(
+                "write",
+                json!({"path":"app.py", "content":format!("\n{two_errors}")}),
+            )
+            .await;
+        assert!(
+            edited.output().contains("error: first"),
+            "{}",
+            edited.output()
+        );
+        let edited = fixture
+            .run("write", json!({"path":"app.py", "content":"ok = 1"}))
+            .await;
+        assert!(
+            edited.output().contains("2 earlier cleared"),
+            "{}",
+            edited.output()
         );
     }
 

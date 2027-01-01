@@ -21,6 +21,7 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::fs::OpenOptions;
@@ -836,6 +837,7 @@ pub struct ToolContext<'a> {
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     background_request: Option<&'a BackgroundRequest>,
     max_output_bytes: Option<usize>,
+    conversation: Option<u64>,
 }
 
 impl<'a> ToolContext<'a> {
@@ -856,7 +858,21 @@ impl<'a> ToolContext<'a> {
             progress_tx: None,
             background_request: None,
             max_output_bytes: None,
+            conversation: None,
         }
+    }
+
+    /// Keep the conversation of the call that made this nested call.
+    pub fn with_conversation(mut self, conversation: u64) -> Self {
+        self.conversation = Some(conversation);
+        self
+    }
+
+    /// Identifies the conversation making the call. Each
+    /// [`ToolRegistry::start_session`] gets a new one. Tools use it to keep
+    /// apart what different conversations have already been told.
+    pub fn conversation(&self) -> u64 {
+        self.conversation.unwrap_or_default()
     }
 
     /// Pass the current agent configuration to the tool.
@@ -968,7 +984,11 @@ pub struct ToolRegistry {
     output_dir: Arc<OutputDir>,
     gate: Option<Arc<dyn ToolGate>>,
     max_output_bytes: Option<usize>,
+    conversation: u64,
 }
+
+/// The next conversation [`ToolRegistry::start_session`] hands out.
+static NEXT_CONVERSATION: AtomicU64 = AtomicU64::new(1);
 
 /// Temp directory for oversized tool output, created on first use and
 /// deleted with its contents when the last registry clone sharing it drops.
@@ -999,6 +1019,7 @@ impl ToolRegistry {
             output_dir: Arc::default(),
             gate: None,
             max_output_bytes: None,
+            conversation: 0,
         }
     }
 
@@ -1030,6 +1051,7 @@ impl ToolRegistry {
 
     /// Start a new conversation without inheriting tool state.
     pub fn start_session(&mut self) {
+        self.conversation = NEXT_CONVERSATION.fetch_add(1, Ordering::Relaxed);
         for tool in self.tools.values_mut() {
             if let Some(fresh) = tool.for_new_session(None) {
                 *tool = fresh;
@@ -1181,6 +1203,7 @@ impl ToolRegistry {
         let ctx = ToolContext {
             cancel_token: &child_token,
             max_output_bytes: self.max_output_bytes,
+            conversation: ctx.conversation.or(Some(self.conversation)),
             ..ctx
         };
         let fut = tool.execute(ctx);
