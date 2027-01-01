@@ -1,5 +1,6 @@
 //! Fluent builder for spawning agents.
 
+use crate::ConversationEntry;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -37,6 +38,7 @@ pub struct SpawnBuilder {
     pub(crate) strip_prefixes: Vec<String>,
     pub(crate) max_iterations: Option<usize>,
     pub(crate) gate: Option<Arc<dyn ToolGate>>,
+    pub(crate) history: Vec<ConversationEntry>,
 }
 
 impl SpawnBuilder {
@@ -56,6 +58,7 @@ impl SpawnBuilder {
             strip_prefixes: Vec::new(),
             max_iterations: None,
             gate: None,
+            history: Vec::new(),
         }
     }
 
@@ -131,6 +134,16 @@ impl SpawnBuilder {
     /// Defaults to unlimited. Pass a value to cap iterations.
     pub fn max_iterations(mut self, max: impl Into<Option<usize>>) -> Self {
         self.max_iterations = max.into();
+        self
+    }
+
+    /// Start from a saved conversation, as [`ChildTranscripts`] appended it.
+    /// The task is then the next user message. System prompts in `history`
+    /// are skipped: the agent gets its own.
+    ///
+    /// [`ChildTranscripts`]: crate::subagent::ChildTranscripts
+    pub fn history(mut self, history: Vec<ConversationEntry>) -> Self {
+        self.history = history;
         self
     }
 }

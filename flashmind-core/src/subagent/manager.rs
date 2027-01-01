@@ -208,6 +208,7 @@ impl AgentManager {
             system.push_str(&format!("\n\nWorking directory: {}", path.display()));
         }
         conversation.set_system(&system);
+        conversation.replay(builder.history);
         let saver = self.child_transcripts.get().cloned();
         if saver.is_some() {
             conversation.track_saves();

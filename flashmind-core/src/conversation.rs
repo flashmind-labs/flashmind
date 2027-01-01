@@ -1153,6 +1153,19 @@ impl Conversation {
         self.entries.push(entry);
     }
 
+    /// Add a saved transcript, applying its rewind lines and leaving out its
+    /// system prompts.
+    #[cfg(feature = "subagent")]
+    pub(crate) fn replay(&mut self, transcript: Vec<ConversationEntry>) {
+        for entry in transcript {
+            if let Some(dropped) = entry.rewound() {
+                self.truncate(self.entries.len().saturating_sub(dropped));
+            } else if !entry.is_system() {
+                self.add(entry);
+            }
+        }
+    }
+
     fn enqueue(&mut self, entry: &ConversationEntry) {
         if let Some(queue) = &mut self.unsaved
             && entry.persists()
