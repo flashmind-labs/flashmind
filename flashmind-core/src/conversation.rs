@@ -1153,15 +1153,34 @@ impl Conversation {
         self.entries.push(entry);
     }
 
-    /// Add a saved transcript, applying its rewind lines and leaving out its
-    /// system prompts.
-    #[cfg(feature = "subagent")]
-    pub(crate) fn replay(&mut self, transcript: Vec<ConversationEntry>) {
+    /// Add the lines of a saved transcript, oldest first, applying their
+    /// rewinds and compactions so that only the active context stays. System
+    /// prompts are left out. For a conversation that does not track saves.
+    pub fn replay(&mut self, transcript: Vec<ConversationEntry>) {
         for entry in transcript {
             if let Some(dropped) = entry.rewound() {
                 self.truncate(self.entries.len().saturating_sub(dropped));
-            } else if !entry.is_system() {
-                self.add(entry);
+                continue;
+            }
+            if entry.is_system() {
+                continue;
+            }
+
+            // A compaction line keeps the lines it says it kept. A summary
+            // without a count, from an older version, keeps none.
+            let kept = (entry.is_summary() || entry.is_native_checkpoint())
+                .then(|| entry.kept().or(entry.is_summary().then_some(0)))
+                .flatten();
+            match kept {
+                Some(kept) => {
+                    let prefix = self.compaction_prefix();
+                    let split = self.entries.len().saturating_sub(kept).max(prefix);
+                    let tail = self.entries.split_off(split);
+                    self.drop_history(self.entries.len());
+                    self.entries.push(entry);
+                    self.entries.extend(tail);
+                }
+                None => self.add(entry),
             }
         }
     }
