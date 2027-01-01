@@ -461,6 +461,98 @@ mod tests {
         }
     }
 
+    /// Calls every writing tool on its first request.
+    struct WritingProvider {
+        requests: Mutex<Vec<CompletionRequest>>,
+    }
+
+    const WRITING_CALLS: [&str; 10] = [
+        "write",
+        "file_write",
+        "str_replace",
+        "rename",
+        "exec",
+        "bash",
+        "command",
+        "bash_exec",
+        "codemode",
+        "delegate",
+    ];
+
+    #[async_trait::async_trait]
+    impl LlmProvider for WritingProvider {
+        fn name(&self) -> &str {
+            "mock"
+        }
+        fn provider(&self) -> Provider {
+            Provider::OpenRouter
+        }
+        fn complete(&self, request: CompletionRequest) -> CompletionStream {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request);
+            let mut events = Vec::new();
+            if requests.len() == 1 {
+                for (index, name) in WRITING_CALLS.iter().enumerate() {
+                    events.push(Ok(StreamEvent::ToolCallStart {
+                        index,
+                        id: format!("call-{index}"),
+                        name: (*name).into(),
+                    }));
+                    events.push(Ok(StreamEvent::ToolCallDelta {
+                        index,
+                        arguments: "{}".into(),
+                    }));
+                }
+                events.push(Ok(StreamEvent::Finished(FinishReason::ToolCalls)));
+            } else {
+                events.push(Ok(StreamEvent::ContentDelta("Done.".into())));
+                events.push(Ok(StreamEvent::Finished(FinishReason::Stop)));
+            }
+            Box::pin(futures_util::stream::iter(events))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_agents_cannot_reach_writing_tools_by_any_name() {
+        let provider = Arc::new(WritingProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let llm = AgentLlmConfig::new("openrouter:anthropic/example".parse().unwrap());
+        let skills = Arc::new(RwLock::new(
+            DiskSkillProvider::discover(vec![]).await.unwrap(),
+        ));
+        let ToolSetup {
+            subagents,
+            registry,
+            ..
+        } = build_coding_tools(&Config::default(), provider.clone(), llm, skills).await;
+        let call = ToolCall {
+            id: "spawn".into(),
+            name: "delegate".into(),
+            arguments: json!({"task": "Map the callers.", "name": "scout", "read_only": true}),
+        };
+        let spawned = registry
+            .execute(&call, None, &CancellationToken::new())
+            .await;
+        assert!(spawned.is_success(), "{}", spawned.output());
+        let scout = subagents.resolve("scout").await.unwrap();
+        subagents.wait(scout).await.unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        let names: Vec<_> = requests[0]
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert_eq!(names, ["find", "lsp", "read"]);
+        let refused = requests[1]
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("Unknown tool"))
+            .count();
+        assert_eq!(refused, WRITING_CALLS.len());
+    }
+
     #[tokio::test]
     async fn subagents_share_cache_prefix_and_current_session_and_forward_usage_once() {
         use flashmind_core::{Agent, Conversation};

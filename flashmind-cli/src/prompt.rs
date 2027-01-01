@@ -73,6 +73,8 @@ cannot see this conversation.
 schema, for example `persona: \"reviewer\"`. `name` only labels the worker. Do not \
 combine `persona` with `system_prompt`.
 - Without a persona, supply `system_prompt` for an ad hoc role.
+- Pass `read_only: true` for research, such as mapping callers or explaining code. The \
+worker can only read, search and use `lsp`.
 - Use `list_models` to search the current provider's catalog before choosing an explicit \
 subagent model. Compare tool support, capabilities, context, pricing, and release dates. \
 An explicit model overrides the persona's default; otherwise the worker uses the \

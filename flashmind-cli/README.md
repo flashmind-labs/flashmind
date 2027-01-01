@@ -87,6 +87,7 @@ and accepts `persona: "reviewer"`; `name` remains the worker's optional label.
 Workers use the persona's prompt and default model/reasoning. An explicit
 `model` overrides the persona model; subagent models must use the current
 provider. `persona` and `system_prompt` cannot be combined.
+With `read_only: true`, a worker gets only `read`, `find`, and `lsp`.
 
 Other frontmatter settings, including tools, permissions, and hooks, are not
 applied and are reported when switching personas or spawning workers.

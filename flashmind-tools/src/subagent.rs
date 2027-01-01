@@ -59,6 +59,15 @@ pub const SUBAGENT_TOOL_NAMES: &[&str] = &[
     "agent_terminate",
 ];
 
+/// The tools a read-only agent keeps. Nothing here writes files, runs
+/// commands, starts agents or calls other tools.
+const READ_ONLY_TOOL_NAMES: &[&str] = &["read", "find", "lsp"];
+
+/// Added to a read-only agent's instructions.
+const READ_ONLY_INSTRUCTIONS: &str = "You are a read-only research agent. You can only \
+     read and search: report what you find with file and line references. If the task \
+     asks for a change, describe it instead of making it.";
+
 /// Remove the tools that start or control spawned agents from `tools`.
 pub fn remove_subagent_tools(tools: &mut ToolRegistry) {
     for name in SUBAGENT_TOOL_NAMES {
@@ -106,6 +115,8 @@ struct DelegateArgs {
     name: Option<String>,
     persona: Option<String>,
     system_prompt: Option<String>,
+    #[serde(default)]
+    read_only: bool,
 }
 
 #[async_trait]
@@ -141,6 +152,10 @@ impl Tool for DelegateTool {
                     "type": "string",
                     "description": "Optional system prompt for the agent."
                 },
+                "read_only": {
+                    "type": "boolean",
+                    "description": "Research only: the agent gets read, find and lsp, and cannot edit, run commands or delegate. Use it for searching and explaining code."
+                },
                 "model": {
                     "type": "string",
                     "description": "Optional provider:model ID from list_models. Must use the current provider. Inherits the parent's model when omitted; routing and other settings are preserved."
@@ -163,8 +178,14 @@ impl Tool for DelegateTool {
             _ => None,
         };
 
-        let mut builder =
-            SpawnBuilder::new(args.task.clone(), provider).instructions(self.instructions.clone());
+        let mut instructions = self.instructions.clone();
+        if args.read_only {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(READ_ONLY_INSTRUCTIONS);
+        }
+        let mut builder = SpawnBuilder::new(args.task.clone(), provider).instructions(instructions);
 
         if let Some(path) = ctx.working_dir {
             builder = builder.working_dir(path.clone());
@@ -192,7 +213,11 @@ impl Tool for DelegateTool {
         if let Some(ref parent_tools) = self.parent_tools {
             let mut tools = parent_tools.read().await.clone();
             let total = tools.list().len();
-            remove_subagent_tools(&mut tools);
+            if args.read_only {
+                tools.retain(|name| READ_ONLY_TOOL_NAMES.contains(&name));
+            } else {
+                remove_subagent_tools(&mut tools);
+            }
             tools.start_session();
             tracing::info!(
                 tool_count = tools.list().len(),
@@ -233,6 +258,9 @@ impl Tool for DelegateTool {
             ""
         };
         let mut description = format!("Delegating: {excerpt}{suffix}");
+        if args.get("read_only").and_then(Value::as_bool) == Some(true) {
+            description.push_str("\nRead-only");
+        }
         for (key, label) in [("name", "Name"), ("persona", "Persona"), ("model", "Model")] {
             if let Some(value) = args.get(key).and_then(Value::as_str) {
                 description.push_str(&format!("\n{label}: {value}"));
