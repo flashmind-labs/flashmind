@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 rust-version = "1.91"
 license = "MPL-2.0"
@@ -26,15 +26,15 @@ exclude = ["AGENTS.md"]
 
 [workspace.dependencies]
 # Internal crates
-flashmind-types = { version = "0.9.6", path = "flashmind-types" }
-flashmind-core = { version = "0.9.2", path = "flashmind-core" }
-flashmind-llm = { version = "0.9.8", path = "flashmind-llm", default-features = false }
-flashmind-tools = { version = "0.9.2", path = "flashmind-tools", default-features = false }
-flashmind-memory = { version = "0.8.0", path = "flashmind-memory", default-features = false }
+flashmind-types = { version = "0.9.7", path = "flashmind-types" }
+flashmind-core = { version = "0.9.3", path = "flashmind-core" }
+flashmind-llm = { version = "0.9.9", path = "flashmind-llm", default-features = false }
+flashmind-tools = { version = "0.9.3", path = "flashmind-tools", default-features = false }
+flashmind-memory = { version = "0.8.1", path = "flashmind-memory", default-features = false }
 flashmind-prompts = { version = "0.6.1", path = "flashmind-prompts" }
-flashmind-cron = { version = "0.8.0", path = "flashmind-cron" }
-flashmind-skills = { version = "0.8.0", path = "flashmind-skills" }
-flashmind-tui = { version = "0.8.0", path = "flashmind-tui", default-features = false }
+flashmind-cron = { version = "0.8.1", path = "flashmind-cron" }
+flashmind-skills = { version = "0.8.1", path = "flashmind-skills" }
+flashmind-tui = { version = "0.8.1", path = "flashmind-tui", default-features = false }
 
 # Async runtime
 tokio = { version = "1", default-features = false }
