@@ -2210,6 +2210,7 @@ dependencies = [
  "glob",
  "grep-regex",
  "grep-searcher",
+ "http",
  "ignore",
  "image 0.25.10",
  "jsonwebtoken",

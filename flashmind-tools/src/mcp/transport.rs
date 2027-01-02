@@ -14,7 +14,7 @@ use rmcp::service::{
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::{
-    AuthClient, AuthError, AuthorizationManager, CredentialStore, OAuthClientConfig, OAuthState,
+    AuthClient, AuthError, AuthorizationManager, CredentialStore, OAuthClientConfig,
     OAuthTokenResponse,
 };
 use rmcp::transport::streamable_http_client::{
@@ -300,7 +300,10 @@ async fn try_connect_with_credentials(
         Arc::new(store),
         seed_access_token,
     ));
-    let auth_client = AuthClient::new(reqwest::Client::default(), mgr);
+    let client = super::http::client_builder()
+        .build()
+        .context("failed to build HTTP client")?;
+    let auth_client = AuthClient::new(client, mgr);
     let config = StreamableHttpClientTransportConfig::with_uri(url);
     let transport = StreamableHttpClientTransport::with_client(auth_client, config);
 
@@ -322,7 +325,7 @@ async fn authorization_manager(
     token: OAuthTokenResponse,
 ) -> Result<AuthorizationManager> {
     let server_name = target.server_name;
-    let mut oauth_state = OAuthState::new(target.url, None).await?;
+    let mut oauth_state = super::http::oauth_state(target.url).await?;
     oauth_state.set_credentials(target.client_id, token).await?;
     let mut mgr = oauth_state
         .into_authorization_manager()
@@ -345,7 +348,7 @@ async fn try_connect_bearer(url: &str, token: &str) -> Result<McpService> {
         HeaderValue::from_str(&format!("Bearer {token}")).context("invalid bearer token value")?;
     headers.insert(header::AUTHORIZATION, val);
 
-    let client = reqwest::Client::builder()
+    let client = super::http::client_builder()
         .default_headers(headers)
         .build()
         .context("failed to build HTTP client")?;
@@ -361,7 +364,10 @@ async fn try_connect_bearer(url: &str, token: &str) -> Result<McpService> {
 
 async fn try_connect_plain(url: &str) -> Result<McpService> {
     let config = StreamableHttpClientTransportConfig::with_uri(url);
-    let transport = StreamableHttpClientTransport::from_config(config);
+    let client = super::http::client_builder()
+        .build()
+        .context("failed to build HTTP client")?;
+    let transport = StreamableHttpClientTransport::with_client(client, config);
     Ok(client_info().serve(transport).await?)
 }
 

@@ -32,7 +32,7 @@ http-compression = ["reqwest?/deflate", "reqwest?/gzip"]
 http2 = ["reqwest?/http2"]
 composio = ["http"]
 lsp = ["dep:url", "dep:strum"]
-mcp = ["http", "dep:rmcp"]
+mcp = ["http", "dep:rmcp", "dep:http"]
 gmail = ["http", "dep:jsonwebtoken", "dep:urlencoding", "reqwest/form"]
 google-calendar = ["http", "dep:jsonwebtoken", "dep:urlencoding", "reqwest/form"]
 google-contacts = ["http", "dep:jsonwebtoken", "dep:urlencoding", "reqwest/form"]
@@ -85,6 +85,7 @@ libc = "0.2"
 dirs = "7"
 futures-util = { workspace = true }
 futures-executor = { version = "0.3", optional = true }
+http = { version = "1", optional = true }
 rmcp = { version = "3.16", optional = true, default-features = false, features = ["client", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 jsonwebtoken = { version = "12", optional = true, features = ["rust_crypto"] }
 urlencoding = { version = "2", optional = true }

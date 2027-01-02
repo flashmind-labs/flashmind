@@ -467,7 +467,7 @@ impl McpRegistry {
         };
 
         transport::ensure_tls_provider();
-        let mut oauth_state = OAuthState::new(&url, None)
+        let mut oauth_state = super::http::oauth_state(&url)
             .await
             .context("OAuth metadata discovery failed")?;
 
@@ -1132,6 +1132,8 @@ mod tests {
 
                 let mut content_length = 0usize;
                 let mut auth_header = None;
+                // Some CDNs refuse a request that names no client.
+                let mut has_user_agent = false;
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -1146,6 +1148,8 @@ mod tests {
                             content_length = value.trim().parse().unwrap_or(0);
                         } else if name.eq_ignore_ascii_case("authorization") {
                             auth_header = Some(value.trim().to_string());
+                        } else if name.eq_ignore_ascii_case("user-agent") {
+                            has_user_agent = true;
                         }
                     }
                 }
@@ -1157,6 +1161,7 @@ mod tests {
                 let body_str = String::from_utf8_lossy(&body);
 
                 let (status, content_type, response_body) = match (method, path) {
+                    _ if !has_user_agent => ("403 Forbidden", "text/plain", String::new()),
                     ("GET", "/.well-known/oauth-authorization-server") => (
                         "200 OK",
                         "application/json",

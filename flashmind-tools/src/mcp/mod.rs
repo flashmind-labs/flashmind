@@ -24,6 +24,7 @@
 
 pub mod auth;
 pub mod config;
+mod http;
 mod redact;
 pub mod registry;
 pub mod session;
