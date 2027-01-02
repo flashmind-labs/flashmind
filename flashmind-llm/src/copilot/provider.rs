@@ -303,6 +303,7 @@ impl CopilotProvider {
         }
 
         ModelInfo {
+            video: Default::default(),
             id: wire.id,
             name: wire.name,
             created_at: None,

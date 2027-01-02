@@ -149,6 +149,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let request = VideoGenRequest {
+        audio_references: Vec::new(),
         model: args.model.name().to_string(),
         description: args.prompt,
         resolution: args.resolution,

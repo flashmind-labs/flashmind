@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use flashmind_types::{
     CompletionRequest, CompletionStream, FinishReason, ImageEditRequest, ImageGenRequest,
     LlmProvider, ModelCategory, ModelInfo, Provider, StreamEvent, TtsRequest, VideoGenRequest,
-    Voice,
+    VideoModelCapabilities, Voice,
 };
 use reqwest::{Client, RequestBuilder};
 use secrecy::{ExposeSecret, SecretString};
@@ -28,6 +28,10 @@ use crate::video_progress::{JobProgress, Poller};
 const DEFAULT_BASE_URL: &str = "https://api-singapore.klingai.com/";
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const PREVIEW45_MAX_REFERENCE_IMAGES: u32 = 9;
+/// Frames and references together.
+const OMNI4_MAX_IMAGES: u32 = 10;
+const OMNI3_MAX_REFERENCE_IMAGES: u32 = 7;
 
 const RATIOS_LEGACY: &[&str] = &["16:9", "9:16", "1:1"];
 const RATIOS_WIDE: &[&str] = &["21:9", "16:9", "9:16", "1:1", "4:3", "3:4"];
@@ -92,6 +96,7 @@ impl LlmProvider for KlingProvider {
                         vec![ModelCategory::VideoGeneration, ModelCategory::ImageToVideo],
                     );
                     image::add_capabilities(&mut model);
+                    model.video = spec.video_capabilities();
                     model
                 })
                 .chain(std::iter::once(speech::model()))
@@ -453,6 +458,22 @@ const MODELS: &[ModelSpec] = &[
 ];
 
 impl ModelSpec {
+    fn video_capabilities(&self) -> VideoModelCapabilities {
+        let max_reference_images = match self.routes {
+            RouteSupport::Standard => None,
+            RouteSupport::Preview45 => Some(PREVIEW45_MAX_REFERENCE_IMAGES),
+            RouteSupport::StandardAndOmni => Some(OMNI4_MAX_IMAGES),
+            RouteSupport::OmniOnly => Some(OMNI3_MAX_REFERENCE_IMAGES),
+        };
+        VideoModelCapabilities {
+            first_frame: Some(true),
+            reference_images: Some(max_reference_images.is_some()),
+            max_reference_images,
+            // Kling takes stored voice profiles, not audio files.
+            audio_references: Some(false),
+        }
+    }
+
     fn lookup(name: &str) -> Result<&'static Self> {
         MODELS
             .iter()
@@ -551,6 +572,11 @@ fn build_request(request: VideoGenRequest, extra: &Map<String, Value>) -> Result
         "video description cannot be empty"
     );
 
+    ensure!(
+        request.audio_references.is_empty(),
+        "Kling does not take audio files as video input"
+    );
+
     let mut first_frame = None;
     let mut last_frame = None;
     for frame in request.frame_images {
@@ -616,8 +642,8 @@ fn build_request(request: VideoGenRequest, extra: &Map<String, Value>) -> Result
                 spec.slug
             );
             ensure!(
-                references.len() <= 9,
-                "Kling model {} supports at most 9 reference images",
+                references.len() <= PREVIEW45_MAX_REFERENCE_IMAGES as usize,
+                "Kling model {} supports at most {PREVIEW45_MAX_REFERENCE_IMAGES} reference images",
                 spec.slug
             );
             if has_frames || has_refs {
@@ -808,8 +834,8 @@ fn validate_omni_limits(
     match spec.slug {
         "kling-4.0" | "kling-4.0-flash" => {
             ensure!(
-                total_images <= 10,
-                "Kling model {} supports at most 10 images per request",
+                total_images <= OMNI4_MAX_IMAGES as usize,
+                "Kling model {} supports at most {OMNI4_MAX_IMAGES} images per request",
                 spec.slug
             );
             ensure!(
@@ -836,7 +862,11 @@ fn validate_omni_limits(
                     spec.slug
                 );
             }
-            let max_images = if reference_videos > 0 { 4 } else { 7 };
+            let max_images = if reference_videos > 0 {
+                4
+            } else {
+                OMNI3_MAX_REFERENCE_IMAGES as usize
+            };
             ensure!(
                 reference_images <= max_images,
                 "Kling model {} supports at most {max_images} reference images in this configuration",
@@ -934,6 +964,7 @@ mod tests {
 
     fn video_request(model: &str) -> VideoGenRequest {
         VideoGenRequest {
+            audio_references: Vec::new(),
             model: model.into(),
             description: "a paper boat on a lake".into(),
             resolution: None,
@@ -1117,6 +1148,28 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn listed_reference_image_limits_are_the_enforced_ones() {
+        for spec in MODELS {
+            let capabilities = spec.video_capabilities();
+            let request = |count| VideoGenRequest {
+                input_references: vec!["https://example.com/char.png".into(); count],
+                ..video_request(spec.slug)
+            };
+            let max = capabilities.max_reference_images.unwrap_or(0) as usize;
+            assert!(
+                build_request(request(max), &Map::new()).is_ok(),
+                "{}",
+                spec.slug
+            );
+            assert!(
+                build_request(request(max + 1), &Map::new()).is_err(),
+                "{}",
+                spec.slug
+            );
+        }
     }
 
     #[test]

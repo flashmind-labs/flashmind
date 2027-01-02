@@ -1,5 +1,7 @@
 //! xAI model catalog discovery, capability rules, reasoning effort mapping, and pricing.
 
+use super::media::AUDIO_REFERENCE_MODEL;
+use flashmind_types::VideoModelCapabilities;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::RwLock;
 
@@ -321,6 +323,23 @@ fn image_capabilities() -> ImageModelCapabilities {
     }
 }
 
+/// From the xAI video docs. Audio files of your own are open to partners
+/// only, so `grok-imagine-video-1.5` is unknown for them.
+fn video_capabilities(id: &str) -> VideoModelCapabilities {
+    let (first_frame, reference_images, max_reference_images, audio_references) = match id {
+        "grok-imagine-video" => (Some(true), Some(true), Some(7), Some(false)),
+        AUDIO_REFERENCE_MODEL => (Some(true), Some(true), Some(14), None),
+        "grok-imagine-video-1.5-lite" => (Some(true), None, None, Some(false)),
+        _ => (None, None, None, None),
+    };
+    VideoModelCapabilities {
+        first_frame,
+        reference_images,
+        max_reference_images,
+        audio_references,
+    }
+}
+
 fn build_model_info(
     entry: ModelEntryWire,
     windows: &ContextWindowCache,
@@ -456,7 +475,9 @@ fn build_model_info(
         .and_then(|ts| Utc.timestamp_opt(ts, 0).single())
         .map(|dt: DateTime<Utc>| dt);
 
+    let video = video_capabilities(&id);
     Some(ModelInfo {
+        video,
         id,
         name: entry.name,
         created_at,

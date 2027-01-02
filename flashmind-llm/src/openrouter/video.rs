@@ -81,14 +81,21 @@ impl From<VideoGenRequest> for ApiVideoGenRequest {
             input_references: r
                 .input_references
                 .into_iter()
-                .map(|url| ApiInputReference::ImageUrl {
+                .map(|url| ApiInputReference::Image {
                     image_url: ApiImageUrl { url },
                 })
                 .chain(
                     r.video_references
                         .into_iter()
-                        .map(|url| ApiInputReference::VideoUrl {
+                        .map(|url| ApiInputReference::Video {
                             video_url: ApiImageUrl { url },
+                        }),
+                )
+                .chain(
+                    r.audio_references
+                        .into_iter()
+                        .map(|url| ApiInputReference::Audio {
+                            audio_url: ApiImageUrl { url },
                         }),
                 )
                 .collect(),
@@ -289,6 +296,7 @@ mod tests {
 
     fn request() -> VideoGenRequest {
         VideoGenRequest {
+            audio_references: Vec::new(),
             model: "example/model".into(),
             description: "a chair".into(),
             resolution: None,
@@ -461,8 +469,9 @@ mod tests {
     }
 
     #[test]
-    fn video_requests_include_image_and_video_references() {
+    fn video_requests_include_image_video_and_audio_references() {
         let request = VideoGenRequest {
+            audio_references: vec!["https://example.com/song.mp3".into()],
             model: "example/model".into(),
             description: "example".into(),
             resolution: Some("720p".into()),
@@ -498,6 +507,11 @@ mod tests {
         assert_eq!(
             body["input_references"][1]["video_url"]["url"],
             "https://example.com/video.mp4"
+        );
+        assert_eq!(body["input_references"][2]["type"], "audio_url");
+        assert_eq!(
+            body["input_references"][2]["audio_url"]["url"],
+            "https://example.com/song.mp3"
         );
     }
 }

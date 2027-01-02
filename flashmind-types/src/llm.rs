@@ -383,6 +383,8 @@ pub struct ModelInfo {
     pub pricing: ModelPricing,
     /// Image-specific capability metadata from the provider.
     pub image: ImageModelCapabilities,
+    /// Inputs a video generation model takes.
+    pub video: VideoModelCapabilities,
 }
 
 impl ModelInfo {
@@ -408,6 +410,19 @@ pub struct ImageModelCapabilities {
     pub max_edit_images: Option<u32>,
     /// Provider-reported image options and their allowed values or ranges.
     pub parameters: BTreeMap<String, serde_json::Value>,
+}
+
+/// The inputs `generate_video` can send for a model. `None` means unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoModelCapabilities {
+    /// Takes a `first_frame` image.
+    pub first_frame: Option<bool>,
+    /// Takes [`VideoGenRequest::input_references`].
+    pub reference_images: Option<bool>,
+    /// Most reference images with no other inputs, if the provider states it.
+    pub max_reference_images: Option<u32>,
+    /// Takes [`VideoGenRequest::audio_references`].
+    pub audio_references: Option<bool>,
 }
 
 /// The most native local-correction artifact a model accepts for region-guided editing.
@@ -1432,6 +1447,8 @@ pub struct VideoGenRequest {
     pub input_references: Vec<String>,
     /// Reference videos as URLs or data URIs.
     pub video_references: Vec<String>,
+    /// Audio to guide the video, as URLs or data URIs.
+    pub audio_references: Vec<String>,
 }
 
 /// An image used as a frame reference in video generation.
@@ -1491,6 +1508,16 @@ pub trait LlmProvider: Send + Sync {
     /// List models available from this provider. Return `None` if unsupported.
     async fn list_models(&self) -> Option<Vec<ModelInfo>> {
         None
+    }
+
+    /// The inputs of one video model. Use it when [`list_models`](Self::list_models)
+    /// leaves them unknown: some providers publish them one model at a time.
+    async fn video_capabilities(&self, model: &str) -> Option<VideoModelCapabilities> {
+        let models = self.list_models().await?;
+        models
+            .into_iter()
+            .find(|info| info.id == model)
+            .map(|info| info.video)
     }
 
     /// Issue a completion request and return a stream of [`StreamEvent`]s.
@@ -1918,6 +1945,7 @@ mod tests {
     fn catalog_filters_use_provider_capabilities_and_categories() {
         use strum::VariantArray;
         let mut model = ModelInfo {
+            video: Default::default(),
             id: "example".into(),
             name: None,
             created_at: None,

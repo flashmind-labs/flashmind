@@ -35,6 +35,9 @@ impl TryFrom<VideoGenRequest> for QueueRequest {
         let duration = request
             .duration
             .context("Venice video requires --duration in seconds")?;
+        if !request.audio_references.is_empty() {
+            bail!("Venice video does not take audio input here");
+        }
         if !request.input_references.is_empty()
             || !request.video_references.is_empty()
             || request.frame_images.len() > 1
@@ -144,6 +147,7 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
         let request = VideoGenRequest {
+            audio_references: Vec::new(),
             model: "example-model".into(),
             description: "example prompt".into(),
             resolution: Some("720p".into()),

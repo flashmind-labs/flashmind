@@ -64,6 +64,7 @@ impl LlmProvider for ThreeDModelCatalog {
         Some(
             ids.iter()
                 .map(|id| ModelInfo {
+                    video: Default::default(),
                     id: (*id).into(),
                     name: Some(
                         if matches!(self.0, ThreeDProvider::Tripo) && *id == "latest" {

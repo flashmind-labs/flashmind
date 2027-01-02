@@ -637,6 +637,7 @@ pub(crate) async fn video(
         .map(|value| image_url(value))
         .collect::<Result<Vec<_>>>()?;
     let request = VideoGenRequest {
+        audio_references: Vec::new(),
         model: model.capability_name().to_owned(),
         description: input_text(args.prompt)?,
         resolution: args.resolution,

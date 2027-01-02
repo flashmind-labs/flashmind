@@ -1433,6 +1433,7 @@ mod tests {
         };
 
         let request = flashmind_types::VideoGenRequest {
+            audio_references: Vec::new(),
             model: model.capability_name().to_owned(),
             description: "a paper boat".into(),
             resolution: Some("720p".into()),

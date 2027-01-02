@@ -172,6 +172,7 @@ impl LlmProvider for ResponsesProvider {
                     }
 
                     Some(ModelInfo {
+                        video: Default::default(),
                         id,
                         name: entry
                             .get("display_name")

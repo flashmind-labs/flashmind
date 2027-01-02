@@ -45,6 +45,10 @@ pub(super) fn build_body(
         );
     }
 
+    ensure!(
+        request.audio_references.is_empty(),
+        "BFL video does not take audio input here"
+    );
     let mut first_frame = None;
     let mut last_frame = None;
     for frame in request.frame_images {
@@ -182,6 +186,7 @@ mod tests {
 
     fn request(model: &str) -> VideoGenRequest {
         VideoGenRequest {
+            audio_references: Vec::new(),
             model: model.into(),
             description: "A paper boat drifts downstream".into(),
             resolution: None,

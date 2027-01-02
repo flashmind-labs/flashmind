@@ -54,6 +54,9 @@ impl TryFrom<VideoGenRequest> for CreateVideo {
     type Error = anyhow::Error;
 
     fn try_from(request: VideoGenRequest) -> Result<Self> {
+        if !request.audio_references.is_empty() {
+            bail!("Together video does not take audio input here");
+        }
         let mut frames = Vec::new();
         for frame in request.frame_images {
             if frame.frame_type != "first_frame" {
@@ -175,6 +178,7 @@ mod tests {
         let url = format!("{}/v2/videos", server.url);
         let client = reqwest::Client::new();
         let request = VideoGenRequest {
+            audio_references: Vec::new(),
             model: "example/model".into(),
             description: "example".into(),
             resolution: Some("720p".into()),

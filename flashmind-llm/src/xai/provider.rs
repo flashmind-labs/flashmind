@@ -239,6 +239,7 @@ impl LlmProvider for XaiProvider {
         .await?;
         if !self.subscription_mode {
             catalog.push(ModelInfo {
+                video: Default::default(),
                 id: speech::MODEL_ID.into(),
                 name: Some("Grok Text to Speech".into()),
                 created_at: None,
@@ -692,6 +693,7 @@ mod tests {
                 output_format: None,
             }),
             provider.generate_video(VideoGenRequest {
+                audio_references: Vec::new(),
                 model: video_model.into(),
                 description: "A moving chair".into(),
                 resolution: None,
@@ -1166,6 +1168,7 @@ mod tests {
 
         let events: Vec<_> = provider
             .generate_video(VideoGenRequest {
+                audio_references: Vec::new(),
                 model: "grok-imagine-video-1.5".into(),
                 description: "A rover crossing red dunes".into(),
                 resolution: Some("720P".into()),
@@ -1199,6 +1202,7 @@ mod tests {
 
         let moderated: Vec<_> = provider
             .generate_video(VideoGenRequest {
+                audio_references: Vec::new(),
                 model: "grok-imagine-video".into(),
                 description: "Add sunglasses".into(),
                 resolution: None,

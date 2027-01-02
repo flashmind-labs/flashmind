@@ -15,7 +15,7 @@ mod video;
 mod video_catalog;
 
 pub use transcription::{TimestampGranularity, TranscriptionOptions, TranscriptionResponse};
-pub use video_catalog::{VideoModelInfo, VideoPriceQuery};
+pub use video_catalog::{VideoInputModality, VideoModelInfo, VideoPriceQuery};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -1318,6 +1318,7 @@ impl LlmProvider for OpenRouterProvider {
                     .and_then(|tp| tp.max_completion_tokens);
 
                 ModelInfo {
+                    video: Default::default(),
                     image: Default::default(),
                     id: entry.id.clone(),
                     name: entry.name.clone(),
@@ -1352,7 +1353,9 @@ impl LlmProvider for OpenRouterProvider {
             } else {
                 &[ModelCategory::VideoGeneration]
             };
+            let video = m.input_capabilities();
             let model = entry_for(&mut models, m.id, m.name, m.created, categories);
+            model.video = video;
             model.capabilities.video_generation = true;
             model.pricing.video_second = video_second.or(model.pricing.video_second);
         }
@@ -1515,11 +1518,11 @@ impl LlmProvider for OpenRouterProvider {
                 input_references: request
                     .images
                     .into_iter()
-                    .map(|url| ApiInputReference::ImageUrl {
+                    .map(|url| ApiInputReference::Image {
                         image_url: ApiImageUrl { url },
                     })
                     .collect(),
-                markup: options.markup.map(|url| ApiInputReference::ImageUrl {
+                markup: options.markup.map(|url| ApiInputReference::Image {
                     image_url: ApiImageUrl { url },
                 }),
                 image_edit_details: options.image_edit_details,
@@ -1552,7 +1555,7 @@ impl LlmProvider for OpenRouterProvider {
                 input_references: request
                     .input_references
                     .into_iter()
-                    .map(|url| ApiInputReference::ImageUrl {
+                    .map(|url| ApiInputReference::Image {
                         image_url: ApiImageUrl { url },
                     })
                     .collect(),
@@ -1663,10 +1666,14 @@ impl OpenRouterProvider {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type")]
 enum ApiInputReference {
-    ImageUrl { image_url: ApiImageUrl },
-    VideoUrl { video_url: ApiImageUrl },
+    #[serde(rename = "image_url")]
+    Image { image_url: ApiImageUrl },
+    #[serde(rename = "video_url")]
+    Video { video_url: ApiImageUrl },
+    #[serde(rename = "audio_url")]
+    Audio { audio_url: ApiImageUrl },
 }
 
 impl OpenRouterProvider {
@@ -1742,6 +1749,7 @@ fn entry_for<'a>(
         .position(|model| model.id == id)
         .unwrap_or_else(|| {
             models.push(ModelInfo {
+                video: Default::default(),
                 id,
                 name,
                 created_at: created.and_then(|created| DateTime::from_timestamp(created, 0)),

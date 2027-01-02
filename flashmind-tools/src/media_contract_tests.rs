@@ -93,6 +93,7 @@ impl LlmProvider for CaptureProvider {
                     "url": frame.url, "frame_type": frame.frame_type,
                 })).collect::<Vec<_>>(),
                 "input_references": request.input_references,
+                "audio_references": request.audio_references,
             }),
         )
     }
@@ -322,6 +323,7 @@ async fn generate_video_forwards_every_declared_parameter_and_rejects_extras() {
         "frame_images": [{"url": "https://example.com/first.png", "frame_type": "first_frame"},
             {"url": "https://example.com/last.png", "frame_type": "last_frame"}],
         "input_references": ["https://example.com/style.png"],
+        "audio_references": ["https://example.com/song.mp3"],
     });
     let mut body = args.clone();
     body["model"] = json!("selected");

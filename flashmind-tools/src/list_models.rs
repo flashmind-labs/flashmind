@@ -371,6 +371,7 @@ mod tests {
             models: ids
                 .iter()
                 .map(|id| ModelInfo {
+                    video: Default::default(),
                     image: Default::default(),
                     id: (*id).to_string(),
                     name: Some(format!("Example {id}")),

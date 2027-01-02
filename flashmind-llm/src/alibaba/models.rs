@@ -158,6 +158,7 @@ impl WorkspaceModel {
             ..Default::default()
         };
         Some(ModelInfo {
+            video: Default::default(),
             id: self.model,
             name: self.name,
             created_at: None,
@@ -253,6 +254,7 @@ fn media_catalog_models() -> Vec<ModelInfo> {
             categories.push(ModelCategory::StyleReference);
         }
         models.push(ModelInfo {
+            video: Default::default(),
             id: id.into(),
             name: Some(name.into()),
             created_at: None,

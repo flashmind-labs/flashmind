@@ -95,6 +95,10 @@ async fn body(
         request.video_references.is_empty(),
         "Google video does not support reference videos here"
     );
+    ensure!(
+        request.audio_references.is_empty(),
+        "Google video does not take audio input"
+    );
     let mut first = None;
     let mut last = None;
     for frame in request.frame_images {
@@ -264,6 +268,7 @@ mod tests {
 
     fn request() -> VideoGenRequest {
         VideoGenRequest {
+            audio_references: Vec::new(),
             model: "example-omni".into(),
             description: "a chair".into(),
             resolution: Some("4K".into()),

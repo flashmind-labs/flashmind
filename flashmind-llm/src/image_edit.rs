@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 #[cfg(feature = "image-edit")]
 #[cfg_attr(docsrs, doc(cfg(feature = "image-edit")))]
-pub use flashmind_types::stitch_edit_boxes;
+pub use flashmind_types::VideoModelCapabilities;
+use flashmind_types::stitch_edit_boxes;
 use flashmind_types::{
     CompletionRequest, CompletionStream, EditBox, FinishReason, ImageEditRequest, ImageGenRequest,
     ImageOutputFormat, LlmProvider, ModelCategory, ModelInfo, Provider, StreamEvent,
@@ -106,7 +107,18 @@ impl ImageEditProvider {
             .filter_map(|model| {
                 let id = model.name.trim_start_matches("models/").to_owned();
                 let categories = google_media_categories(&id)?;
-                Some(media_model(id, model.display_name, categories))
+                let video = categories.contains(&ModelCategory::VideoGeneration);
+                let mut info = media_model(id, model.display_name, categories);
+                if video {
+                    // Gemini Omni docs: up to 6 reference images, no audio input.
+                    info.video = VideoModelCapabilities {
+                        first_frame: Some(true),
+                        reference_images: Some(true),
+                        max_reference_images: Some(6),
+                        audio_references: Some(false),
+                    };
+                }
+                Some(info)
             })
             .collect())
     }
@@ -213,6 +225,22 @@ impl LlmProvider for ImageEditProvider {
                 "This provider only supports images and video"
             ))
         }))
+    }
+    async fn video_capabilities(&self, model: &str) -> Option<VideoModelCapabilities> {
+        if matches!(self.backend, ImageEditBackend::Fal) {
+            return self
+                .fal_queue()
+                .ok()?
+                .video_capabilities(model)
+                .await
+                .inspect_err(|error| tracing::warn!(%error, model, "Could not read the fal model"))
+                .ok();
+        }
+        let models = self.list_models().await?;
+        models
+            .into_iter()
+            .find(|info| info.id == model)
+            .map(|info| info.video)
     }
     async fn list_models(&self) -> Option<Vec<ModelInfo>> {
         match self.backend {

@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use async_stream::try_stream;
 use flashmind_types::{
     CompletionStream, FinishReason, ImageGenRequest, ImagePriceUnit, ModelCapabilities,
-    ModelCategory, ModelInfo, StreamEvent, VideoGenRequest,
+    ModelCategory, ModelInfo, StreamEvent, VideoGenRequest, VideoModelCapabilities,
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -32,9 +32,13 @@ use crate::video_progress::{JobProgress, Poller};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const FIRST_FRAME_INPUTS: &[&str] = &["start_image_url", "first_frame_url", "image_url"];
+const REFERENCE_IMAGE_INPUTS: &[&str] = &["reference_image_urls", "image_urls"];
+const AUDIO_LIST_INPUTS: &[&str] = &["reference_audio_urls", "audio_urls"];
+const AUDIO_INPUT: &str = "audio_url";
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds the catalog, which has several pages of 100 models per category.
-const CATALOG_PAGES: usize = 5;
+const CATALOG_PAGES: usize = 20;
 /// fal `/v1/models/pricing` accepts 1 to 50 `endpoint_id` parameters per request.
 const PRICING_BATCH_SIZE: usize = 50;
 /// fal documents no rate limit. Eight requests at once got 429 replies.
@@ -277,6 +281,20 @@ impl<'a> Input<'a> {
         self.typed(option, names, "array", json!(values))
     }
 
+    /// Models take a list of audio files, or a single one as `audio_url`.
+    fn audio(&mut self, mut urls: Vec<String>) -> Result<()> {
+        if urls.len() == 1
+            && !AUDIO_LIST_INPUTS
+                .iter()
+                .any(|name| self.has_type(name, "array"))
+            && self.has_type(AUDIO_INPUT, "string")
+        {
+            let url = urls.remove(0);
+            return self.typed("audio input", &[AUDIO_INPUT], "string", json!(url));
+        }
+        self.list("audio input", AUDIO_LIST_INPUTS, urls)
+    }
+
     /// fal sizes images in one of three ways: pixels or a named size in
     /// `image_size`, a tier in `resolution`, or a ratio in `aspect_ratio`.
     fn image_size(&mut self, size: Option<&str>, ratio: Option<&str>) -> Result<()> {
@@ -340,6 +358,35 @@ fn image_body(
     input.into_body(extra)
 }
 
+fn video_capabilities(schema: &Value) -> Result<VideoModelCapabilities> {
+    let input = Input::new("", schema, String::new())?;
+    let references = REFERENCE_IMAGE_INPUTS
+        .iter()
+        .find(|name| input.has_type(name, "array"));
+    let max_reference_images = references.and_then(|name| {
+        input
+            .types(name)
+            .iter()
+            .find_map(|node| node.get("maxItems")?.as_u64())
+            .and_then(|max| u32::try_from(max).ok())
+    });
+    Ok(VideoModelCapabilities {
+        first_frame: Some(
+            FIRST_FRAME_INPUTS
+                .iter()
+                .any(|name| input.has_type(name, "string")),
+        ),
+        reference_images: Some(references.is_some()),
+        max_reference_images,
+        audio_references: Some(
+            AUDIO_LIST_INPUTS
+                .iter()
+                .any(|name| input.has_type(name, "array"))
+                || input.has_type(AUDIO_INPUT, "string"),
+        ),
+    })
+}
+
 fn video_body(
     request: VideoGenRequest,
     schema: &Value,
@@ -366,7 +413,7 @@ fn video_body(
         match frame.frame_type.as_str() {
             "first_frame" => input.typed(
                 "a first frame",
-                &["start_image_url", "first_frame_url", "image_url"],
+                FIRST_FRAME_INPUTS,
                 "string",
                 json!(frame.url),
             )?,
@@ -381,7 +428,7 @@ fn video_body(
     }
     input.list(
         "reference images",
-        &["reference_image_urls", "image_urls"],
+        REFERENCE_IMAGE_INPUTS,
         request.input_references,
     )?;
     input.list(
@@ -389,6 +436,7 @@ fn video_body(
         &["reference_video_urls", "video_urls"],
         request.video_references,
     )?;
+    input.audio(request.audio_references)?;
     input.into_body(extra)
 }
 
@@ -547,6 +595,10 @@ impl FalQueue {
         })
     }
 
+    pub(crate) async fn video_capabilities(&self, model: &str) -> Result<VideoModelCapabilities> {
+        video_capabilities(&self.schema(model).await?)
+    }
+
     async fn category_page(&self, category: &str, cursor: Option<String>) -> Result<CatalogPage> {
         let mut request = self.client.get(self.catalog_url.clone()).query(&[
             ("category", category),
@@ -566,7 +618,7 @@ impl FalQueue {
         let mut models = Vec::new();
         let mut cursor = None;
         for _ in 0..CATALOG_PAGES {
-            let page = match self.category_page(category, cursor).await {
+            let page = match self.category_page(category, cursor.clone()).await {
                 Ok(page) => page,
                 Err(error) if models.is_empty() => return Err(error),
                 Err(error) => {
@@ -579,6 +631,9 @@ impl FalQueue {
             if cursor.is_none() {
                 break;
             }
+        }
+        if cursor.is_some() {
+            tracing::warn!(category, "The fal catalog list is incomplete");
         }
         Ok(models)
     }
@@ -764,15 +819,20 @@ impl FalQueue {
             ("image-to-image", ModelCategory::ImageEditing),
             ("text-to-video", ModelCategory::VideoGeneration),
             ("image-to-video", ModelCategory::ImageToVideo),
+            // Holds the reference-to-video endpoints among video editors.
+            ("video-to-video", ModelCategory::ImageToVideo),
         ];
         let lists = join_all(categories.map(|(name, _)| self.category_models(name))).await;
         let mut seen = HashSet::new();
         let mut result = None;
-        for (list, (_, category)) in lists.into_iter().zip(categories) {
+        for (list, (name, category)) in lists.into_iter().zip(categories) {
             match list {
                 Ok(models) => result.get_or_insert_with(Vec::new).extend(
                     models
                         .into_iter()
+                        .filter(|model| {
+                            name != "video-to-video" || is_reference_to_video(&model.endpoint_id)
+                        })
                         .filter(|model| seen.insert(model.endpoint_id.clone()))
                         .map(|model| model.info(category)),
                 ),
@@ -866,6 +926,12 @@ fn apply_fal_price(model: &mut ModelInfo, price: &EndpointPrice) {
     }
 }
 
+fn is_reference_to_video(endpoint_id: &str) -> bool {
+    endpoint_id
+        .split('/')
+        .any(|segment| segment == "reference-to-video")
+}
+
 #[derive(Deserialize)]
 struct CatalogPage {
     models: Vec<CatalogModel>,
@@ -915,6 +981,7 @@ pub(crate) fn media_model(
 ) -> ModelInfo {
     let editing = categories.contains(&ModelCategory::ImageEditing);
     ModelInfo {
+        video: Default::default(),
         id,
         name,
         created_at: None,
@@ -979,6 +1046,7 @@ mod tests {
 
     fn video(duration: Option<u32>) -> VideoGenRequest {
         VideoGenRequest {
+            audio_references: Vec::new(),
             model: "example/model".into(),
             description: "a chair".into(),
             resolution: None,
@@ -989,6 +1057,51 @@ mod tests {
             input_references: vec![],
             video_references: vec![],
         }
+    }
+
+    #[test]
+    fn audio_references_follow_the_model_schema() {
+        let list = schema(json!({
+            "prompt": {"type": "string"},
+            "image_urls": {"type": "array", "maxItems": 9},
+            "audio_urls": {"type": "array"},
+        }));
+        let single = schema(json!({
+            "prompt": {"type": "string"},
+            "audio_url": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        }));
+        let none = schema(json!({"prompt": {"type": "string"}}));
+        let request = VideoGenRequest {
+            audio_references: vec!["https://example.com/song.mp3".into()],
+            ..video(None)
+        };
+
+        let body = video_body(request.clone(), &list, &Map::new()).unwrap();
+        assert_eq!(body["audio_urls"][0], "https://example.com/song.mp3");
+        let body = video_body(request.clone(), &single, &Map::new()).unwrap();
+        assert_eq!(body["audio_url"], "https://example.com/song.mp3");
+        assert!(video_body(request, &none, &Map::new()).is_err());
+
+        let capabilities = video_capabilities(&list).unwrap();
+        assert_eq!(capabilities.reference_images, Some(true));
+        assert_eq!(capabilities.max_reference_images, Some(9));
+        assert_eq!(capabilities.first_frame, Some(false));
+        assert_eq!(capabilities.audio_references, Some(true));
+        assert_eq!(
+            video_capabilities(&none).unwrap().audio_references,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn video_editors_are_not_reference_to_video() {
+        assert!(is_reference_to_video("kling/v4/flash/reference-to-video"));
+        assert!(!is_reference_to_video(
+            "fal-ai/example/video-to-video/reference"
+        ));
+        assert!(!is_reference_to_video(
+            "fal-ai/example/reference-video-to-video"
+        ));
     }
 
     fn image() -> ImageGenRequest {
@@ -1256,8 +1369,8 @@ mod tests {
                 "metadata": {"display_name": format!("Image {index}")}
             }));
         }
-        // 4 category requests + 2 batches (50 + 3 models), where the small batch paginates once.
-        let server = crate::test_server::serve_routes(7, move |req| {
+        // 5 category requests + 2 batches (50 + 3 models), where the small batch paginates once.
+        let server = crate::test_server::serve_routes(8, move |req| {
             assert!(req.headers.contains("authorization: key example-key"));
             let target = req.line.split_whitespace().nth(1).unwrap();
             let url = Url::parse(&format!("http://localhost{target}")).unwrap();
@@ -1283,6 +1396,14 @@ mod tests {
                             "endpoint_id": "example/video-clip",
                             "metadata": {"display_name": "Video Clip"}
                         })],
+                        "video-to-video" => ["reference-to-video", "edit"]
+                            .map(|task| {
+                                json!({
+                                    "endpoint_id": format!("example/clip/{task}"),
+                                    "metadata": {}
+                                })
+                            })
+                            .to_vec(),
                         other => panic!("unexpected category {other}"),
                     };
                     (200, json!({"models": models, "next_cursor": null}).to_string())
@@ -1350,7 +1471,13 @@ mod tests {
             .await
             .unwrap();
         server.requests().await;
-        assert_eq!(models.len(), 54);
+        assert_eq!(models.len(), 55);
+        assert!(
+            models
+                .iter()
+                .any(|m| m.id == "example/clip/reference-to-video")
+        );
+        assert!(!models.iter().any(|m| m.id == "example/clip/edit"));
         let by_id = |id: &str| models.iter().find(|m| m.id == id).unwrap();
 
         let img = by_id("example/image-0");
@@ -1379,9 +1506,9 @@ mod tests {
     #[tokio::test]
     async fn list_models_prices_every_model_despite_rate_limits_and_unknown_ids() {
         let limited = std::sync::atomic::AtomicBool::new(true);
-        // 4 category requests, then pricing: 429, 404 for all four IDs, their
+        // 5 category requests, then pricing: 429, 404 for all four IDs, their
         // halves (one 404), and the two IDs of that half.
-        let server = crate::test_server::serve_routes(10, move |req| {
+        let server = crate::test_server::serve_routes(11, move |req| {
             let target = req.line.split_whitespace().nth(1).unwrap();
             let url = Url::parse(&format!("http://localhost{target}")).unwrap();
             if url.path() == "/models" {
@@ -1430,9 +1557,9 @@ mod tests {
     #[tokio::test]
     async fn list_models_asks_only_for_prices_it_has_not_read() {
         let failing = std::sync::atomic::AtomicBool::new(true);
-        // 4 category requests per call. Pricing: the first call gets a 404, a
+        // 5 category requests per call. Pricing: the first call gets a 404, a
         // price and a failure, the second a 404, the third asks nothing.
-        let server = crate::test_server::serve_routes(16, move |req| {
+        let server = crate::test_server::serve_routes(19, move |req| {
             let target = req.line.split_whitespace().nth(1).unwrap();
             let url = Url::parse(&format!("http://localhost{target}")).unwrap();
             if url.path() == "/models" {
@@ -1471,7 +1598,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_models_keeps_catalog_when_fal_pricing_fails() {
-        let server = crate::test_server::serve_routes(5, |req| {
+        let server = crate::test_server::serve_routes(6, |req| {
             let target = req.line.split_whitespace().nth(1).unwrap();
             if target.starts_with("/models/pricing") {
                 return (

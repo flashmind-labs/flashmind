@@ -93,6 +93,7 @@ impl PublicModel {
         CatalogModel {
             reasoning_efforts: Vec::new(),
             info: ModelInfo {
+                video: Default::default(),
                 id: self.id,
                 name: self.name,
                 created_at: self

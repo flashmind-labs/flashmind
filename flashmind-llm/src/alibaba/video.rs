@@ -214,6 +214,10 @@ fn prepare_video_request(
         );
     }
 
+    ensure!(
+        request.audio_references.is_empty(),
+        "Alibaba video does not take audio input here"
+    );
     let model_lower = request.model.to_ascii_lowercase();
     let wan27_i2v = wan27_model(&model_lower, "wan2.7-i2v");
     let wan27_r2v = wan27_model(&model_lower, "wan2.7-r2v");
@@ -507,6 +511,7 @@ mod tests {
 
     fn base_request(model: &str) -> VideoGenRequest {
         VideoGenRequest {
+            audio_references: Vec::new(),
             model: model.into(),
             description: "a paper boat floating down a stream".into(),
             resolution: Some("720p".into()),

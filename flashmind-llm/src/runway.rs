@@ -355,6 +355,11 @@ impl LlmProvider for RunwayProvider {
     }
 
     fn generate_video(&self, request: VideoGenRequest) -> CompletionStream {
+        if !request.audio_references.is_empty() {
+            return crate::http::error_stream(anyhow::anyhow!(
+                "Runway video does not take audio input here"
+            ));
+        }
         let model = request.model.trim().to_owned();
         if let Some(source_field) = video_source_field(&model) {
             // Keep reference-only generation available for models that accept it.
@@ -1287,6 +1292,7 @@ mod tests {
 
     fn video_request(model: &str) -> VideoGenRequest {
         VideoGenRequest {
+            audio_references: Vec::new(),
             model: model.into(),
             description: "ocean waves at dusk".into(),
             resolution: None,

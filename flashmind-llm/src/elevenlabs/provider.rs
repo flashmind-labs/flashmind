@@ -191,6 +191,7 @@ impl LlmProvider for ElevenLabsProvider {
                 .into_iter()
                 .filter(|model| model.can_do_text_to_speech)
                 .map(|model| ModelInfo {
+                    video: Default::default(),
                     image: Default::default(),
                     id: model.model_id,
                     name: model.name,

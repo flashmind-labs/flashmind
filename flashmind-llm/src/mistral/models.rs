@@ -73,6 +73,7 @@ impl ModelCard {
             categories.retain(|category| *category != ModelCategory::Stt);
         }
         ModelInfo {
+            video: Default::default(),
             image: Default::default(),
             id: self.id.clone(),
             name: self.name.clone(),

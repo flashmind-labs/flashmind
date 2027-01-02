@@ -161,6 +161,7 @@ impl ModelEntry {
                 .unwrap_or_else(|| capabilities.categories())
         };
         ModelInfo {
+            video: Default::default(),
             image: self
                 .model_spec
                 .as_ref()

@@ -165,6 +165,7 @@ mod tests {
         }
         async fn list_models(&self) -> Option<Vec<ModelInfo>> {
             Some(vec![ModelInfo {
+                video: Default::default(),
                 image: Default::default(),
                 id: "example".into(),
                 name: None,

@@ -26,6 +26,8 @@ struct GenerateVideoArgs {
     frame_images: Vec<FrameImageArg>,
     #[serde(default)]
     input_references: Vec<String>,
+    #[serde(default)]
+    audio_references: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -112,6 +114,11 @@ impl Tool for GenerateVideoTool {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Image URLs for style/visual guidance"
+                },
+                "audio_references": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Audio URLs to guide the video, for models that take audio"
                 }
             },
             "required": ["description"]
@@ -159,6 +166,7 @@ impl Tool for GenerateVideoTool {
                 .collect(),
             input_references: args.input_references,
             video_references: Vec::new(),
+            audio_references: args.audio_references,
         };
 
         let mut stream = provider.generate_video(request);

@@ -265,6 +265,7 @@ impl LlmProvider for OllamaProvider {
             let categories = capabilities.categories();
 
             models.push(ModelInfo {
+                video: Default::default(),
                 image: Default::default(),
                 id: entry.name,
                 name: None,

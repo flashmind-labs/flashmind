@@ -592,6 +592,7 @@ fn media_model_info(
     image: ImageModelCapabilities,
 ) -> ModelInfo {
     ModelInfo {
+        video: Default::default(),
         id: id.into(),
         name: Some(id.into()),
         created_at: None,
@@ -866,6 +867,10 @@ fn build_v1_video_body(request: VideoGenRequest, extra: &Map<String, Value>) -> 
     ensure!(
         request.generate_audio.is_none(),
         "Hailuo v1 video models do not support --audio; use MiniMax-H3"
+    );
+    ensure!(
+        request.audio_references.is_empty(),
+        "MiniMax video does not take audio input here"
     );
     ensure!(
         request.video_references.is_empty(),
@@ -1577,6 +1582,7 @@ mod tests {
 
         let base = Url::parse(&format!("{}/v1", server.url)).unwrap();
         let request = VideoGenRequest {
+            audio_references: Vec::new(),
             model: "MiniMax-Hailuo-2.3".into(),
             description: "ocean waves at dusk".into(),
             resolution: Some("768p".into()),
@@ -1669,6 +1675,7 @@ mod tests {
 
         let base = Url::parse(&format!("{}/v1", server.url)).unwrap();
         let request = VideoGenRequest {
+            audio_references: Vec::new(),
             model: "MiniMax-H3".into(),
             description: "spaceship launch".into(),
             resolution: Some("2k".into()),

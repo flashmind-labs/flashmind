@@ -26,6 +26,9 @@ use super::models::parse_usage;
 const VIDEO_JOB_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub(crate) const DEFAULT_VIDEO_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The one xAI model that takes `reference_audios`.
+pub(crate) const AUDIO_REFERENCE_MODEL: &str = "grok-imagine-video-1.5";
+
 fn normalize_image_resolution(raw: Option<&str>) -> Result<Option<&'static str>> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -391,6 +394,11 @@ fn build_video_request(
     request: &VideoGenRequest,
     extra: &Map<String, Value>,
 ) -> Result<(&'static [&'static str], Value)> {
+    ensure!(
+        request.audio_references.is_empty()
+            || request.model == AUDIO_REFERENCE_MODEL && request.video_references.is_empty(),
+        "xAI takes audio references only for {AUDIO_REFERENCE_MODEL} video generation"
+    );
     if !request.video_references.is_empty() {
         ensure!(
             request.generate_audio != Some(false),
@@ -461,6 +469,14 @@ fn build_video_request(
             .map(|url| json!({"url": url}))
             .collect();
         body["reference_images"] = Value::Array(refs);
+    }
+    if !request.audio_references.is_empty() {
+        let audio: Vec<Value> = request
+            .audio_references
+            .iter()
+            .map(|url| json!({"url": url}))
+            .collect();
+        body["reference_audios"] = Value::Array(audio);
     }
     Ok((&["videos", "generations"], add_extra_args(body, extra)?))
 }
@@ -612,4 +628,32 @@ pub(crate) fn generate_video(
         }
         yield StreamEvent::Finished(FinishReason::Stop);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_references_go_only_to_the_model_that_takes_them() {
+        let request = |model: &str| VideoGenRequest {
+            model: model.into(),
+            description: "a song".into(),
+            resolution: None,
+            aspect_ratio: None,
+            duration: None,
+            generate_audio: None,
+            frame_images: vec![],
+            input_references: vec![],
+            video_references: vec![],
+            audio_references: vec!["https://example.com/song.mp3".into()],
+        };
+
+        let (_, body) = build_video_request(&request(AUDIO_REFERENCE_MODEL), &Map::new()).unwrap();
+        assert_eq!(
+            body["reference_audios"],
+            json!([{"url": "https://example.com/song.mp3"}])
+        );
+        assert!(build_video_request(&request("grok-imagine-video"), &Map::new()).is_err());
+    }
 }

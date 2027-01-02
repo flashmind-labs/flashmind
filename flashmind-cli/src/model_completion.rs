@@ -142,6 +142,7 @@ mod tests {
 
     fn model(pricing: ModelPricing) -> ModelInfo {
         ModelInfo {
+            video: Default::default(),
             image: Default::default(),
             id: String::new(),
             name: None,

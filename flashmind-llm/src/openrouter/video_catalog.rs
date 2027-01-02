@@ -2,12 +2,20 @@
 
 use std::collections::BTreeMap;
 
-use flashmind_types::VideoGenRequest;
+use flashmind_types::{VideoGenRequest, VideoModelCapabilities};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::OpenRouterProvider;
+
+/// One entry of [`VideoModelInfo::input_modalities`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct VideoInputModality {
+    /// `text`, `image`, `video` or `audio`.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
 
 /// Metadata about a video generation model available through OpenRouter.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -19,6 +27,9 @@ pub struct VideoModelInfo {
     pub name: Option<String>,
     #[serde(default)]
     pub supported_frame_images: Option<Vec<String>>,
+    /// Kinds of input the model reads.
+    #[serde(default)]
+    pub input_modalities: Option<Vec<VideoInputModality>>,
     /// Output lengths in seconds. `-1` means the model can choose the length.
     #[serde(default)]
     pub supported_durations: Option<Vec<i64>>,
@@ -84,6 +95,34 @@ impl VideoModelInfo {
             .iter()
             .flatten()
             .any(|frame| frame == "first_frame")
+    }
+
+    /// The catalog does not say which image models take reference images, so
+    /// only a published reference rate answers yes.
+    pub(super) fn input_capabilities(&self) -> VideoModelCapabilities {
+        let takes = |kind: &str| {
+            self.input_modalities
+                .as_ref()
+                .map(|inputs| inputs.iter().any(|input| input.kind == kind))
+        };
+        let image = takes("image");
+        let priced_references = self.parse_skus().is_some_and(|skus| {
+            skus.iter()
+                .any(|sku| matches!(sku, Sku::ReferenceImage(_) | Sku::ReferenceRate))
+        });
+        VideoModelCapabilities {
+            first_frame: match &self.supported_frame_images {
+                Some(_) => Some(self.supports_image_to_video()),
+                None => image.filter(|takes_image| !takes_image),
+            },
+            reference_images: if priced_references {
+                Some(true)
+            } else {
+                image.filter(|takes_image| !takes_image)
+            },
+            max_reference_images: None,
+            audio_references: takes("audio"),
+        }
     }
 
     fn parse_skus(&self) -> Option<Vec<Sku>> {
@@ -396,6 +435,30 @@ mod tests {
 
     fn usd(value: &str) -> Option<Decimal> {
         Some(value.parse().unwrap())
+    }
+
+    #[test]
+    fn input_capabilities_keep_unknown_apart_from_no() {
+        let text_image_audio = json!([{"type": "text"}, {"type": "image"}, {"type": "audio"}]);
+        let takes_all = model(json!({
+            "input_modalities": text_image_audio,
+            "supported_frame_images": ["first_frame"],
+        }))
+        .input_capabilities();
+        assert_eq!(takes_all.first_frame, Some(true));
+        assert_eq!(takes_all.reference_images, None);
+        assert_eq!(takes_all.audio_references, Some(true));
+
+        let text_only = model(json!({"input_modalities": [{"type": "text"}]})).input_capabilities();
+        assert_eq!(text_only.first_frame, Some(false));
+        assert_eq!(text_only.reference_images, Some(false));
+        assert_eq!(text_only.audio_references, Some(false));
+
+        let silent = model(json!({})).input_capabilities();
+        assert_eq!(silent, VideoModelCapabilities::default());
+
+        let priced = model(json!({"pricing_skus": {"reference_images": "0.01"}}));
+        assert_eq!(priced.input_capabilities().reference_images, Some(true));
     }
 
     #[test]

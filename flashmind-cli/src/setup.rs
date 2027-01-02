@@ -1126,6 +1126,7 @@ mod tests {
 
     fn setup_model(reasoning: bool) -> ModelInfo {
         ModelInfo {
+            video: Default::default(),
             image: Default::default(),
             id: "example/model".into(),
             name: None,

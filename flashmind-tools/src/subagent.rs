@@ -866,6 +866,7 @@ mod tests {
 
         async fn list_models(&self) -> Option<Vec<flashmind_types::ModelInfo>> {
             let model = |id: &str, prompt: Option<i64>| flashmind_types::ModelInfo {
+                video: Default::default(),
                 id: id.into(),
                 name: None,
                 created_at: None,

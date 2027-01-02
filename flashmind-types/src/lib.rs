@@ -79,8 +79,8 @@ pub use llm::{
     ImageGenRequest, ImageLocalEditMode, ImageOutputFormat, ImagePriceUnit, LlmProvider,
     LongPromptPricing, MAX_EDIT_BOXES, Modality, ModelCapabilities, ModelCategory, ModelInfo,
     ModelPricing, NativeCompaction, ProviderRegistry, StreamEvent, SttRequest, TokenUsage,
-    ToolDefinition, ToolNamespace, TtsRequest, VideoGenRequest, Voice, mime_from_extension,
-    validate_edit_boxes,
+    ToolDefinition, ToolNamespace, TtsRequest, VideoGenRequest, VideoModelCapabilities, Voice,
+    mime_from_extension, validate_edit_boxes,
 };
 pub use message::{ContentPart, Message, Role, ToolCall, ToolResult};
 pub use model::{

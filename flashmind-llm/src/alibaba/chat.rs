@@ -386,6 +386,7 @@ mod tests {
                 output_format: None,
             }),
             coding.generate_video(VideoGenRequest {
+                audio_references: Vec::new(),
                 model: "wan2.7-t2v".into(),
                 description: "x".into(),
                 resolution: None,

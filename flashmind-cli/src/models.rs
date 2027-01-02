@@ -262,6 +262,7 @@ mod tests {
     #[test]
     fn text_output_drops_models_that_make_media() {
         let model = |capabilities| ModelInfo {
+            video: Default::default(),
             id: "example".into(),
             name: None,
             created_at: None,

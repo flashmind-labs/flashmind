@@ -1060,6 +1060,7 @@ impl AnthropicModelEntry {
             ..Default::default()
         };
         ModelInfo {
+            video: Default::default(),
             image: Default::default(),
             name: Some(self.display_name),
             created_at: self.created_at,
